@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// The TV guide: channels down the side, a few hours of programmes across, built from the schedule each live
 /// channel's add-on already publishes in its meta (`videos`, one per programme, `released` = start time; the
@@ -11,6 +12,31 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable {
     let logo: String?
     /// The add-on transport URL (`.../manifest.json`) whose catalog listed this channel.
     let addonBase: String
+    /// A manifest may contain a credential. Keep it out of navigation, preferences and reminder keys.
+    let stationKey: String
+    fileprivate(set) var legacyKey: String?
+
+    init(id: String, type: String, name: String, logo: String?, addonBase: String) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.logo = logo
+        self.addonBase = addonBase
+        let identity = "\(addonBase.utf16.count):\(addonBase)\(type.utf16.count):\(type)\(id)"
+        stationKey = "station." + Self.digest(identity)
+        legacyKey = "\(type)|\(id)"
+    }
+
+    static func digest(_ value: String) -> String {
+        let hex = Array("0123456789abcdef".utf8)
+        var result: [UInt8] = []
+        result.reserveCapacity(64)
+        for byte in SHA256.hash(data: Data(value.utf8)) {
+            result.append(hex[Int(byte >> 4)])
+            result.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: result, as: UTF8.self)
+    }
 }
 
 struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
@@ -132,9 +158,19 @@ enum LiveGuidePolicy {
     static func channels(from rows: [(base: String, items: [(id: String, type: String, name: String, logo: String?)])]) -> [LiveGuideChannel] {
         var seen = Set<String>()
         var result: [LiveGuideChannel] = []
+        var first: [String: Int] = [:]
         for row in rows {
-            for item in row.items where seen.insert("\(item.type)|\(item.id)").inserted {
-                result.append(LiveGuideChannel(id: item.id, type: item.type, name: item.name, logo: item.logo, addonBase: row.base))
+            for item in row.items {
+                var channel = LiveGuideChannel(id: item.id, type: item.type, name: item.name, logo: item.logo, addonBase: row.base)
+                guard seen.insert(channel.stationKey).inserted else { continue }
+                // An old type/id entry has no provider. Keep it dormant when more than one could claim it.
+                if let key = channel.legacyKey {
+                    if let index = first[key] {
+                        result[index].legacyKey = nil
+                        channel.legacyKey = nil
+                    } else { first[key] = result.count }
+                }
+                result.append(channel)
             }
         }
         return result
@@ -198,14 +234,15 @@ enum LiveGuidePolicy {
         let next: LiveGuideChannel?
 
         func permits(_ station: LiveGuideChannel, in channels: [LiveGuideChannel]) -> Bool {
-            guard let fresh = LiveGuidePolicy.channelSteps(in: channels, type: current.type, id: current.id),
+            guard let fresh = LiveGuidePolicy.channelSteps(in: channels, type: current.type, id: current.id,
+                                                          stationKey: current.stationKey),
                   fresh.current == current else { return false }
             return (station == previous && station == fresh.previous) || (station == next && station == fresh.next)
         }
     }
 
     static func channelSteps(in channels: [LiveGuideChannel], type: String, id: String,
-                             includingSingle: Bool = false) -> ChannelSteps? {
+                             stationKey: String? = nil, includingSingle: Bool = false) -> ChannelSteps? {
         // The live board may also include events, sports and mixed catalogues. Only
         // explicitly linear stations can be the start or destination of a channel change.
         func station(_ item: LiveGuideChannel) -> Bool {
@@ -219,10 +256,14 @@ enum LiveGuidePolicy {
         // Detail and source selection can reuse metadata by ID alone. Suppress
         // ambiguous neighbours after selection so we never skip over a station.
         func unambiguous(_ item: LiveGuideChannel) -> LiveGuideChannel? {
-            channels.contains(where: { $0.id == item.id && $0.type != item.type }) ? nil : item
+            channels.contains(where: { $0.id == item.id && $0.stationKey != item.stationKey }) ? nil : item
         }
-        guard let index = channels.firstIndex(where: { $0.type == type && $0.id == id }),
-              station(channels[index]), unambiguous(channels[index]) != nil else { return nil }
+        let matches = channels.indices.filter {
+            let item = channels[$0]
+            return item.type == type && item.id == id && (stationKey == nil || item.stationKey == stationKey)
+        }
+        guard matches.count == 1, let index = matches.first, station(channels[index]),
+              stationKey != nil || unambiguous(channels[index]) != nil else { return nil }
         let previous = channels[..<index].last(where: station).flatMap(unambiguous)
         let next = channels[(index + 1)...].first(where: station).flatMap(unambiguous)
         guard previous != nil || next != nil || includingSingle else { return nil }

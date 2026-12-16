@@ -40,7 +40,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.data.ContinueWatchingOwner
-import com.vortx.android.iptv.LiveChannelKey
+import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.iptv.key
+import com.vortx.android.iptv.legacyKey
 import com.vortx.android.iptv.LiveChannelVisit
 import com.vortx.android.iptv.LivePlayerChannel
 import com.vortx.android.iptv.LiveViewModel
@@ -57,7 +59,6 @@ import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveReminder
 import com.vortx.android.iptv.LiveReminderPolicy
 import com.vortx.android.iptv.LiveTVPreferences
-import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
@@ -67,16 +68,6 @@ import kotlinx.coroutines.delay
 // Live TV controls shared by the phone and Android TV list and guide screens: the profile's Live TV memory as
 // Compose state, the typed channel number, the reminder banner's body, and the channel menu with the same choices
 // as TalkBack actions. The rules live in iptv/LiveTVPreferences.kt.
-
-/** A listed channel's key in the Live TV memory (the guide's `LiveGuideChannel.key`). */
-val MetaItem.liveKey: String get() = LiveChannelKey.make(type.id, id)
-
-/** Every live channel by its key, first listing wins (the guide's rule). */
-fun liveChannelItems(rows: List<Catalog>): Map<String, MetaItem> {
-    val result = LinkedHashMap<String, MetaItem>()
-    rows.forEach { row -> row.items.forEach { result.putIfAbsent(it.liveKey, it) } }
-    return result
-}
 
 /** The app's Live TV memory, which follows the active profile. */
 @Composable
@@ -112,11 +103,14 @@ internal fun playerChannelSteps(
         onRoute(visit.generation)
     if (!eligible()) return emptyList()
     val neighbours = remember(visit) { liveNeighbours(visit.board.data, visit.item) }
-    return neighbours.map { (forward, item) ->
+    if (neighbours.isEmpty()) return emptyList()
+    val stations = remember(visit) { LiveStationBoard(visit.board.data) }
+    return neighbours.mapNotNull { (forward, item) ->
+        val channel = stations.byKey.values.firstOrNull { it.item === item }?.channel ?: return@mapNotNull null
         LivePlayerChannel(forward, item.name, visit.item) { exit ->
             if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
                 exit()
-                if (eligible() && visit.current() && live.recordOpened(original, item.liveKey) && eligible()) open(visit.vm, item)
+                if (eligible() && visit.current() && live.recordOpened(original, channel.key, channel.legacyKey) && eligible()) open(visit.vm, item)
             }
         }
     }
@@ -290,8 +284,7 @@ fun LiveReminderBanner(
 fun LiveChannelMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
-    key: String,
-    name: String,
+    channel: LiveGuideChannel,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     programme: LiveGuideProgramme? = null,
@@ -299,9 +292,11 @@ fun LiveChannelMenu(
     preview: Pair<LiveGuideProgramme?, LiveGuideProgramme?>? = null,
     onWatch: (() -> Unit)? = null,
 ) {
+    val favouriteKey = state.favouriteKey(channel)
+    val key = programme?.let { state.reminderKey(channel, it) } ?: channel.key
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
     val reminded = remindable != null && state.reminded(key, remindable)
-    val favourite = key in state.favourites
+    val favourite = favouriteKey in state.favourites
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (preview != null && live.isCurrent(state)) {
             val time = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
@@ -321,12 +316,12 @@ fun LiveChannelMenu(
         if (remindable != null) {
             DropdownMenuItem(
                 text = { Text(stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)) },
-                onClick = { onDismiss(); toggleReminder(live, state, key, name, remindable) },
+                onClick = { onDismiss(); toggleReminder(live, state, key, channel.name, remindable) },
             )
         }
         DropdownMenuItem(
             text = { Text(stringResource(if (favourite) R.string.live_remove_favourite else R.string.live_add_favourite)) },
-            onClick = { onDismiss(); live.toggleFavourite(key) },
+            onClick = { onDismiss(); if (live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey) },
         )
     }
 }
@@ -334,20 +329,21 @@ fun LiveChannelMenu(
 /** The same choices as [LiveChannelMenu], as TalkBack actions on the channel or programme. */
 @Composable
 fun liveChannelActions(
-    key: String,
-    name: String,
+    channel: LiveGuideChannel,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     programme: LiveGuideProgramme? = null,
     nowMs: Long = System.currentTimeMillis(),
 ): List<CustomAccessibilityAction> {
+    val favouriteKey = state.favouriteKey(channel)
+    val key = programme?.let { state.reminderKey(channel, it) } ?: channel.key
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
     val reminded = remindable != null && state.reminded(key, remindable)
     val reminderLabel = stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)
-    val favouriteLabel = stringResource(if (key in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
+    val favouriteLabel = stringResource(if (favouriteKey in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
     return buildList {
-        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, state, key, name, remindable); true })
-        add(CustomAccessibilityAction(favouriteLabel) { live.toggleFavourite(key); true })
+        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, state, key, channel.name, remindable); true })
+        add(CustomAccessibilityAction(favouriteLabel) { if (live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey); true })
     }
 }
 

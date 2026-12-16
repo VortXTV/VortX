@@ -24,12 +24,15 @@ import org.json.JSONObject
  * the schedule each live channel's add-on publishes in its meta (`videos`, one per programme, `released` = start;
  * the VortX IPTV converter fills it from the playlist's XMLTV). Schedules load lazily for the rows on screen.
  */
-data class LiveGuideChannel(val id: String, val type: String, val name: String, val logo: String?, val addonBase: String) {
+data class LiveGuideChannel(
+    val id: String, val type: String, val name: String, val logo: String?, val addonBase: String,
+    internal val legacyAllowed: Boolean = true,
+) {
     // The manifest can include an account credential. Never put it, or an add-on's video ID, in a reminder.
     val stationKey: String by lazy { guideDigest("${addonBase.length}:$addonBase${type.length}:$type$id") }
 }
 
-private fun guideDigest(value: String): String =
+internal fun guideDigest(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
 
 data class LiveGuideOccurrence internal constructor(val station: String, val event: String)
@@ -219,14 +222,16 @@ object LiveGuidePolicy {
 
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
     fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
-        val seen = HashSet<String>()
-        return catalogs.flatMap { catalog ->
+        val seen = HashSet<Triple<String, String, String>>()
+        val distinct = catalogs.flatMap { catalog ->
             val base = manifest(catalog).orEmpty()
             catalog.items.mapNotNull { item ->
-                if (!seen.add("${item.type.id}|${item.id}")) return@mapNotNull null
+                if (!seen.add(Triple(base, item.type.id, item.id))) return@mapNotNull null
                 LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base)
             }
         }
+        val counts = distinct.groupingBy { it.type to it.id }.eachCount()
+        return distinct.map { if (counts[it.type to it.id] == 1) it else it.copy(legacyAllowed = false) }
     }
 
     /** Percent-encodes one path segment like Apple's `.urlPathAllowed` minus "/": keeps ":" and "@". */

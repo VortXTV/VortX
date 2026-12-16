@@ -516,7 +516,7 @@ test("Discover keeps an explicit choice and never pages a no-longer-installed ca
   assert.equal(requests.length,2);
 });
 
-test("Live keeps catalogue order when the last provider responds first, de-duplicating shared channels", async () => {
+test("Live keeps provider order when the last provider responds first and station IDs overlap", async () => {
   const { renderLive, loadLive } = await import("../views/live.ts");
   const list = [make("Alpha","tv"),make("Bravo","tv"),C];
   show(list); move(2); move(1);
@@ -525,7 +525,7 @@ test("Live keeps catalogue order when the last provider responds first, de-dupli
   const loading=loadLive(list);
   await finish("bravo","alpha","charlie");await loading;
   const labels = host.querySelectorAll('[data-action="live-open"]').map(node=>node.getAttribute("title"));
-  assert.deepEqual(labels,["charlie","same-charlie","alpha","bravo"]);
+  assert.deepEqual(labels,["charlie","same-charlie","alpha","same-alpha","bravo","same-bravo"]);
 });
 
 const streamHosts = () => requests.filter(([, path]) => path.includes("/stream/")).map(([id]) => id);
@@ -1573,4 +1573,54 @@ test("a permitted search page can exceed the argument limit of Array.push", asyn
   find("#search-grid").insertAdjacentHTML = (_, html) => { painted += html.length; };
   await search.loadSearch([A], "query", false);
   assert.equal(painted, count);
+});
+
+test("overlapping Live listings keep the chosen provider, guide times and neighbour route", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const { parseRoute } = await import("./router.ts");
+  const original = globalThis.fetch, oldHash = location.hash, timer = window.setTimeout;
+  window.setTimeout = (fn, ms) => 1;
+  t.after(() => { globalThis.fetch = original; location.hash = oldHash; window.setTimeout = timer; });
+  const other = make("Delta", "tv");
+  const providers = [C, other];
+  allow(providers);
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  globalThis.fetch = async url => {
+    const second = String(url).toLowerCase().includes("delta");
+    if (String(url).includes("/catalog/")) return Response.json({ metas:[
+      { type:"tv", id:"same", name:second ? "East" : "West" },
+      { type:"tv", id:"same", name:"repeat within provider" },
+    ] });
+    assert.match(String(url), /\/meta\/tv\/same/);
+    return Response.json({ meta:{id:"same", type:"tv", videos:[
+      { id:second ? "east" : "west", title:"Today", released:new Date(start-60000).toISOString() },
+      { id:"next", title:"Tomorrow", released:new Date(start+60000).toISOString() },
+    ] } });
+  };
+  location.hash = "#/live";
+  renderLive(host, providers);
+  await loadLive(providers);
+  click('[data-action="live-view"][data-view="channels"]');
+  const links = host.querySelectorAll('[data-action="live-open"]');
+  const hrefs = links.map(link => link.getAttribute("href"));
+  assert.equal(links.length, 2);
+  assert.equal(new Set(hrefs).size, 2);
+  assert.doesNotMatch(host.innerHTML, /secret-(Charlie|Delta)/);
+  click('[data-action="live-view"][data-view="guide"]');
+  await tick(); await tick();
+  location.hash = hrefs[1];
+  assert.equal(parseRoute().id, "same");
+  const selected = liveChannelLookup("tv","same");
+  assert.equal(selected.programme(C.transportUrl, Date.now()), undefined);
+  assert.equal(selected.programme(other.transportUrl, Date.now())?.id, "east");
+  const back = selected(-1);
+  assert.match(back.label, /West/);
+  back.open();
+  assert.equal(location.hash, hrefs[0]);
+  assert.equal(selected.programme(other.transportUrl, Date.now()), undefined);
+  assert.equal(liveChannelLookup("tv","same").programme(C.transportUrl, Date.now())?.id, "west");
+  location.hash = "#/detail/tv/same";
+  assert.equal(liveChannelLookup("tv","same"), undefined, "a bare ID cannot pick the first provider");
+  location.hash = hrefs[0].replace("/tv/", "/movie/");
+  assert.equal(parseRoute().station, undefined, "only a Live route can select a station");
 });

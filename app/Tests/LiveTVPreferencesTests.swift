@@ -35,8 +35,30 @@ enum LiveTVPreferencesTests {
     }
 
     static func library() {
-        check("a channel key joins type and id like the guide's de-duplication",
-              channel("1", "One").key == "tv|1" && LiveChannelKey.make(type: "channel", id: "x") == "channel|x")
+        let stations = LiveGuidePolicy.channels(from: [
+            ("https://a.example/privateA/manifest.json", [("1", "tv", "One", nil)]),
+            ("https://b.example/privateB/manifest.json", [("1", "tv", "Two", nil)])])
+        check("each provider gets an opaque station identity",
+              Set(stations.map(\.key)).count == 2 && stations.allSatisfy { $0.key.hasPrefix("station.") && $0.key.count == 72 })
+        check("an ambiguous old favourite opens neither provider",
+              LiveTVLibraryPolicy.channels(for: ["tv|1"], in: stations).isEmpty)
+        check("a station follows its provider across reordering and cannot follow its replacement",
+              LiveTVLibraryPolicy.channels(for: stations.map(\.key), in: stations.reversed()) == stations &&
+              LiveTVLibraryPolicy.channels(for: [stations[1].key], in: [stations[0]]).isEmpty)
+        let restored = LiveGuidePolicy.channels(from: [
+            ("https://b.example/privateB/manifest.json", [("1", "tv", "Two", nil)])])
+        let prefs = LiveTVPreferences(storage: MemoryStorage(), profileID: "A", now: Date(timeIntervalSince1970: 1_800_000_000))
+        prefs.toggleFavourite("tv|1")
+        prefs.toggleFavourite(stations[1].key)
+        check("the old and new favourites resolve once when the other provider leaves",
+              LiveTVLibraryPolicy.channels(for: prefs.favourites, in: restored) == restored)
+        prefs.toggleFavourite(restored[0].key, legacy: restored[0].legacyKey)
+        check("one removal clears both aliases for the restored station", prefs.favourites.isEmpty)
+        check("numbers remain separate across providers", LiveChannelNumbers.numbers(for: stations)[stations[1].key] == 2)
+        check("a bare station ID is ambiguous", LiveGuidePolicy.channelSteps(
+            in: stations, type: "tv", id: "1", includingSingle: true) == nil)
+        check("the selected provider can still restart its station", LiveGuidePolicy.channelSteps(
+            in: stations, type: "tv", id: "1", stationKey: stations[1].stationKey, includingSingle: true)?.current == stations[1])
 
         var favourites = LiveTVLibraryPolicy.toggled("tv|1", in: [])
         favourites = LiveTVLibraryPolicy.toggled("tv|2", in: favourites)
@@ -68,7 +90,7 @@ enum LiveTVPreferencesTests {
     static func numbers() {
         let channels = (1...25).map { channel("\($0)", "Channel \($0)") }
         let numbers = LiveChannelNumbers.numbers(for: channels)
-        check("channel numbers are list positions from one", numbers["tv|1"] == 1 && numbers["tv|25"] == 25)
+        check("channel numbers are list positions from one", numbers[channels[0].key] == 1 && numbers[channels[24].key] == 25)
         check("a number finds its channel and out of range finds none",
               LiveChannelNumbers.channel(number: 7, in: channels)?.name == "Channel 7"
                   && LiveChannelNumbers.channel(number: 0, in: channels) == nil

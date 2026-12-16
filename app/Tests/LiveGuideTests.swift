@@ -116,10 +116,11 @@ enum LiveGuideTests {
               LiveGuidePolicy.channelSteps(in: [channel], type: "tv", id: channel.id, includingSingle: true)?.current == channel)
         let channels = LiveGuidePolicy.channels(from: [
             (base: "https://a/manifest.json", items: [(id: "1", type: "tv", name: "One", logo: nil), (id: "2", type: "tv", name: "Two", logo: nil)]),
+            (base: "https://a/manifest.json", items: [(id: "1", type: "tv", name: "Same provider", logo: nil)]),
             (base: "https://b/manifest.json", items: [(id: "1", type: "tv", name: "One again", logo: nil), (id: "1", type: "channel", name: "Other type", logo: nil)]),
         ])
-        check("channels are unique by type and id, first row wins",
-              channels.map(\.name) == ["One", "Two", "Other type"] && channels[0].addonBase == "https://a/manifest.json")
+        check("each provider keeps its own station and its first listing wins",
+              channels.map(\.name) == ["One", "Two", "One again", "Other type"] && channels[0].addonBase == "https://a/manifest.json")
 
         let third = LiveGuideChannel(id: "3", type: "channel", name: "Three", logo: nil, addonBase: "provider")
         check("a station id reused under another type is not a safe launch or destination",
@@ -128,7 +129,7 @@ enum LiveGuideTests {
               LiveGuidePolicy.channelSteps(in: channels, type: "tv", id: "2") == nil)
         let ambiguous = LiveGuidePolicy.channelSteps(in: channels + [third], type: "tv", id: "2")
         check("an ambiguous adjacent station does not skip ahead to a different station", ambiguous == nil)
-        let oneSided = LiveGuidePolicy.channelSteps(in: [third, channels[1], channels[0], channels[2]],
+        let oneSided = LiveGuidePolicy.channelSteps(in: [third, channels[1], channels[0], channels.last!],
                                                      type: "tv", id: "2")
         check("a safe neighbour remains available when the other side is ambiguous",
               oneSided?.previous == third && oneSided?.next == nil)

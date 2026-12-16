@@ -1,6 +1,9 @@
 package com.vortx.android.iptv
 
 import android.view.KeyEvent
+import com.vortx.android.model.Catalog
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaItem
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -42,7 +45,7 @@ class LiveTVPreferencesTest {
     }
 
     @Test fun `favourites keep their order, toggle off and stay bounded`() {
-        assertEquals("tv|1", channel("1", "One").key)
+        assertTrue(channel("1", "One").key.matches(Regex("station[.][0-9a-f]{64}")))
         assertEquals("channel|x", LiveChannelKey.make("channel", "x"))
         val favourites = LiveTVLibraryPolicy.toggled("tv|2", LiveTVLibraryPolicy.toggled("tv|1", emptyList()))
         assertEquals(listOf("tv|1", "tv|2"), favourites)
@@ -78,8 +81,8 @@ class LiveTVPreferencesTest {
     @Test fun `channel numbers are list positions and typing is ready as soon as it can be`() {
         val channels = (1..25).map { channel("$it", "Channel $it") }
         val numbers = LiveChannelNumbers.numbers(channels)
-        assertEquals(1, numbers["tv|1"])
-        assertEquals(25, numbers["tv|25"])
+        assertEquals(1, numbers[channels.first().key])
+        assertEquals(25, numbers[channels.last().key])
         assertEquals("Channel 7", LiveChannelNumbers.channel(7, channels)?.name)
         assertNull(LiveChannelNumbers.channel(0, channels))
         assertNull(LiveChannelNumbers.channel(26, channels))
@@ -233,6 +236,52 @@ class LiveTVPreferencesTest {
             .put("released", start.toString())), station).single()
     }
 
+    @Test fun savedStationsOnlyUseUnambiguousAliases() {
+        val a = Catalog("https://a/private/manifest.json|tv|x", "A", listOf(MetaItem("same", MediaType.TV, "First")))
+        val b = Catalog("https://b/private/manifest.json|tv|x", "B", listOf(MetaItem("same", MediaType.TV, "Second")))
+        val channels = LiveGuidePolicy.channels(listOf(a, b))
+        val (first, second) = channels
+        val saved = listOf("tv|same")
+        assertTrue(LiveTVLibraryPolicy.channels(saved, channels).isEmpty())
+        assertEquals(listOf("First"), LiveTVLibraryPolicy.channels(saved, LiveGuidePolicy.channels(listOf(a))).map { it.name })
+        assertEquals(listOf("Second"), LiveTVLibraryPolicy.channels(listOf(second.key), channels.reversed()).map { it.name })
+        assertTrue(LiveTVLibraryPolicy.channels(listOf(second.key), LiveGuidePolicy.channels(listOf(a))).isEmpty())
+        assertFalse(first.key == second.key || "private" in second.key || "same" in second.key)
+        val programme = event(second, 10)
+        val legacy = LiveReminder(saved.single(), second.name, programme.title, programme.startMs, programme.endMs)
+        assertFalse(legacy.matches(first) || legacy.matches(second))
+        val bound = legacy.copy(stationKey = second.stationKey)
+        assertTrue(bound.matches(second))
+        assertFalse(bound.matches(first))
+
+        val board = LiveStationBoard(listOf(b, a))
+        assertTrue(board.byKey[second.key]?.item === b.items.single())
+        assertTrue(board.byKey[first.key]?.item === a.items.single())
+        assertTrue(board.rows.none { "private" in it.id })
+        assertNull(board.byKey[saved.single()])
+        assertNull(board.reminderTarget(legacy))
+        assertTrue(board.reminderTarget(bound)?.item === b.items.single())
+        val storage = MemoryStorage()
+        val live = prefs(storage, "A", guideNow)
+        live.toggleFavourite(saved.single())
+        live.recordOpened(saved.single())
+        live.recordOpened(second.key, second.legacyKey)
+        live.toggleReminder(bound, guideNow)
+        assertEquals(saved.single(), live.state.value.reminderKey(second, programme))
+        assertEquals(first.key, live.state.value.reminderKey(first, event(first, 10)))
+        assertEquals(saved.single(), live.state.value.previousKey)
+        assertTrue(board.saved(live.state.value.favourites).isEmpty())
+        assertEquals(second.key, live.state.value.favouriteKey(second))
+        val restored = LiveStationBoard(listOf(b))
+        assertTrue(restored.saved(live.state.value.favourites).single().item === b.items.single())
+        assertTrue(restored.saved(live.state.value.recents).single().item === b.items.single())
+        live.toggleFavourite(second.key)
+        val unique = restored.channels.single()
+        live.toggleFavourite(unique.key, unique.legacyKey)
+        assertTrue(live.state.value.favourites.isEmpty())
+        assertTrue(storage.values.values.none { "private" in it || "manifest" in it })
+    }
+
     @Test fun `a hundred moves preserve one scoped reminder and no raw provider identifier`() {
         val storage = MemoryStorage()
         val live = prefs(storage, "A", guideNow)
@@ -382,7 +431,8 @@ class LiveTVPreferencesTest {
             val screen = read("src/main/kotlin/com/vortx/android/ui/$name.kt")
             assertTrue("rememberLiveGuideLoader(" in screen && "schedules[channel.stationKey]" in screen)
             assertTrue("LaunchedEffect(loader, channel.stationKey, now)" in screen)
-            assertTrue("state.reminded(channel.key, programme)" in screen && "reminder.matches(" in screen)
+            assertTrue("state.reminded(state.reminderKey(channel, programme), programme)" in screen && "reminder.matches(" in screen)
+            assertTrue("items(shown, key = { it.key })" in screen && "state.favouriteKey(it)" in screen)
         }
     }
 

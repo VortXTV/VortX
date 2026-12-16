@@ -71,9 +71,9 @@ for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideVi
 // recents, which makes the other channel the previous one; a link whose page is built from the previous channel
 // would then swap the page it pushed for the channel the viewer just left.
 const tv = read('app/SourcesTV/LiveView.swift');
-const previous = slice(slice(tv, '    private var chips: some View {', '\n    }\n'), 'if let key = live.previousKey', '.accessibilityLabel(');
+const previous = slice(slice(tv, '    private func chips(_ board: LiveStationBoard) -> some View {', '\n    }\n'), 'if let key = live.previousKey', '.accessibilityLabel(');
 check(!previous.includes('NavigationLink'), 'the Previous chip is not a link built from the previous channel');
-check(previous.includes('Button { open(previous) }'), 'the Previous chip opens its channel through the one value route');
+check(previous.includes('board.byKey[key]') && previous.includes('Button { open(previous) }'), 'the Previous chip opens its channel through the one value route');
 check(tv.includes('.navigationDestination(item: $opened)'), 'the value route pushes the channel it was given');
 
 // These checks bind the tested guide rules to real player actions, without launching a stream.
@@ -103,7 +103,8 @@ for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailV
         file + ' passes the Live page and selected guide schedule on explicit playback');
 }
 for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift']) {
-  check(read(file).includes('LiveChannelPage('), file + ' keeps the selected station on its own navigation stack');
+  check(/LiveChannelPage\(id: [^\n]*stationKey: /.test(read(file)),
+        file + ' keeps the selected station on its own navigation stack');
 }
 
 const grid = read('app/SourcesShared/LiveGuideGrid.swift');

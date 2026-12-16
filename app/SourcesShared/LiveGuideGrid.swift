@@ -6,9 +6,58 @@ extension LiveGuideChannel {
     /// `<add-on manifest URL>|<type>|<catalog>`, which names the add-on that serves each channel's schedule.
     static func channels(from rows: [CoreBoardRow]) -> [LiveGuideChannel] {
         LiveGuidePolicy.channels(from: rows.map { row in
-            (base: String(row.id.split(separator: "|", maxSplits: 1).first ?? ""),
+            (base: base(of: row),
              items: row.items.map { (id: $0.id, type: $0.type, name: $0.name, logo: $0.logo ?? $0.poster) })
         })
+    }
+    static func base(of row: CoreBoardRow) -> String {
+        let parts = row.id.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].hasSuffix("/manifest.json"), !parts[1].isEmpty, !parts[2].isEmpty else { return "" }
+        return String(parts[0])
+    }
+}
+
+/// Keep the original poster and its exact station together, including in the memory rails.
+struct LiveStationBoard {
+    struct Listing: Identifiable {
+        let channel: LiveGuideChannel
+        let meta: CoreMeta
+        var id: String { channel.key }
+        var name: String { meta.name }
+    }
+    struct Rail: Identifiable {
+        let id: String
+        let title: String
+        let items: [Listing]
+    }
+    let channels: [LiveGuideChannel]
+    var rows: [Rail] = []
+    var byKey: [String: Listing] = [:]
+
+    init(_ source: [CoreBoardRow]) {
+        channels = LiveGuideChannel.channels(from: source)
+        let exact = Dictionary(channels.map { ([$0.addonBase, $0.type, $0.id], $0) }, uniquingKeysWith: { first, _ in first })
+        for row in source {
+            let base = LiveGuideChannel.base(of: row)
+            var seen = Set<String>()
+            let items = row.items.compactMap { meta -> Listing? in
+                guard let channel = exact[[base, meta.type, meta.id]], seen.insert(channel.key).inserted else { return nil }
+                let listing = Listing(channel: channel, meta: meta)
+                if byKey[channel.key] == nil {
+                    byKey[channel.key] = listing
+                    if let old = channel.legacyKey { byKey[old] = listing }
+                }
+                return listing
+            }
+            if !items.isEmpty {
+                rows.append(.init(id: "rail." + LiveGuideChannel.digest(row.id), title: row.title, items: items))
+            }
+        }
+    }
+
+    func saved(_ keys: [String]) -> [Listing] {
+        var seen = Set<String>()
+        return keys.compactMap { byKey[$0] }.filter { seen.insert($0.id).inserted }
     }
 }
 
@@ -17,6 +66,7 @@ extension LiveGuideChannel {
 struct LiveChannelPage: View {
     let id: String
     let type: String
+    let stationKey: String
     var title: String = ""
     var backdrop: String? = nil
     var logo: String? = nil
@@ -34,8 +84,9 @@ struct LiveChannelPage: View {
                           seedLogo: replacement == nil ? logo : replacement?.logo)
             #endif
         }
-        .id(LiveChannelKey.make(type: currentType, id: currentID))
-        .environment(\.liveChannelPage, LiveChannelDestination(type: currentType, id: currentID, selection: $replacement))
+        .id(replacement?.stationKey ?? stationKey)
+        .environment(\.liveChannelPage, LiveChannelDestination(type: currentType, id: currentID,
+            stationKey: replacement?.stationKey ?? stationKey, selection: $replacement))
     }
 }
 
@@ -53,6 +104,7 @@ extension EnvironmentValues {
 struct LiveChannelDestination {
     let type: String
     let id: String
+    let stationKey: String
     let selection: Binding<LiveGuideChannel?>
 
     @MainActor func navigation(type: String, id: String, schedule: LiveProgrammeSchedule? = nil) -> LiveChannelNavigation? {
@@ -64,7 +116,8 @@ struct LiveChannelDestination {
               ProfileStore.shared.active?.isKids == false, !ProfileStore.shared.needsPicker,
               owner.stillOwnsCurrentContext(core: core),
               let steps = LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: core.liveBoardRows),
-                                                      type: type, id: id, includingSingle: schedule != nil) else { return nil }
+                                                      type: type, id: id, stationKey: stationKey,
+                                                      includingSingle: schedule != nil) else { return nil }
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
                                                original: selection.wrappedValue, selection: selection,
                                                schedule: schedule?.base == steps.current.addonBase ? schedule : nil)
@@ -98,7 +151,7 @@ struct LiveChannelNavigation {
               isCurrent else { return false }
         leave()
         guard isCurrent else { return false }
-        live.recordOpened(station.key)
+        live.recordOpened(station)
         selection.wrappedValue = station
         return true
     }
@@ -124,7 +177,7 @@ struct LiveGuideGrid: View {
 
     var body: some View {
         let numbers = LiveChannelNumbers.numbers(for: channels)
-        let shown = favouritesOnly ? channels.filter { live.isFavourite($0.key) } : channels
+        let shown = favouritesOnly ? channels.filter { live.isFavourite(live.favouriteKey(for: $0)) } : channels
         let reminderIDs = Set(live.reminders.map(\.id))
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             controls
@@ -142,7 +195,7 @@ struct LiveGuideGrid: View {
                             LazyVStack(alignment: .leading, spacing: LiveGuideMetrics.rowSpacing) {
                                 ForEach(shown, id: \.key) { channel in
                                     LiveGuideRow(channel: channel, number: numbers[channel.key],
-                                                 isFavourite: live.isFavourite(channel.key),
+                                                 isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
                                                  reminders: reminderIDs,
                                                  schedule: model.schedules[channel], window: window,
                                                  pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
@@ -166,12 +219,12 @@ struct LiveGuideGrid: View {
     /// Opening a channel from the guide, by programme, number or the previous-channel chip, also files it in
     /// the profile's recent channels.
     private func open(_ channel: LiveGuideChannel) {
-        live.recordOpened(channel.key)
+        live.recordOpened(channel)
         onOpen(channel)
     }
 
     private var previous: LiveGuideChannel? {
-        live.previousKey.flatMap { key in channels.first { $0.key == key } }
+        live.previousKey.flatMap { key in channels.first { $0.matches(key) } }
     }
 
     private var controls: some View {
@@ -348,7 +401,9 @@ private struct LiveGuideRow: View {
 
     private func programmeButton(_ cell: LiveGuideCell) -> some View {
         let onAir = cell.programme.isOn(at: now)
-        let reminded = reminders.contains(LiveReminderPolicy.id(channelKey: channel.key, start: cell.programme.start))
+        let reminded = [channel.key, channel.legacyKey].compactMap { $0 }.contains {
+            reminders.contains(LiveReminderPolicy.id(channelKey: $0, start: cell.programme.start))
+        }
         return Button { onOpen(channel) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -369,7 +424,7 @@ private struct LiveGuideRow: View {
         }
         .guideCellStyle()
         .accessibilityLabel(Text("\(cell.programme.title), \(timeRange(cell.programme))\(onAir ? ", on now" : "")\(reminded ? ", reminder set" : "")"))
-        .liveChannelMenu(key: channel.key, name: channel.name, programme: cell.programme, now: now,
+        .liveChannelMenu(channel, programme: cell.programme, now: now,
                          onPreview: { preview = cell.programme }, onWatch: { onOpen(channel) })
     }
 
@@ -382,7 +437,7 @@ private struct LiveGuideRow: View {
                 .padding(.horizontal, 2)
         }
         .guideCellStyle()
-        .liveChannelMenu(key: channel.key, name: channel.name, onWatch: { onOpen(channel) })
+        .liveChannelMenu(channel, onWatch: { onOpen(channel) })
     }
 
     private func timeRange(_ programme: LiveGuideProgramme) -> String {

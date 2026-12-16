@@ -61,6 +61,7 @@ import com.vortx.android.iptv.LiveGuideSegment
 import com.vortx.android.iptv.LiveGuideWindow
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.key
+import com.vortx.android.iptv.legacyKey
 import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
@@ -104,8 +105,8 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
     val due = rememberDueReminder(live)
     var favouritesOnly by remember { mutableStateOf(false) }
     val numbers = remember(channels) { LiveChannelNumbers.numbers(channels) }
-    val shown = if (favouritesOnly) channels.filter { it.key in state.favourites } else channels
-    val previous = state.previousKey?.let { key -> channels.firstOrNull { it.key == key } }
+    val shown = if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
+    val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
     Box(modifier = Modifier.fillMaxSize()) {
     Column(
@@ -143,7 +144,7 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                 available = available) {
                 if (available) {
                     TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                        live.watchReminder(reminder) { channels.firstOrNull { reminder.matches(it) } }?.let(onOpen)
+                        live.watchReminder(reminder) { channels.singleOrNull { reminder.matches(it) } }?.let(onOpen)
                     })
                 }
                 TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
@@ -177,7 +178,7 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                         contentPadding = PaddingValues(bottom = TvDimens.edge),
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                     ) {
-                        items(shown, key = { "${it.type}|${it.id}" }) { channel ->
+                        items(shown, key = { it.key }) { channel ->
                             LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel) }
                             TvGuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
@@ -210,7 +211,7 @@ private fun TvGuideRow(
     onOpen: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        val favourite = channel.key in state.favourites
+        val favourite = state.favouriteKey(channel) in state.favourites
         val favouriteLabel = stringResource(R.string.live_favourite)
         val numberLabel = number?.let { stringResource(R.string.live_channel_number_description, it) }
         Row(
@@ -283,10 +284,10 @@ private fun TvGuideCell(
 ) {
     val colors = VortXTheme.colors
     var menuOpen by remember(state.binding, channel.stationKey, programme) { mutableStateOf(false) }
-    val reminded = programme != null && state.reminded(channel.key, programme)
-    val actions = liveChannelActions(channel.key, channel.name, state, live, programme, now)
+    val reminded = programme != null && state.reminded(state.reminderKey(channel, programme), programme)
+    val actions = liveChannelActions(channel, state, live, programme, now)
     val reminderSet = stringResource(R.string.live_reminder_set)
-    LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now,
+    LiveChannelMenu(menuOpen, { menuOpen = false }, channel, state, live, programme, now,
             preview = if (menuOpen && schedule != null) LiveGuidePolicy.preview(channel, schedule, now) else null,
             onWatch = onClick)
     Surface(

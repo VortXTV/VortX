@@ -52,19 +52,18 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import coil3.compose.AsyncImage
 import com.vortx.android.R
-import com.vortx.android.iptv.LiveGuidePolicy
+import com.vortx.android.iptv.LiveGuideChannel
+import com.vortx.android.iptv.LiveStationBoard
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.key
-import com.vortx.android.model.Catalog
+import com.vortx.android.iptv.legacyKey
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
-import com.vortx.android.ui.components.liveChannelItems
-import com.vortx.android.ui.components.liveKey
 import com.vortx.android.ui.components.rememberDueReminder
 import com.vortx.android.ui.components.rememberLiveNumberInput
 import com.vortx.android.ui.components.rememberLiveTVPreferences
@@ -97,30 +96,32 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier:
                 )
             } else {
                 val live = rememberLiveTVPreferences()
-                val byKey = remember(s.data) { liveChannelItems(s.data) }
+                val board = remember(s.data) { LiveStationBoard(s.data) }
                 // Every way of opening a channel (tile, guide, number, previous, reminder) files it in the recents.
-                val open: (MetaItem) -> Unit = { item ->
-                    live.recordOpened(item.liveKey)
-                    onItem(item)
+                val open: (LiveStationBoard.Listing) -> Unit = { listing ->
+                    if (viewModel.state.value === s) {
+                        live.recordOpened(listing.channel.key, listing.channel.legacyKey)
+                        onItem(listing.item)
+                    }
                 }
                 var showGuide by remember { mutableStateOf(false) }
                 // Channel numbers are positions in the guide's list, so the wall and the guide agree.
-                val channels = remember(s.data) { LiveGuidePolicy.channels(s.data) }
+                val channels = board.channels
                 if (showGuide) {
                     TvLiveGuideScreen(
                         channels = channels,
-                        onOpen = { channel -> byKey[channel.key]?.let(open) },
+                        onOpen = { channel -> board.byKey[channel.key]?.let(open) },
                         onBack = { showGuide = false },
                     )
                 } else {
-                    val numberInput = rememberLiveNumberInput(channels) { channel -> byKey[channel.key]?.let(open) }
+                    val numberInput = rememberLiveNumberInput(channels) { channel -> board.byKey[channel.key]?.let(open) }
                     BackHandler(enabled = numberInput.isShowing) { numberInput.cancel() }
                     Box(
                         modifier = modifier
                             .fillMaxSize()
                             .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
                     ) {
-                        TvLiveContent(s.data, byKey, live, open, Modifier, onGuide = { showGuide = true })
+                        TvLiveContent(board, live, open, Modifier, onGuide = { showGuide = true })
                         LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
                     }
                 }
@@ -129,18 +130,19 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier:
 }
 
 /** One titled row on the wall: the profile's Favourites or Recent channels, or an add-on's catalog. */
-private data class TvLiveRail(val id: String, val title: String, val items: List<MetaItem>)
+private data class TvLiveRail(val id: String, val title: String, val items: List<LiveStationBoard.Listing>)
 
 @Composable
 private fun TvLiveContent(
-    rows: List<Catalog>,
-    byKey: Map<String, MetaItem>,
+    board: LiveStationBoard,
     live: LiveTVPreferences,
-    onItem: (MetaItem) -> Unit,
+    onItem: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
 ) {
     val colors = VortXTheme.colors
+    val rows = board.rows
+    val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
     val due = rememberDueReminder(live)
     val previous = state.previousKey?.let { byKey[it] }
@@ -148,13 +150,13 @@ private fun TvLiveContent(
     val recentsTitle = stringResource(R.string.live_recent_channels)
     val rails = remember(rows, byKey, state.favourites, state.recents, favouritesTitle, recentsTitle) {
         buildList {
-            state.favourites.mapNotNull { byKey[it] }.takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
-            state.recents.mapNotNull { byKey[it] }.takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
+            board.saved(state.favourites).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
+            board.saved(state.recents).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
             rows.forEach { add(TvLiveRail(it.id, it.title, it.items)) }
         }
     }
     var heroItem by remember(rows.firstOrNull()?.id) {
-        mutableStateOf(rows.firstOrNull()?.items?.firstOrNull())
+        mutableStateOf(rows.firstOrNull()?.items?.firstOrNull()?.item)
     }
     val firstCardFocus = remember { FocusRequester() }
     var hasReceivedFocus by remember { mutableStateOf(false) }
@@ -170,13 +172,12 @@ private fun TvLiveContent(
             if (due != null) {
                 val (reminder, now) = due
                 item(key = "live-reminder") {
-                    val available = remember(rows, reminder) {
-                        LiveGuidePolicy.channels(rows).any { reminder.matches(it) }
-                    }
+                    val target = remember(board, reminder) { board.reminderTarget(reminder) }
+                    val available = target != null
                     LiveReminderBanner(reminder, now, Modifier.padding(horizontal = TvDimens.edge).fillMaxWidth(), available = available) {
                         if (available) {
                             TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                                live.watchReminder(reminder) { byKey[it] }?.let(onItem)
+                                live.watchReminder(reminder) { target }?.let(onItem)
                             })
                         }
                         TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
@@ -191,8 +192,8 @@ private fun TvLiveContent(
                 ) {
                     TvFilterChip("TV guide", selected = false, onClick = onGuide)
                     if (previous != null) {
-                        val description = stringResource(R.string.live_previous_description, previous.name)
-                        TvFilterChip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                        val description = stringResource(R.string.live_previous_description, previous.item.name)
+                        TvFilterChip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,
                             onClick = { onItem(previous) }, modifier = Modifier.semantics { contentDescription = description })
                     }
                 }
@@ -272,7 +273,7 @@ private fun TvChannelRow(
     rail: TvLiveRail,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
-    onItem: (MetaItem) -> Unit,
+    onItem: (LiveStationBoard.Listing) -> Unit,
     onFocused: (MetaItem) -> Unit,
     firstCardFocus: FocusRequester?,
 ) {
@@ -286,13 +287,14 @@ private fun TvChannelRow(
             contentPadding = PaddingValues(horizontal = TvDimens.edge),
             horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
         ) {
-            itemsIndexed(rail.items, key = { _, it -> "${it.type.name}|${it.id}" }) { i, item ->
+            itemsIndexed(rail.items, key = { _, it -> it.channel.key }) { i, item ->
                 TvChannelCard(
-                    item = item,
+                    item = item.item,
+                    channel = item.channel,
                     state = state,
                     live = live,
                     onClick = { onItem(item) },
-                    onFocused = { onFocused(item) },
+                    onFocused = { onFocused(item.item) },
                     focusRequester = if (i == 0) firstCardFocus else null,
                 )
             }
@@ -308,6 +310,7 @@ private fun TvChannelRow(
 @Composable
 private fun TvChannelCard(
     item: MetaItem,
+    channel: LiveGuideChannel,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     onClick: () -> Unit,
@@ -317,11 +320,11 @@ private fun TvChannelCard(
     val colors = VortXTheme.colors
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     var focused by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
-    val key = item.liveKey
-    val actions = liveChannelActions(key, item.name, state, live)
+    var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
+    val key = state.favouriteKey(channel)
+    val actions = liveChannelActions(channel, state, live)
     Column(modifier = Modifier.width(TvDimens.posterWidth)) {
-        LiveChannelMenu(menuOpen, { menuOpen = false }, key, item.name, state, live)
+        LiveChannelMenu(menuOpen, { menuOpen = false }, channel, state, live)
         Surface(
             onClick = onClick,
             onLongClick = { menuOpen = true },

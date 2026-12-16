@@ -11,9 +11,9 @@ extension View {
 
     /// The channel's menu: add or remove the favourite, and for a programme that has not started, a reminder.
     /// A long press on Apple TV and iPhone, a right click on Mac, and the same choices as VoiceOver actions.
-    func liveChannelMenu(key: String, name: String, programme: LiveGuideProgramme? = nil, now: Date = Date(),
+    func liveChannelMenu(_ channel: LiveGuideChannel, programme: LiveGuideProgramme? = nil, now: Date = Date(),
                          onPreview: (() -> Void)? = nil, onWatch: (() -> Void)? = nil) -> some View {
-        modifier(LiveChannelMenu(key: key, name: name, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
+        modifier(LiveChannelMenu(channel: channel, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
     }
 }
 
@@ -26,8 +26,7 @@ private struct LiveTVProfileBinding: ViewModifier {
 }
 
 private struct LiveChannelMenu: ViewModifier {
-    let key: String
-    let name: String
+    let channel: LiveGuideChannel
     let programme: LiveGuideProgramme?
     let now: Date
     let onPreview: (() -> Void)?
@@ -40,9 +39,10 @@ private struct LiveChannelMenu: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        let key = live.favouriteKey(for: channel)
         let favourite = live.isFavourite(key)
         let programme = remindable
-        let reminded = programme.map { live.hasReminder(channelKey: key, start: $0.start) } ?? false
+        let reminded = programme.map { live.hasReminder(channelKey: live.reminderKey(for: channel, start: $0.start), start: $0.start) } ?? false
         return content
             .contextMenu {
                 if let onWatch {
@@ -56,7 +56,7 @@ private struct LiveChannelMenu: ViewModifier {
                         reminded ? Label("Cancel reminder", systemImage: "bell.slash") : Label("Remind me", systemImage: "bell")
                     }
                 }
-                Button { live.toggleFavourite(key) } label: {
+                Button { live.toggleFavourite(channel.key, legacy: channel.legacyKey) } label: {
                     favourite ? Label("Remove from favourites", systemImage: "star.slash")
                         : Label("Add to favourites", systemImage: "star")
                 }
@@ -68,14 +68,14 @@ private struct LiveChannelMenu: ViewModifier {
                 if let programme {
                     Button { toggleReminder(programme) } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
                 }
-                Button { live.toggleFavourite(key) } label: {
+                Button { live.toggleFavourite(channel.key, legacy: channel.legacyKey) } label: {
                     favourite ? Text("Remove from favourites") : Text("Add to favourites")
                 }
             }
     }
 
     private func toggleReminder(_ programme: LiveGuideProgramme) {
-        live.toggleReminder(LiveReminder(channelKey: key, channelName: name, title: programme.title,
+        live.toggleReminder(LiveReminder(channelKey: live.reminderKey(for: channel, start: programme.start), channelName: channel.name, title: programme.title,
                                          start: programme.start, end: programme.end))
     }
 }

@@ -126,13 +126,17 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
   const admitted = guideCurrent;
   if (!isLiveType(type) || !admitted || !admitted.bound || !admitted.current()) return;
   const visible = channels.filter(c => typeof c.type === "string" && isLiveType(c.type) && typeof c.id === "string" && c.id.trim() &&
-    (view !== "guide" || !favouritesOnly || memory().isFavourite(keyOf(c))));
-  const index = visible.findIndex(c => c.type === type && c.id === id);
+    (view !== "guide" || !favouritesOnly || memory().isFavourite(favouriteKey(c))));
+  const route = parseRoute();
+  if (route.name !== "detail") return;
+  const index = visible.findIndex(c => c.type === type && c.id === id &&
+    (route.station ? c.stationKey === route.station : c.legacyKey !== undefined));
   if (index < 0) return;
+  const selectedKey = route.station;
   let retired = false;
   const current = () => {
     const route = parseRoute();
-    if (route.name !== "detail" || route.type !== type || route.id !== id ||
+    if (route.name !== "detail" || route.type !== type || route.id !== id || route.station !== selectedKey ||
         guideCurrent !== admitted || !admitted.current()) retired = true;
     return !retired;
   };
@@ -244,8 +248,16 @@ function card(channel: LiveGuideChannel): string {
     </div>`;
 }
 
+function favouriteKey(channel: LiveGuideChannel): string {
+  return channel.legacyKey && memory().isFavourite(channel.legacyKey) ? channel.legacyKey : channel.stationKey;
+}
+
+function reminderKey(channel: LiveGuideChannel, start: number): string {
+  return channel.legacyKey && memory().hasReminder(channel.legacyKey, start) ? channel.legacyKey : channel.stationKey;
+}
+
 function favouriteButton(channel: LiveGuideChannel, cls: string): string {
-  const on = memory().isFavourite(keyOf(channel));
+  const on = memory().isFavourite(favouriteKey(channel));
   const label = `${on ? "Remove" : "Add"} ${channel.name} ${on ? "from" : "to"} favourites`;
   return `<button class="${cls}${on ? " on" : ""}" type="button" data-action="live-fav" data-key="${escapeHtml(keyOf(channel))}"
     aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${icon("star")}</button>`;
@@ -256,7 +268,7 @@ function favouriteButton(channel: LiveGuideChannel, cls: string): string {
 function guideMarkup(): string {
   const live = memory();
   const numbers = LiveChannelNumbers.numbers(channels);
-  const shown = favouritesOnly ? channels.filter((c) => live.isFavourite(keyOf(c))) : channels;
+  const shown = favouritesOnly ? channels.filter((c) => live.isFavourite(favouriteKey(c))) : channels;
   const span = guideSpan.end - guideSpan.start;
   const now = Date.now();
   const ruler = marks(guideSpan).map((t) =>
@@ -312,7 +324,7 @@ function track(channel: LiveGuideChannel, now: number): string {
     if (segment.kind === "gap") return "";
     const { programme, x, width } = segment.cell;
     const onAir = isOn(programme, now);
-    const reminded = live.hasReminder(keyOf(channel), programme.start);
+    const reminded = live.hasReminder(reminderKey(channel, programme.start), programme.start);
     const range = `${time(programme.start)} to ${time(programme.end)}`;
     const label = `${programme.title}, ${range}${onAir ? ", on now" : ""}${reminded ? ", reminder set" : ""}`;
     const remind = LiveReminderPolicy.canRemind(programme, now)
@@ -520,10 +532,10 @@ function handleClick(event: MouseEvent): void {
     case "live-open": {
       // The link itself navigates. Filing the channel in the recents repaints the page, and a link taken out of
       // the page mid-click does not navigate, so the recents wait for the next tick.
-      const key = node.dataset.key;
+      const channel = channels.find(c => c.stationKey === node.dataset.key);
       const owner = guideCurrent;
-      if (key && owner) window.setTimeout(() => {
-        if (owner === guideCurrent && owner.current()) live.recordOpened(key);
+      if (channel && owner) window.setTimeout(() => {
+        if (owner === guideCurrent && owner.current()) live.recordOpened(channel.stationKey, channel.legacyKey);
       }, 0);
       return;
     }
@@ -545,7 +557,8 @@ function handleClick(event: MouseEvent): void {
       return;
     case "live-fav":
       event.preventDefault();
-      if (node.dataset.key) live.toggleFavourite(node.dataset.key);
+      const station = channels.find(c => c.stationKey === node.dataset.key);
+      if (station) live.toggleFavourite(station.stationKey, station.legacyKey);
       refocus(node);
       return;
     case "live-remind": {
@@ -554,7 +567,7 @@ function handleClick(event: MouseEvent): void {
       const schedule = channel ? schedules.get(channel) : undefined;
       const programme = schedule?.state === "loaded" ? schedule.list.find((p) => p.start === Number(node.dataset.start)) : undefined;
       if (!channel || !programme) return;
-      live.toggleReminder({ channelKey: keyOf(channel), channelName: channel.name, title: programme.title, start: programme.start, end: programme.end });
+      live.toggleReminder({ channelKey: reminderKey(channel, programme.start), channelName: channel.name, title: programme.title, start: programme.start, end: programme.end });
       refocus(node);
       return;
     }
@@ -588,12 +601,13 @@ function refocus(node: HTMLElement): void {
 }
 
 function openChannel(channel: LiveGuideChannel): void {
-  memory().recordOpened(keyOf(channel));
+  memory().recordOpened(channel.stationKey, channel.legacyKey);
   location.hash = detailHref(channel);
 }
 
 function detailHref(channel: LiveGuideChannel): string {
-  return hashFor({ name: "detail", type: channel.type, id: channel.id });
+  return hashFor({ name: "detail", type: channel.type, id: channel.id,
+    station: channel.legacyKey ? undefined : channel.stationKey });
 }
 
 function time(ms: number): string {

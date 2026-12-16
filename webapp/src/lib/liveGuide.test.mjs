@@ -102,18 +102,19 @@ test("live types match Apple and Android, exact tokens only", () => {
   assert.equal(isLiveType("movie"), false);
 });
 
-test("channels are unique by type and id, in catalog order, logo before poster", () => {
+test("channels are unique within each provider, in catalog order, logo before poster", () => {
   const list = channelsFrom([
     { addonBase: "https://a.example/manifest.json", items: [
       { id: "1", type: "tv", name: "One", logo: "https://a.example/1.png", poster: "https://a.example/p1.png" },
       { id: "2", type: "tv", name: "Two", poster: "https://a.example/p2.png" },
     ] },
+    { addonBase: "https://a.example/manifest.json", items: [{ id: "1", type: "tv", name: "Same provider" }] },
     { addonBase: "https://b.example/manifest.json", items: [
       { id: "1", type: "tv", name: "One again" },
       { id: "1", type: "channel", name: "Other one" },
     ] },
   ]);
-  assert.deepEqual(list.map((c) => `${channelKey(c.type, c.id)} ${c.name}`), ["tv|1 One", "tv|2 Two", "channel|1 Other one"]);
+  assert.deepEqual(list.map((c) => `${channelKey(c.type, c.id)} ${c.name}`), ["tv|1 One", "tv|2 Two", "tv|1 One again", "channel|1 Other one"]);
   assert.equal(list[0].logo, "https://a.example/1.png");
   assert.equal(list[1].logo, "https://a.example/p2.png");
   assert.equal(list[2].addonBase, "https://b.example/manifest.json");
@@ -347,4 +348,24 @@ test("a storage that throws (private mode, full quota) never breaks Live TV", ()
   const prefs = new LivePrefs(broken, "A", NOW);
   prefs.toggleFavourite("tv|1");
   assert.equal(prefs.isFavourite("tv|1"), true, "kept for this visit");
+});
+
+test("overlapping station keys are opaque, stay with providers, and leave old ambiguous history unresolved", () => {
+  const a = { addonBase:"https://a.invalid/private-a/manifest.json", items:[{ type:"tv", id:"same", name:"A" }] };
+  const b = { addonBase:"https://b.invalid/private-b/manifest.json", items:[{ type:"tv", id:"same", name:"B" }] };
+  const list = channelsFrom([a, b, a]);
+  const keys = list.map(guide.keyOf);
+  assert.equal(new Set(keys).size, 2);
+  assert.equal(keys.every(key => /^station\.[a-f0-9]{64}$/.test(key)), true);
+  assert.equal(LiveChannelNumbers.numbers(list).get(keys[1]), 2);
+  assert.deepEqual(LiveLibraryPolicy.channels(["tv|same"], list), []);
+  const prefs = new LivePrefs(new MemoryStorage(), "A", NOW);
+  prefs.toggleFavourite("tv|same");
+  prefs.toggleFavourite(keys[1]);
+  const [only] = channelsFrom([b]);
+  prefs.toggleFavourite(only.stationKey, only.legacyKey);
+  assert.deepEqual(prefs.favourites, [], "removing the single visible favourite clears both aliases");
+  assert.deepEqual(LiveLibraryPolicy.channels(["tv|same"], channelsFrom([b])).map(x=>x.name), ["B"]);
+  assert.deepEqual(LiveLibraryPolicy.channels(keys, channelsFrom([b,a])).map(x=>x.name), ["A","B"]);
+  assert.deepEqual(LiveLibraryPolicy.channels([keys[1]], channelsFrom([a])), []);
 });

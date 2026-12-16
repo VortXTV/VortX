@@ -192,9 +192,10 @@ class LiveGuideTest {
         assertNull(LiveGuidePolicy.metaUrl(channel.copy(addonBase = "https://a.example/")))
         val channels = LiveGuidePolicy.channels(listOf(
             Catalog("https://a/manifest.json|tv|x", "A", listOf(MetaItem("1", MediaType.TV, "One"), MetaItem("2", MediaType.TV, "Two"))),
+            Catalog("https://a/manifest.json|tv|z", "Z", listOf(MetaItem("1", MediaType.TV, "Same provider"))),
             Catalog("https://b/manifest.json|tv|y", "B", listOf(MetaItem("1", MediaType.TV, "One again"), MetaItem("1", MediaType.CHANNEL, "Other type"))),
         ))
-        assertEquals(listOf("One", "Two", "Other type"), channels.map { it.name })
+        assertEquals(listOf("One", "Two", "One again", "Other type"), channels.map { it.name })
         assertEquals("https://a/manifest.json", channels[0].addonBase)
     }
 
