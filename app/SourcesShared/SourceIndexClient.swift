@@ -1119,7 +1119,8 @@ enum SourceIndexClient {
                     throw SourceIndexTransportError.invalidAcknowledgement
                 }
                 for source in page {
-                    // Keep selectors/metadata verbatim; duplicate traversal identities do not duplicate rows.
+                    // An ineligible observation must not consume a later valid row's identity.
+                    guard (source.corroboration ?? 0) >= SourceIndexContract.minimumServedCorroboration else { continue }
                     if let kind = source.kind, let id = source.id {
                         guard identities.insert(kind + "\n" + id).inserted else { continue }
                     }

@@ -418,6 +418,7 @@ object SourceIndexClient {
                     cursor = null
                 }
                 for (source in parsePooled(body)) {
+                    if ((source.corroboration ?: 0) < MIN_CORROBORATION) continue
                     val key = source.kind?.let { kind -> source.id?.let { id -> "$kind\n$id" } }
                     if (key == null || identities.add(key)) collected += source
                 }
@@ -587,6 +588,7 @@ object SourceIndexClient {
                         cursor = null
                     }
                     for (source in page) {
+                        if ((source.corroboration ?: 0) < MIN_CORROBORATION) continue
                         val key = source.kind?.let { kind -> source.id?.let { id -> "$kind\n$id" } }
                         if (key == null || identities.add(key)) collected.add(source)
                     }
@@ -653,7 +655,12 @@ object SourceIndexClient {
                     quality = o.optStringOrNull("quality"),
                     sizeBytes = if (o.has("sizeBytes") && !o.isNull("sizeBytes")) o.optLong("sizeBytes") else null,
                     seeders = if (o.has("seeders") && !o.isNull("seeders")) o.optInt("seeders") else null,
-                    corroboration = if (o.has("corroboration") && !o.isNull("corroboration")) o.optInt("corroboration") else null,
+                    // optInt truncates fractions and accepts strings or wrapped counts as witnesses.
+                    corroboration = when (val count = o.opt("corroboration")) {
+                        is Int -> count.takeIf { it >= 0 }
+                        is Long -> count.takeIf { it in 0L..Int.MAX_VALUE.toLong() }?.toInt()
+                        else -> null
+                    },
                 ),
             )
         }
@@ -792,10 +799,7 @@ object SourceIndexClient {
     private val uploadPacer = SourceUploadPacer(INTER_BATCH_DELAY_MS)
     private val uploadLedger = SourceIndexUploadLedger()
 
-    private fun JSONObject.optStringOrNull(key: String): String? {
-        if (!has(key) || isNull(key)) return null
-        return optString(key).ifBlank { null }
-    }
+    private fun JSONObject.optStringOrNull(key: String): String? = (opt(key) as? String)?.ifBlank { null }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

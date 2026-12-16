@@ -1755,6 +1755,17 @@ struct SourceIndexTorrentContractTests {
                "the real GET boundary assembles every row across 100/100/57 bounded pages")
         expect(Set(assembled.compactMap(\.id)).count == 257,
                "page assembly preserves distinct identities past the old total100 cap")
+        let duplicateRows = try! JSONSerialization.data(withJSONObject: ["sources": [
+            ["kind": "torrent", "id": lower, "corroboration": 0],
+            ["kind": "torrent", "id": lower, "corroboration": 1]
+        ]])
+        let duplicatePage = PooledPageFixture([(duplicateRows, nil)])
+        let admissible = await SourceIndexClient.fetchPooledUsing(
+            contentID: "tt1234567", isSignedIn: true, gate: { true },
+            moatProvider: { "synthetic-page-moat" }, transport: { try await duplicatePage.response($0) }
+        )
+        expect(SourceIndexClient.streams(from: admissible).compactMap(\.infoHash) == [lower],
+               "an uncorroborated row cannot replace a valid pooled identity during page assembly")
         let repeatedCursor = PooledPageFixture([
             (sourcePage(1..<2, next: "same_cursor"), nil),
             (sourcePage(2..<3, next: "same_cursor"), "same_cursor"),

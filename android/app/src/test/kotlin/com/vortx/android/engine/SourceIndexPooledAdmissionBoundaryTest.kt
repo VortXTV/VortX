@@ -6,6 +6,7 @@ import com.vortx.android.model.StreamSource
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.singularity.SourceIndexServeSource
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -114,6 +115,28 @@ class SourceIndexPooledAdmissionBoundaryTest {
         lease.close()
         assertTrue(!binding.accepts(row, target))
         assertTrue(result.groups().isEmpty())
+    }
+
+    @Test fun `a corroboration count is never coerced from another JSON type or an overflowing integer`() {
+        fun rows(count: String, id: String = "\"$hash\"") = SourceIndexClient.streams(SourceIndexClient.parsePooled(
+            """{"sources":[{"kind":"torrent","id":$id,"corroboration":$count}]}""",
+        ))
+        for (count in listOf("\"1\"", "1.5", "true", "null", "-1", "0", "4294967297", "999999999999999999999")) {
+            assertTrue("Unexpectedly admitted count $count", rows(count).isEmpty())
+        }
+        assertTrue(rows("1", "1234567890123456789012345678901234567890").isEmpty())
+        assertEquals(hash, rows("1").single().infoHash)
+    }
+
+    @Test fun `an uncorroborated row cannot replace a valid pooled identity during page assembly`() = runBlocking {
+        val lease = requireNotNull(SourceIndexLifecycle.issue({ true }, { "synthetic" }))
+        try {
+            val rows = SourceIndexClient.fetchPooledAuthorizedUsing("tt1234567", lease) { _, _, _, _ ->
+                """{"sources":[{"kind":"torrent","id":"$hash","corroboration":0},
+                    {"kind":"torrent","id":"$hash","corroboration":1}]}""".toByteArray()
+            }
+            assertEquals(listOf(hash), SourceIndexClient.streams(rows).map { it.infoHash })
+        } finally { lease.close() }
     }
 
     @Test fun `serve query selects torrents before the server result limit`() {
