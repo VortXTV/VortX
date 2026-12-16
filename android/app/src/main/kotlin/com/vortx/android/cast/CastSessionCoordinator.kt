@@ -42,14 +42,16 @@ internal class CastSessionCoordinator(
     private data class LateStop(val stop: Stop, val expires: Long)
     class LoadTicket internal constructor(val owner: String, val binding: Binding, val caption: CastCaptionApproval?)
     data class Status(val receipt: String?, val positionMs: Long, val durationMs: Long,
-        val playing: Boolean, val paused: Boolean, val buffering: Boolean, val failed: Boolean = false)
+        val playing: Boolean, val paused: Boolean, val buffering: Boolean, val failed: Boolean = false,
+        val activeCaptionKey: String? = null)
     private data class Grant(val owner: String, val route: String, val deadline: Long,
         val caption: CastCaptionApproval?, var session: Any? = null)
     private data class Resume(val deadline: Long, var ready: Boolean = false, var proof: Status? = null)
     private data class Load(val owner: String, val id: String, var binding: Binding,
         var deadline: Long?, val content: ByteArray, var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
         var playing: Boolean = false, var paused: Boolean = false, var buffering: Boolean = true,
-        var resume: Resume? = null, var seekTarget: Long? = null, var seekDeadline: Long? = null)
+        var resume: Resume? = null, var seekTarget: Long? = null, var seekDeadline: Long? = null,
+        var pendingCaption: CastCaptionApproval? = null)
     private var owner: String? = null
     private var grant: Grant? = null
     private var ticket: LoadTicket? = null
@@ -68,6 +70,7 @@ internal class CastSessionCoordinator(
         private set
     val currentOwner: String? get() = load?.owner
     val loadId: String? get() = load?.id
+    val awaitingCaption: Boolean get() = load?.pendingCaption != null
     val isOwned: Boolean get() = load?.confirmed == true
     val canControl: Boolean get() = !leaving && isOwned && load?.resume == null
     val isPlaying: Boolean get() = canControl && load?.playing == true && load?.seekTarget == null
@@ -123,7 +126,8 @@ internal class CastSessionCoordinator(
         if (content.isBlank()) return false
         if (leaving || ticket !== request || owner != request.owner || !request.binding.same(binding) || id.isBlank()) return false
         ticket = null
-        load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content))
+        load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content),
+            pendingCaption = request.caption)
         return true
     }
     fun failLoad(source: Binding, id: String, reason: CastFailure = CastFailure.MEDIA): Stop? {
@@ -144,7 +148,14 @@ internal class CastSessionCoordinator(
     }
     fun suspended(session: Any, client: Any, now: Long) {
         val active = load ?: return
-        if (!active.confirmed || active.binding.session !== session || active.binding.client !== client) return
+        if (active.binding.session !== session || active.binding.client !== client) return
+        if (!active.confirmed) {
+            if (active.pendingCaption != null) {
+                report(CastFailure.CAPTION)
+                retire(stopReceiver = true)
+            }
+            return
+        }
         startResume(active, now)
         // A real suspension retires readiness and any status from before this callback.
         active.resume?.ready = false
@@ -219,6 +230,15 @@ internal class CastSessionCoordinator(
         }
         // A buffering receiver can still reject LOAD. Local playback owns the timeline until acceptance.
         if (!active.confirmed && (status.buffering || active.deadline?.let { now >= it } == true)) return null
+        // Receiver LOAD success alone cannot confirm text playback. Retain the approval only
+        // through first acceptance so subsequent receiver-side track changes remain possible.
+        active.pendingCaption?.let { approval ->
+            val expected = approval.currentKey()
+            if (expected == null || status.activeCaptionKey != expected) {
+                return failLoad(source, active.id, if (expected == null) CastFailure.CAPTION else CastFailure.MEDIA)
+            }
+            active.pendingCaption = null
+        }
         val attempt = active.resume
         if (attempt != null && !attempt.ready) { attempt.proof = status; return null }
         applyStatus(active, status)
@@ -264,6 +284,9 @@ internal class CastSessionCoordinator(
             report(CastFailure.TIMEOUT)
         }
         val active = load ?: return null
+        if (active.pendingCaption?.let { it.currentKey() == null } == true) {
+            return failLoad(active.binding, active.id, CastFailure.CAPTION)
+        }
         if (active.resume?.let { now >= it.deadline } == true) {
             report(CastFailure.DISCONNECTED)
             return retire(stopReceiver = false)

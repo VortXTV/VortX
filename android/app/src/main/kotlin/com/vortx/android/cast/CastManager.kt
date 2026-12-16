@@ -41,6 +41,7 @@ class CastManager(appContext: Context) {
     private var selectionOwner: String? = null
     private var nowPlaying: Playable? = null
     private var positionProvider: () -> Long = { 0L }
+    private var autoplayProvider: () -> Boolean = { false }
     private var selectionIsCurrent: () -> Boolean = { false }
     private var observed: CastSessionCoordinator.Binding? = null
     private var callback: RemoteMediaClient.Callback? = null
@@ -165,6 +166,7 @@ class CastManager(appContext: Context) {
         publish()
     }
     internal fun setNowPlaying(owner: String, playable: Playable?, positionProvider: () -> Long,
+        autoplayProvider: () -> Boolean,
         isCurrent: () -> Boolean, timeline: (CastConfirmedProgress?, Boolean, Long?) -> Unit) {
         val next = owner.takeIf { playable != null }
         handle(coordinator.select(next))
@@ -172,6 +174,7 @@ class CastManager(appContext: Context) {
         selectionOwner = next
         nowPlaying = playable
         this.positionProvider = positionProvider
+        this.autoplayProvider = autoplayProvider
         selectionIsCurrent = isCurrent
         timelineListener = { timeline(it.point, it.remoteActive, it.resumePositionMs) }
         syncCallback(); publish()
@@ -283,7 +286,7 @@ class CastManager(appContext: Context) {
         if (!coordinator.begin(ticket, id, now(), playable.url)) return
         fun admitted(): Boolean {
             val session = castContext?.sessionManager?.currentCastSession
-            return attached && !preservingExit && ticket.owner == selectionOwner && selectionIsCurrent() &&
+            return attached && !preservingExit && ticket.owner == selectionOwner && nowPlaying === playable && selectionIsCurrent() &&
                 session != null && session === ticket.binding.session && session.remoteMediaClient === client &&
                 session.castDevice?.deviceId == ticket.binding.route && CastEligibility.isCastable(playable)
         }
@@ -295,7 +298,7 @@ class CastManager(appContext: Context) {
         }
         runCatching {
             val start = positionProvider().coerceIn(0L, CastSessionCoordinator.MAX_POSITION_MS)
-            val request = CastMediaRequest.build(playable, start, id, captionKey)
+            val request = CastMediaRequest.build(playable, start, id, captionKey, autoplayProvider())
             if (!admitted()) { handle(coordinator.tick(false, now())); return }
             if (ticket.caption?.currentKey() != captionKey) {
                 handle(coordinator.failLoad(ticket.binding, id, CastFailure.CAPTION))
@@ -367,6 +370,7 @@ class CastManager(appContext: Context) {
                     buffering = status.playerState == MediaStatus.PLAYER_STATE_BUFFERING,
                     failed = status.playerState == MediaStatus.PLAYER_STATE_IDLE &&
                         status.idleReason == MediaStatus.IDLE_REASON_ERROR,
+                    activeCaptionKey = if (coordinator.awaitingCaption) status.activeCaptionKey() else null,
                 ), receivedAt))
                 receiver.status(receiverFrame(status), receivedAt)
                 publish()

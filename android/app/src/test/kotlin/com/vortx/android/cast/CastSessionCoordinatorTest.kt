@@ -8,6 +8,41 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CastSessionCoordinatorTest {
+    @Test fun unconfirmedOrRevokedCaptionCannotTakePlaybackFromTheLocalViewer() {
+        for (mode in listOf("missing", "wrong", "revoked", "suspended", "valid")) {
+            val f = Fixture()
+            var selected = true
+            val approval = CastCaptionApproval("en") { selected }
+            assertTrue(f.coordinator.chooseRoute("owner", "A", 0L, approval))
+            f.coordinator.starting(f.a, "A", 1L)
+            val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+            val binding = f.coordinator.binding!!
+            assertTrue(f.coordinator.begin(ticket, "load-A", 3L, "https://receiver.invalid/file"))
+            if (mode == "revoked") selected = false
+            if (mode == "suspended") f.coordinator.suspended(f.a, f.ca, 4L)
+            val echo = status("load-A", 90_000L).copy(activeCaptionKey = when (mode) {
+                "missing" -> null
+                "wrong" -> "fr"
+                else -> "en"
+            })
+            val stop = f.coordinator.freshStatus(binding, echo, 5L)
+            if (mode == "valid") {
+                assertNull(stop)
+                assertTrue(f.coordinator.isOwned)
+                assertFalse(f.coordinator.awaitingCaption)
+                selected = false
+                f.coordinator.freshStatus(binding, echo.copy(activeCaptionKey = null), 6L)
+                assertTrue(f.coordinator.isOwned)
+                continue
+            }
+            assertFalse(mode, f.coordinator.isOwned)
+            assertTrue(mode, f.events.isEmpty())
+            assertNotNull(mode, stop)
+            val failure = if (mode == "missing" || mode == "wrong") CastFailure.MEDIA else CastFailure.CAPTION
+            assertEquals(listOf("owner" to failure), f.failures)
+        }
+    }
+
     @Test fun `an observed foreign session grants neither a load nor media authority`() {
         val f = Fixture()
         f.coordinator.observe(f.a, f.ca, "A")

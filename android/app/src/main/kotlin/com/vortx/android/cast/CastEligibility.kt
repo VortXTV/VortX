@@ -18,7 +18,7 @@ object CastEligibility {
     /// chosen remote streaming server may serve it. Ordinary self-hosted LAN/Tailscale URLs retain
     /// their existing receiver route; only a torrent requires selected-server origin/path authority.
     fun isCastable(playable: Playable): Boolean {
-        if (playable.isTrailer || playable.headers.isNotEmpty() || playable.audioUrl != null ||
+        if (playable.isLive || playable.isTrailer || playable.headers.isNotEmpty() || playable.audioUrl != null ||
             playable.userAgent != null) return false
         // The receiver always gets playable.url. A video buffer belongs to the local player only.
         val lease = playable.playbackLease
@@ -36,7 +36,9 @@ object CastEligibility {
     // The receiver fetches this independently. Only share conventional public sidecar paths, never
     // arbitrary directories, signed links, embedded tracks or a private add-on transport.
     private val captionPath = Regex(
-        "/(?:(?:subs|subtitles|captions)/)?(?:[a-z]{2,3}(?:[-_][a-z]{2,4})?|captions|subtitles)(?:[.-](?:forced|sdh|cc))?[.]vtt",
+        "/(?:(?:subs|subtitles|captions)/)?(?:tt[0-9]{1,12}/(?:s[0-9]{1,3}e[0-9]{1,4}/)?)?" +
+            "(?:[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|[0-9]{3}))?|captions|subtitles)" +
+            "(?:[.-](?:forced|sdh|cc))?[.]vtt",
         RegexOption.IGNORE_CASE,
     )
 
@@ -52,11 +54,14 @@ object CastEligibility {
         val url = parse(track.url) ?: return null
         val media = parse(playable.url) ?: return null
         val host = url.host.lowercase()
-        if (!media.scheme.equals("https", true) || !url.scheme.equals("https", true) ||
+        if (media.rawQuery != null || playable.url != playable.url.trim() ||
+            !media.scheme.equals("https", true) || !url.scheme.equals("https", true) ||
             !media.host.equals(host, true) || (media.port != -1 && media.port != 443) ||
             (url.port != -1 && url.port != 443) || url.rawQuery != null || !captionPath.matches(url.rawPath)) return null
         if (host.last() !in 'a'..'z' || host.endsWith(".lan") || host.endsWith(".home") ||
-            host.endsWith(".arpa") || host.endsWith(".ts.net") || hostScope(host) != Scope.PUBLIC) return null
+            host.endsWith(".arpa") || host.endsWith(".ts.net") || host.endsWith(".corp") ||
+            host.endsWith(".private") || host.endsWith(".localdomain") || host.endsWith(".onion") ||
+            host.split('.').any { it.startsWith("xn--") } || hostScope(host) != Scope.PUBLIC) return null
         return track.url
     }
 

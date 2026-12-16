@@ -15,6 +15,19 @@ class CastCaptionHandoffTest {
     private val english = "https://cdn.example/subs/en.vtt"
     private val key = SubtitleTimingMemory.addonSubtitleKey(english)!!
 
+    @Test fun episodeAndAccessibilityTracksMustStillUseTheSamePublicHost() {
+        for (path in listOf("captions/tt1234567/s01e03/en.sdh.vtt", "subtitles/tt1234567/pt-BR.cc.vtt")) {
+            val url = "https://cdn.example/$path"
+            val selected = SubtitleTimingMemory.addonSubtitleKey(url)
+            assertEquals(url, CastEligibility.permittedCaption(video.copy(externalSubtitles = listOf(url)), selected))
+            assertNull(CastEligibility.permittedCaption(video.copy(externalSubtitles = listOf(url, url)), selected))
+        }
+        val withTrack = video.copy(externalSubtitles = listOf(english))
+        assertNull(CastEligibility.permittedCaption(withTrack.copy(isLive = true), key))
+        assertNull(CastEligibility.permittedCaption(withTrack.copy(url = video.url + "?access=private"), key))
+        assertFalse(CastEligibility.isCastable(withTrack.copy(isLive = true)))
+    }
+
     @Test fun `only a uniquely selected approved public WebVTT caption may leave the device`() {
         val tracks = listOf(ExternalSubtitle("https://cdn.example/subs/fr.vtt"), ExternalSubtitle(english))
         val typed = video.copy(externalSubtitleTracks = tracks)
@@ -44,7 +57,8 @@ class CastCaptionHandoffTest {
             assertNull(url, CastEligibility.permittedCaption(source, SubtitleTimingMemory.addonSubtitleKey(url)))
         }
         for (host in listOf("localhost", "192.168.1.1", "100.64.0.5", "[::1]", "box.lan", "box.local",
-            "box.home.arpa", "metadata.google.internal", "127.1", "0x7f000001")) {
+            "box.home.arpa", "metadata.google.internal", "127.1", "0x7f000001", "media.corp", "media.localdomain",
+            "media.private", "media.onion", "xn--bcher-kva.example")) {
             val url = "https://$host/en.vtt"
             val source = video.copy(url = "https://$host/movie.mp4", externalSubtitles = listOf(url))
             assertNull(host, CastEligibility.permittedCaption(source, SubtitleTimingMemory.addonSubtitleKey(url)))
@@ -75,7 +89,11 @@ class CastCaptionHandoffTest {
         assertTrue(stop.contains("info.contentId, info.contentUrl, status.isPlayingAd)) {"))
         assertTrue(stop.indexOf("client.stop()") > stop.indexOf("stop.claim("))
         assertTrue(manager.contains("ticket.caption?.currentKey() != captionKey"))
-        assertTrue(manager.contains("CastMediaRequest.build(playable, start, id, captionKey)"))
+        assertTrue(ui.contains("hasUnlistedPrimarySubtitle || secondarySubtitleId >= 0"))
+        assertTrue(ui.contains("permitsCaption() && mounted() && engine.isSubtitleSelectionCurrent(selection)"))
+        assertTrue(manager.contains("CastMediaRequest.build(playable, start, id, captionKey, autoplayProvider())"))
+        assertTrue(request.contains(".setAutoplay(autoplay)"))
+        assertTrue(source("player/PlayerScreen.kt").contains("playbackIntent.snapshot().shouldPlay && !latestState.isPaused"))
         assertTrue(request.contains("CastEligibility.permittedCaption(playable, key)"))
         assertTrue(request.contains("setMediaTracks(listOf(caption))"))
         assertTrue(request.contains("setActiveTrackIds(longArrayOf(SUBTITLE_TRACK_ID))"))

@@ -15,10 +15,11 @@ import org.json.JSONObject
 object CastMediaRequest {
 
     internal const val LOAD_ID_KEY = "vortxLoad"
-    private const val SUBTITLE_TRACK_ID = 1L
+    internal const val SUBTITLE_TRACK_ID = 1L
 
     /// Build the receiver load request for [playable], resuming at [startPositionMs] (clamped to >= 0).
-    fun build(playable: Playable, startPositionMs: Long, loadId: String, approvedCaptionKey: String? = null): MediaLoadRequestData {
+    fun build(playable: Playable, startPositionMs: Long, loadId: String,
+              approvedCaptionKey: String?, autoplay: Boolean): MediaLoadRequestData {
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
             putString(MediaMetadata.KEY_TITLE, playable.title)
         }
@@ -44,7 +45,7 @@ object CastMediaRequest {
         return MediaLoadRequestData.Builder()
             .setMediaInfo(mediaInfo)
             .apply { if (caption != null) setActiveTrackIds(longArrayOf(SUBTITLE_TRACK_ID)) }
-            .setAutoplay(true)
+            .setAutoplay(autoplay)
             .setCurrentTime(startPositionMs.coerceAtLeast(0L))
             .build()
     }

@@ -1538,6 +1538,7 @@ fun PlayerScreen(
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { latestState.positionMs.coerceAtLeast(0L) },
+            autoplayProvider = { playbackIntent.snapshot().shouldPlay && !latestState.isPaused && !latestState.hasEnded },
             isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
                 currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
             timeline = { point, active, resume -> progressTimeline.remote(point, active, resume) })
@@ -4324,6 +4325,9 @@ fun PlayerScreen(
                     tracks = playerState.subtitleTracks,
                     mounted = { engineHolder.get() === engine && currentCastOwner == castOwner &&
                         withCurrentSubtitleOwnerState { true } },
+                    permitsCaption = {
+                        trackViewer?.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) == true
+                    },
                     onDismiss = { castChooserOpen = false },
                 )
             }

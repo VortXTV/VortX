@@ -95,6 +95,7 @@ fun CastButton(state: CastPlaybackState, emberAccent: Color, onClick: () -> Unit
 }
 
 private fun PlayerEngine.selectedCastCaption(): String? {
+    if (hasUnlistedPrimarySubtitle || secondarySubtitleId >= 0) return null
     val track = state.value.subtitleTracks.singleOrNull { it.selected } ?: return null
     return castSubtitleKey(track.id)
 }
@@ -112,6 +113,7 @@ internal fun CastRouteChooserSheet(
     engine: PlayerEngine,
     tracks: List<PlayerTrack>,
     mounted: () -> Boolean,
+    permitsCaption: () -> Boolean,
     onDismiss: () -> Unit,
 ) {
     if (!CastEligibility.isCastable(playable) || !playable.providerIsCurrent()) {
@@ -124,12 +126,12 @@ internal fun CastRouteChooserSheet(
         return
     }
     val caption = remember(owner, engine, playable, tracks) {
-        if (!mounted()) return@remember null
+        if (!mounted() || !permitsCaption()) return@remember null
         val selection = engine.captureSubtitleSelection() ?: return@remember null
         val key = engine.selectedCastCaption() ?: return@remember null
         if (CastEligibility.permittedCaption(playable, key) == null) return@remember null
         CastCaptionApproval(key) {
-            mounted() && engine.isSubtitleSelectionCurrent(selection) && engine.selectedCastCaption() == key
+            permitsCaption() && mounted() && engine.isSubtitleSelectionCurrent(selection) && engine.selectedCastCaption() == key
         }
     }
     var shareCaption by remember(caption) { mutableStateOf(false) }
