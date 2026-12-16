@@ -26,8 +26,12 @@ internal object RepairOptIn {
             source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
             !ServerDownloads.requiresConsent(source)
 
+    fun enabled(config: RemoteConfig.Snapshot) =
+        config.isFeatureOn("protectedUsenetControl", true) && config.isFeatureOn("verifiedArchiveRepair", true) &&
+            config.isFeatureOn(FLAG, true)
+
     fun eligible(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean =
-        !VortxServer.protectedTrial && RemoteConfig.isFeatureOn(FLAG, true) && viewerCurrent(account, epoch, viewer)
+        !VortxServer.protectedTrial && enabled(RemoteConfig.current()) && viewerCurrent(account, epoch, viewer)
 
     fun viewerCurrent(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean {
         if (account == null || epoch == null || viewer == null || !PlaybackOwnerEpoch.isCurrent(epoch)) return false

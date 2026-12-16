@@ -77,6 +77,7 @@ enum MobileProbe {
     static func setEnabled(_ value: Bool) {
         enabled.withLock { $0 = value }
         gate.withLock { $0 = UUID() }
+        RemoteConfig.repair.withLock { if $0 != nil { $0 = UUID() } }
     }
     static let installed = OSAllocatedUnfairLock(initialState: true)
     static let state = OSAllocatedUnfairLock(initialState: State())

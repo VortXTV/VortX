@@ -5,6 +5,10 @@ import os
 
 enum RemoteConfig {
     #if VORTX_PROTECTED_CONTROL_TEST
+    static let repair = OSAllocatedUnfairLock<UUID?>(initialState: UUID())
+    static var verifiedArchiveRepairGate: UUID? {
+        protectedUsenetGate == nil ? nil : repair.withLock { $0 }
+    }
     static var protectedUsenetGate: UUID? {
         MobileProbe.enabled.withLock { $0 } ? MobileProbe.gate.withLock { $0 } : nil
     }

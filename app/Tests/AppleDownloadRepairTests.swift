@@ -87,6 +87,12 @@ enum AppleDownloadRepairTests {
             precondition(access.grant == nil && fake.calls.isEmpty, "server disable must suppress repair")
             return
         }
+        let protectedGate = RemoteConfig.protectedUsenetGate
+        RemoteConfig.repair.withLock { $0 = nil }
+        await enable()
+        precondition(access.grant == nil && fake.calls.isEmpty, "the repair switch suppresses even the readiness check")
+        RemoteConfig.repair.withLock { $0 = UUID() }
+        precondition(protectedGate != nil && RemoteConfig.protectedUsenetGate == protectedGate)
         let profiles = ProfileStore.shared
         profiles.active?.isKids = true
         await enable()
@@ -131,7 +137,7 @@ enum AppleDownloadRepairTests {
         profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = nil
         precondition(!explicit.current(), "resuming inheritance hid a source")
         profiles.profiles.removeLast()
-        for change in ["picker", "child", "disabledAddon", "disable", "switch", "providers", "gate", "credential"] {
+        for change in ["picker", "child", "disabledAddon", "disable", "switch", "providers", "gate", "repair", "credential"] {
             await enable()
             guard let grant = access.grant else { preconditionFailure("missing grant") }
             precondition(access.accepts(grant) && grant.current())
@@ -149,6 +155,9 @@ enum AppleDownloadRepairTests {
             case "switch": LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
             case "providers": UsenetLocalResolver.providersChanged()
             case "gate": MobileProbe.setEnabled(false); MobileProbe.setEnabled(true)
+            case "repair":
+                RemoteConfig.repair.withLock { $0 = nil }
+                RemoteConfig.repair.withLock { $0 = UUID() }
             default: CredentialScopeRegistry.shared.retire()
             }
             precondition(!grant.current() && !access.accepts(grant), "retired grant revived by " + change)

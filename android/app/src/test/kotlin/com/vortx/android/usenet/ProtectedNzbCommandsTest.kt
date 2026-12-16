@@ -1,5 +1,6 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.debrid.claimProviderPlay
 import com.vortx.android.debrid.withProviderPlay
 import kotlinx.coroutines.delay
@@ -433,6 +434,19 @@ class ProtectedNzbCommandsTest {
         for (version in listOf(null, "true", "1.0", "1e0", "\"1\"", "2")) exercise("unsupported", version)
         for (mode in listOf("confirm", "missingPost", "noGap", "filled", "impossibleGap", "unselected", "oldSymbol", "cancelled", "full", "corrupt",
             "short", "stale", "cancel", "denied", "conflict")) exercise(mode)
+    }
+
+    @Test fun localRepairIsDiscoverableUnlessAnyApplicableSwitchDeniesIt() {
+        assertTrue(RepairOptIn.enabled(RemoteConfig.Snapshot.baked()))
+        val validate = RemoteConfig::class.java.getDeclaredMethod("validate", JSONObject::class.java)
+            .apply { isAccessible = true }
+        val keys = listOf("protectedUsenetControl", "verifiedArchiveRepair", "usenetDownloadRepair")
+        for (off in keys + listOf(null)) {
+            val features = JSONObject()
+            keys.forEach { features.put(it, it != off) }
+            val config = validate.invoke(RemoteConfig, JSONObject().put("features", features)) as RemoteConfig.Snapshot
+            assertEquals("disabled key $off", off == null, RepairOptIn.enabled(config))
+        }
     }
 
     @Test fun optInIsVoluntaryAndARevokedPromptCannotBeRestoredByReenablingOrChangingViewer() {

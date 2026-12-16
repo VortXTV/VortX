@@ -24,7 +24,7 @@ import os
         guard case .account = capture.scope else { return false }
         return !PlaybackSettings.torrentsDisabled && !UsenetLocalResolver.usesProtectedControl
             && !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server")
-            && CredentialScopeRegistry.shared.isCurrent(capture) && RemoteConfig.protectedUsenetGate != nil
+            && CredentialScopeRegistry.shared.isCurrent(capture) && RemoteConfig.verifiedArchiveRepairGate != nil
             && !ProfileStore.shared.needsPicker && ProfileStore.shared.active?.isKids == false
             && ProfileStore.shared.activeID != nil
     }
@@ -41,14 +41,14 @@ import os
 
     func begin(_ capture: CredentialScopeRegistry.Capture) -> Grant? {
         guard mayOffer(capture), let profile = ProfileStore.shared.activeID, let viewer = UsenetViewerFence.capture(),
-              let gate = RemoteConfig.protectedUsenetGate, let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
+              let gate = RemoteConfig.verifiedArchiveRepairGate, let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
               let witness = CoreBridge.shared.captureNativePlaybackReadCapability(.capture(core: CoreBridge.shared))
         else { return nil }
         disable()
         let fresh = OSAllocatedUnfairLock(initialState: true)
         permission = fresh
         return Grant(credential: capture, profile: profile) {
-            viewer() && fresh.withLock { $0 } && RemoteConfig.protectedUsenetGate == gate && !PlaybackSettings.torrentsDisabled
+            viewer() && fresh.withLock { $0 } && RemoteConfig.verifiedArchiveRepairGate == gate && !PlaybackSettings.torrentsDisabled
                 && CredentialScopeRegistry.shared.isCurrent(capture)
                 && LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && witness.isCurrent()
         }
