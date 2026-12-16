@@ -241,10 +241,12 @@ class SourceLimitsTest {
         val fold = detail.substringAfter("private fun runCacheCheck(").substringBefore("private fun decorateCached(")
         val confirm = fold.indexOf("torbox.retireWaitingEvidence(contentId, request.generation, credentialRevision, torrentServices.keys)")
         assertTrue(confirm > 0)
+        val publicationGuard = fold.substring(0, confirm).substringAfterLast("if (\n")
         for (gate in listOf("sourceRequestFence.accepts(request, sourceSticky.currentProfileId())",
+            "episodeId == _selectedEpisodeId.value", "hashes.current()",
             "debridKeys.isCurrent(owner)", "debridKeys.currentCredentialRevision() == credentialRevision",
             "DebridKeys.credentialRevision.value == cacheDisplayRevision", "cacheCheckGate.isCurrent(cacheGeneration)")) {
-            assertTrue(fold.lastIndexOf(gate) in 0 until confirm)
+            assertTrue("Missing cache publication guard $gate", publicationGuard.contains(gate))
         }
         assertTrue(code("engine/SourceListModel").contains("StreamRanking.applyUserFilters(direct, ctx.prefs)"))
         assertTrue(code("torbox/TorBoxSearchSource").contains("checkedTorrents = kind == \"torrents\""))
