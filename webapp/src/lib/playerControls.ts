@@ -108,6 +108,13 @@ export interface SkipSegment {
   end: number;
 }
 
+interface OfferedSubtitle {
+  slot: number;
+  label: string;
+  loading: boolean;
+  choose: () => Promise<void>;
+}
+
 export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
@@ -142,9 +149,9 @@ export interface PlayerControlsCtx {
     tracks: TextTrack[];
     reason: string;
     series?: { remember?: () => boolean; forget?: () => boolean };
-    offered?: Array<{ label: string; loading: boolean; choose: () => Promise<void> }>;
+    offered?: OfferedSubtitle[];
     matches?: ReadonlyMap<TextTrack, {
-      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined;
+      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined; streamSlot?: number;
     }>;
   };
   onRemoveSubtitle?: (track: TextTrack) => boolean;
@@ -222,11 +229,11 @@ function fmt(sec: number): string {
   return (h ? `${h}:` : "") + `${mm}:${String(s).padStart(2, "0")}`;
 }
 
-function menuItems(rows: Array<{ label: string; value: string; active: boolean; detail?: string }>, action: string, disabled = false): string {
+function menuItems(rows: Array<{ label: string; value: string; active: boolean; detail?: string; busy?: boolean }>, action: string, disabled = false): string {
   return rows
     .map(
       (r) =>
-        `<button class="pl-menu-item${r.detail ? " pl-menu-two" : ""}${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}>${escapeHtml(r.label)}` +
+        `<button class="pl-menu-item${r.detail ? " pl-menu-two" : ""}${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}${r.busy ? ' aria-disabled="true"' : ""}>${escapeHtml(r.label)}` +
         (r.detail ? `<span class="pl-menu-detail">${escapeHtml(r.detail)}</span>` : "") + "</button>",
     )
     .join("");
@@ -858,7 +865,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   let audioChoices: (() => void)[] = [];
   let subtitleChoices: TextTrack[] = [];
-  let offeredFiles: Array<{ label: string; loading: boolean; choose: () => Promise<void> }> = [];
+  let offeredFiles: OfferedSubtitle[] = [];
   let seriesButtons: { remember?: () => boolean; forget?: () => boolean } | undefined;
   const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
   // Remove only this read-only section. Rebuilding the menu would detach the focused TV control.
@@ -1017,9 +1024,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     subtitleChoices = tracks;
     offeredFiles = selection?.offered ?? [];
-    const offered = offeredFiles.map((row, i) =>
-      menuItems([{ label: row.label, value: String(i), active: false, detail: row.loading ? "Loading…" : "This source" }],
-        "player-subtitle-stream", row.loading)).join("");
+    if (focused?.action === "player-subtitle-stream" && !offeredFiles.some(row => row.slot === Number(focused.value))) {
+      const next = tracks.findIndex(track => selection?.matches?.get(track)?.streamSlot === Number(focused.value));
+      focused.action = "player-subtitle";
+      focused.value = String(next);
+    }
+    const offered = offeredFiles.map(row =>
+      menuItems([{ label: row.label, value: String(row.slot), active: false, busy: row.loading,
+        detail: row.loading ? "Loading…" : "This source" }], "player-subtitle-stream")).join("");
     seriesButtons = selection?.series;
     const series = (seriesButtons?.remember
       ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-remember">Remember this subtitle for this series<span class="pl-menu-detail">On this device. Uses your preferences if unavailable.</span></button>'
@@ -1290,7 +1302,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       buildSubsMenu();
     } else if (action === "player-subtitle-stream") {
       if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
-      const file = offeredFiles[Number(value)];
+      const file = offeredFiles.find(row => row.slot === Number(value));
       if (!file || file.loading) return;
       void file.choose();
     } else if (action === "player-subtitle" || action === "player-subtitle-remove") {

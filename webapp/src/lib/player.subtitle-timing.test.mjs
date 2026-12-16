@@ -1495,3 +1495,42 @@ for (const action of ["choose", "off", "other file", "retired viewer", "new sour
     }
   });
 }
+
+for (const mode of ["pending index", "language limit", "total limit"]) {
+  test("stream and indexed captions share available tracks at " + mode, async t => {
+    const lang = mode === "total limit" ? ["en", "es", "ja", "pt", "it", "nl", "ar", "hi", "zh", "ko", "ru", "de"] :
+      ["fr", "fr-CA", "fre"];
+    const rows = lang.map((language, n) => ({
+      id: String(n), url: "https://indexed.example.org/" + n + ".srt", label: "Indexed " + n, lang: language,
+    }));
+    const files = [{ id: "stream", lang: "fr", label: "Current source", url: "https://media.example.org/dialogue.srt" }];
+    const waiting = deferred();
+    t.after(() => { waiting.resolve(); player.close(); });
+    let directReads = 0;
+    for (const row of rows) routes.set(row.url, async () => {
+      if (mode === "pending index") await waiting.promise;
+      return new Response(srt(FILE_CUES));
+    });
+    routes.set(files[0].url, () => { directReads++; return new Response(srt(FILE_CUES)); });
+    await player.play("https://media.example.org/feature.mp4", "Attached", {
+      subtitles: Promise.resolve(rows), subtitleChoiceCurrent: () => true,
+      streamSubtitles: (_url, installed) => installed.length === rows.length ? files : [],
+    });
+    const { video, ctx } = state.controls.at(-1);
+    if (mode === "pending index") await new Promise(resolve => setImmediate(resolve));
+    else {
+      await waitFor(() => video.children.length === rows.length, "all unrequested indexed options stay available");
+      ctx.onSelectSubtitle(video.children.at(-1).track);
+    }
+    const manual = ctx.subtitleMenu().offered;
+    assert.equal(manual.length, 1, "manual options become available when the index is known");
+    assert.equal(directReads, 0);
+    await manual[0].choose();
+    assert.equal(directReads, 1);
+    waiting.resolve();
+    await waitFor(() => video.children.length >= rows.length, "indexed responses settle");
+    assert.equal(video.children.length, rows.length, "the track budget includes the selected stream file");
+    assert.deepEqual(video.children.filter(item => item.track.mode === "showing").map(item => item.label), ["Current source"]);
+    if (mode !== "pending index") assert.ok(video.trackLabelled(rows.at(-1).label), "retain the previous visible choice");
+  });
+}

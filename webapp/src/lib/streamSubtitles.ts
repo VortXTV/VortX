@@ -1,6 +1,7 @@
 import type { StreamGroup, SubtitleTrack } from "./addon";
 import type { Addon, Stream } from "./types";
-import { WEB_MAX_TRACKS } from "./subtitleTimingContract";
+import { baseLanguage } from "./subtitleLanguageFilter";
+import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
 
 // Preserve the identity of the installed provider without putting its address in a menu row.
 const indexedOwners = new WeakMap<SubtitleTrack, Addon>();
@@ -39,10 +40,12 @@ export function streamSubtitleChoices(row: Stream | undefined, groups: readonly 
   const providers = installed.filter(source => source.transportUrl === owners[0].transportUrl);
   if (providers.length !== 1 || !directFile(providers[0].transportUrl)) return [];
 
-  const ids = new Set(indexed.filter(file => indexedOwners.get(file) === providers[0]).map(file => file.id));
-  const urls = new Set(indexed.map(file => file.url));
+  const indexedIDs = new Set(indexed.filter(file => indexedOwners.get(file) === providers[0]).map(file => file.id));
+  const indexedURLs = new Set(indexed.map(file => file.url));
+  const ids = new Set<string>(), urls = new Set<string>();
   const offered: SubtitleTrack[] = [];
   const counts = new Map<string, number>();
+  const languages = new Map<string, number>();
   for (const raw of entries.slice(0, 512)) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
         ["headers", "requestHeaders", "proxyHeaders"].some(key => Object.prototype.hasOwnProperty.call(raw, key))) continue;
@@ -51,10 +54,14 @@ export function streamSubtitleChoices(row: Stream | undefined, groups: readonly 
     if (typeof raw.lang !== "string" || raw.lang.length > 35 || !/^[a-z]{2,3}(?:[-_][a-z0-9]{2,8}){0,3}$/i.test(raw.lang)) continue;
     const id = typeof raw.id === "string" ? raw.id : raw.url;
     if (!id || id.length > 4096 || new TextEncoder().encode(id).length > 4096) continue;
-    const duplicate = ids.has(id) || urls.has(raw.url);
+    if (ids.has(id) || urls.has(raw.url)) continue;
     ids.add(id);
     urls.add(raw.url);
-    if (duplicate) continue;
+    if (indexedIDs.has(id) || indexedURLs.has(raw.url)) continue;
+    const tag = baseLanguage(raw.lang);
+    const kept = languages.get(tag) ?? 0;
+    if (kept >= WEB_MAX_PER_LANGUAGE) continue;
+    languages.set(tag, kept + 1);
     const text = [raw.label, raw.name, raw.subtitleFileName].find(value =>
       typeof value === "string" && value.length <= 128 && value.trim() && !/[\p{Cc}\p{Cf}\/\\?@=]/u.test(value) &&
       new TextEncoder().encode(value).length <= 128);

@@ -292,3 +292,15 @@ test("stream rows keep exact provider identity and ordered manual choices withou
   assert.deepEqual(streamSubtitleChoices(row, [groups[0]], [sources[1]], []), []);
   assert.equal(fetched.length - before, 2, "only the already requested indexes are read");
 });
+
+test("rejected duplicate stream rows cannot consume another valid file's identity", async () => {
+  const { streamSubtitleChoices } = await import("./streamSubtitles.ts");
+  const transportUrl = "https://installed.example.org/manifest.json";
+  const host = "https://media.example.org/";
+  const rows = [["X", "a"], ["Y", "a"], ["Y", "b"], ["Y", "c"], ["Z", "c"], ["W", "d"]];
+  const stream = { url: host + "feature.mp4", subtitles: rows.map(([id, name]) => ({
+    id, url: host + name + ".srt", lang: id === "W" ? "fr-CA" : "fr",
+  })) };
+  const files = streamSubtitleChoices(stream, [{ transportUrl, streams: [stream] }], [{ transportUrl }], []);
+  assert.deepEqual(files.map(file => file.id), ["X", "Y", "Z"], "first accepted file wins within the language limit");
+});

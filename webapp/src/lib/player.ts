@@ -428,7 +428,9 @@ async function mountAndLoad(
     seriesSubtitles(opts.item, opts.subtitleEpisode, () => ownsPlay() && seriesCurrent());
   let seriesPick: TextTrack | null = null;
   let listing: readonly SubtitleTrack[] = [];
+  let listingKnown = !opts.subtitles;
   let filesSettled = !opts.subtitles;
+  const mountedFiles: AttachedSubtitle[] = [];
   const trackKey = (track: TextTrack) => {
     if (!series || needsMemberChoice.has(track)) return;
     const language = subtitleLanguage(track.language);
@@ -475,10 +477,11 @@ async function mountAndLoad(
   if (opts.streamSubtitles) vid.addEventListener("encrypted", () => { encrypted = true; });
   const streamTracks = new Map<TextTrack, SubtitleTrack>();
   const streamFiles = () => {
-    if (!opts.streamSubtitles || !filesSettled || !ownsPlay() || !installedChoiceCurrent?.() ||
+    if (!opts.streamSubtitles || !listingKnown || !ownsPlay() || !installedChoiceCurrent?.() ||
         encrypted || vid.mediaKeys || vid.src !== url || (vid.currentSrc && vid.currentSrc !== url)) return [];
     const settings = getSettings();
-    return keepingPreferredSubtitleLanguages(opts.streamSubtitles(url, listing), settings.subtitleLang,
+    const files = opts.streamSubtitles(url, listing).map((file, slot) => ({ ...file, slot }));
+    return keepingPreferredSubtitleLanguages(files, settings.subtitleLang,
       settings.subOnlyPreferred, row => row.lang, settings.subtitleFallbackLang, row => !!row.forcedLines);
   };
   const stillOffered = (file: SubtitleTrack) => streamFiles().some(row =>
@@ -514,7 +517,26 @@ async function mountAndLoad(
         controller?.timingNotice("This subtitle could not be opened.");
         return;
       }
-      const [{ element }] = attachSubtitleTrack(vid, [], index, file, subtitleBlob(files[0].vtt));
+      // Only a successful pick may make room. Keep the displayed file and the earlier
+      // options. An evicted source file returns to the menu as an unmounted choice.
+      const language = baseLanguage(file.lang);
+      const peers = mountedFiles.filter(row => baseLanguage(row.element.srclang) === language);
+      if (peers.length >= WEB_MAX_PER_LANGUAGE || mountedFiles.length >= WEB_MAX_TRACKS) {
+        const pool = peers.length >= WEB_MAX_PER_LANGUAGE ? peers : mountedFiles;
+        const displaced = [...pool].reverse().find(row => row.element.track.mode === "disabled");
+        if (!displaced) {
+          controller?.timingNotice("No room for another subtitle.");
+          return;
+        }
+        const { element } = displaced;
+        mountedFiles.splice(mountedFiles.indexOf(displaced), 1);
+        sourceAppSubtitles = sourceAppSubtitles.filter(sub => sub.track !== element.track);
+        streamTracks.delete(element.track);
+        element.remove();
+        subtitleBlobs = subtitleBlobs.filter(blob => blob !== element.src);
+        URL.revokeObjectURL(element.src);
+      }
+      const element = attachSubtitleTrack(vid, mountedFiles, listing.length + index, file, subtitleBlob(files[0].vtt));
       streamTracks.set(element.track, file);
       onAttached(appSubtitle(file, files[0], element, -1 - index), element);
       selectSubtitle(element.track);
@@ -637,14 +659,15 @@ async function mountAndLoad(
         const local = !!sub?.key.startsWith(SUBTITLE_KEY_PREFIXES.file);
         const origin = !sub ? "Embedded" : local ? "Your file" : streamTracks.has(track) ? "This source" :
           (sub.sourceNumber ? "Add-on " + sub.sourceNumber : "Add-on") + (sub.archive ? " · ZIP" : "");
-        return [track, { origin, local, language: subtitleLanguage(track.language), forced: forcedCaption(track),
+        const streamSlot = sub?.index !== undefined && sub.index < 0 ? -1 - sub.index : undefined;
+        return [track, { origin, local, streamSlot, language: subtitleLanguage(track.language), forced: forcedCaption(track),
           endSeconds: originalEnds.get(track) }] as const;
       }));
-      const offered = streamFiles().flatMap((file, index) =>
+      const offered = streamFiles().flatMap(file =>
         [...streamTracks.values()].some(row => row.url === file.url) ? [] : [{
-          label: file.label || file.lang.toUpperCase(),
+          slot: file.slot, label: file.label || file.lang.toUpperCase(),
           loading: pendingStream?.url === file.url && pendingStream.selection === subtitleSelection,
-          choose: () => chooseStreamFile(file, index),
+          choose: () => chooseStreamFile(file, file.slot),
         }]);
       return { tracks, reason, matches, series: seriesActions(active), offered };
     },
@@ -852,12 +875,14 @@ async function mountAndLoad(
       .then(async (subs) => {
         if (!ownsPlay()) return;
         listing = subs;
+        listingKnown = true;
+        if (opts.streamSubtitles) controller?.refreshSubtitles();
         await addSubtitleTracks(vid, listedSubtitles(subs), ownsPlay, () => true, refreshSubtitles, onAttached, subs, applyPolicy,
-          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined), !!installedChoiceCurrent);
+          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined), !!installedChoiceCurrent, mountedFiles);
       })
       .catch(() => undefined)
       .then(() => {
-        if (ownsPlay() && !filesSettled) { applyPolicy(true); refreshSubtitles(); }
+        if (ownsPlay() && !filesSettled) { listingKnown = true; applyPolicy(true); refreshSubtitles(); }
       });
   }
 
@@ -1762,8 +1787,8 @@ async function addSubtitleTracks(
   applyPolicy?: (settled: boolean) => void,
   episode?: SubtitleEpisode,
   showRoles = false,
+  attached: AttachedSubtitle[] = [],
 ): Promise<void> {
-  let attached: AttachedSubtitle[] = [];
   let pending = subs.length;
   const indices = subs.map(sub => original.indexOf(sub));
   const choice = liveSubtitleTiming()?.choice;
@@ -1774,10 +1799,9 @@ async function addSubtitleTracks(
   // Fill spare places in listing order only after all responses have settled.
   const reserved = new Set(order.filter((i, n) => n < WEB_MAX_TRACKS &&
     order.slice(0, n).filter(j => languages[j] === languages[i]).length < WEB_MAX_PER_LANGUAGE));
-  const counts = new Map<string, number>();
   const waiting = subs.map(() => [] as { file: LoadedSubtitleFile; position: number; priority: number }[]);
   const attachNext = (index: number) => {
-    const count = counts.get(languages[index]) ?? 0;
+    const count = attached.filter(row => baseLanguage(row.element.srclang) === languages[index]).length;
     if (attached.length >= WEB_MAX_TRACKS || count >= WEB_MAX_PER_LANGUAGE) return false;
     const next = waiting[index].shift();
     if (!next) return false;
@@ -1785,9 +1809,7 @@ async function addSubtitleTracks(
     const row = subs[index];
     const sub = file.member ? { ...row, label: file.member } :
       showRoles && row.forcedLines ? { ...row, label: (row.label || row.lang.toUpperCase()) + " · Forced" } : row;
-    attached = attachSubtitleTrack(video, attached, position, sub, subtitleBlob(file.vtt ?? cuesToVtt(file.cues)));
-    counts.set(languages[index], count + 1);
-    const element = attached.find(entry => entry.index === position)!.element;
+    const element = attachSubtitleTrack(video, attached, position, sub, subtitleBlob(file.vtt ?? cuesToVtt(file.cues)));
     if (file.choose) needsMemberChoice.add(element.track);
     onAttached(appSubtitle(sub, file, element, indices[index]), element);
     return true;
@@ -1816,15 +1838,15 @@ async function addSubtitleTracks(
 }
 
 /** Attach one track before any later listed track already attached, and before the viewer's own files,
- *  starting disabled (a browser may pick a default on its own; the caller decides). Returns the attached list
- *  in list order. The track's source is written here once and never again: timing changes its cues in place. */
+ *  starting disabled. Keep one ordered list of mounted files for indexed and direct captions.
+ *  The track's source is written once. Timing changes its cues in place. */
 function attachSubtitleTrack(
   video: HTMLVideoElement,
   attached: AttachedSubtitle[],
   index: number,
   sub: SubtitleTrack,
   url: string,
-): AttachedSubtitle[] {
+): HTMLTrackElement {
   const element = document.createElement("track");
   element.kind = "subtitles";
   element.srclang = sub.lang;
@@ -1837,7 +1859,8 @@ function attachSubtitleTrack(
   else video.appendChild(element);
   element.track.mode = "disabled";
   const position = at >= 0 ? at : attached.length;
-  return [...attached.slice(0, position), { index, element }, ...attached.slice(position)];
+  attached.splice(position, 0, { index, element });
+  return element;
 }
 
 function appSubtitle(sub: SubtitleTrack, file: LoadedSubtitleFile, element: HTMLTrackElement, index: number): AppSubtitle {

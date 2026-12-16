@@ -364,7 +364,7 @@ const FIXTURE_CUES = [
   { startMs: 400_000, endMs: 401_000, text: "Much later" },
 ];
 
-async function withTimingSurfaces(run, { beforeControls } = {}) {
+async function withTimingSurfaces(run, { beforeControls, subtitleMenu } = {}) {
   const realDocument = globalThis.document;
   const dom = createFakeDom({
     Base: globalThis.HTMLElement,
@@ -388,7 +388,7 @@ async function withTimingSurfaces(run, { beforeControls } = {}) {
     await beforeControls?.(dom);
     const { mountControls } = await import("./playerControls.ts");
     controller = mountControls(surface, video, {
-      title: "Timing surfaces",
+      title: "Timing surfaces", subtitleMenu,
       skipStep: 10,
       onSelectSubtitle() {},
       timing: () => snapshot,
@@ -396,7 +396,7 @@ async function withTimingSurfaces(run, { beforeControls } = {}) {
     });
     const live = controller;
     state.dismissSurface = () => live.dismissSurface();
-    await run({ dom, surface, video, actions, reached });
+    await run({ dom, surface, video, controller, actions, reached });
   } finally {
     controller?.dispose();
     state.dismissSurface = undefined;
@@ -911,4 +911,33 @@ test("only the current player generation can request its own source facts, inclu
     assert.equal(second.sourcePresentation(),null);
     assert.deepEqual(reads,urls);
   } finally { player.close(); }
+});
+
+test("a stream row keeps remote focus while loading and follows the selected track", async () => {
+  let loading = false;
+  let selected;
+  let choices = 0;
+  const first = { slot: 3, label: "FR", choose() { choices++; loading = true; } };
+  const next = { slot: 6, label: "FR 2", choose() { assert.fail("another row must not inherit a press"); } };
+  const subtitleMenu = () => ({
+    tracks: selected ? [selected] : [], reason: "", offered: selected ? [next] : [{ ...first, loading }, next],
+    matches: selected ? new Map([[selected, { origin: "This source", streamSlot: first.slot }]]) : undefined,
+  });
+  await withTimingSurfaces(async ({ dom, surface, controller }) => {
+    surface.querySelector("#pl-subs-btn").click();
+    const button = surface.querySelector('[data-action="player-subtitle-stream"]');
+    button.focus();
+    button.click();
+    controller.refreshSubtitles();
+    assert.equal(choices, 1);
+    const pending = dom.document.activeElement;
+    assert.equal(pending.getAttribute("aria-disabled"), "true");
+    assert.equal(pending.disabled, false);
+    pending.click();
+    assert.equal(choices, 1);
+    selected = { mode: "showing", label: "FR", language: "fr", kind: "subtitles" };
+    controller.refreshSubtitles();
+    assert.equal(dom.document.activeElement.dataset.action, "player-subtitle");
+    assert.equal(dom.document.activeElement.dataset.value, "0");
+  }, { subtitleMenu });
 });
