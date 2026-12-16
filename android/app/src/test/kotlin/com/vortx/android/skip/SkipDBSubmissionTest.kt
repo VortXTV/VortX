@@ -1,10 +1,14 @@
 package com.vortx.android.skip
 
+import com.vortx.android.downloads.DownloadedPlaybackAdmission
 import com.vortx.android.integrations.buildMediaRef
+import com.vortx.android.model.DownloadRecord
+import com.vortx.android.model.DownloadState
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.Playable
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.extras.SkipEditPolicy.Submission
 import com.vortx.android.player.extras.skipSubmissionSeason
 import com.vortx.android.player.extras.skipSubmissionVideoId
@@ -80,6 +84,40 @@ class SkipDBSubmissionTest {
             val edit = draft(playable)
             assertNotNull(edit.issue)
             SkipDBClient.submit(edit, all, { true }, { all }) { _, _, _, _ -> fail("unproven episode sent"); error("sent") }
+        }
+    }
+
+    @Test fun savedEpisodesNeedTheExactVideoKeyWithoutAnOnlineCatalogueRow() = runBlocking {
+        val record = DownloadRecord(id = "saved", contentId = film.imdbId, videoId = "tt1234567:1:3", type = "series",
+            name = "Fixture", season = 1, episode = 3, remoteURL = "https://example.invalid/media",
+            localFilename = "saved.mp4", state = DownloadState.COMPLETED)
+        fun saved(row: DownloadRecord): Submission {
+            val playable = row.localPlayable("file:///saved.mp4", PlaybackContext.Owner("local", true))
+            val ref = requireNotNull(playable.mediaRef)
+            return Submission(ref.isSeries, requireNotNull(ref.imdb), skipSubmissionSeason(playable), ref.episode,
+                "recap", 0, 20_000, null, skipSubmissionVideoId(playable))
+        }
+        val owner = PlaybackContext.Owner("local", true)
+        val token = PlaybackOwnerToken()
+        fun admitted(row: DownloadRecord) = row.localPlayable("file:///saved.mp4", owner).copy(
+            watchPartyVideoId = row.videoId,
+            downloadedPlaybackAdmission = DownloadedPlaybackAdmission(row.id, token, row.playbackContext(owner), null))
+        val exact = admitted(record)
+        assertEquals(record.videoId, skipSubmissionVideoId(exact))
+        assertNull(skipSubmissionVideoId(admitted(record.copy(videoId = "opaque"))))
+        assertNull(skipSubmissionVideoId(exact.copy(playbackContext = null)))
+        token.retire()
+        assertNull(skipSubmissionVideoId(exact))
+        assertNull(saved(record).issue)
+        assertNull(saved(record.copy(season = 0, videoId = "tt1234567:0:3")).issue)
+        for (row in listOf(record.copy(videoId = "opaque"), record.copy(videoId = "tt1234567:2:3"),
+                record.copy(videoId = "tt7654321:1:3"), record.copy(season = 0, videoId = "opaque"))) {
+            val draft = saved(row)
+            assertNotNull(draft.issue)
+            val report = SkipDBClient.submit(draft, all, { true }, { all }) { _, _, _, _ ->
+                error("Unproved saved episode reached the transport")
+            }
+            assertEquals(List(3) { Outcome.INVALID }, report.receipts.map { it.outcome })
         }
     }
 

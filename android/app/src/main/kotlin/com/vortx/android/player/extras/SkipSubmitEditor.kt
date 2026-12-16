@@ -63,9 +63,15 @@ internal fun skipSubmissionVideoId(playable: Playable): String? {
     val ref = playable.mediaRef ?: return null
     val context = playable.playbackContext
     val video = playable.watchPartyVideoId ?: context?.videoId ?: return null
+    val admission = playable.downloadedPlaybackAdmission
+    if (admission != null && (!admission.ownerToken.isActive || admission.target != context)) return null
+    val season = skipSubmissionSeason(playable)
+    // A saved row has no online catalogue selection to corroborate an opaque episode ID.
+    val saved = admission != null || (playable.watchPartyVideoId == null && context?.nativeSessionRevision == null)
+    if (saved && ref.isSeries && video != "${ref.imdb}:$season:${ref.episode}") return null
     if (context != null && (context.contentId != ref.imdb || context.videoId != video ||
             context.type != (if (ref.isSeries) "series" else "movie") ||
-            (context.season != null && context.season != skipSubmissionSeason(playable)) ||
+            (context.season != null && context.season != season) ||
             (context.episode != null && context.episode != ref.episode))
     ) return null
     return video

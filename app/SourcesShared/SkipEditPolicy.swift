@@ -64,6 +64,7 @@ enum SkipEditPolicy {
         let mediaType: String
         let imdbId: String
         let videoId: String
+        let saved: Bool
         let declaredSeason: Int?
         let episode: Int?
         let kind: String
@@ -91,8 +92,8 @@ enum SkipEditPolicy {
             case "series":
                 guard let season, (0...1000).contains(season), let episode, (1...100000).contains(episode)
                 else { return "Check the season and episode." }
-                // Add-ons can give ordinary episodes opaque IDs. Never treat a conflicting key as opaque.
-                let opaque = season > 0 && !videoId.contains(":") && !videoId.lowercased().hasPrefix("tt") &&
+                // Only a live catalogue row can corroborate an ordinary opaque episode ID.
+                let opaque = !saved && season > 0 && !videoId.contains(":") && !videoId.lowercased().hasPrefix("tt") &&
                     !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 guard opaque || videoId == "\(imdbId):\(season):\(episode)" else {
                     return "Check the title and episode."

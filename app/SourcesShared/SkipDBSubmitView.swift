@@ -9,6 +9,7 @@ struct SkipDBSubmitView: View {
     let isCurrent: @MainActor () -> Bool
     let imdbId: String
     let videoId: String
+    let saved: Bool
     let season: Int?
     let episode: Int?
     let episodeTitle: String
@@ -50,13 +51,14 @@ struct SkipDBSubmitView: View {
     }
 
     init(mediaType: String, isCurrent: @escaping @MainActor () -> Bool, imdbId: String, videoId: String,
-         season: Int?, episode: Int?, episodeTitle: String,
+         saved: Bool, season: Int?, episode: Int?, episodeTitle: String,
          currentTimeSec: Double, durationSec: Double,
          existingSegments: [SkipDBSegmentItem], onSubmitted: @escaping () -> Void) {
         self.mediaType = mediaType
         self.isCurrent = isCurrent
         self.imdbId = imdbId
         self.videoId = videoId
+        self.saved = saved
         self.season = season
         self.episode = episode
         self.episodeTitle = episodeTitle
@@ -230,7 +232,7 @@ struct SkipDBSubmitView: View {
     // MARK: - Submit
 
     private var edit: SkipEditPolicy.Submission {
-        .init(mediaType: mediaType, imdbId: imdbId, videoId: videoId,
+        .init(mediaType: mediaType, imdbId: imdbId, videoId: videoId, saved: saved,
               declaredSeason: season, episode: episode, kind: selectedType.rawValue,
               startSeconds: startSec, endSeconds: endSec,
               durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: durationSec, fallbackRuntimeSeconds: nil))
