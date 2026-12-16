@@ -16,11 +16,13 @@ internal object StreamSubtitleChoices {
                 uri != null && uri.scheme.equals("https", true) && uri.host != null && uri.rawUserInfo == null
             }
 
-    fun offered(state: PlayerSourceSwitchState, installed: List<InstalledAddon>, forcedLabel: String): List<AddonSubtitle> {
+    // Local metadata may finish loading while an alternate source is being resolved.
+    // Keep it for the current picture and decide visibility again on every menu and tap.
+    fun inventory(state: PlayerSourceSwitchState, installed: List<InstalledAddon>, forcedLabel: String): List<AddonSubtitle> {
         val row = state.currentSource ?: return emptyList()
         val first = row.streamSubtitles.firstOrNull() ?: return emptyList()
         val media = state.playable
-        if (state.isSwitching || row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() ||
+        if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() ||
             row.url != media.url || row.isMediaServer || row.isTorrent || row.isUsenet || row.communityJsTransport ||
             media.isLive || media.isTrailer || media.isTorrent || media.communityJsTransport ||
             media.headers.isNotEmpty() || media.userAgent != null || media.audioUrl != null ||
@@ -51,11 +53,14 @@ internal object StreamSubtitleChoices {
         }
     }
 
-    fun menu(offered: List<AddonSubtitle>, indexed: List<AddonSubtitle>): List<AddonSubtitle> {
-        if (offered.isEmpty()) return indexed
+    fun menu(state: PlayerSourceSwitchState, offered: List<AddonSubtitle>, indexed: List<AddonSubtitle>): List<AddonSubtitle> {
+        if (offered.isEmpty() || state.isSwitching) return indexed
+        val files = state.currentSource?.streamSubtitles ?: return indexed
         val urls = indexed.mapTo(mutableSetOf()) { it.url }
         val ids = indexed.mapTo(mutableSetOf()) { it.originalInstalledBase to it.id }
-        return offered.filter { it.url !in urls && (it.originalInstalledBase to it.id) !in ids } + indexed
+        return offered.filter { row ->
+            row.url !in urls && (row.originalInstalledBase to row.id) !in ids && files.any { it === row.streamAttachment }
+        } + indexed
     }
 
     // A later indexed file at the same URL must not inherit transfer authority from a stream pick.

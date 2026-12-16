@@ -2664,7 +2664,7 @@ fun PlayerScreen(
             val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
             if (sourceSwitchState.currentSource?.streamSubtitles?.isNotEmpty() == true &&
                 com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
-                val attached = StreamSubtitleChoices.offered(sourceSwitchState, installed,
+                val attached = StreamSubtitleChoices.inventory(sourceSwitchState, installed,
                     context.getString(com.vortx.android.R.string.track_tag_forced))
                 val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
                     store.current.subtitleLanguages, AddonSubtitle::lang)
@@ -4370,10 +4370,10 @@ fun PlayerScreen(
                 // Show the unlock pill once on engage so the viewer learns where unlock lives.
                 revealUnlockHint()
             },
-            addonSubtitles = StreamSubtitleChoices.menu(streamSubtitles, addonSubtitles),
+            addonSubtitles = StreamSubtitleChoices.menu(sourceSwitchState, streamSubtitles, addonSubtitles),
             onSelectAddonSubtitle = { sub ->
                 admitCaptionAction {
-                    if (sub !in StreamSubtitleChoices.menu(streamSubtitles, addonSubtitles)) return@admitCaptionAction false
+                    if (sub !in StreamSubtitleChoices.menu(sourceSwitchState, streamSubtitles, addonSubtitles)) return@admitCaptionAction false
                     cancelAutomaticPoolSelection()
                     cancelAddonSubtitlePreparation()
                     showControls()

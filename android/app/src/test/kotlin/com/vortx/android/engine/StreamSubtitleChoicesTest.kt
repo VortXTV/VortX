@@ -38,7 +38,7 @@ class StreamSubtitleChoicesTest {
     }
 
     private fun offered(state: PlayerSourceSwitchState, vararg installed: InstalledAddon) =
-        StreamSubtitleChoices.offered(state, installed.toList(), "Forced")
+        StreamSubtitleChoices.inventory(state, installed.toList(), "Forced")
 
     @Test fun bothStreamRoutesKeepDistinctRowsOutOfPlaybackInputs() {
         for (lane in listOf("streams", "metaStreams")) {
@@ -70,7 +70,7 @@ class StreamSubtitleChoicesTest {
         assertFalse(permit())
         current = load { remove("subtitles") }
         assertFalse(permit())
-        assertTrue(offered(current, addon).isEmpty())
+        assertTrue(StreamSubtitleChoices.menu(current, offered(current, addon), emptyList()).isEmpty())
         current = played
         adult = false
         assertFalse(permit())
@@ -117,7 +117,7 @@ class StreamSubtitleChoicesTest {
             current = pending(id)
             assertFalse("do not admit new reads during a switch", permit())
             assertTrue("the original video still owns its displayed cues", display())
-            assertTrue(offered(current, addon).isEmpty())
+            assertTrue(StreamSubtitleChoices.menu(current, offered(current, addon), emptyList()).isEmpty())
         }
         current = current.copy(pendingSwitch = null, errorMessage = "Unavailable")
         assertTrue(display())
@@ -143,16 +143,29 @@ class StreamSubtitleChoicesTest {
         assertFalse("playback revision replaced", display())
     }
 
+    @Test fun localInventoryArrivingDuringASwitchIsReadyIfTheOldVideoContinues() {
+        val original = load()
+        val replacement = requireNotNull(load { remove("subtitles") }.currentSource)
+        val pending = beginPlayerSourceSwitch(original, replacement, PlayerSourceSwitchAuthority(7, 1), automatic = true)
+        val arrivesDuringSwitch = offered(pending, addon)
+        val resumed = pending.copy(pendingSwitch = null, errorMessage = "Unavailable")
+        assertEquals(offered(original, addon), StreamSubtitleChoices.menu(resumed, arrivesDuringSwitch, emptyList()))
+        assertTrue(StreamSubtitleChoices.menu(pending, offered(original, addon), emptyList()).isEmpty())
+        val next = pending.copy(currentSource = replacement, pendingSwitch = null, revision = 1)
+        assertTrue(StreamSubtitleChoices.menu(next, arrivesDuringSwitch, emptyList()).isEmpty())
+        assertTrue(StreamSubtitleChoices.menu(load(), arrivesDuringSwitch, emptyList()).isEmpty())
+    }
+
     @Test fun installedIdentityAndUrlDeduplicateWithoutCollapsingPeers() {
         val state = load()
         val offered = offered(state, addon)
         val same = AddonSubtitle("normal", "https://media.example.org/another.srt", "fr", "Example",
             originalInstalledBase = base)
         val different = same.copy(originalInstalledBase = "https://other.example.org/manifest.json")
-        assertEquals(listOf(offered[1], same), StreamSubtitleChoices.menu(offered, listOf(same)))
-        assertEquals(offered + different, StreamSubtitleChoices.menu(offered, listOf(different)))
+        assertEquals(listOf(offered[1], same), StreamSubtitleChoices.menu(state, offered, listOf(same)))
+        assertEquals(offered + different, StreamSubtitleChoices.menu(state, offered, listOf(different)))
         val sameUrl = same.copy(id = "other", url = offered[0].url)
-        assertEquals(listOf(offered[1], sameUrl), StreamSubtitleChoices.menu(offered, listOf(sameUrl)))
+        assertEquals(listOf(offered[1], sameUrl), StreamSubtitleChoices.menu(state, offered, listOf(sameUrl)))
         assertNotEquals(StreamSubtitleChoices.timingKey(offered[0]), StreamSubtitleChoices.timingKey(sameUrl))
     }
 
