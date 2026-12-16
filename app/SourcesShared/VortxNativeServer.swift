@@ -55,7 +55,9 @@ enum VortxNativeServer {
             guard let request = try? JSONDecoder().decode(Self.self, from: data),
                   request.fingerprint.count == SHA256.Digest.byteCount,
                   request.required == 1 || request.required == 3,
-                  !consume || (ProtectedNzbControl.protectedFeatures & request.required == request.required
+                  !consume || (RemoteConfig.protectedUsenetGate != nil && !PlaybackSettings.torrentsDisabled
+                      && !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server")
+                      && ProtectedNzbControl.protectedFeatures & request.required == request.required
                       && ProtectedNzbControl.linked() != nil),
                   (0..<(12 * 3600)).contains(now.timeIntervalSince(request.created)) else { return nil }
             return request

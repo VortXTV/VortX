@@ -150,7 +150,7 @@ object VortxServer {
         if (!manualTrial) {
             val file = runCatching { File(app.noBackupFilesDir, "usenet-next-launch") }.getOrNull() ?: return
             val choice = ProtectedLaunchChoice(file, { bits ->
-                RemoteConfig.isFeatureOn("protectedUsenetControl", false) && protectedFeatures and bits == bits
+                RemoteConfig.isFeatureOn("protectedUsenetControl", true) && protectedFeatures and bits == bits
             })
             limits = choice.consume()
             nextLaunch = choice
@@ -160,7 +160,7 @@ object VortxServer {
         val providers by lazy { UsenetProviderStore(app, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner) }
         protectedRuntime = ProtectedNzbRuntime(
             home = { File(app.cacheDir, SERVER_HOME_DIR).apply { check(isDirectory || mkdirs()) }.absolutePath },
-            enabled = { RemoteConfig.isFeatureOn("protectedUsenetControl", false) },
+            enabled = { RemoteConfig.isFeatureOn("protectedUsenetControl", true) },
             capture = { captureNzbAuthority(app, keys) { providers } },
             permitsLimits = { proof, policy ->
                 val viewer = ServerDownloads.viewer()

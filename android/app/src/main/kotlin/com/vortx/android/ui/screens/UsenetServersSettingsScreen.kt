@@ -99,7 +99,7 @@ internal fun UsenetServersSettingsScreen(
     val renderedRead = read
     val renderedOwner = renderedRead.owner.takeUnless { renderedRead is UsenetProviderRead.UnavailableOrCorrupt }
     val renderedServers = (renderedRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
-    val protectedEnabled = RemoteConfig.isFeatureOn("protectedUsenetControl", false)
+    val protectedEnabled = RemoteConfig.isFeatureOn("protectedUsenetControl", true)
     val limits = remember(renderedServers, protectedEnabled) {
         if (protectedEnabled) NativeNzbInputs.RestrictedSaved.from(renderedServers) else null
     }
@@ -291,7 +291,7 @@ internal fun UsenetServersSettingsScreen(
                     Switch(checked = queued == true, enabled = queued != null && !updating,
                         modifier = Modifier.semantics { contentDescription = label }, onCheckedChange = { checked ->
                             fun current() = screenOpen.get() && foreground.value.isAtLeast(Lifecycle.State.RESUMED) &&
-                                RemoteConfig.isFeatureOn("protectedUsenetControl", false) &&
+                                RemoteConfig.isFeatureOn("protectedUsenetControl", true) &&
                                 RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer) &&
                                 store.isCurrent(renderedOwner, renderedRead.revision)
                             if (!updating && isRenderedCurrent() && current()) {

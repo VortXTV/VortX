@@ -511,6 +511,14 @@ enum EmbeddedNzbIntegration {
             print("PASS explicit local request, expiry and cancellation without an in-process listener change")
             return
         }
+        if mode == "--fixture-limits-revoked" {
+            MobileProbe.setEnabled(false)
+            precondition(VortxNativeServer.protectedSession == nil, "a revoked request cannot replace the ordinary listener")
+            MobileProbe.setEnabled(true)
+            precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            print("PASS an intervening off switch consumes the request and keeps the ordinary listener")
+            return
+        }
         MobileProbe.setEnabled(true)
         if mode == "--fixture-limits-spent" {
             precondition(VortxNativeServer.protectedSession == nil)

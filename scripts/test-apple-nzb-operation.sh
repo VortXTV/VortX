@@ -235,6 +235,8 @@ if [[ $protected_test == 1 ]]; then
   "$nzb_operation_dir/embedded" --fixture-recovery
   "$nzb_operation_dir/embedded" --fixture-recovery -stremiox-no-server
   "$nzb_operation_dir/embedded" --fixture-limits-request
+  "$nzb_operation_dir/embedded" --fixture-limits-revoked
+  "$nzb_operation_dir/embedded" --fixture-limits-request
   "$nzb_operation_dir/embedded" --fixture-limits-consume
   "$nzb_operation_dir/embedded" --fixture-limits-spent
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control -stremiox-no-server
