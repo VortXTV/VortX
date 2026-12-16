@@ -82,8 +82,17 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var lastComposition: ShelfParts?
     @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var verifiedLocalSettings: ShelfSettings?
-    @MainActor private static var syncRefresh: UUID?
-    @MainActor private static var lastAttemptResult: TopShelfSnapshot.WriteResult?
+    static let statusDidChange = Notification.Name("TopShelfSnapshotWriter.statusDidChange")
+    @MainActor private static var syncRefresh: UUID? {
+        didSet {
+            if syncRefresh != nil { NotificationCenter.default.post(name: statusDidChange, object: nil) }
+        }
+    }
+    @MainActor private static var lastAttemptResult: TopShelfSnapshot.WriteResult? {
+        didSet {
+            if lastAttemptResult != nil { NotificationCenter.default.post(name: statusDidChange, object: nil) }
+        }
+    }
 
     /// The For You titles Home last offered, and the profile it offered them for.
     @MainActor private static var forYouOffer: TopShelfPlan.Freshness = .pending
@@ -397,35 +406,33 @@ enum TopShelfSnapshotWriter {
     /// A user-requested refresh can wake the extension again even if the titles
     /// are unchanged. Normal Home updates still suppress duplicate notifications.
     @MainActor
-    static func refreshFromSettings() -> String {
-        contentNotification = TopShelfSnapshot.ContentNotification()
-        lastAttemptResult = nil
-        publishCurrent()
+    static func refreshFromSettings(publish: Bool = true) -> String {
+        if publish {
+            contentNotification = TopShelfSnapshot.ContentNotification()
+            lastAttemptResult = nil
+            publishCurrent()
+        }
         if let result = lastAttemptResult, result != .written && result != .unchanged && result != .noContainer {
-            return "The Home screen update failed. Try again before returning to the Home screen."
+            return "Couldn’t update the shelf. Earlier titles may remain on Apple TV Home. Try Refresh again."
         }
-        if syncRefresh != nil { return "Waiting for the profile to finish syncing." }
-        guard lastAttemptResult != nil else { return "The Home screen update is still pending. Try again shortly." }
-        let last = TopShelfSnapshot.lastProviderOutput()
+        let input = gateInput(profiles: .shared)
+        if let issue = TopShelfPlan.settingsIssue(input, source: TopShelfSnapshot.appGroupResolutionSource,
+                                                  decision: TopShelfSnapshot.appGroupResolutionDecision) {
+            return issue
+        }
+        if syncRefresh != nil || CoreBridge.shared.hasUnappliedTopShelfProfile {
+            return "Waiting for this profile to finish syncing."
+        }
+        guard lastAttemptResult != nil, let parts = lastComposition,
+              currentSettings() == lastSettings, ownsComposition(parts) else {
+            return "No current update for this profile. Choose Refresh to try again."
+        }
         let status = TopShelfSnapshot.readResult().status
-        DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.rawValue ?? "unknown")")
-        switch status {
-        case .noContainer:
-            return "Shared storage is unavailable. Sign the app and its Top Shelf extension with the same App Group."
-        case .empty:
-            return "There are no visible titles for this profile. Check the Home screen and PIN options above."
-        case .ready:
-            switch last {
-            case .rows, .spotlight:
-                return "Titles are ready. The extension last prepared titles in the past day. Return to the Home screen and focus VortX in the top row."
-            case .empty, .unavailable:
-                return "Titles are ready. The extension last found no usable titles. Return to the Home screen and focus VortX again."
-            case nil:
-                return "Titles are ready. No recent extension response here. Keep VortX in the top row and focus it on the Home screen."
-            }
-        default:
-            return "The Home screen titles couldn’t be read. Check that the app and extension share storage."
+        let last = status == .ready ? TopShelfSnapshot.lastProviderOutput() : nil
+        if publish {
+            DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.rawValue ?? "unknown")")
         }
+        return TopShelfPlan.settingsPublication(status, last: last)
     }
 
     /// Rebuild and publish the shelf from the CURRENT engine + profile state.

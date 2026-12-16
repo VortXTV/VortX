@@ -50,6 +50,39 @@ enum TopShelfPlanTests {
 typealias Group = TopShelfSnapshot.AppGroupSource
 typealias Scope = TopShelfPlan.RecommendationScope
 
+section("Top Shelf settings, storage and profile visibility")
+func settingsIssue(source: String = "signedXML", decision: String = "selected", cw: Bool = true,
+                   rec: Bool = true, kids: Bool = false, pin: Bool = false, optedIn: Bool = false) -> String? {
+    let input = TopShelfPlan.GateInput(showContinueWatching: cw, showRecommended: rec,
+                                       profileHasPIN: pin, pinOptInOn: optedIn, isKids: kids,
+                                       group: decision == "selected" ? .canonical : .none)
+    return TopShelfPlan.settingsIssue(input, source: source, decision: decision)
+}
+check(settingsIssue() == nil && settingsIssue(source: "metadataDERUnsupported") == nil,
+      "usable metadata fallback is not labelled as a signature failure")
+check(settingsIssue(source: "signedMalformed", decision: "noCandidate")?.contains("signing") == true,
+      "an unreadable signature explains the signing step")
+check(settingsIssue(source: "signedEmpty", decision: "noCandidate")?.contains("App Group") == true,
+      "an empty claim asks for one shared group")
+check(settingsIssue(decision: "containerDenied") != settingsIssue(decision: "noCandidate"),
+      "unavailable storage differs from a missing group")
+check(settingsIssue(cw: false, rec: false)?.contains("Hide") == true,
+      "hidden rows cannot be mistaken for a failed installation")
+check(settingsIssue(kids: true) == nil && settingsIssue(cw: false, kids: true)?.contains("Kids") == true,
+      "Kids can show their permitted Continue Watching row but no recommendations")
+check(settingsIssue(pin: true)?.contains("PIN") == true && settingsIssue(pin: true, optedIn: true) == nil,
+      "the current PIN opt-in gates status as well as publication")
+for receipt in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+    let status = TopShelfPlan.settingsPublication(.ready, last: receipt)
+    check(status.contains("last") && !status.contains("displayed"), "past extension output remains a historical signal")
+    check(TopShelfPlan.settingsPublication(.empty, last: receipt) == TopShelfPlan.settingsPublication(.empty, last: nil),
+          "an empty snapshot cannot inherit an earlier extension receipt")
+}
+check(TopShelfPlan.settingsPublication(.ready, last: nil).contains("No recent"),
+      "writing a snapshot cannot prove an extension response")
+check(TopShelfPlan.settingsPublication(.invalidPayload, last: .rows).contains("read"),
+      "a past response cannot cover a current read failure")
+
 /// The gate for one profile state. The defaults describe an ordinary profile with both settings on, so each
 /// check names only what it changes.
 func gate(continueWatching: Bool = true, recommended: Bool = true, pin: Bool = false, optIn: Bool = false,

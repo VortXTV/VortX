@@ -60,7 +60,6 @@ struct SettingsView: View {
     // Bumped when a PIN profile's shelf choice is stored. That choice lives under a per-profile key no @AppStorage
     // observes, so the row reads this to redraw with the value just stored.
     @State private var topShelfPinRevision = 0
-    @State private var topShelfRefreshStatus: String?
     @AppStorage("vortx.collections.refreshCadence") private var hubCadence = "daily"
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true
@@ -1202,6 +1201,8 @@ struct SettingsView: View {
     /// VortX Lite ships no Top Shelf extension, so it shows one line saying so instead of controls that do nothing.
     @ViewBuilder private var topShelfSettings: some View {
         if Self.shipsTopShelf {
+            TopShelfStatusHeader()
+                .id("\(profiles.activeID?.uuidString ?? "none"):\(account.credentialBoundaryGeneration)")
             choiceRow(String(localized: "Continue Watching on the TV Home screen"), [("1", "Show"), ("0", "Hide")],
                       selection: Binding(get: { topShelfCW ? "1" : "0" },
                                          set: { topShelfCW = ($0 == "1"); TopShelfSnapshotWriter.publishCurrent() }))
@@ -1249,17 +1250,8 @@ struct SettingsView: View {
                 Text("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that screen unless you choose Show. Changing or removing the PIN turns this off again.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
-            Button {
-                topShelfRefreshStatus = TopShelfSnapshotWriter.refreshFromSettings()
-            } label: {
-                Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(ChipButtonStyle(selected: false))
-            if let topShelfRefreshStatus {
-                Text(topShelfRefreshStatus)
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            }
         } else {
+            TopShelfStatusHeader.title
             if Self.isLite {
                 Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
@@ -1274,7 +1266,7 @@ struct SettingsView: View {
     private static let isLite = TopShelfSnapshot.urlScheme == "vortx-lite"
 
     private var missingShelfExtension: some View {
-        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing and installing VortX.")
+        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing, and give VortX and its extension the same App Group before reinstalling.")
             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
     }
 
@@ -1846,6 +1838,46 @@ struct SettingsView: View {
             Text(value).foregroundStyle(Theme.Palette.textSecondary)
         }
         .font(Theme.Typography.body)
+    }
+}
+
+private struct TopShelfStatusHeader: View {
+    @Environment(\.scenePhase) private var phase
+    @State private var status: String?
+
+    static var title: some View {
+        Text("Top Shelf · Apple TV Home")
+            .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack {
+                Self.title
+                Spacer()
+                Button {
+                    status = TopShelfSnapshotWriter.refreshFromSettings()
+                } label: {
+                    Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ChipButtonStyle())
+            }
+            .focusSection()
+            if let status {
+                Text(status).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+            }
+            Text("Move VortX to the top row on Apple TV Home and focus it to check the shelf.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        .task(id: phase) { updateStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: TopShelfSnapshotWriter.statusDidChange)
+            .receive(on: RunLoop.main)) { _ in updateStatus() }
+    }
+
+    private func updateStatus() {
+        guard phase == .active else { return }
+        status = TopShelfSnapshotWriter.refreshFromSettings(publish: false)
     }
 }
 

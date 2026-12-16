@@ -47,7 +47,8 @@ private enum TVSettingsCategoryPolicyTests {
                 "related sections stay visible together")
         require(SettingsSearchSection.matchingSections(for: "restore") == [.backup],
                 "backup restore stays searchable")
-        for term in ["top shelf", "  TopShelf  ", "TOP-SHELF", "TV Home Screen"] {
+        for term in ["top shelf", "  TopShelf  ", "TOP-SHELF", "TV Home Screen",
+                     "  App Group  ", "APP GROUPS", "sideLoad", "Signing", "Top Shelf extension"] {
             require(SettingsSearchSection.matchingSections(for: term) == [.appearance],
                     "Top Shelf settings are discoverable with \(term)")
         }
@@ -67,6 +68,13 @@ private enum TVSettingsCategoryPolicyTests {
                 "global search renders results from the complete policy")
         require(settings.contains("ForEach(category.sections, id: \\.self)"),
                 "category content reuses the typed section route")
+        let shelf = settings.components(separatedBy: "private var topShelfSettings: some View").last ?? ""
+        require(shelf.components(separatedBy: "choiceRow(").first?.contains("TopShelfStatusHeader()") == true
+                    && settings.contains("Top Shelf · Apple TV Home") && settings.contains("Refresh TV Home screen"),
+                "Top Shelf has a status and Refresh above the visibility controls")
+        require(shelf.contains("if Self.isLite") && shelf.contains("missingShelfExtension")
+                    && shelf.contains("same App Group"),
+                "Lite and a missing extension have distinct, actionable explanations")
         require(settings.contains(".fullScreenCover(item: $editingProfile)") &&
                 settings.contains("ProfileEditorView(original: profile)"),
                 "profile editing retains the existing PIN-gated editor")
