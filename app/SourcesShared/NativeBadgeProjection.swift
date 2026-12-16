@@ -57,17 +57,17 @@ import os
         observe(profiles.$pickedThisLaunch)
     }
 
-    func publish(state: VortxJSON, target: PlaybackMutationTarget) {
+    func publish(state: VortxJSON, target: PlaybackMutationTarget, acknowledging previous: NativeBadgeRecord? = nil) {
         if Self.enabled, case .native(let binding?) = target, case .account = binding.credential.scope,
            let record = NativeBadgeRecord(state: state, id: binding.profileID.uuidString) {
             candidate = (target, record)
         } else {
             candidate = nil
         }
-        reconcile()
+        reconcile(acknowledging: previous)
     }
 
-    func reconcile() {
+    func reconcile(acknowledging previous: NativeBadgeRecord? = nil) {
         let profiles = ProfileStore.shared
         guard let (target, record) = candidate, Self.enabled, !profiles.needsPicker, profiles.active?.isKids == false,
               case .native(let binding?) = target, profiles.nativePreferenceProjectionMatches(target),
@@ -82,7 +82,10 @@ import os
         let old = applied.flatMap { $0.viewer == viewer ? $0.record.values : nil }
         let local = SourceBadgeChoice.read(viewer.key, defaults: defaults)
         var next = record.values.difference(from: old).applied(to: local)
-        if let queued = pending, queued.basis.viewer == viewer, queued.basis.target == target,
+        // Only a confirmed predecessor from this picker can advance an in-flight slider edit.
+        // An independent revision must not implicitly authorise a rewrite of the new value.
+        if let queued = pending, queued.basis.record == previous,
+           queued.basis.viewer == viewer, queued.basis.target == target,
            queued.basis.generation == current.generation, queued.next == local {
             let followUp = SourceBadgePatch(from: queued.previous, to: queued.next)
             let baseline = record.values.difference(from: old).applied(to: queued.previous)

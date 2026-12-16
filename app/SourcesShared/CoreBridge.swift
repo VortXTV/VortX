@@ -684,7 +684,7 @@ final class CoreBridge: ObservableObject {
         return document
     }
     @MainActor
-    private func refreshNativeProfiles(reloadCredentials: Bool = true) throws {
+    private func refreshNativeProfiles(reloadCredentials: Bool = true, acknowledgingBadge previous: NativeBadgeRecord? = nil) throws {
         guard let facade = nativeFacade else { throw VortxNativeError.closed }
         #if os(tvOS)
         // Read this before the snapshot. A newer commit between the two
@@ -734,7 +734,7 @@ final class CoreBridge: ObservableObject {
         }
         if let subtitleRetirement { nativePlaybackReadLifetime.completeRetirement(subtitleRetirement) }
         // A profile read is admissible only after its native account generation is published.
-        NativeBadgeProjection.shared.publish(state: state, target: projection)
+        NativeBadgeProjection.shared.publish(state: state, target: projection, acknowledging: previous)
         SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {
@@ -761,7 +761,7 @@ final class CoreBridge: ObservableObject {
             current() && authority.isCurrent() && NativeBadgeRecord(state: state, id: expected.id) == expected
         })
         guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
-        try refreshNativeProfiles()
+        try refreshNativeProfiles(acknowledgingBadge: expected)
     }
     @MainActor
     func saveNativeProfile(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget,

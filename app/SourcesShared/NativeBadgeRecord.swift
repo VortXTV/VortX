@@ -26,10 +26,12 @@ struct NativeBadgeRecord: Equatable, Sendable {
         if case .string(let value) = settings["badgeStyle"] { raw["badgeStyle"] = value }
         if case .bool(let value) = settings["badgeStyleChooserSeen"] { raw["badgeStyleChooserSeen"] = value }
         if case .object(let map) = settings["badgeTints"] {
-            raw["badgeTints"] = map.mapValues { value in
-                if case .string(let colour) = value { return colour }
-                return "" // Keep a malformed non-empty map distinct from a reset.
+            var colours = [String: String]()
+            for key in SourceBadgeChoice.categories {
+                if case .string(let value) = map[key] { colours[key] = value }
             }
+            // Keep a malformed non-empty map distinct from a reset.
+            if map.isEmpty || !colours.isEmpty { raw["badgeTints"] = colours }
         }
         self.id = id
         values = SourceBadgePatch(settings: raw)

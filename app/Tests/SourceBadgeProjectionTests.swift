@@ -110,6 +110,15 @@ enum PlaybackMutationTarget: Equatable, Sendable {
         try await Task.sleep(for: .milliseconds(300))
         precondition(CoreBridge.shared.actions.count == 1 && local() == original)
         bridge.choose(last, from: local(), viewer: viewer, basis: bridge.basis)
+        let newer = VortxJSON.object(["activeProfileId": .string(idString), "roster": .object(["profiles": .object([
+            idString: .object(["id": .string(idString), "rev": .integer(2), "deleted": .bool(false),
+                               "parental": .object(["kids": .bool(false)]), "settings": .object(["badgeStyle": .string("tinted")])])
+        ])])])
+        bridge.publish(state: newer, target: target)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(CoreBridge.shared.actions.count == 1 && local().style == "tinted",
+                     "A concurrent revision must retire an unsent edit")
+        bridge.choose(last, from: local(), viewer: viewer, basis: bridge.basis)
         RemoteConfig.allow.withLock { $0 = false }
         try await Task.sleep(for: .milliseconds(300))
         precondition(CoreBridge.shared.actions.count == 1 && local() == last)
