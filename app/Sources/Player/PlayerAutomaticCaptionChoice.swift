@@ -39,23 +39,23 @@ enum PlayerAutomaticCaptionChoice {
         return binding.profileID
     }
 
-    static func forcedInstallation(_ sub: AddonSubtitle, series: String?) -> String? {
+    nonisolated static func forcedInstallation(_ sub: AddonSubtitle, series: String?) -> String? {
         guard AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced) else { return nil }
         return AutomaticCaptionChoice.forcedInstallation(series: series, base: sub.installedBaseURL.absoluteString,
                                                         language: sub.lang, canonical: TrackSelector.canonical)
     }
 
-    static func rememberedForced(in offers: [AddonSubtitle], installation: String, series: String?,
-                                 rejected: [String]) -> AddonSubtitle? {
+    nonisolated private static func rememberedForcedIndex(in offers: [AddonSubtitle], installation: String,
+                                                        series: String, rejected: [String]) -> Int? {
         guard !offers.isEmpty, rejected.count <= 64 else { return nil }
-        var match: AddonSubtitle?
-        for offer in offers {
+        var match: Int?
+        for (index, offer) in offers.enumerated() {
             let title = offer.releaseName ?? ""
             guard title.utf8.count <= 512, !rejected.contains(where: {
                 !$0.isEmpty && title.localizedCaseInsensitiveContains($0)
             }), forcedInstallation(offer, series: series) == installation else { continue }
             guard match == nil else { return nil }
-            match = offer
+            match = index
         }
         return match
     }
@@ -118,11 +118,21 @@ enum PlayerAutomaticCaptionChoice {
         }
     }
 
-    static func begin(offers: [AddonSubtitle], fallback: AddonSubtitle, languages: [String],
+    enum Request: Sendable {
+        case dialogue(AddonSubtitle)
+        case forced(installation: String, series: String)
+
+        var fallback: AddonSubtitle? {
+            if case .dialogue(let offer) = self { return offer }
+            return nil
+        }
+    }
+
+    static func begin(offers: [AddonSubtitle], request: Request, languages: [String],
                       preferences: TrackPreferences, target: PlaybackMutationTarget, core: CoreBridge,
                       completion: @escaping @MainActor (AddonSubtitle) -> Void) -> Bool {
         guard enabled, currentViewer(target, core: core) else { return false }
-        guard let fallbackIndex = offers.firstIndex(of: fallback), preferences == TrackPreferences.current else { return true }
+        guard !offers.isEmpty, preferences == TrackPreferences.current else { return true }
         let preferAddon = TrackPreferences.prefersAddonSubtitles
         func hearingPreference() -> Bool? {
             preferenceProfile(target, core: core).map { TrackPreferences.prefersAddonSDH(for: $0) }
@@ -135,10 +145,17 @@ enum PlayerAutomaticCaptionChoice {
         }
         // A rejected single offer cannot become a base-language fallback. Keep all larger scans
         // and native work off the main actor, with the installed inventory fixed for this request.
-        if offers.count == 1 { return makeQuery()?.eligibleFallback(fallbackIndex) == nil }
+        if offers.count == 1, let fallback = request.fallback {
+            return offers[0] != fallback || makeQuery()?.eligibleFallback(0) == nil
+        }
         Task { @MainActor in
             let (index, safeFallback) = await Task.detached(priority: .utility) { () -> (Int?, Int?) in
-                guard let query = makeQuery() else { return (nil, nil) }
+                if case let .forced(installation, series) = request {
+                    return (rememberedForcedIndex(in: offers, installation: installation, series: series,
+                                                  rejected: rejected), nil)
+                }
+                guard let fallback = request.fallback, let fallbackIndex = offers.firstIndex(of: fallback),
+                      let query = makeQuery() else { return (nil, nil) }
                 return (query.resolveIndex(), query.eligibleFallback(fallbackIndex))
             }.value
             guard !Task.isCancelled, currentViewer(target, core: core), preferences == TrackPreferences.current,

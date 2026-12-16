@@ -649,6 +649,9 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                       !line.contains("seriesStickyKey")
                           && (line.contains("seriesSubtitleMemoryKey") || line.contains("seriesKey: series"))
                   })
+            check("\(name) rechecks the series after the forced-file inventory scan",
+                  source.contains("pick = .forced(installation: installation, series: series)") &&
+                  source.contains("series == seriesSubtitleMemoryKey, addonSubs == inventory"))
             check("\(name) remembers an embedded pick or Off only under the fenced key",
                   source.contains("guard let series = seriesSubtitleMemoryKey else { return }"))
         }
@@ -659,6 +662,11 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                   settings.contains("AddonSubtitleHearingToggle(core: core)"))
         }
         let chooser = try String(contentsOfFile: "app/Sources/Player/PlayerAutomaticCaptionChoice.swift", encoding: .utf8)
+        let background = chooser.components(separatedBy: "await Task.detached(priority: .utility)").last?
+            .components(separatedBy: "}.value").first ?? ""
+        check("restoring a unique forced installation scans the original inventory off the main actor",
+              background.contains("rememberedForcedIndex(in: offers") &&
+              chooser.contains("nonisolated private static func rememberedForcedIndex("))
         check("a stored add-on hearing preference needs the current credential and device owner",
               chooser.contains("switch binding.credential.scope") && chooser.contains("sync.account?.id == owner") &&
               chooser.contains("DevicePlaybackMemory.ownerKey) == owner") &&

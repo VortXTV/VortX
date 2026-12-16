@@ -13403,12 +13403,12 @@ struct PlayerScreen: View {
         let installedOnly = external == nil
         let episodeAudio = incomingEpisodeChoice?.audioLanguage
         let languages: [String]
-        let pick: AddonSubtitle?
+        let pick: PlayerAutomaticCaptionChoice.Request?
+        let series = seriesSubtitleMemoryKey
         if let installation = decision.forcedInstallation {
-            guard PlayerAutomaticCaptionChoice.enabled else { return }
+            guard PlayerAutomaticCaptionChoice.enabled, !addonSubs.isEmpty, let series else { return }
             languages = []
-            pick = PlayerAutomaticCaptionChoice.rememberedForced(in: addonSubs, installation: installation,
-                series: seriesSubtitleMemoryKey, rejected: prefs.rejectTerms)
+            pick = .forced(installation: installation, series: series)
         } else {
             guard let requested = external ?? SeriesSubtitleContinuity.installedDialogueLanguages(
                 decision.external, audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
@@ -13418,8 +13418,9 @@ struct PlayerScreen: View {
             }
             languages = requested
             pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
+                .map { .dialogue($0) }
         }
-        if let sub = pick {
+        if let pick {
             if PlayerAutomaticCaptionChoice.enabled, !isTrailer, !effectivelyLive, downloadedPlayback == nil,
                let owner = addonSubsOwner,
                let player = coordinator.player, let revision = player.subtitleAlignmentRevision {
@@ -13436,18 +13437,17 @@ struct PlayerScreen: View {
                           addonSubsLoadLifetime?.isCurrent != false, !userPickedSubtitle, !autoAddonSubTried,
                           ObjectIdentifier(player) == owner.player, player === coordinator.player,
                           player.activeLoadToken == owner.load, player.subtitleAlignmentRevision == revision,
-                          subtitlePresentationEpoch == epoch, addonSubs == inventory,
+                          subtitlePresentationEpoch == epoch, series == seriesSubtitleMemoryKey, addonSubs == inventory,
                           audioTracks == audio, subtitleTracks == subtitles, subtitleLoadDecision(prefs) == decision,
                           CredentialScopeRegistry.shared.isCurrent(owner.credential),
                           LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch) else { return }
                     selectAddonSubtitle(chosen, automatic: true)
                 }
-                if decision.forcedInstallation != nil { apply(sub); return }
-                if PlayerAutomaticCaptionChoice.begin(offers: inventory, fallback: sub,
+                if PlayerAutomaticCaptionChoice.begin(offers: inventory, request: pick,
                     languages: languages, preferences: prefs, target: owner.target, core: core, completion: apply) { return }
-                if installedOnly { apply(sub) }
+                if installedOnly, let sub = pick.fallback { apply(sub) }
             }
-            guard !installedOnly else { return }
+            guard !installedOnly, let sub = pick.fallback else { return }
             selectAddonSubtitle(sub, automatic: true)
             return
         }
