@@ -14,7 +14,9 @@ import Foundation
         precondition(conflict != TrackerCheckInReceipt(expiresAt: now))
         precondition(conflict.valid(at: now.addingTimeInterval(-1)))
         precondition(!conflict.valid(at: now) && !conflict.valid(at: now.addingTimeInterval(1)))
-        precondition(TrackerCheckInReceipt(expiresAt: nil).valid(at: now))
+        let unknown = TrackerCheckInReceipt(expiresAt: nil)
+        precondition(unknown.valid())
+        precondition(!unknown.valid(at: Date().addingTimeInterval(61)))
 
         let stop = TrackerSample(.stop, position: 899.9, duration: 1_000)
         precondition(!stop.watched)

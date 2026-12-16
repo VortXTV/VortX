@@ -529,11 +529,18 @@ enum SettingsBackup {
         let defaults = UserDefaults.standard
         for (key, value) in pairs {
             let destination = migratedKey(key)
+            let tracking = destination == ExternalSyncToggle.traktScrobble
+                || destination == ExternalSyncToggle.simklScrobble || destination == ExternalSyncToggle.traktCheckin
+            let defaultOn = destination != ExternalSyncToggle.traktCheckin
+            let previous = tracking ? ExternalSyncToggle.isOn(destination, default: defaultOn) : nil
             if profileBadgeKeys.contains(destination) {
                 defaults.set(restoredValue(value, key: destination, previous: defaults.dictionary(forKey: destination),
                                            badgeOwnerPrefix: badgeOwnerPrefix), forKey: destination)
             } else {
                 defaults.set(value, forKey: destination)
+            }
+            if let previous, previous != ExternalSyncToggle.isOn(destination, default: defaultOn) {
+                TrackerPermission.revoke(destination)
             }
         }
         return pairs.count

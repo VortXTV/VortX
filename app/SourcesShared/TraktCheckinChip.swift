@@ -22,6 +22,7 @@ struct TraktCheckinChip: View {
     var episode: Int?
 
     @EnvironmentObject private var core: CoreBridge
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var model = TraktCheckinModel.shared
 
     /// Default MUST stay `false` to match `ExternalSyncToggle.traktCheckin`'s documented default, or a
@@ -53,6 +54,7 @@ struct TraktCheckinChip: View {
                 .buttonStyle(ChipButtonStyle(selected: isActive))
                 .disabled(model.working)
                 .onDisappear { retire() }
+                .onValueChange(of: scenePhase) { if $0 == .background { retire() } }
                 .onValueChange(of: displayed) { _ in retire() }
                 .alert("Already watching something", isPresented: $showConflict, presenting: prompt) { shown in
                     Button("Keep it", role: .cancel) { prompt = nil }

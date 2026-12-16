@@ -15,10 +15,12 @@ struct TrackerConfirmation<Viewer: Equatable & Sendable, Session: Equatable & Se
 /// Once a known expiry has passed the account-wide slot may belong to a different watch.
 struct TrackerCheckInReceipt: Equatable, Sendable {
     private let id = UUID()
+    private let recheckAt = Date().addingTimeInterval(60)
     let expiresAt: Date?
 
     func valid(at date: Date = Date()) -> Bool {
-        expiresAt.map { date < $0 } ?? true
+        // Never describe the local confirmation lifetime as a provider-reported expiry.
+        date < (expiresAt ?? recheckAt)
     }
 }
 
