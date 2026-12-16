@@ -57,11 +57,13 @@ internal class PlexDownloadPart private constructor(
             val row = rows.optJSONObject(index) ?: return false
             val id = row.serverId("id") ?: return false
             val parts = row.optJSONArray("Part") ?: return false
-            if (!mediaIds.add(id) || parts.length() !in 1..32) return false
+            if (!numeric(id) || !mediaIds.add(id) || parts.length() !in 1..32) return false
             for (offset in 0 until parts.length()) {
                 val file = parts.optJSONObject(offset) ?: return false
                 val partId = file.serverId("id") ?: return false
-                if (!partIds.add(partId)) return false
+                if (!numeric(partId) || !partIds.add(partId)) return false
+                // A sibling can claim this file by its key even when it declares a different ID.
+                if (file.has("key") && (file.opt("key") as? String)?.startsWith("/library/parts/$partId/") != true) return false
                 if (id != media) continue
                 if (row.plexDownloadDenied() || file.plexDownloadDenied() ||
                     parts.length() != 1 || row.has("partCount") && row.serverAmount("partCount") != 1L ||

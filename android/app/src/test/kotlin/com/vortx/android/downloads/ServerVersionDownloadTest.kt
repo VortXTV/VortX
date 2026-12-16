@@ -84,6 +84,19 @@ class ServerVersionDownloadTest {
     private fun movie(vararg rows: JSONObject) = JSONObject().put("ratingKey", "1").put("type", "movie")
         .put("Media", JSONArray(rows.toList()))
 
+    @Test fun plexRevalidationRejectsPaddedAndContradictoryPartClaims() {
+        fun sibling(id: String, path: String?) = media(51, 101).apply {
+            getJSONArray("Part").getJSONObject(0).apply {
+                put("id", id)
+                if (path == null) remove("key") else put("key", path)
+            }
+        }
+        assertTrue(original.matches(movie(media(52, 102), sibling("101", null))))
+        assertFalse(original.matches(movie(media(52, 102), sibling("101", key))))
+        assertFalse(original.matches(movie(media(52, 102), sibling("0102", null))))
+        assertFalse(original.matches(movie(media(52, 102), sibling("101", key.replace("/102/", "/0102/")))))
+    }
+
     @Test fun plexRevalidatesPartStampSizeMembershipAndMediaBeforeItCanAskForDownload() {
         assertTrue(original.matches(movie(media(52, 102), media(51, 101))))
         assertFalse(original.matches(movie(media(52, 102).put("canDownload", false), media(51, 101))))

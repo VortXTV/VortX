@@ -90,6 +90,10 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
         precondition(emby.matches(Data(item("77", [media("77")]).utf8), at: 0))
         precondition(emby.download.value(forHTTPHeaderField: "X-Emby-Token") == token)
         precondition(plex.matches(Data(pms.utf8), at: 0))
+        for alias in [#""id":101,"key":"\#(key)""#, #""id":"0102""#, #""id":101,"key":"/library/parts/0102/1/file.mkv""#] {
+            let changedSibling = pms.replacingOccurrences(of: #""id":101"#, with: alias)
+            precondition(!plex.matches(Data(changedSibling.utf8), at: 0), "an unrelated version now claims the selected file")
+        }
         for level in [#""ratingKey":"1""#, #""id":52"#, #""id":102"#] {
             let denied = pms.replacingOccurrences(of: level, with: level + #","canDownload":false"#)
             precondition(!plex.matches(Data(denied.utf8), at: 0))

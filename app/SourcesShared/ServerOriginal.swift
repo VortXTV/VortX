@@ -181,7 +181,8 @@ struct ServerOriginal: Sendable {
             guard let id = version.identifier("id"), Self.positiveID(id), mediaIDs.insert(id).inserted,
                   let files = version.objects("Part"), (1...32).contains(files.count) else { return false }
             for file in files {
-                guard let number = file.identifier("id"), Self.positiveID(number), partIDs.insert(number).inserted
+                guard let number = file.identifier("id"), Self.positiveID(number), partIDs.insert(number).inserted,
+                      file["key"] == nil || file.string("key")?.hasPrefix("/library/parts/\(number)/") == true
                 else { return false }
                 if id != source { continue }
                 guard version.absentOr("canDownload", "true"), file.absentOr("canDownload", "true"),
