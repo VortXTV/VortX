@@ -23,7 +23,7 @@ import kotlin.coroutines.CoroutineContext
 
 class SkipEditCacheTest {
     @get:Rule val directory = TemporaryFolder()
-    private val edit = Submission(true, "tt1234567", 0, 3, "intro", 1_000, 22_000, 3_604_987)
+    private val edit = Submission(true, "tt1234567", 0, 3, "intro", 1_000, 22_000, 3_604_987, videoId = "tt1234567:0:3")
     private val providers = SkipDBClient.Destinations("fixture", "https://MIRROR.example:443", null)
     private val digest = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
     private val worker = "vortx:tt1234567:0:3:3600"

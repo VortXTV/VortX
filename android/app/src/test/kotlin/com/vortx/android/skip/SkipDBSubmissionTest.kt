@@ -60,11 +60,17 @@ class SkipDBSubmissionTest {
         val ordinary = bound.copy(watchPartyVideoId = "tt1234567:1:3", mediaRef = media.copy(season = 1))
         val ordinaryContext = context.copy(videoId = "tt1234567:1:3", season = 1)
         val explicit = bound.copy(mediaRef = media.copy(season = 0))
-        val opaque = ordinary.copy(watchPartyVideoId = "opaque")
+        fun selected(id: String = film.imdbId, video: String = "opaque", season: Int = 1, episode: Int = 3) =
+            requireNotNull(MountedSkipIdentity.create("series", id, video, season, episode, saved = false))
+        val ambiguous = ordinary.copy(watchPartyVideoId = "opaque")
+        val opaque = ambiguous.copy(skipIdentity = selected())
         assertEquals(1, draft(opaque).season)
         listOf(opaque, ordinary, ordinary.copy(playbackContext = ordinaryContext), explicit,
             explicit.copy(playbackContext = context)).forEach { assertNull(draft(it).issue) }
-        val invalid = listOf(bound.copy(watchPartyVideoId = null), bound.copy(watchPartyVideoId = "opaque"),
+        val invalid = listOf(ambiguous, opaque.copy(skipIdentity = selected(episode = 4)),
+            opaque.copy(skipIdentity = selected(season = 2)), opaque.copy(skipIdentity = selected(id = "tt7654321")),
+            opaque.copy(skipIdentity = selected(video = "elsewhere")), opaque.copy(isTrailer = true),
+            opaque.copy(isLive = true), bound.copy(watchPartyVideoId = null), bound.copy(watchPartyVideoId = "opaque"),
             bound.copy(watchPartyVideoId = "tt1234567:1:3"), bound.copy(watchPartyVideoId = "tt1234567:0:4"),
             bound.copy(watchPartyVideoId = "tt7654321:0:3"), bound.copy(playbackContext = context.copy(season = 1)),
             bound.copy(playbackContext = context.copy(episode = 4)), bound.copy(playbackContext = context.copy(type = "movie")),
