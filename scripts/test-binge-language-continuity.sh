@@ -23,6 +23,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift \
   app/SourcesShared/ProfileAddonPreferences.swift \
+  app/SourcesShared/InstalledDebridAccess.swift \
   app/SourcesShared/CoreModels.swift \
   app/SourcesShared/SourceSettlementPolicy.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
@@ -48,6 +49,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift \
   app/SourcesShared/ProfileAddonPreferences.swift \
+  app/SourcesShared/InstalledDebridAccess.swift \
   app/SourcesShared/CoreModels.swift \
   app/SourcesShared/SourceSettlementPolicy.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \

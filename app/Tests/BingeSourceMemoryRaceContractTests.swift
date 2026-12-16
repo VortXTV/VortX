@@ -15,7 +15,17 @@ import Foundation
 
 // MARK: - Minimal CoreModels dependencies (mirrors SearchIdleStateContractTests' stub block)
 
-enum DebridService: String { case torBox }
+enum DebridService: String, CaseIterable { case torBox }
+
+/// No installed origins in this ranking fixture. A persisted binding cannot
+/// become a standalone stream merely because no matching add-on is attached.
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    func restoredDebridID(slot: String?, service: DebridService) -> UUID? {
+        slot == nil ? nil : InstalledDebridAccess.unresolved
+    }
+}
+
 struct DebridEpisode { let season: Int; let episode: Int; var sourceFilename: String? = nil }
 
 enum LastStreamStore {
@@ -24,6 +34,7 @@ enum LastStreamStore {
         let url: String
         let type: String
         let debridService: String?
+        var debridOrigin: String? = nil
         let infoHash: String?
         let linkSavedAt: Date?
         let debridTorrentId: Int?
@@ -37,7 +48,7 @@ enum LastStreamStore {
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool, installedServiceID: UUID?) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         throw StubError.unavailable
     }
 }
