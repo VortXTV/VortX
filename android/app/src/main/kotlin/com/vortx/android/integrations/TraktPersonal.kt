@@ -20,6 +20,7 @@ internal object TraktPersonal {
     object Saved : Result
     object Removed : Result
     object Unavailable : Result
+    class Rating(val score: Int) : Result
     class Lists(val entries: List<PersonalList>) : Result
     class Titles(val entries: List<Entry>, val more: Boolean) : Result
     class Entry(val name: String, val series: Boolean)
@@ -119,6 +120,24 @@ internal object TraktPersonal {
             else require(row.text("type") == "movie" && "show" !in row.keys && "episode" !in row.keys)
         }
 
+        /** Read one exact title from the existing ratings response. Absence cannot prove removal. */
+        fun rating() = Request("/sync/ratings") { status, bytes ->
+            require(status == 200)
+            val type = if (bucket == "shows") "show" else "movie"
+            val match = OHJson.array(bytes).asSequence().map { OHJson.Obj(it) }.singleOrNull { row ->
+                if (row.text("type") != type) return@singleOrNull false
+                require("episode" !in row.keys && "season" !in row.keys &&
+                    (if (type == "show") "movie" else "show") !in row.keys)
+                val ids = row.obj(type).obj("ids")
+                val id = ids[if (imdb != null) "imdb" else "tmdb"] ?: return@singleOrNull false
+                if (OHJson.utf8(id) == "null") return@singleOrNull false
+                if (imdb != null) OHJson.text(id) == imdb else OHJson.integer(id) == tmdb?.toLong()
+            } ?: return@Request Unavailable
+            val score = OHJson.integer(match.raw("rating"))
+            require(score in 1L..10L)
+            Rating(score.toInt())
+        }
+
         fun rate(score: Int) = if (score in 1..10) submit(score) else null
         fun remove() = submit(null)
 
@@ -159,6 +178,7 @@ internal object TraktPersonal {
         init {
             if (body != null) require(path == "/sync/ratings" || path == "/sync/ratings/remove")
             else require(path == MOVIE_PLAYBACK || path == EPISODE_PLAYBACK || path == "/users/me/lists" ||
+                path == "/sync/ratings" ||
                 path.matches(Regex("/users/me/lists/[1-9][0-9]*/items/movie,show[?]page=[1-9][0-9]*&limit=$PAGE_SIZE")))
         }
 

@@ -125,9 +125,12 @@ private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, nam
     var pending by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<TraktPersonal.Result?>(null) }
     val done = result == TraktPersonal.Saved || result == TraktPersonal.Removed
-    val submit: () -> Unit = submit@{
-        if (pending || done || !gate.current()) return@submit
-        val request = if (removing) title.remove() else choice?.let { title.rate(it) } ?: return@submit
+    var checking by remember { mutableStateOf(false) }
+    fun perform(request: TraktPersonal.Request) {
+        if (pending || done) return
+        if (!gate.current() || !viewer.admitted()) { dismiss(); return }
+        checking = request.body == null
+        if (checking) { choice = null; removing = false }
         pending = true
         scope.launch {
             gate.run({ current -> TraktAuth.personalAction(viewer.account, viewer.epoch, request, current) }) {
@@ -136,6 +139,10 @@ private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, nam
                 result = it
             }
         }
+    }
+    val submit: () -> Unit = submit@{
+        val request = if (removing) title.remove() else choice?.let { title.rate(it) } ?: return@submit
+        perform(request)
     }
     AlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
@@ -152,15 +159,22 @@ private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, nam
                             onClick = { choice = score; removing = false; result = null },
                         ) { Text(score.toString()) }
                     }
-                    TextButton(onClick = { choice = null; removing = true; result = null }) { Text("Remove rating") }
+                    Row(Modifier.fillMaxWidth()) {
+                        TextButton(onClick = { perform(title.rating()) }) { Text("Check rating") }
+                        TextButton(onClick = { choice = null; removing = true; result = null }) { Text("Remove rating") }
+                    }
                 }
+                val answer = result
                 Text(when {
+                    pending && checking -> "Checking Trakt…"
                     pending -> "Sending…"
-                    result == TraktPersonal.Saved -> "Rating saved on Trakt."
-                    result == TraktPersonal.Removed -> "Rating removed from Trakt."
-                    result == TraktPersonal.Unavailable -> "Could not confirm. Check Trakt before trying again."
+                    answer is TraktPersonal.Rating -> "Your rating on Trakt is ${answer.score}/10."
+                    checking && answer == TraktPersonal.Unavailable -> "Could not verify a rating for this title."
+                    answer == TraktPersonal.Saved -> "Rating saved on Trakt."
+                    answer == TraktPersonal.Removed -> "Rating removed from Trakt."
+                    answer == TraktPersonal.Unavailable -> "Could not confirm. Check Trakt before trying again."
                     removing -> "Remove your rating for this title?"
-                    choice != null -> "Your rating is $choice/10."
+                    choice != null -> "Save $choice/10 on Trakt?"
                     else -> "Choose a score from 1 to 10."
                 })
             }
