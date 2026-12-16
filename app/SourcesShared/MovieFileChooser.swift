@@ -59,6 +59,7 @@ final class MovieFileChooser: ObservableObject {
         let source: CoreStream
         let server: MovieFileServer
         let keyRevision: UInt64
+        let sourceCurrent: @MainActor () -> Bool
     }
     struct Question {
         let id: UUID
@@ -81,6 +82,7 @@ final class MovieFileChooser: ObservableObject {
     @Published private(set) var question: Question?
     @Published var message: String?
     private var revision = UUID()
+    private var visibility = UUID()
     private var continuation: CheckedContinuation<MovieTorrentFile?, Never>?
     private var loading: Task<[MovieTorrentFile], Error>?
     private var observations = Set<AnyCancellable>()
@@ -93,14 +95,43 @@ final class MovieFileChooser: ObservableObject {
         profiles.$profiles.dropFirst().sink { [weak self, weak profiles] roster in
             guard let profiles, let active = profiles.active else { self?.cancel(); return }
             let next = roster.first { $0.id == active.id }
-            if next?.isKids != active.isKids || next?.pin != active.pin { self?.cancel() }
+            if next?.isKids != active.isKids || next?.pin != active.pin { self?.cancel(); return }
+            // The shared account owner's settings can be inherited. Even an off/on edit between
+            // renders must retire the old choice, without closing a separately entered magnet.
+            let old = profiles.profiles.filter { $0.id == active.id || $0.isOwner }
+            let new = roster.filter { $0.id == active.id || $0.isOwner }
+            if old.map(\.disabledAddons) != new.map(\.disabledAddons) ||
+                old.map({ $0.addonPreferences?.disabledAddonURLsOverride }) != new.map({ $0.addonPreferences?.disabledAddonURLsOverride }) {
+                self?.visibility = UUID()
+            }
         }.store(in: &observations)
     }
 
-    func begin(_ source: CoreStream, movie: Bool) -> Attempt? {
+    /// A rendered group can lag the inventory. Capture the live installation epoch without
+    /// requiring all the title's other providers to finish before the viewer may pick a row.
+    private func captureSource(_ base: String?) -> @MainActor () -> Bool {
+        let core = CoreBridge.shared
+        let epoch = core.streamsEpoch, visible = visibility
+        guard let registry = core.captureNativeEpisodeSourceRegistry() else { return { false } }
+        let visibilityKeys: [String]
+        if let base {
+            guard let installed = MovieFileInstallation.transport(for: base, in: registry.data) else { return { false } }
+            visibilityKeys = base == installed ? [base] : [base, installed]
+        } else {
+            visibilityKeys = [] // Synthetic group. The caller rechecks its exact row in the live list.
+        }
+        let registryCurrent = registry.isCurrent
+        return { [weak self] in
+            self?.visibility == visible && core.streamsEpoch == epoch && registryCurrent() &&
+                visibilityKeys.allSatisfy { !ProfileStore.shared.isAddonDisabledForActive(base: $0) }
+        }
+    }
+
+    func begin(_ source: CoreStream, movie: Bool, providerBase: String?) -> Attempt? {
         cancel()
         guard movie, source.needsMovieFile else { return nil }
-        return Attempt(id: revision, source: source, server: MovieFileServer(), keyRevision: DebridKeys.shared.revision)
+        return Attempt(id: revision, source: source, server: MovieFileServer(), keyRevision: DebridKeys.shared.revision,
+                       sourceCurrent: captureSource(providerBase))
     }
 
     func cancel() {
@@ -165,14 +196,20 @@ final class MovieFileChooser: ObservableObject {
 
     func admits(_ attempt: Attempt) -> Bool {
         revision == attempt.id && attempt.keyRevision == DebridKeys.shared.revision &&
-            attempt.server.current && attempt.source.needsMovieFile
+            attempt.server.current && attempt.source.needsMovieFile && attempt.sourceCurrent()
     }
 
     /// A prepared response replaces priming. Use its slot only for this request, never for a different row.
     func resolve(_ attempt: Attempt, transport: TorrentCreateTransport = .movieListing,
                  current: @escaping @MainActor () -> Bool) async -> CoreStream? {
         func live() -> Bool { admits(attempt) && current() }
-        guard live(), loading == nil, question == nil, let hash = attempt.source.infoHash?.lowercased() else { return nil }
+        guard loading == nil, question == nil, let hash = attempt.source.infoHash?.lowercased() else { return nil }
+        defer {
+            if revision == attempt.id, attempt.server.current, !attempt.sourceCurrent(), current() {
+                message = String(localized: "The source list changed. Select the movie again from Sources.")
+            }
+        }
+        guard live() else { return nil }
         let source = attempt.source
         let request = Task {
             guard live() else { throw CancellationError() }

@@ -43,11 +43,11 @@ enum LastStreamStore {
 }
 
 enum CoreBridge {
-    struct Bridge { func restoredDebridID(slot: UUID?, service: DebridService) -> UUID? { nil } }
+    struct Bridge { func restoredDebridID(slot: String?, service: DebridService) -> UUID? { nil } }
     static let shared = Bridge()
 }
 extension LastStreamStore.Entry {
-    var debridOrigin: UUID? { nil }
+    var debridOrigin: String? { nil }
 }
 enum InstalledDebridAccess {
     struct Access { func permits(_ id: UUID?, _ service: DebridService) -> Bool { id == nil } }

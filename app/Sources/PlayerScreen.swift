@@ -15474,12 +15474,12 @@ struct PlayerScreen: View {
                          addon: origin?.addon ?? addonName(for: stream), engineAddonBaseOverride: origin?.engineBase)
             return
         }
-        guard let meta = curMeta, meta.type == "movie", !isEpisodePlaybackContext, pendingAdvance == nil,
-              let attempt = movieFiles.begin(stream, movie: true) else { return }
+        guard let meta = curMeta, meta.type == "movie", !isEpisodePlaybackContext, pendingAdvance == nil else { return }
         guard let actual = SourceOrigin.current(for: stream, clicked: origin, groups: currentSourceGroups) else {
             if origin == nil { movieFiles.message = String(localized: "Choose the movie from Sources to confirm its provider.") }
             return
         }
+        guard let attempt = movieFiles.begin(stream, movie: true, providerBase: actual.engineBase) else { return }
         let mount = sourceSwitchGeneration
         let current = curURL
         let revision = DebridKeys.shared.revision

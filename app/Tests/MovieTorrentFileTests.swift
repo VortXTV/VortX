@@ -46,6 +46,19 @@ enum MovieTorrentFileTests {
         expect(files(Array(repeating: #"{"name":"meta.txt","length":1}"#, count: 4097).joined(separator: ",")).isEmpty,
                "oversized manifest")
         expect(MovieTorrentFile.checked(Data(repeating: 32, count: 1_048_577), hash: hash).isEmpty, "byte cap")
+        let provider = "https://provider.invalid/Key/manifest.json?id=A"
+        let base = "https://provider.invalid/Key?id=A"
+        func match(_ id: String, _ urls: [String]) -> String? {
+            let data = try! JSONSerialization.data(withJSONObject: urls.map { ["transportUrl": $0] })
+            return MovieFileInstallation.transport(for: id, in: data)
+        }
+        expect(match(provider, [provider]) == provider, "exact installed source")
+        expect(match(base, [provider]) == provider, "the manifest suffix alone can differ")
+        expect(match(base, [base, provider]) == nil, "ambiguous provider alias")
+        expect(match(base, [provider, provider]) == nil, "duplicate provider")
+        expect(match(base.lowercased(), [provider]) == nil, "case-sensitive configuration")
+        expect(match(base + "B", [provider]) == nil, "changed query")
+        expect(match(base, []) == nil, "removed provider")
         print("PASS \(count) movie-file checks")
     }
 }

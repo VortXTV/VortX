@@ -81,3 +81,21 @@ struct MovieTorrentFile: Identifiable, Sendable {
         files.count == 1 && !files[0].needsChoice ? files[0] : nil
     }
 }
+
+/// Stream groups may use the installed URL or its base without the literal manifest path.
+/// The configuration path and query must match byte for byte. Never accept an ambiguous alias.
+enum MovieFileInstallation {
+    private struct Descriptor: Decodable { let transportUrl: String }
+
+    static func transport(for base: String, in inventory: Data) -> String? {
+        guard let entries = try? JSONDecoder().decode([Descriptor].self, from: inventory) else { return nil }
+        let matches = entries.lazy.filter { entry in
+            if entry.transportUrl.utf8.elementsEqual(base.utf8) { return true }
+            guard var parts = URLComponents(string: entry.transportUrl),
+                  parts.percentEncodedPath.hasSuffix("/manifest.json") else { return false }
+            parts.percentEncodedPath.removeLast("/manifest.json".count)
+            return parts.string?.utf8.elementsEqual(base.utf8) == true
+        }.prefix(2)
+        return matches.count == 1 ? matches.first?.transportUrl : nil
+    }
+}

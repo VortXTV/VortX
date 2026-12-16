@@ -4990,7 +4990,8 @@ struct CoreStreamList: View {
             return
         }
         let best = automatic.stream
-        let movieAttempt = movieFiles.begin(best, movie: !isEpisodePlayback && meta?.type == "movie")
+        let movieAttempt = movieFiles.begin(best, movie: !isEpisodePlayback && meta?.type == "movie",
+            providerBase: admittedSourceOrigin(for: best, clicked: nil)?.engineBase)
         // A failed refresh cannot authorise a fresh submission.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let providers = debridCache.providerSnapshot
@@ -5143,10 +5144,10 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        let movieAttempt = automaticChoice == nil
-            ? movieFiles.begin(stream, movie: !isEpisodePlayback && meta?.type == "movie")
-            : capturedMovie
         let movieOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
+        let movieAttempt = automaticChoice == nil
+            ? movieFiles.begin(stream, movie: !isEpisodePlayback && meta?.type == "movie", providerBase: movieOrigin?.engineBase)
+            : capturedMovie
         // Most manual picks retain the instant cache gate and their embedded fallback. A raw torrent
         // without a usable fallback needs an explicit own-provider attempt; episodes also require a semantic target.
         let resolverOnly = EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(

@@ -5887,7 +5887,7 @@ struct TVPlayerView: View {
     private func resolveAndSwitchStream(_ row: TVSourcePanelPolicy.Row) {
         guard admitsSourcePanelRow(row), let target = sourceTargetMeta else { return }
         let stream = row.stream
-        let movieAttempt = movieFiles.begin(stream, movie: !isEpisodePlaybackContext && target.type == "movie")
+        let movieAttempt = movieFiles.begin(stream, movie: !isEpisodePlaybackContext && target.type == "movie", providerBase: row.origin.engineBase)
         if loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         }

@@ -3905,8 +3905,8 @@ struct iOSDetailView: View {
             return
         }
         let stream = automatic.stream
-        let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie")
         let movieOrigin = SourceOrigin.current(for: stream, clicked: nil, groups: sourceList.groups)
+        let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie", providerBase: movieOrigin?.engineBase)
         // Resume renews the saved source without starting a replacement transfer.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         if stream.mediaServerPlaybackURL == nil, let entry = LastStreamStore.entry(for: moviePlaybackMeta.libraryId, profileID: ProfileStore.shared.activeID),
@@ -4176,8 +4176,8 @@ struct iOSDetailView: View {
         defer { torBoxWaits.finished(torBoxWait) }
         let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
         defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
-        let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie")
         let movieOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
+        let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie", providerBase: movieOrigin?.engineBase)
         let movieRoute = quickWatchRouteGeneration
         let permitsUncachedResolution = canResolveMovieWithoutURL(stream)
         let ref: DebridPlaybackRef?
