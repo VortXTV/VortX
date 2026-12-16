@@ -7,7 +7,7 @@ struct InfuseCaptionPicker: View {
         let id = UUID()
         let current: @MainActor () -> Bool
         let permit: @Sendable () -> Bool
-        let select: @MainActor (InfusePublicWebVTT, ViewerSubtitleFile.Loaded) -> Void
+        let select: @MainActor (PublicCaptionProof, ViewerSubtitleFile.Loaded) -> Void
     }
 
     @MainActor
@@ -50,8 +50,8 @@ struct InfuseCaptionPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Preview public subtitles").font(.title2.bold())
-            Text("Enter a public, direct HTTPS WebVTT address such as https://subs.example.org/en.vtt. Only use a file you can share. Do not enter private links or access keys.")
-            TextField("Public .vtt address", text: $address)
+            Text("Enter a direct HTTPS address for plain WebVTT or SRT, such as https://subs.example.org/en.vtt. Only use a file you can share. Do not enter private links or access keys.")
+            TextField("Public .vtt or .srt address", text: $address)
                 .autocorrectionDisabled()
                 #if !os(macOS)
                 .textInputAutocapitalization(.never)
@@ -59,7 +59,7 @@ struct InfuseCaptionPicker: View {
                 .disabled(checking)
             Text("Preview downloads the file and selects it in VortX. To send the video and subtitle addresses to Infuse, choose the separate send option in Play in within 10 minutes.")
             if failed {
-                Text("Could not verify that public WebVTT file. Check the address or keep playing here.")
+                Text("Could not verify that public subtitle file. Check the address or keep playing here.")
             }
             Button(checking ? "Checking…" : "Preview in VortX") {
                 failed = false
@@ -70,7 +70,7 @@ struct InfuseCaptionPicker: View {
         }
         .padding(32)
         .task(id: checking) {
-            guard checking, request.current(), let url = InfusePublicWebVTT.address(address),
+            guard checking, request.current(), let url = PublicCaptionProof.address(address),
                   let (proof, data) = await InfuseSelectedCaption.read(url),
                   !Task.isCancelled, request.current() else {
                 if checking && !Task.isCancelled { checking = false; failed = true }
@@ -104,7 +104,7 @@ struct InfuseSelectedCaption: Identifiable {
 
     let id = UUID()
     let scope: Scope
-    let proof: InfusePublicWebVTT
+    let proof: PublicCaptionProof
     let presentation: UUID
     private let revision: UInt64
     fileprivate let track: Int
@@ -112,23 +112,23 @@ struct InfuseSelectedCaption: Identifiable {
     fileprivate let subtitleKey: String
     private let permit: @Sendable () -> Bool
 
-    nonisolated static func read(_ url: URL) async -> (InfusePublicWebVTT, Data)? {
-        guard InfusePublicWebVTT.address(url.absoluteString) == url, !Task.isCancelled else { return nil }
+    nonisolated static func read(_ url: URL) async -> (PublicCaptionProof, Data)? {
+        guard PublicCaptionProof.address(url.absoluteString) == url, !Task.isCancelled else { return nil }
         var limits = PinnedHTTPClient.Limits()
-        limits.maximumBodyBytes = InfusePublicWebVTT.byteLimit
+        limits.maximumBodyBytes = PublicCaptionProof.byteLimit
         limits.maximumStreamBytes = limits.maximumBodyBytes
         limits.maximumWireBytes = limits.maximumBodyBytes + limits.maximumHeaderBytes
         limits.timeout = 8
         guard let reply = try? await PinnedHTTPClient.execute(.init(url: url), limits: limits),
-              !Task.isCancelled, let proof = InfusePublicWebVTT(url: url, status: reply.statusCode,
+              !Task.isCancelled, let proof = PublicCaptionProof(url: url, status: reply.statusCode,
                   headers: reply.headers, data: reply.body, received: Date().timeIntervalSinceReferenceDate)
         else { return nil }
         return (proof, reply.body)
     }
 
     /// The shared timing coordinator calls this only for the viewer's own file. The
-    /// engine receives the safe local SRT, never the public URL or untrusted WebVTT.
-    static func mount(_ file: ViewerSubtitleFile.Loaded, proof: InfusePublicWebVTT, scope: Scope,
+    /// engine receives only normalized local SRT.
+    static func mount(_ file: ViewerSubtitleFile.Loaded, proof: PublicCaptionProof, scope: Scope,
                       presentation: UUID, player: any PlayerEngine, timing: SubtitleTimingCoordinator,
                       owner: PlayerSubtitleAlignmentOwner, current: @escaping @MainActor () -> Bool,
                       register: @escaping @MainActor (UInt64?) -> Void,
@@ -153,10 +153,10 @@ struct InfuseSelectedCaption: Identifiable {
                     mounted(nil); return
                 }
                 let generation = player.mountPreparedLocalSubtitle(local, mount: .init(subtitleKey: file.subtitleKey, base: .original),
-                    title: "Public WebVTT", lang: "", sourcePermit: source.permitsUse, completion: mounted)
+                    title: proof.title, lang: "", sourcePermit: source.permitsUse, completion: mounted)
                 register(generation)
             } else {
-                let generation = player.selectLocalExternalSubtitleAutomatically(source, title: "Public WebVTT", lang: "",
+                let generation = player.selectLocalExternalSubtitleAutomatically(source, title: proof.title, lang: "",
                     owner: player is AVPlayerEngineController ? nil : owner,
                     expectedLoad: scope.load, expectedRevision: revision) { result in
                         mounted(result.succeeded ? player.tracks(ofType: "sub").first(where: { $0.selected })?.id : nil)

@@ -4140,7 +4140,7 @@ struct PlayerScreen: View {
                     if let caption = selectedInfuseCaption {
                         Button("Send video and selected public subtitles to Infuse") { open(caption) }
                     }
-                    Button("Preview public WebVTT in VortX") { previewInfuseCaption() }
+                    Button("Preview public WebVTT or SRT in VortX") { previewInfuseCaption() }
                 }
             }
             Button("Share or open in…") { showShare = true }

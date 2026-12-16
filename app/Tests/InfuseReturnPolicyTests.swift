@@ -49,12 +49,32 @@ enum InfuseReturnPolicyTests {
         let plain = Data("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n".utf8)
         let publicHeaders = ["content-type": "text/vtt; charset=utf-8"]
         func proof(_ url: URL? = nil, _ bytes: Data? = nil, status: Int = 200,
-                   headers: [String: String]? = nil, time: TimeInterval = 100) -> InfusePublicWebVTT? {
-            InfusePublicWebVTT(url: url ?? subtitleURL, status: status, headers: headers ?? publicHeaders,
+                   headers: [String: String]? = nil, time: TimeInterval = 100) -> PublicCaptionProof? {
+            PublicCaptionProof(url: url ?? subtitleURL, status: status, headers: headers ?? publicHeaders,
                                data: bytes ?? plain, received: time)
         }
         let selected = proof()!
         let refreshed = proof(time: 102)!
+        let regional = URL(string: "https://subs.example.org/captions/tt3581920/s01e02/zh-Hant-TW.sdh.vtt")!
+        check("public preview preserves script and accessibility variants", proof(regional) != nil)
+        let srtURL = URL(string: "https://subs.example.org/subtitles/pt-BR.cc.srt")!
+        let srt = Data("1\r\n00:00:00,100 --> 00:00:01,100\r\nHello\r\n".utf8)
+        let srtHeaders = ["content-type": "application/x-subrip; charset=utf-8"]
+        let first = proof(srtURL, srt, headers: srtHeaders)
+        let second = proof(srtURL, srt, headers: srtHeaders, time: 102)
+        let approved = second.flatMap { first?.release(verified: $0, consent: true, current: true, now: 103) }
+        let srtLink = InfuseDeepLink.playURL(stream: stream, metadata: episode, subtitle: approved)
+        let sent = srtLink.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
+        check("a verified plain SRT uses exactly one existing subtitle parameter",
+              sent?.filter { $0.name == "sub" }.map(\.value) == [srtURL.absoluteString])
+        check("the extension, response and content must describe the same plain format",
+              proof(srtURL, plain, headers: srtHeaders) == nil && proof(srtURL, srt) == nil &&
+              proof(subtitleURL, srt, headers: srtHeaders) == nil &&
+              proof(srtURL, srt + Data("<script>".utf8), headers: srtHeaders) == nil &&
+              proof(srtURL, srt + Data("https://hidden.example.org".utf8), headers: srtHeaders) == nil)
+        check("the server may refuse sharing even on an ordinary public path",
+              proof(headers: ["content-type": "text/vtt", "cache-control": "private, max-age=90"]) == nil &&
+              proof(headers: ["content-type": "text/vtt", "cache-control": "no-store"]) == nil)
         let permitted = selected.release(verified: refreshed, consent: true, current: true, now: 103)
         let withSubtitle = InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 754.9,
                                                   subtitle: permitted, success: success, failure: failure)!
@@ -73,9 +93,10 @@ enum InfuseReturnPolicyTests {
                         "https://subs.example.org/%65n.vtt", "https://subs.example.org/../en.vtt",
                         "https://subs.example.org/addon/session/en.vtt", "https://subs.example.org/abc123456789/en.vtt",
                         "https://subs.example.org/en.vtt.m3u8", "https://subs.example.org/run.sh",
-                        "https://subs.example.org/en.srt", "https://subs.example.org\\admin/en.vtt"] {
+                        "https://subs.example.org/en.srt?auth=1", "https://subs.example.org/signed/en.srt",
+                        "https://subs.example.org/en.ass", "https://subs.example.org\\admin/en.vtt"] {
             check("reject private, ambiguous, signed and executable locators before retrieval",
-                  InfusePublicWebVTT.address(invalid) == nil)
+                  PublicCaptionProof.address(invalid) == nil)
         }
         check("refuse redirected, header-dependent or non-WebVTT replies",
               proof(status: 302) == nil && proof(status: 206) == nil

@@ -297,7 +297,7 @@ private enum ExternalPlayerHandoffContractTests {
               !defaultRoute.contains("selectedInfuseCaption") && !iosDetail.contains("selectedInfuseCaption")
                 && !tvDetail.contains("selectedInfuseCaption"))
         check("public preview mounts bounded anonymous bytes as a viewer file without logging or saving addresses",
-              ordered(["InfusePublicWebVTT.address(address)", "InfuseSelectedCaption.read(url)",
+              ordered(["PublicCaptionProof.address(address)", "InfuseSelectedCaption.read(url)",
                        "ViewerSubtitleFile.load(data", "request.select(proof, file)"], in: picker)
                 && picker.contains("PinnedHTTPClient.execute(.init(url: url), limits: limits)")
                 && picker.contains("timing.didMount(subtitleKey: file.subtitleKey, kind: .file")

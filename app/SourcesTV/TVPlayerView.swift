@@ -5217,7 +5217,7 @@ struct TVPlayerView: View {
                         if let caption = selectedInfuseCaption {
                             rows.append(OptionRow(label: "Send video and selected public subtitles to Infuse") { open(caption) })
                         }
-                        rows.append(OptionRow(label: "Preview public WebVTT in VortX") {
+                        rows.append(OptionRow(label: "Preview public WebVTT or SRT in VortX") {
                             guard current() else { return }
                             showOptions = false
                             previewInfuseCaption()
