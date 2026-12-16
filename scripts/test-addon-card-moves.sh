@@ -14,6 +14,8 @@ facade=app/SourcesShared/VortxNativeCoreFacade.swift
   sed -n '/^@MainActor private struct AddonCardOrder {/,/^}$/p' "$view"
   sed -n '/^@MainActor private enum IPTVPlaylistAdmission {/,/^}$/p' app/SourcesShared/IPTVSettingsView.swift
   sed -n '/^enum AddonInstallOutcome:/,/^}$/p' app/SourcesShared/AddonPairingReducer.swift
+  sed -n '/^func canonicalAddonIdentity(/,/^}$/p' app/SourcesShared/AddonPairingReducer.swift
+  sed -n '/^@MainActor struct AddonManifestBatch {/,/^}$/p' app/SourcesShared/StremioImportView.swift
   sed -n '/^enum IPTVKind:/,/^}$/p; /^struct IPTVPlaylist:/,/^}$/p' app/SourcesShared/IPTVPlaylistStore.swift
   sed -n '/^indirect enum VortxJSON:/,/^}$/p' app/SourcesShared/VortxResourceBridge.swift
   echo 'enum VortxNativeProfiles {'
@@ -51,4 +53,5 @@ grep -q '^@MainActor private struct AddonCardOrder {' "$work/Cards.swift" || {
 xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/AddonReorderMove.swift \
   app/SourcesShared/ProfileAddonPreferences.swift "$work/Cards.swift" -o "$work/cards"
 "$work/cards"
-xcrun swiftc -frontend -parse "$view" "$bridge" "$facade" app/SourcesShared/Profiles.swift app/SourcesShared/IPTVSettingsView.swift
+xcrun swiftc -frontend -parse "$view" "$bridge" "$facade" app/SourcesShared/Profiles.swift app/SourcesShared/IPTVSettingsView.swift \
+  app/SourcesShared/StremioImportView.swift app/SourcesShared/NuvioImportView.swift

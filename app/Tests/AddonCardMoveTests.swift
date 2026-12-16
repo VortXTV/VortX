@@ -146,6 +146,16 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
     var confirmation: AddonInstallOutcome = .installed
     var installedURLs: [String] = []
+    var batchReceipts: [AddonInstallOutcome] = []
+    var batchCalls: [String] = []
+    var afterReceipt: (() -> Void)?
+    func installAddonConfirmed(urlString: String) async -> AddonInstallOutcome {
+        batchCalls.append(urlString)
+        await Task.yield()
+        let receipt = batchReceipts.removeFirst()
+        afterReceipt?()
+        return receipt
+    }
     func installAddonConfirmed(urlString: String, requireExactIdentity: Bool) async -> AddonInstallOutcome {
         precondition(requireExactIdentity)
         installedURLs.append(urlString)
@@ -479,6 +489,60 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                       "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus", "cards.remove(at:", "cards.editTarget(at:", "nativeAddonEditTargetIsCurrent(target)"] {
             precondition(source.contains(token), "Missing card or existing editor wiring: \(token)")
         }
+
+        func batch(_ text: String) -> AddonManifestBatch {
+            AddonManifestBatch(owner: loadEditor(), text: text)
+        }
+        let linkOne = "https://fixture.invalid/?v=one"
+        let alias = "https://FIXTURE.invalid/manifest.json?v=one#other"
+        let linkTwo = "https://fixture.invalid/?v=two"
+        let queued = batch("  \(linkOne)  \n\n\(alias)\n\(linkTwo)\n\(c)")
+        core.batchReceipts = [.alreadyInstalled, .installed, .failed(retryable: true, message: "Please retry.")]
+        core.afterReceipt = { facade.registryGeneration = UUID() }
+        let report = await queued.install(using: core)
+        precondition(core.batchCalls == [linkOne, linkTwo, c], "Fold aliases but preserve configured links in order")
+        precondition(report?.text == c && report?.hasFailures == true, "Retry only the failed link")
+        precondition(report?.summary?.contains("1 already installed") == true &&
+                     report?.summary?.contains("Added 1 add-on.") == true &&
+                     report?.summary?.contains("Please retry.") == true)
+        precondition(report?.summary?.contains("fixture.invalid") == false, "Never echo a configured URL in the result")
+        core.batchReceipts = [.alreadyInstalled]
+        let retry = await report?.install(using: core)
+        precondition(retry?.text.isEmpty == true && retry?.hasFailures == false)
+        precondition(retry?.summary == "1 already installed.", "An existing entry is not a new installation")
+        core.batchCalls = []
+        let staleBatch = batch(linkOne)
+        core.generation = UUID()
+        let skipped = await staleBatch.install(using: core)
+        precondition(skipped == nil && core.batchCalls.isEmpty, "Do not submit a former viewer's draft")
+        let interrupted = batch("\(a)\n\(b)")
+        core.batchReceipts = [.installed]
+        core.afterReceipt = { core.generation = UUID() }
+        let switchedBatch = await interrupted.install(using: core)
+        precondition(switchedBatch == nil && core.batchCalls == [a], "A profile switch must stop the batch")
+        core.batchCalls = []
+        core.batchReceipts = [.alreadyInstalled]
+        core.afterReceipt = { profiles.needsPicker = true }
+        let picker = await batch("\(a)\n\(b)").install(using: core)
+        precondition(picker == nil && core.batchCalls == [a])
+        profiles.needsPicker = false
+        core.batchCalls = []
+        core.batchReceipts = [.failed(retryable: true, message: "Later")]
+        core.afterReceipt = { withUnsafeCurrentTask { $0?.cancel() } }
+        let cancelled = await Task { @MainActor in await batch("\(a)\n\(b)").install(using: core) }.value
+        precondition(cancelled == nil && core.batchCalls == [a], "Leaving cancels work even after the first failure")
+        core.afterReceipt = nil
+        for screen in ["StremioImportView", "NuvioImportView"] {
+            let text = try String(contentsOfFile: "app/SourcesShared/\(screen).swift", encoding: .utf8)
+            precondition(text.contains("AddonManifestBatchForm()") && !text.contains("await core.installAddon("))
+        }
+        let form = try String(contentsOfFile: "app/SourcesShared/StremioImportView.swift", encoding: .utf8)
+        precondition(form.contains("work?.cancel()") && form.contains(".onDisappear { clear() }"))
+        let installer = bridge.components(separatedBy: "func installAddonConfirmed(")[1]
+            .components(separatedBy: "let installConfirmed = await")[0]
+        precondition(installer.components(separatedBy: "!Task.isCancelled, addonMutationStillAllowed(mutationToken)").count == 4,
+                     "Cancel at entry, after fetching and before dispatch")
+        print("Both add-on import screens preserve typed receipts, failed links and the original editor")
         print("Installed add-on card order, duplicate handling, live owner, remote reorder and existing controls passed")
     }
 }

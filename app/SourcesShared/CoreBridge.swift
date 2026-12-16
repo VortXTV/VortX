@@ -2224,7 +2224,7 @@ final class CoreBridge: ObservableObject {
                                requireExactIdentity: Bool = false) async -> AddonInstallOutcome {
         let mutationToken = capturePublicationToken()
         let mutationCredential = CredentialScopeRegistry.shared.capture()
-        guard addonMutationStillAllowed(mutationToken) else {
+        guard !Task.isCancelled, addonMutationStillAllowed(mutationToken) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
         let editing = replacingExisting || replacingDescriptor != nil
@@ -2259,7 +2259,7 @@ final class CoreBridge: ObservableObject {
             identity = cached.canonicalURL
         } else {
             let fetchResult = await AddonURLGuard.fetch(url)
-            guard addonMutationStillAllowed(mutationToken),
+            guard !Task.isCancelled, addonMutationStillAllowed(mutationToken),
                   target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
                 return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
             }
@@ -2357,7 +2357,8 @@ final class CoreBridge: ObservableObject {
             guard !self.usesNativeProfileState else { return }
             AddonTombstones.forget(identityURL.absoluteString)
         }
-        guard addonMutationStillAllowed(mutationToken), dispatchCtx(action, beforeDispatch: clearTombstoneBeforeDispatch) else {
+        guard !Task.isCancelled, addonMutationStillAllowed(mutationToken),
+              dispatchCtx(action, beforeDispatch: clearTombstoneBeforeDispatch) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
 
