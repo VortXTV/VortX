@@ -1658,6 +1658,9 @@ final class CoreBridge: ObservableObject {
     /// Decoded screen state, refreshed on the main queue as the engine emits field changes.
     @Published private(set) var continueWatching: [CoreCWItem] = []
     @Published private(set) var boardRows: [CoreBoardRow] = []
+    #if os(tvOS)
+    @MainActor private var shelfCatalogBoard: NativeShelfCatalogBoard?
+    #endif
     @MainActor private lazy var metadataPresentation =
         MetadataPresentation(objectWillChange: self.objectWillChange)
     @MainActor var metaDetails: CoreMetaDetails? { metadataPresentation.metaDetails }
@@ -6157,6 +6160,9 @@ final class CoreBridge: ObservableObject {
     private struct NativeLegacyBoardSample: Sendable {
         let state: CoreBoardState?
         let rows: [CoreBoardRow]
+        #if os(tvOS)
+        let shelf: NativeShelfCatalogBoard
+        #endif
     }
 
     @MainActor
@@ -6493,9 +6499,18 @@ final class CoreBridge: ObservableObject {
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
             self.boardCatalogTotal = sample.state?.catalogs.count ?? 0
+            #if os(tvOS)
+            // The synchronous publisher first announces the old board. Never pair it with the new grant.
+            self.shelfCatalogBoard = nil
+            #endif
             self.boardRows = sample.rows
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
+            #if os(tvOS)
+            if self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "addon_management") {
+                self.shelfCatalogBoard = sample.shelf
+            }
+            #endif
             self.boardPageInFlight = false
             if !CatalogPrefsStore.order().isEmpty {
                 self.ensureCatalogOrderRangeLoaded(installedCatalogTotal: 0)
@@ -6548,7 +6563,11 @@ final class CoreBridge: ObservableObject {
             let left = preferences.order.rank(lhs.element.id), right = preferences.order.rank(rhs.element.id)
             return left != right ? left < right : lhs.offset < rhs.offset
         }.map(\.element)
+        #if os(tvOS)
+        return .init(state: board, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
+        #else
         return .init(state: board, rows: ordered)
+        #endif
     }
 
 
@@ -6750,18 +6769,86 @@ final class CoreBridge: ObservableObject {
         boardRows.filter { LiveTypes.contains($0.type) }
     }
 
-    /// The Home board rows of the built-in catalog: each row whose catalog key starts with the transport address
-    /// of an add-on the engine marks protected, followed by the key's bar. Derived from the published
-    /// `boardRows`, so a row the board leaves out (a hidden catalog, a disabled add-on) is left out here too.
-    @MainActor
-    func builtInCatalogRows() -> [CoreBoardRow] {
-        let prefixes = addons.compactMap { (addon: CoreDescriptor) -> String? in
-            addon.isProtected ? addon.transportUrl + "|" : nil
+    #if os(tvOS)
+    /// The enabled resource list omits flags. Join it to the management inventory from the
+    /// same accepted board, never to a later account or a disabled provider. A configured
+    /// third-party catalog cannot become public by setting its own "protected" flag.
+    private struct NativeShelfCatalogBoard: Sendable {
+        static let base = "https://v3-cinemeta.strem.io/manifest.json"
+        let publication = UUID()
+        let sourceID, accountGeneration, profileGeneration, registryGeneration: UUID
+        let profileID: String
+        let keys: [Int: (id: String, generation: String)]
+
+        func includes(_ row: CoreBoardRow) -> Bool {
+            guard let key = keys[row.engineIndex] else { return false }
+            return key.id == row.id && key.generation == row.pageGeneration && !row.items.isEmpty
         }
-        return boardRows.filter { (row: CoreBoardRow) -> Bool in
-            prefixes.contains { (prefix: String) -> Bool in row.id.hasPrefix(prefix) }
+
+        init(receipt: VortxNativeCoreFacade.ChangeReceipt, board: CoreBoardState?) {
+            sourceID = receipt.sourceID
+            accountGeneration = receipt.accountGeneration
+            profileGeneration = receipt.profileGeneration
+            registryGeneration = receipt.registryGeneration
+            profileID = receipt.profileID
+            func descriptor(_ field: String) -> VortxJSON? {
+                let matches = receipt.values[field]?["profile"]?["addons"]?.array?.filter {
+                    $0["transportUrl"] == .string(Self.base)
+                }
+                return matches?.count == 1 ? matches?.first : nil
+            }
+            guard receipt.values["board"]?["selected"]?["extra"] == .array([]),
+                  let active = descriptor("ctx"), let installed = descriptor("addon_management"),
+                  installed["flags"]?["protected"] == .bool(true), let manifest = active["manifest"],
+                  manifest == installed["manifest"], manifest["id"] == .string("com.linvo.cinemeta"),
+                  let catalogs = manifest["catalogs"]?.array else { keys = [:]; return }
+            var admitted: [Int: (id: String, generation: String)] = [:]
+            for (index, pages) in (board?.catalogs ?? []).enumerated() {
+                guard let generation = pages.last?.pageGeneration, !generation.isEmpty,
+                      let path = pages.first?.request.path, path.type == "movie" || path.type == "series",
+                      !path.id.isEmpty, !path.id.contains("|"),
+                      catalogs.contains(where: { $0["type"] == .string(path.type) && $0["id"] == .string(path.id) }),
+                      pages.allSatisfy({ page in
+                          let request = page.request
+                          return request.base == Self.base && request.path.resource == "catalog"
+                              && request.path.type == path.type && request.path.id == path.id
+                      }) else { continue }
+                admitted[index] = (CoreBridge.catalogKey(base: Self.base, type: path.type, id: path.id), generation)
+            }
+            keys = admitted
         }
     }
+
+    @MainActor private var currentShelfBoard: NativeShelfCatalogBoard? {
+        guard let board = shelfCatalogBoard, !board.keys.isEmpty,
+              let target = captureNativeAcceptedNavigationTarget(),
+              target.navigation.owner.facade.sourceID == board.sourceID,
+              target.receipt.owner.accountGeneration == board.accountGeneration,
+              target.receipt.owner.profileID == board.profileID,
+              target.receipt.owner.profileGeneration == board.profileGeneration,
+              target.receipt.registry.generation == board.registryGeneration,
+              !ProfileStore.activeDisabledAddons().contains(NativeShelfCatalogBoard.base) else { return nil }
+        return board
+    }
+
+    struct ShelfCatalogPublication: Sendable, Equatable {
+        let receipt: UUID
+        let visibleIndices: [Int]
+    }
+
+    @MainActor var shelfCatalogPublication: ShelfCatalogPublication? {
+        guard let board = currentShelfBoard else { return nil }
+        let visible = boardRows.compactMap { board.includes($0) ? $0.engineIndex : nil }
+        return visible.isEmpty ? nil : .init(receipt: board.publication, visibleIndices: visible)
+    }
+
+    /// Only Home rows from the accepted, still enabled built-in catalog can reach the shelf.
+    @MainActor
+    func builtInCatalogRows() -> [CoreBoardRow] {
+        guard let board = currentShelfBoard else { return [] }
+        return boardRows.filter(board.includes)
+    }
+    #endif
 
     /// `{base|type|id → "Catalog name"}` from the installed addons' manifests. The addon's own catalog
     /// name is already descriptive (e.g. "Debridio TMDB - Trending Movies"), so we don't prefix the

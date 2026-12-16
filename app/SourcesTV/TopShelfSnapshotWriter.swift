@@ -335,7 +335,7 @@ enum TopShelfSnapshotWriter {
 
     /// Publishes again when the stored settings would decide the shelf differently, while the app runs: a setting
     /// changed on another Apple TV and synced here, a PIN added or removed, a profile made Kids. It compares the whole
-    /// gate input and the layout with what the last publication was decided under, and publishes only on a change, so
+    /// gate input, layout and any catalog access with what the last publication used. It publishes only on a change, so
     /// a write that changes neither, such as the one store of a derived Hide, wakes nothing and cannot loop. The
     /// comparison runs once per burst of writes, in the next turn of the main queue, never nested in a publication.
     @MainActor
@@ -353,7 +353,8 @@ enum TopShelfSnapshotWriter {
                     MainActor.assumeIsolated { () -> Void in
                         settingsCheckPending = false
                         forgetStalePinOptIns()
-                        guard let used = lastSettings, used != currentSettings() else { return }
+                        guard let used = lastSettings,
+                              used != currentSettings() || lastComposition?.catalogAccess?.isCurrent == false else { return }
                         publishCurrent()
                     }
                 }
@@ -758,6 +759,22 @@ enum TopShelfSnapshotWriter {
 
     // MARK: Composition
 
+    /// Visibility can change while a wide pass is fetching, including on the same profile.
+    private struct CatalogAccess: Sendable {
+        let publication: CoreBridge.ShelfCatalogPublication?
+        let hidden: Set<String>
+
+        @MainActor init() {
+            publication = CoreBridge.shared.shelfCatalogPublication
+            hidden = CatalogPrefsStore.hidden()
+        }
+
+        @MainActor var isCurrent: Bool {
+            publication != nil && publication == CoreBridge.shared.shelfCatalogPublication
+                && hidden == CatalogPrefsStore.hidden() && !HomeRailPreferences.shared.isHidden(.addonCatalogs)
+        }
+    }
+
     /// One composition before the wide files on disk are looked up: both parts with their text, the spotlight
     /// slots with the addresses each may be asked from, the section titles, whether the Continue Watching part
     /// may be a spotlight's, and the profile and gate it was composed for.
@@ -769,6 +786,7 @@ enum TopShelfSnapshotWriter {
         let continueWatchingIsLocal: Bool
         let profileID: UUID?
         let gate: TopShelfPlan.Gate
+        let catalogAccess: CatalogAccess?
     }
 
     /// One spotlight slot, as a key into the wide files found on disk.
@@ -802,6 +820,7 @@ enum TopShelfSnapshotWriter {
         // A part with no rows is no service's rows. A service part is not decorated and gets no wide art.
         let isLocal = source == nil || source == .local || shown.isEmpty
         let watching = isLocal ? decorate(shown, rows: rows) : shown
+        let catalogAccess = gate.recommendations == .none ? nil : CatalogAccess()
         let picked = recommendedCandidates(gate: gate, continueWatching: watching)
         let titles: [TopShelfSnapshot.Item]
         switch gate.recommendations {
@@ -821,7 +840,8 @@ enum TopShelfSnapshotWriter {
             pruneSignerWideFolder(keeping: wideFilesNamed(by: slots))
         }
         let parts = ShelfParts(continueWatching: watching, recommended: titles, slots: slots, labels: shelfLabels(),
-                               continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate)
+                               continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate,
+                               catalogAccess: picked.source == .catalogs ? catalogAccess : nil)
         lastComposition = parts
         wideFolderOwner = owner
         composeAndPublish(parts, ignoreCooldown: false)
@@ -860,7 +880,7 @@ enum TopShelfSnapshotWriter {
                                             requested: requested, remoteSpotlightOn: remoteOn,
                                             continueWatchingIsLocal: parts.continueWatchingIsLocal,
                                             anySlotUndecided: anySlotUndecided)
-        guard !CoreBridge.shared.hasUnappliedTopShelfProfile else {
+        guard !CoreBridge.shared.hasUnappliedTopShelfProfile, parts.catalogAccess?.isCurrent != false else {
             queueFreshPublication()
             return
         }
@@ -901,6 +921,7 @@ enum TopShelfSnapshotWriter {
     private static func ownsComposition(_ parts: ShelfParts) -> Bool {
         ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
             && selectedIntent?.isCurrent() == true && !CoreBridge.shared.hasUnappliedTopShelfProfile
+            && parts.catalogAccess?.isCurrent != false
     }
 
     /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
@@ -943,15 +964,13 @@ enum TopShelfSnapshotWriter {
     }
 
     /// The built-in catalog as one raw list: its first visible film row and first visible series row,
-    /// interleaved. Pending while the board has no rows at all, which is a board that has not loaded yet; an
-    /// answer, possibly empty, once it has.
+    /// interleaved. A retained list has no proof that its source is still enabled or visible.
     @MainActor
     private static func builtInCatalogs() -> TopShelfPlan.Freshness {
         let core = CoreBridge.shared
-        guard !core.boardRows.isEmpty else { return .pending }
         // A catalog hidden since the board was built is left out at once.
         let hidden = CatalogPrefsStore.hidden()
-        let rows = core.builtInCatalogRows().filter { (row: CoreBoardRow) -> Bool in !hidden.contains(row.id) }
+        let rows = core.builtInCatalogRows().filter { !hidden.contains($0.id) }
         let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
         let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
         return .answered(TopShelfPlan.interleave(films: films.map(catalogCandidate), series: series.map(catalogCandidate)))
@@ -1322,7 +1341,7 @@ enum TopShelfSnapshotWriter {
               ProfileStore.shared.activeID == profileID else { return false }
         let gate = currentGate()
         guard let slots else { return gate.continueWatching && isPrivateGroup }
-        return !gate.isClosed && lastWideSlots == slots
+        return !gate.isClosed && lastWideSlots == slots && lastComposition?.catalogAccess?.isCurrent != false
     }
 
     /// Whether `generation` is still the fence of its kind of task: the pass's, or with `prefetch` the prefetch's.
@@ -1744,7 +1763,7 @@ enum TopShelfSnapshotWriter {
               HomeContinueWatchingSelection.awaitsRecapture(intent),
               let settings = verifiedLocalSettings, settings == currentSettings(),
               let parts = lastComposition, parts.profileID == profile.id, parts.continueWatchingIsLocal,
-              !parts.gate.isClosed, parts.gate == currentGate() else { return nil }
+              !parts.gate.isClosed, parts.gate == currentGate(), parts.catalogAccess?.isCurrent != false else { return nil }
         return target
     }
 

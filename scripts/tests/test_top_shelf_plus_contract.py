@@ -2785,7 +2785,8 @@ SETTINGS_OBSERVER = ("guard !settingsObserverInstalled else { return } settingsO
                      "{ return } settingsCheckPending = true let check: @Sendable () -> Void = { () -> Void in "
                      "MainActor.assumeIsolated { () -> Void in settingsCheckPending = false forgetStalePinOptIns() "
                      "guard let used = "
-                     "lastSettings, used != currentSettings() else { return } publishCurrent() } } "
+                     "lastSettings, used != currentSettings() || lastComposition?.catalogAccess?.isCurrent == false "
+                     "else { return } publishCurrent() } } "
                      "DispatchQueue.main.async(execute: check) } }")
 GATE_INPUT = "let input = gateInput(profiles: profiles)"
 RECORD_SETTINGS = "lastSettings = ShelfSettings(gate: input, style: requestedLayout)"
@@ -2975,10 +2976,10 @@ def settings_observer_contract(writer: str) -> None:
 
     The observer is delivered on the main queue and compares once per burst: the first write of a turn schedules
     one comparison for the next turn of the main queue, and every other write until then adds nothing. It compares
-    the whole gate input and the requested layout with what the last publication recorded, before that publication
-    decided anything, and publishes only on a difference. A write a publication makes itself, such as the one store
-    of a derived Hide, is therefore compared after that publication recorded what it used, and cannot publish
-    again, nested inside it or after it.
+    the whole gate input and the requested layout with what the last publication recorded. A previously used
+    catalog whose access has been revoked also needs a fresh publication. A write a publication makes itself,
+    such as the one store of a derived Hide, is compared after that publication recorded what it used and
+    cannot publish again, nested inside it or after it.
     """
     code = scan(writer, keep_literals=False)
     if not main_actor_function(code, "installSettingsObserver"):
@@ -3127,8 +3128,8 @@ def _() -> None:
 @check("an observer that republishes on every write, off the delivery turn, or against a partial record is refused")
 def _() -> None:
     writer = read(WRITER)
-    rejects(settings_observer_contract, changed(writer, "                    guard let used = lastSettings, used != "
-                                                        "currentSettings() else { return }\n", ""))
+    rejects(settings_observer_contract, changed(writer, "used != currentSettings() || ", ""))
+    rejects(settings_observer_contract, changed(writer, " || lastComposition?.catalogAccess?.isCurrent == false", ""))
     rejects(settings_observer_contract, changed(writer, "                DispatchQueue.main.async(execute: check)\n",
                                                 "                check()\n"))
     rejects(settings_observer_contract, changed(writer, "                guard !settingsCheckPending else { return }\n", ""))
@@ -4092,7 +4093,8 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
             "source: profile.discovery?.continueWatchingSource,", "window: profile.discovery?.continueWatchingWindow)",
             "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
             "parts.profileID == profile.id", "parts.continueWatchingIsLocal",
-            "!parts.gate.isClosed", "parts.gate == currentGate()", "return target")
+            "!parts.gate.isClosed", "parts.gate == currentGate()", "parts.catalogAccess?.isCurrent != false",
+            "return target")
     ordered(writer, "func retainDuringLocalSync(", "core.hasUnappliedTopShelfProfile ? nil : previousLocalTarget()",
             "deferTopShelfRefresh(profileID: profile.id, matching: target", "guard syncRefresh == token",
             "publishCurrent()", "guard !core.hasUnappliedTopShelfProfile",
@@ -4120,8 +4122,17 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
         ordered(bridge, "func " + entry + "(", "defer { protectTopShelfAfterMerge(", "try refreshNativeProfiles()")
     ordered(writer, PUBLISH_CURRENT, "guard snapshot.intent.isCurrent()", "guard !CoreBridge.shared.hasUnappliedTopShelfProfile",
             "selectedIntent = snapshot.intent")
-    ordered(writer, OWNS_COMPOSITION, "selectedIntent?.isCurrent() == true", "!CoreBridge.shared.hasUnappliedTopShelfProfile")
-    ordered(writer, COMPOSE_PARTS, "guard !CoreBridge.shared.hasUnappliedTopShelfProfile", "queueFreshPublication()",
+    ordered(bridge, "func scheduleNativeLegacyBoard(", "self.shelfCatalogBoard = nil", "self.boardRows = sample.rows",
+            'field: "board"', 'field: "ctx"', 'field: "addon_management"', "self.shelfCatalogBoard = sample.shelf")
+    ordered(bridge, "func prepareNativeLegacyBoard(", 'receipt.values["board"]',
+            "NativeShelfCatalogBoard(receipt: receipt, board: board)")
+    ordered(writer, COMPOSE_ROWS, "CatalogAccess()", "recommendedCandidates(gate:",
+            "catalogAccess: picked.source == .catalogs ? catalogAccess : nil", "lastComposition = parts")
+    ordered(writer, OWNS_WIDE, "lastWideSlots == slots", "lastComposition?.catalogAccess?.isCurrent != false")
+    ordered(writer, OWNS_COMPOSITION, "selectedIntent?.isCurrent() == true", "!CoreBridge.shared.hasUnappliedTopShelfProfile",
+            "parts.catalogAccess?.isCurrent != false")
+    ordered(writer, COMPOSE_PARTS, "guard !CoreBridge.shared.hasUnappliedTopShelfProfile",
+            "parts.catalogAccess?.isCurrent != false", "queueFreshPublication()",
             "return", "publish(composed.content")
     ordered(writer, "func queueFreshPublication(", "syncRefresh = token", "DispatchQueue.main.async",
             "guard syncRefresh == token", "syncRefresh = nil", "publishCurrent()")
@@ -4148,6 +4159,10 @@ def _() -> None:
                   "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
                   "guard lastAttemptResult != nil", "lastAttemptResult = result"):
         rejects(sync_refresh_contract, changed(writer, guard, "true"), bridge, facade)
+    rejects(sync_refresh_contract, writer, changed(bridge, "self.shelfCatalogBoard = nil", ""), facade)
+    rejects(sync_refresh_contract, writer, changed(bridge, "self.shelfCatalogBoard = sample.shelf", ""), facade)
+    rejects(sync_refresh_contract, changed(writer, "picked.source == .catalogs ? catalogAccess : nil", "nil"), bridge, facade)
+    rejects(sync_refresh_contract, changed(writer, "lastComposition?.catalogAccess?.isCurrent != false", "true"), bridge, facade)
     rejects(sync_refresh_contract, writer, changed(bridge, "facade.didApplyShelfProjection(shelfProjection)", ""), facade)
     rejects(sync_refresh_contract, writer, bridge, changed(facade, "revision == pendingShelfProjection", "true"))
     rejects(sync_refresh_contract, writer, bridge, changed(facade, "pendingSyncMerges == 0, pendingShelfProjection == nil", "true"))
