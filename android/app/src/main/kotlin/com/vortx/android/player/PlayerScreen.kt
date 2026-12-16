@@ -1596,11 +1596,13 @@ fun PlayerScreen(
     LaunchedEffect(castManager, castOwner, currentPlayable, streamCastable, engine, playbackIntent) {
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
-            positionProvider = { latestState.positionMs.coerceAtLeast(0L) },
+            positionProvider = { engine.state.value.positionMs.coerceAtLeast(0L) },
             localIntentProvider = playbackIntent::localIntentToken,
-            autoplayProvider = { playbackIntent.snapshot().shouldPlay && !latestState.isPaused && !latestState.hasEnded },
-            isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
-                currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
+            autoplayProvider = { playbackIntent.snapshot().shouldPlay && !engine.state.value.isPaused && !engine.state.value.hasEnded },
+            isCurrent = { currentCastOwner == castOwner && sourceSwitchState.sessionKey == playbackSessionKey &&
+                withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
+            transferReady = { !playerExitRequested && !sourceSwitchState.isSwitching &&
+                engineHolder.get() === engine && playbackIntent.isBound(engine) },
             timeline = { point, active, resume ->
                 progressTimeline.remote(point, active, resume)
                 handleCastTransport(active)

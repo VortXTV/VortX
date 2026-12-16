@@ -7,7 +7,7 @@ import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import java.net.URI
 
 /// Pure, engine-free gating logic that decides whether a [Playable] can be handed to a Google Cast
-/// receiver, plus the MIME guesses the load request needs. Kept as pure functions (no Android / Cast SDK
+/// receiver, plus the format evidence the load request needs. Kept as pure functions (no Android / Cast SDK
 /// types) so it is unit-testable in isolation and mirrors the Apple `PlayerEngineRouter` gate: a Cast
 /// receiver is a SEPARATE device that refetches the URL itself, so the exact same streams that can never
 /// leave the phone on Apple (the in-process streaming server's loopback torrent URL) can never be cast
@@ -20,7 +20,7 @@ object CastEligibility {
     fun isCastable(playable: Playable): Boolean {
         if (playable.isTrailer || playable.headers.isNotEmpty() || playable.audioUrl != null ||
             playable.userAgent != null) return false
-        // The receiver always gets playable.url. A video buffer belongs to the local player only.
+        // A video buffer belongs to the local player only.
         val lease = playable.playbackLease
         if (lease != null && (lease !is NextVideoPlayback || !lease.matches(playable))) return false
         if (!isRemoteHttpUrl(playable.url)) return false
@@ -30,7 +30,20 @@ object CastEligibility {
             val route = playable.streamingServerRoute ?: return false
             if (!playable.viaStreamingServer || route.contentType == null || !route.permits(playable.url)) return false
         }
-        return true
+        if (receiverContentType(playable) != null) return true
+        return !playable.communityJsTransport && lease == null && playable.downloadedPlaybackAdmission == null &&
+            playable.providerRenewal == null && playable.transportUrl == null && reusableAddress(playable.url)
+    }
+
+    internal fun reusableAddress(url: String): Boolean {
+        val target = parse(url) ?: return false
+        return target.rawQuery == null && url == url.trim() && hostScope(target.host) != Scope.FORBIDDEN
+    }
+
+    internal fun allowedAddress(host: String, numeric: String): Boolean = when (hostScope(numeric)) {
+        Scope.PUBLIC -> true
+        Scope.LAN -> hostScope(host) == Scope.LAN
+        Scope.FORBIDDEN -> false
     }
 
     // The receiver fetches this independently. Only share conventional public sidecar paths, never
@@ -121,18 +134,15 @@ object CastEligibility {
         runCatching { URI(url.trim()).host }.getOrNull()?.lowercase()?.takeIf { it.isNotBlank() }
 
     /** The hash/file endpoint has no extension; use its original resolver-owned file metadata. */
-    fun receiverContentType(playable: Playable): String {
+    fun receiverContentType(playable: Playable): String? {
         val route = playable.streamingServerRoute
         if (playable.isTorrent && route?.permits(playable.url) == true)
             return route.contentType ?: "application/octet-stream"
         return contentType(playable.url)
     }
 
-    /// A best-effort content-type for the receiver, guessed from the URL path extension. The Default Media
-    /// Receiver keys its playback pipeline off this MIME, so an HLS playlist MUST be typed as
-    /// `application/x-mpegURL` (else it is treated as a progressive download and fails). Unknown extensions
-    /// fall back to `video/mp4`, the receiver's most broadly supported progressive container.
-    fun contentType(url: String): String {
+    /** A missing extension requires metadata from the explicit sender preflight. */
+    fun contentType(url: String): String? {
         val path = pathOf(url)
         return when {
             path.endsWith(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
@@ -140,8 +150,8 @@ object CastEligibility {
             path.endsWith(".webm", ignoreCase = true) -> "video/webm"
             path.endsWith(".mkv", ignoreCase = true) -> "video/x-matroska"
             path.endsWith(".mov", ignoreCase = true) -> "video/quicktime"
-            path.endsWith(".m4v", ignoreCase = true) -> "video/mp4"
-            else -> "video/mp4"
+            path.endsWith(".m4v", true) || path.endsWith(".mp4", true) -> "video/mp4"
+            else -> null
         }
     }
 
@@ -159,6 +169,6 @@ object CastEligibility {
     }
 
     private fun pathOf(url: String): String =
-        runCatching { URI(url.trim()).path }.getOrNull()?.takeIf { it.isNotBlank() } ?: url
+        runCatching { URI(url.trim()).path }.getOrNull().orEmpty()
 
 }

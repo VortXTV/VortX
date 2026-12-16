@@ -73,7 +73,24 @@ class CastEligibilityTest {
         assertEquals("application/dash+xml", CastEligibility.contentType("https://x.example/a.mpd"))
         assertEquals("video/webm", CastEligibility.contentType("https://x.example/a.webm"))
         assertEquals("video/mp4", CastEligibility.contentType("https://x.example/a.mp4"))
-        assertEquals("video/mp4", CastEligibility.contentType("https://x.example/stream?id=7"))
+        assertEquals(null, CastEligibility.contentType("https://x.example/stream?id=7"))
+        assertEquals(null, CastEligibility.contentType("https://x.example/stream"))
+        assertEquals(null, CastEligibility.contentType("https://x.example/file.bin"))
+        assertEquals(null, CastEligibility.contentType("https://x.example?download=movie.mp4"))
+        assertFalse(CastEligibility.isCastable(playable("https://x.example?download=movie.m3u8")))
+    }
+
+    @Test
+    fun `unknown private or transient streams cannot be probed`() {
+        val stream = playable("https://x.example/stream")
+        assertTrue(CastEligibility.isCastable(stream))
+        assertFalse(CastEligibility.isCastable(stream.copy(url = "https://x.example/stream?token=sample")))
+        assertFalse(CastEligibility.isCastable(stream.copy(communityJsTransport = true)))
+        assertFalse(CastEligibility.isCastable(stream.copy(headers = mapOf("Cookie" to "sample"))))
+        assertFalse(CastEligibility.isCastable(stream.copy(userAgent = "App")))
+        assertFalse(CastEligibility.isCastable(stream.copy(audioUrl = "https://x.example/audio")))
+        assertFalse(CastEligibility.isCastable(stream.copy(isTorrent = true)))
+        assertTrue(CastEligibility.isCastable(stream.copy(url = "https://x.example/stream.mp4?id=7")))
     }
 
     @Test

@@ -8,6 +8,44 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CastSessionCoordinatorTest {
+    @Test fun `a replaced binding forgets the old ticket and its delayed failure`() {
+        val f = Fixture()
+        val messages = mutableListOf<CastFailure>()
+        f.coordinator.onFailure = { _, failure -> messages += failure }
+        assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
+        f.coordinator.starting(f.a, "A", 1L)
+        val first = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+        f.coordinator.observe(Any(), Any(), "B")
+        assertFalse(f.coordinator.preparing(first))
+        f.coordinator.tick(true, 60_000L)
+        f.coordinator.ended(f.a, failed = true)
+        assertTrue("Stale receiver alerts $messages", messages.isEmpty())
+    }
+
+    @Test fun `a delayed probe cannot authorise a retired receiver`() {
+        val retired = mutableSetOf<String>()
+        for (cause in listOf("switch", "stop", "leave", "suspend", "ended", "expired", "replacement", "detach")) {
+            val f = Fixture()
+            assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
+            f.coordinator.starting(f.a, "A", 1L)
+            val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+            when (cause) {
+                "switch" -> f.coordinator.select("other")
+                "stop" -> f.coordinator.retire(stopReceiver = true)
+                "leave" -> f.coordinator.prepareExit("owner", true)
+                "suspend" -> f.coordinator.suspended(f.a, f.ca, 8L)
+                "ended" -> f.coordinator.ended(f.a)
+                "expired" -> f.coordinator.tick(true, 60_000L)
+                "replacement" -> f.coordinator.chooseRoute("owner", "A", 9L)
+                "detach" -> f.coordinator.detach()
+            }
+            if (f.coordinator.begin(ticket, "late", if (cause == "expired") 60_001L else 10L, "https://receiver.invalid/file")) retired += cause
+            assertFalse(f.coordinator.isOwned)
+            assertTrue(f.events.isEmpty())
+        }
+        assertTrue("Late LOAD after $retired", retired.isEmpty())
+    }
+
     @Test fun unconfirmedOrRevokedCaptionCannotTakePlaybackFromTheLocalViewer() {
         for (mode in listOf("missing", "wrong", "revoked", "suspended", "valid")) {
             val f = Fixture()

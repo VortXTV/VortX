@@ -146,7 +146,9 @@ import UIKit
             do {
                 let probe = CastMediaProbe(selectedServer: item.selectedServer, torrent: item.torrent,
                                            localTorrentBase: item.nativeBase)
-                let (prepared, mime, allowsCaptions) = try await probe.prepare(item.url)
+                let (prepared, mime, allowsCaptions) = try await probe.prepare(item.url) { [weak self] in
+                    self?.generation == generation && self?.item?.isCurrent() == true
+                }
                 var url = prepared, type = mime
                 try Task.checkCancellation()
                 guard self.generation == generation, item.isCurrent() else { return }

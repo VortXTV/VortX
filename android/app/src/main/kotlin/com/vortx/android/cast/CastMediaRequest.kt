@@ -18,8 +18,8 @@ object CastMediaRequest {
     internal const val SUBTITLE_TRACK_ID = 1L
 
     /// Build the receiver load request for [playable], resuming at [startPositionMs] (clamped to >= 0).
-    fun build(playable: Playable, startPositionMs: Long, loadId: String,
-              approvedCaptionKey: String?, autoplay: Boolean): MediaLoadRequestData {
+    internal fun build(playable: Playable, startPositionMs: Long, loadId: String,
+              approvedCaptionKey: String?, autoplay: Boolean, destination: CastMediaProbe.Destination): MediaLoadRequestData {
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
             putString(MediaMetadata.KEY_TITLE, playable.title)
         }
@@ -34,9 +34,9 @@ object CastMediaRequest {
                 .build()
         }
 
-        val mediaInfo = MediaInfo.Builder(playable.url)
+        val mediaInfo = MediaInfo.Builder(destination.url)
             .setStreamType(if (playable.isLive) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(CastEligibility.receiverContentType(playable))
+            .setContentType(destination.contentType)
             .setMetadata(metadata)
             .setCustomData(JSONObject().put(LOAD_ID_KEY, loadId))
             .apply { if (caption != null) setMediaTracks(listOf(caption)) }

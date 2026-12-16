@@ -43,7 +43,7 @@ internal class CastSessionCoordinator(
         }
     }
     private data class LateStop(val stop: Stop, val expires: Long)
-    class LoadTicket internal constructor(val owner: String, val binding: Binding, val caption: CastCaptionApproval?)
+    class LoadTicket internal constructor(val owner: String, val binding: Binding, val caption: CastCaptionApproval?, val deadline: Long)
     data class Status(val receipt: String?, val positionMs: Long, val durationMs: Long,
         val playing: Boolean, val paused: Boolean, val buffering: Boolean, val failed: Boolean = false,
         val activeCaptionKey: String? = null)
@@ -94,6 +94,8 @@ internal class CastSessionCoordinator(
     }
     fun observe(session: Any, client: Any, route: String) {
         if (binding?.let { it.session === session && it.client === client && it.route == route } == true) return
+        // A pending choice is valid only for the original SDK binding.
+        ticket = null
         if (load != null) retire(stopReceiver = false)
         lateStops.clear()
         binding = Binding(session, client, route, ++nextEpoch)
@@ -125,12 +127,21 @@ internal class CastSessionCoordinator(
         observe(session, client, route)
         if (pending == null) return null
         grant = null
-        return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending.caption).also { ticket = it }
+        return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending.caption, pending.deadline).also { ticket = it }
     }
+    fun preparing(request: LoadTicket): Boolean =
+        !leaving && ticket === request && owner == request.owner && request.binding.same(binding)
+
+    fun reject(request: LoadTicket, reason: CastFailure) {
+        if (!preparing(request)) return
+        ticket = null
+        report(reason)
+    }
+
     fun begin(request: LoadTicket, id: String, now: Long, content: String,
         localIntentAtLoad: Any? = null, isLive: Boolean = false): Boolean {
         if (content.isBlank()) return false
-        if (leaving || ticket !== request || owner != request.owner || !request.binding.same(binding) || id.isBlank()) return false
+        if (!preparing(request) || now >= request.deadline || id.isBlank()) return false
         ticket = null
         load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content),
             localIntentAtLoad = localIntentAtLoad, isLive = isLive, pendingCaption = request.caption)
@@ -153,6 +164,9 @@ internal class CastSessionCoordinator(
         if (ticket?.binding?.session === session) ticket = null
     }
     fun suspended(session: Any, client: Any, now: Long) {
+        ticket?.takeIf { it.binding.session === session && it.binding.client === client }?.let {
+            reject(it, CastFailure.CONNECTION)
+        }
         val active = load ?: return
         if (active.binding.session !== session || active.binding.client !== client) return
         if (!active.confirmed) {
@@ -288,6 +302,7 @@ internal class CastSessionCoordinator(
             grant = null; ticket = null
             return retire(stopReceiver = true)
         }
+        ticket?.takeIf { now >= it.deadline }?.let { reject(it, CastFailure.TIMEOUT) }
         if (grant?.let { now >= it.deadline } == true) {
             grant = null
             report(CastFailure.TIMEOUT)
@@ -307,6 +322,7 @@ internal class CastSessionCoordinator(
         return null
     }
     fun retire(stopReceiver: Boolean): Stop? {
+        ticket = null
         val active = load ?: return null
         val stop = if (stopReceiver) Stop(active.binding, active.id, active.content) else null
         val deadline = active.deadline
