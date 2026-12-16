@@ -1327,6 +1327,67 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(store.cwResumeId(item.id), earlier.resumeId, "a later remote rewatch is live");
   });
 
+  await t.test("a browser finish reveals the next eligible native episode without reopening reset or dismissed history", async () => {
+    await clean();
+    const s = makeSession(), doc = hostDoc(s), owner = doc.nativeSync.ownerProfileId;
+    const watch = doc.nativeSync.watches[owner], template = watch.log["tt-saved:1:2"];
+    const item = { id: "tt787878", type: "series", name: "Synthetic" };
+    const earlier = item.id + ":1:2", later = item.id + ":1:5";
+    const stamp = Math.floor(now / 1000) - 120;
+    watch.log = {};
+    watch.contexts = {};
+    for (const [key, position, time] of [[later, 41000, stamp], [earlier, 31000, stamp + 30]]) {
+      watch.log[key] = { ...template, resume_ms: position, resume_at: time };
+      watch.contexts[key] = { name: item.name, type: item.type, metaId: item.id, videoId: key, durationMs: 100000, updatedAt: time };
+    }
+    const original = structuredClone(doc);
+    const server = await startNative(s, doc);
+    assert.deepEqual(projectNativeSync(doc).continueByProfile[owner].map(row => row.resumeId), [earlier]);
+    assert.equal(store.cwPosition(later), 0, "only a browser finish may uncover an alternate native row");
+    store.recordProgress({ ...item, resumeId: earlier }, 95, 100);
+    const check = () => {
+      assert.equal(store.cwPosition(earlier), 0);
+      assert.equal(store.cwResumeId(item.id), later, "E5 has no browser row and must come from the native watch log");
+      assert.equal(store.cwPosition(later), 41);
+    };
+    check();
+    assert.deepEqual(doc, original);
+    // Another progress write must not turn projected native rows into permanent local plays.
+    store.recordProgress({ id: "tt909090", type: "movie", name: "Other" }, 20, 100);
+    const absent = structuredClone(doc);
+    delete absent.nativeSync.watches[owner].log[later];
+    account.applySyncDoc(absent);
+    assert.equal(store.cwPosition(later), 0, "a withdrawn native-only row cannot survive in a local snapshot");
+    account.applySyncDoc(doc);
+    check();
+    for (const [key, field] of [[later, "watched_at"], [later, "reset_at"], [later, "removed_at"],
+      [item.id, "removed_at"], [item.id, "reset_at"], [item.id, "watched_at"]]) {
+      const changed = structuredClone(doc);
+      const log = changed.nativeSync.watches[owner].log;
+      log[key] = { ...(log[key] ?? {}), [field]: stamp + 15 };
+      assert.ok(account.applySyncDoc(changed));
+      assert.equal(store.cwPosition(later), 0, `${field} on ${key} still applies before the fallback`);
+    }
+    const rewatch = structuredClone(doc);
+    rewatch.nativeSync.watches[owner].log[earlier].resume_at = Math.floor(now / 1000) + 2;
+    account.applySyncDoc(rewatch);
+    assert.equal(store.cwResumeId(item.id), earlier);
+    assert.equal(store.cwPosition(later), 0);
+    account.applySyncDoc(doc);
+    check();
+    store.clearProgress(item.id);
+    assert.equal(store.cwResumeId(item.id), null);
+    const linked = structuredClone(doc), linkedWatch = linked.nativeSync.watches[owner];
+    linkedWatch.identityLinks = [[item.id, "tmdb:787878"]];
+    linkedWatch.contexts[later].metaId = "tmdb:787878";
+    linkedWatch.contexts[later].videoId = "tmdb:787878:1:5";
+    assert.ok(account.applySyncDoc(linked));
+    assert.equal(store.cwPosition("tmdb:787878:1:5"), 0, "a dismissed title cannot reappear under a linked sibling ID");
+    await advance(1000);
+    assert.equal(server.puts.length, 0);
+    assert.deepEqual(await server.read(), original);
+  });
+
   const progressSlots = (s) => ["03-own-A", "04-own-B"].map((prefix) => {
     const sample = nativeFixture.ownSlotCases.find(row => row.source.startsWith(prefix));
     const doc = structuredClone(sample.document), owner = doc.nativeSync.ownerProfileId, viewer = sample.playback.profileId;

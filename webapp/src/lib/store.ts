@@ -2,7 +2,7 @@ import type { Addon, MetaItem } from "./types";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
-import { nativeAddonIdentity, type NativeSyncProjection } from "./nativeSyncProjection";
+import { nativeAddonIdentity, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
 import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
@@ -730,14 +730,34 @@ function rawCW(target = mediaTarget()): CWEntry[] {
     const scope = profile.main ? "" : profile.id;
     const pending = nativePending().progress[scope];
     const pendingRemovals = pending?.tombstones ?? [];
-    const remote: CWEntry[] = (view.continueByProfile[profile.id] ?? []).filter((row) => typeof row.type === "string").map((row) => ({
+    const finishes = [...localTombstones, ...pendingRemovals].filter(isEpisodeFinish);
+    const fromNative = (row: NativeMediaItem): CWEntry => ({
       id: row.id, type: row.type!, name: row.name, poster: row.poster, resumeId: row.resumeId || row.id,
       position: (row.t ?? 0) / 1000, duration: (row.d ?? 0) / 1000, updatedAt: (row.updatedAt ?? 0) * 1000, nativeAccepted: true,
-    }));
+    });
+    const remote: CWEntry[] = [];
+    for (const row of view.continueByProfile[profile.id] ?? []) {
+      if (typeof row.type !== "string") continue;
+      const winner = fromNative(row);
+      if (!isTombstoned(winner, finishes)) {
+        remote.push(winner);
+        continue;
+      }
+      for (const alternate of view.episodeAlternatesByProfile?.[profile.id]?.[row.id] ?? []) {
+        if (alternate.type !== row.type) continue;
+        // Keep the title that won the native projection even when an identity link
+        // supplies a different provider's episode. Both keys must honor a dismissal.
+        const next = fromNative({ ...alternate, id: row.id });
+        if (!isTombstoned(next, finishes)) { remote.push(next); break; }
+      }
+    }
     const queued: CWEntry[] = (pending?.entries ?? []).map((row) => ({ id: row.id, type: row.type, name: row.name || row.id,
       poster: row.poster, resumeId: row.v, position: row.t, duration: row.d, updatedAt: row.lastWatched }));
     const byKey = new Map<string, CWEntry>();
-    for (const row of [...remote, ...readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY)), ...queued]) {
+    // Older writes copied the entire rail into local storage. A native-only row is
+    // authoritative only while it still appears in the current account projection.
+    const local = readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY)).filter(row => !row.nativeAccepted);
+    for (const row of [...remote, ...local, ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
       // A pending title dismissal owns the overlay until acknowledged. A finish yields to a newer rewatch.
@@ -897,7 +917,7 @@ export function recordProgress(
     if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
     return;
   }
-  const others = current.filter((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) !== resumeKey);
+  const others = current.filter((entry) => !entry.nativeAccepted && canonicalPlaybackIdentity(entry.resumeId, entry.type) !== resumeKey);
   const entry: CWEntry = {
     id: item.id,
     type: item.type,
@@ -954,7 +974,7 @@ export function clearProgress(id: string): void {
 
 function persistCW(key: string, entries: CWEntry[], played?: CWEntry): void {
   try {
-    localStorage.setItem(key, JSON.stringify(entries));
+    localStorage.setItem(key, JSON.stringify(entries.filter(row => !row.nativeAccepted)));
     if (played) rememberHomeProgress(key, [played]);
   } catch {
     /* storage disabled or full: best-effort */
