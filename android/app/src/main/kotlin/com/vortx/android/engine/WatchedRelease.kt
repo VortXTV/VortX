@@ -8,6 +8,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.usenet.UsenetReleaseMemory
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** A title's successor comes from episode coordinates, never the order of history writes. */
 internal fun automaticSuccessor(videos: List<Episode>, from: String): Episode? {
@@ -108,7 +109,12 @@ internal class WatchedRelease private constructor(
         val filename = row.filename?.substringAfterLast('/')?.substringAfterLast('\\')
         if (filename != null && absoluteEpisode.containsMatchIn(filename) &&
             filename.equals(source.filename?.substringAfterLast('/')?.substringAfterLast('\\'), ignoreCase = true)) return false
-        if (listOfNotNull(filename, row.title, row.description).any {
+        // Only a decoded media filename can contradict the episode. Folder names,
+        // query strings and opaque add-on identifiers do not describe the file.
+        val leaf = if (tier == Tier.DIRECT) row.url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()
+            ?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf { it.substringAfterLast('.', "").lowercase() in mediaExtensions } else null
+        if (listOfNotNull(filename, row.title, row.description, leaf).any {
                 DebridFileSelection.episodeClaim(it, expected) == false
             }) return false
         if (row.nativePlaybackToken == source.nativePlaybackToken || row.url != null && row.url == source.url) return false
@@ -127,6 +133,7 @@ internal class WatchedRelease private constructor(
     }
 
     companion object {
+        private val mediaExtensions = setOf("mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd")
         private val absoluteEpisode = Regex("""(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)""")
         private fun quality(value: Int) = if (value == 4000) 2160 else value
         private fun accessTier(row: StreamSource, cacheRevision: Long): Tier? = when {

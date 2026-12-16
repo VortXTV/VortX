@@ -27,6 +27,22 @@ class WatchedReleaseTest {
             continuity = StreamRanking.signature(watched), binge = watched.bingeGroup,
             prefs = SourcePrefsSnapshot.DEFAULT, automaticBinge = true)
 
+    @Test fun aDirectVideoLeafCanContradictTheAddOnEvenWhenTheSignatureChanges() {
+        fun eligible(path: String): Boolean = ranked(listOf(group.copy(streams = listOf(
+            next.copy(url = "https://cdn.invalid/$path", filename = "Show.S01E02.1080p.mkv")
+        )))).isNotEmpty()
+        val relisted = next.copy(url = "https://cdn.invalid/Show.S01E01.mkv?token=new")
+        assertTrue(ranked(listOf(group.copy(streams = listOf(relisted)))).isEmpty())
+        assertTrue(eligible("Show.S01E02.mkv?prior=Show.S01E01.mkv"))
+        assertTrue(eligible("Show.S01E01/video.mkv"))
+        assertTrue(eligible("opaque-S01E01-identifier?filename=Show.S01E03.mkv"))
+        assertTrue(eligible("Show.S01E01%2FShow.S01E02.mkv"))
+        for (leaf in listOf("Show.S01E01.mkv?token=new", "Show.%5301E03.MP4", "Show.S01E02-E03.mkv",
+            "Show%2FShow.1x01.webm", "show.Season%201%20Episode%203.m4v?next=S01E02")) {
+            assertTrue("conflicting media file: $leaf", !eligible(leaf))
+        }
+    }
+
     @Test fun aSharedReleaseIdCannotHideALowerResolutionOrSourceOrDifferentTeam() {
         val origin = watched.copy(filename = "Series.S01E01.1080p.BluRay.x264-TEAM.mkv")
         val seen = requireNotNull(WatchedRelease.capture(origin,
