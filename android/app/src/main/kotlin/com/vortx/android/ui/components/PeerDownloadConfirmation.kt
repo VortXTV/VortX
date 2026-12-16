@@ -37,7 +37,8 @@ internal fun PeerDownloadConfirmation(viewModel: DetailViewModel) {
             Text("${prompt.row.displayTitle} · Torrent file index ${prompt.offer.index}\n\n" +
                 "This device will connect directly to other peers. They can see your IP address. " +
                 "The transfer may upload data and use mobile data. Only download content you’re authorised to share.\n\n" +
-                "If interrupted, select the source again to restart.",
+                "If interrupted, choose the same file from Downloads and confirm again. " +
+                "VortX can reuse verified progress while the app stays open. Otherwise it starts from the beginning.",
                 modifier = Modifier.verticalScroll(rememberScrollState()))
         },
         dismissButton = {

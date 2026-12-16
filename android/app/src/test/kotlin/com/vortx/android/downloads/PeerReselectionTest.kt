@@ -13,37 +13,37 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
+// Provide the in-memory index only. No local file, transfer, native player or network is needed.
+@Suppress("UNCHECKED_CAST")
+internal fun withPeerIndexRow(shown: DownloadRecord, test: () -> Unit) {
+    val index = DownloadStore::class.java.getDeclaredField("_records").run {
+        isAccessible = true
+        get(DownloadStore) as MutableStateFlow<List<DownloadRecord>>
+    }
+    val gate = DownloadStore::class.java.getDeclaredField("hydrationGate").run {
+        isAccessible = true
+        get(DownloadStore) as OneTimeHydrationGate
+    }
+    val hydrated = OneTimeHydrationGate::class.java.getDeclaredField("hydrated").apply { isAccessible = true }
+    val wasHydrated = hydrated.getBoolean(gate)
+    val before = index.value
+    try {
+        gate.hydrate { }
+        index.value = listOf(shown)
+        test()
+    } finally {
+        index.value = before
+        hydrated.setBoolean(gate, wasHydrated)
+    }
+}
+
 class PeerReselectionTest {
     private val row = DownloadRecord(id = "peer", name = "Show", contentId = "tt456", videoId = "tt456:0:2",
         type = "series", season = 0, episode = 2, state = DownloadState.PAUSED, bytesDone = 42,
         localFilename = "peer.mp4", isTorrent = true, remoteURL = PeerDownload.MARKER)
 
-    // Provide the in-memory index only. No local file, transfer, native player or network is needed.
-    @Suppress("UNCHECKED_CAST")
-    private fun withRow(shown: DownloadRecord, test: () -> Unit) {
-        val index = DownloadStore::class.java.getDeclaredField("_records").run {
-            isAccessible = true
-            get(DownloadStore) as MutableStateFlow<List<DownloadRecord>>
-        }
-        val gate = DownloadStore::class.java.getDeclaredField("hydrationGate").run {
-            isAccessible = true
-            get(DownloadStore) as OneTimeHydrationGate
-        }
-        val hydrated = OneTimeHydrationGate::class.java.getDeclaredField("hydrated").apply { isAccessible = true }
-        val wasHydrated = hydrated.getBoolean(gate)
-        val before = index.value
-        try {
-            gate.hydrate { }
-            index.value = listOf(shown)
-            test()
-        } finally {
-            index.value = before
-            hydrated.setBoolean(gate, wasHydrated)
-        }
-    }
-
     @Test fun stoppedPeerOffersOnlyFreshSourceSelectionEvenIfPartialDataExists() {
-        for (shown in listOf(row, PeerDownload.interrupted(row))) withRow(shown) {
+        for (shown in listOf(row, PeerDownload.interrupted(row))) withPeerIndexRow(shown) {
             val action = DownloadStore.retryAction(shown)
             assertEquals("Choose source", action?.label)
             assertFalse(DownloadManager.supportsRowRetry(shown))
@@ -54,7 +54,7 @@ class PeerReselectionTest {
         }
     }
 
-    @Test fun staleEqualRowDoesNotAdoptANewMount() = withRow(row) {
+    @Test fun staleEqualRowDoesNotAdoptANewMount() = withPeerIndexRow(row) {
         assertNull(DownloadStore.retryAction(row.copy()))
     }
 
@@ -63,7 +63,7 @@ class PeerReselectionTest {
         val boundary = DownloadedSeasonBoundary(series, "$series:1:2", 1, 2, "$series:2:1", 123, series, 102, 201)
         val paused = row.copy(contentId = series, videoId = boundary.originVideoId, season = 1, seasonBoundary = boundary)
         val earlier = paused.copy(state = DownloadState.DOWNLOADING, transferGeneration = "old")
-        withRow(paused) {
+        withPeerIndexRow(paused) {
             val owner = checkNotNull(PlaybackOwnerEpoch.capture())
             val admission = checkNotNull(PeerReselection.open(paused, owner, viewer)?.continueWatchingAdmission)
             DownloadManager.rememberSeasonBoundary(earlier, null) { true }
@@ -71,7 +71,7 @@ class PeerReselectionTest {
             assertSame(paused, DownloadStore.record(paused.id))
         }
         val ordinary = paused.copy(remoteURL = "https://example.invalid/direct", isTorrent = false)
-        withRow(ordinary) {
+        withPeerIndexRow(ordinary) {
             DownloadManager.rememberSeasonBoundary(ordinary, null) { true }
             assertNull(DownloadStore.record(ordinary.id)?.seasonBoundary)
         }
@@ -83,7 +83,7 @@ class PeerReselectionTest {
         Episode("tt456:1:1", "One", 1, 1), episode,
     ))
 
-    @Test fun exactSpecialOpensTheOrdinaryPickerWithNoPlayOrResumeRequest() = withRow(row) {
+    @Test fun exactSpecialOpensTheOrdinaryPickerWithNoPlayOrResumeRequest() = withPeerIndexRow(row) {
         val item = checkNotNull(PeerReselection.open(row, checkNotNull(PlaybackOwnerEpoch.capture()), viewer))
         val admission = checkNotNull(item.continueWatchingAdmission)
         val target = checkNotNull(admission.peerTarget)
@@ -112,7 +112,7 @@ class PeerReselectionTest {
 
     @Test fun aMovieRequiresItsOwnIdAndNoEpisodeFields() {
         val movie = PeerDownload.interrupted(row.copy(type = "movie", videoId = row.contentId, season = null, episode = null))
-        withRow(movie) {
+        withPeerIndexRow(movie) {
             val item = checkNotNull(PeerReselection.open(movie, checkNotNull(PlaybackOwnerEpoch.capture()), viewer))
             val target = checkNotNull(item.continueWatchingAdmission?.peerTarget)
             assertNull(item.preferredEpisode)
@@ -124,7 +124,7 @@ class PeerReselectionTest {
         }
     }
 
-    @Test fun aPendingLookupCannotCrossRemovalViewerChangeOrAccountReturn() = withRow(row) {
+    @Test fun aPendingLookupCannotCrossRemovalViewerChangeOrAccountReturn() = withPeerIndexRow(row) {
         val owner = checkNotNull(PlaybackOwnerEpoch.capture())
         var permitted = false
         val access = DownloadedPolicyWitness { permitted }
@@ -139,7 +139,7 @@ class PeerReselectionTest {
                 detail
             })
             permitted = true
-            withRow(row.copy(state = DownloadState.COMPLETED)) { assertFalse(admission.isCurrent()) }
+            withPeerIndexRow(row.copy(state = DownloadState.COMPLETED)) { assertFalse(admission.isCurrent()) }
             assertNull(target.resolve(target.id, target.type, target.episode, admission::isCurrent) {
                 PlaybackOwnerEpoch.invalidate()
                 detail

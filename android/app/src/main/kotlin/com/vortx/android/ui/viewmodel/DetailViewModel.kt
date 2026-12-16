@@ -946,7 +946,8 @@ class DetailViewModel(
     internal fun confirmPeerDownload(prompt: PeerDownloadPrompt) {
         if (!_peerDownload.compareAndSet(prompt, null) || !prompt.current()) return
         val file = prompt.offer.confirm(prompt.owner, prompt.current) ?: return
-        _downloadNotice.value = DownloadManager.startPeer(prompt.row, file, prompt.current)
+        _downloadNotice.value = DownloadManager.startPeer(prompt.row, file, prompt.current,
+            continueWatchingAdmission?.peerTarget?.stoppedId)
     }
 
     internal class ServerDownloadPrompt(

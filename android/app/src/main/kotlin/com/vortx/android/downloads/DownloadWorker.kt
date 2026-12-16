@@ -498,17 +498,17 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val completedBytes: Long,
     )
 
-    /** The foreground confirmation owns this one GET. No Range reuse, redirects or provider retries. */
+    /** One newly confirmed GET. A verified partial may request its exact suffix from the built-in server. */
     private suspend fun transferPeer(record: DownloadRecord, generation: String, permit: PeerDownload): PreparedDownload =
         coroutineScope {
             val job = currentCoroutineContext()
             fun current() = job.isActive && !isStopped && permit.live() &&
                 DownloadManager.ownsTransfer(record.id, generation)
             ensureTransferAccess(record.id, generation)
-            val part = DownloadStore.partFileFor(record)
-            val destination = DownloadStore.fileFor(record)
             DownloadStore.ensureDownloadsDirectoryExists()
-            check(!part.exists() && !destination.exists() && current())
+            val part = DownloadStore.checkedPeerPart(record)
+            val destination = DownloadStore.fileFor(record)
+            check(current())
             activity?.connecting()
             // Cancel a blocked loopback read on viewer loss, even before another byte arrives.
             val monitor = launch(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
@@ -519,14 +519,14 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 }
             }
             try {
-                permit.transfer(applicationContext.cacheDir, ::current) { response ->
-                    val total = response.body.contentLength()
+                permit.transfer(applicationContext.cacheDir, ::current, part = part) { response ->
+                    val total = permit.range?.totalBytes ?: response.body.contentLength()
                     check(total > 0 && current())
                     checkNotNull(DownloadManager.handleTransferProgress(record.id, generation, checkStorage = true) {
                         it.copy(bytesTotal = total)
                     })
                     activity?.waiting(android.os.SystemClock.elapsedRealtime())
-                    writeBody({ response.body.byteStream() }, record, part, 0L, total, null, generation)
+                    writeBody({ response.body.byteStream() }, record, part, record.bytesDone, total, permit.range, generation)
                     check(current() && part.length() == total)
                     validateCompletedPartial(record.id, generation, part)
                     PreparedDownload(part, destination, total)
@@ -585,6 +585,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         var opened: RandomAccessFile? = null
         DownloadManager.performTransferFileMutation(record.id, generation) {
             try {
+                peer?.let { permit ->
+                    check(DownloadStore.checkedPeerPart(record) == partFile)
+                    permit.checkBeforeAppend()
+                }
                 opened = RandomAccessFile(partFile, "rw")
             } catch (error: Throwable) {
                 throw DownloadWriteException("Could not open the download file for writing", error)
@@ -598,7 +602,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 // seeking first and truncating second would leave the pointer's position depending on the old length.
                 // This drops any bytes past the resume point (a truncated or corrupt earlier attempt).
                 DownloadManager.performTransferFileMutation(record.id, generation) {
-                    out.setLength(startAt)
+                    if (peer == null) out.setLength(startAt) else check(out.length() == startAt)
                     out.seek(startAt)
                 }.requireAccess()
                 openBody().use { input ->
@@ -624,6 +628,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                         DownloadManager.performTransferFileMutation(record.id, generation) {
                             out.write(buffer, 0, read)
+                            if (read > 0) peer?.written(buffer, read)
                         }.requireAccess()
                         written += read
                         responseBytes += read

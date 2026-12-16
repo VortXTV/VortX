@@ -97,6 +97,19 @@ object DownloadStore {
      */
     fun partFileFor(record: DownloadRecord): File = File(downloadsDirectory(), "${record.localFilename}.part")
 
+    /** Recheck before opening for append. A peer never replaces a complete file or a pending reclaim. */
+    internal fun checkedPeerPart(record: DownloadRecord): File {
+        val files = checkNotNull(managedFilesFor(record))
+        val part = partFileFor(record)
+        check(files.part.name == part.name && files.tombstone.name == record.localFilename + RECLAIM_TOMBSTONE_SUFFIX)
+        fun absent(file: File) = java.nio.file.Files.notExists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        check(absent(files.media) && absent(files.tombstone))
+        check(!java.nio.file.Files.isSymbolicLink(part.toPath()))
+        if (record.bytesDone == 0L) check(absent(part))
+        else check(part.isFile && part.length() == record.bytesDone)
+        return part
+    }
+
     /**
      * Create the Downloads directory. THROWS on a real failure so the worker can surface a directory-creation
      * fault at the write step instead of a later opaque error, mirroring Apple's

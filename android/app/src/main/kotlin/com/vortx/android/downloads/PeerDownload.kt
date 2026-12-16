@@ -9,6 +9,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import java.io.File
 import java.io.IOException
 import java.net.Proxy
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -23,8 +24,38 @@ import okhttp3.Response
 internal class PeerDownload private constructor(
     private val initial: DownloadRecord,
     private val file: PeerDownloadFile,
+    private val prefix: PeerPartial?,
     private val clock: () -> Long,
 ) {
+    private val digest = MessageDigest.getInstance("SHA-256")
+    private var done = initial.bytesDone
+    private var total = initial.bytesTotal
+    private var verifiedFile: PeerPartial.VerifiedFile? = null
+    @Volatile private var damaged = false
+    var range: DownloadTransferPolicy.ContentRange? = null
+        private set
+
+    // The manager serialises successful disk writes with retirement, even between progress ticks.
+    fun written(buffer: ByteArray, count: Int) {
+        check(count > 0 && count <= total - done)
+        digest.update(buffer, 0, count)
+        done += count
+    }
+
+    fun checkBeforeAppend() {
+        if (prefix != null && verifiedFile?.unchanged() != true) {
+            damaged = true
+            error(RESELECT)
+        }
+    }
+
+    fun checkpoint(): PeerPartial? {
+        check(retired.get())
+        if (damaged || !file.owner.isActive || done !in 1 until total) return null
+        if (done == initial.bytesDone) return prefix
+        return PeerPartial(initial, file, done, total, digest.digest())
+    }
+
     private val grantedAt = clock()
     private val retired = AtomicBoolean()
     private val claimed = AtomicBoolean()
@@ -44,7 +75,8 @@ internal class PeerDownload private constructor(
 
     fun accepts(viewer: PlaybackOwnerToken?) = viewer === file.owner && live()
     fun claim(row: DownloadRecord, viewer: PlaybackOwnerToken?) =
-        accepts(viewer) && matches(row) && claimed.compareAndSet(false, true)
+        row.bytesDone == initial.bytesDone && row.bytesTotal == initial.bytesTotal &&
+            accepts(viewer) && matches(row) && claimed.compareAndSet(false, true)
 
     fun live() = !retired.get() && (sent.get() || clock() - grantedAt in 0L until 60_000L) && file.live()
     fun retire() {
@@ -58,10 +90,21 @@ internal class PeerDownload private constructor(
         current: () -> Boolean,
         runtime: PeerDownloadRuntime = PeerDownloadServer,
         calls: (Interceptor) -> Call.Factory = ::mediaClient,
+        part: File? = null,
         consume: suspend (Response) -> T,
     ): T {
         check(claimed.get() && started.compareAndSet(false, true))
         fun authorized() = live() && current() && file.mayStart()
+        if (prefix != null) {
+            check(authorized())
+            try {
+                verifiedFile = prefix.verify(checkNotNull(part), digest) { live() && current() }
+            } catch (failure: Exception) {
+                damaged = true
+                throw failure
+            }
+            check(authorized())
+        }
         val lifecycle = Mutex()
         return PeerDownloadServer.run(cache, runtime, lifecycle, ::authorized) { origin ->
             val url = "$origin/${file.hash}/${file.index}"
@@ -75,12 +118,23 @@ internal class PeerDownload private constructor(
                     if (!authorized() || !sent.compareAndSet(false, true)) throw IOException(RESELECT)
                     chain.proceed(chain.request())
                 })
-                val call = client.newCall(Request.Builder().url(url).header("Accept-Encoding", "identity").build())
+                val media = Request.Builder().url(url).header("Accept-Encoding", "identity")
+                if (prefix != null) media.header("Range", "bytes=$done-")
+                val call = client.newCall(media.build())
                 check(request.compareAndSet(null, call) && authorized())
                 call.execute().use { response ->
-                    check(sent.get() && live() && current() && response.code == 200 &&
+                    val encoding = response.headers("Content-Encoding")
+                    check(sent.get() && live() && current() &&
                         response.request.url.toString() == url && response.body.contentType()?.type == "video" &&
-                        response.body.contentLength() > 0)
+                        (encoding.isEmpty() || encoding.singleOrNull().equals("identity", ignoreCase = true)))
+                    if (prefix == null) {
+                        check(response.code == 200 && response.headers("Content-Range").isEmpty())
+                        total = response.body.contentLength()
+                        check(total > 0)
+                    } else {
+                        checkBeforeAppend()
+                        range = prefix.range(response)
+                    }
                     consume(response)
                 }
             } finally {
@@ -103,7 +157,7 @@ internal class PeerDownload private constructor(
             .readTimeout(60, TimeUnit.SECONDS).addNetworkInterceptor(guard).build()
 
         const val MARKER = "vortx-peer:offline"
-        const val RESELECT = "Select the torrent in Sources to restart this download."
+        const val RESELECT = "Select the torrent again in Sources to continue."
         /** Under the manager lock only a successful one-shot claim owns cleanup. A duplicate
          * leaves that worker alone, even when its own viewer or clock is already stale. */
         fun takeForWorker(transfer: PeerDownload?, current: DownloadRecord, observed: DownloadRecord,
@@ -123,10 +177,14 @@ internal class PeerDownload private constructor(
             row.copy(state = DownloadState.FAILED, transferGeneration = null, errorText = RESELECT)
 
         fun bind(row: DownloadRecord, file: PeerDownloadFile,
+                 prefix: PeerPartial? = null,
                  clock: () -> Long = android.os.SystemClock::elapsedRealtime): PeerDownload? {
-            if (row.transferGeneration.isNullOrBlank() || row.bytesDone != 0L || row.bytesTotal != 0L ||
+            if (prefix == null) {
+                if (row.bytesDone != 0L || row.bytesTotal != 0L) return null
+            } else if (!prefix.matches(row, file)) return null
+            if (row.transferGeneration.isNullOrBlank() ||
                 row.representationETag != null || row.localFilename != "${row.id}.mp4") return null
-            return PeerDownload(row, file, clock).takeIf { it.matches(row) && file.claim() }
+            return PeerDownload(row, file, prefix, clock).takeIf { it.matches(row) && file.claim() }
         }
     }
 }

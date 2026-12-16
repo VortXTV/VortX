@@ -15,6 +15,7 @@ internal class PeerReselection private constructor(
     val id: String,
     val type: MediaType,
     val episode: PreferredEpisode?,
+    val stoppedId: String,
 ) {
     fun accepts(detail: MetaDetail?): Boolean {
         if (detail == null || detail.id != id || detail.type != type || detail.hasEpisodeChoices) return false
@@ -43,7 +44,7 @@ internal class PeerReselection private constructor(
             if (!supports(row) || !current()) return null
             val hint = if (row.type == "series") PreferredEpisode(checkNotNull(row.season),
                 checkNotNull(row.episode), row.videoId) else null
-            val target = PeerReselection(row.contentId, MediaType.fromId(row.type), hint)
+            val target = PeerReselection(row.contentId, MediaType.fromId(row.type), hint, row.id)
             val admission = ContinueWatchingAdmission(peerTarget = target) { current() && viewer.isCurrent() }
             if (!admission.isCurrent()) return null
             return MetaItem(target.id, target.type, row.name, preferredEpisode = hint, continueWatchingAdmission = admission)
