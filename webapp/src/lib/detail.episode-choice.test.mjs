@@ -27,7 +27,7 @@ globalThis.HTMLElement = class extends EventTarget {};
 globalThis.document = createFakeDom({ Base: HTMLElement }).document;
 // Real provider-order admission needs an empty browser tab, distinct from inaccessible storage.
 globalThis.sessionStorage = new Storage();
-globalThis.location = { hash: "#/", href: "https://web.invalid/" };
+globalThis.location = { hash: "#/", href: "https://web.vortx.tv/", origin: "https://web.vortx.tv" };
 globalThis.history = { replaceState(_s, _t, url) { location.hash = url; } };
 const saved = new Map();
 globalThis.localStorage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
