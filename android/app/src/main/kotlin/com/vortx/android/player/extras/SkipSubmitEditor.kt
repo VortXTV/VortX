@@ -33,6 +33,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.formatTime
 import com.vortx.android.skip.SkipDBClient
 import com.vortx.android.skip.SkipTimestampService
+import com.vortx.android.skip.mountedSkipIdentity
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -68,7 +69,14 @@ internal fun skipSubmissionVideoId(playable: Playable): String? {
     val season = skipSubmissionSeason(playable)
     // A saved row has no online catalogue selection to corroborate an opaque episode ID.
     val saved = admission != null || (playable.watchPartyVideoId == null && context?.nativeSessionRevision == null)
-    if (saved && ref.isSeries && video != "${ref.imdb}:$season:${ref.episode}") return null
+    if (ref.isSeries && video != "${ref.imdb}:$season:${ref.episode}") {
+        // An opaque online ID can name more than one catalogue row. Verify the selection,
+        // keeping the original IMDb reference as the only submission key.
+        if (saved) return null
+        val selected = playable.mountedSkipIdentity() ?: return null
+        if (selected.metaId != ref.imdb || selected.videoId != video ||
+            selected.season != season || selected.episode != ref.episode) return null
+    }
     if (context != null && (context.contentId != ref.imdb || context.videoId != video ||
             context.type != (if (ref.isSeries) "series" else "movie") ||
             (context.season != null && context.season != season) ||
