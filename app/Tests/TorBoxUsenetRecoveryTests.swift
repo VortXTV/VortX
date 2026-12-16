@@ -307,6 +307,37 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
                                 .init(id: 7, name: "Show.S02E33.mkv", size: 3000),
                                 .init(id: 9, name: "Show.S02E35.mkv", size: 2000)
                                ], session: session, episode: .init(season: 2, episode: 34))
+        let target = DebridEpisode(season: 2, episode: 34)
+        try await selectorCase("folder only is not episode evidence", selector: nil, selected: nil,
+                               videos: [.init(id: 9, name: "Show.S02E34/opaque.mkv", size: 2000)],
+                               session: session, episode: target)
+        try await selectorCase("a parent-only regex cannot identify an opaque member", selector: "/S02E34/i", selected: nil,
+                               videos: [.init(id: 9, name: "Show.S02E34/opaque.mkv", size: 2000)],
+                               session: session, episode: target)
+        try await selectorCase("a selector spanning the actual member preserves an explicit remap",
+                               selector: "/^Show.S02E34\\/opaque.mkv$/", selected: 9,
+                               videos: [.init(id: 9, name: "Show.S02E34/opaque.mkv", size: 2000)],
+                               session: session, episode: target)
+        try await selectorCase("removing a sample cannot manufacture a unique wrong-episode remap", selector: "/Show/i",
+                               selected: nil, videos: [.init(id: 7, name: "Show.S02E34.sample.mkv", size: 3000),
+                                                       .init(id: 9, name: "Show.S02E33.mkv", size: 2000)],
+                               session: session, episode: target)
+        try await selectorCase("unique selector cannot promote a sample", selector: "/Show/i", selected: nil,
+                               videos: [.init(id: 9, name: "Show.S02E34.SampleClip.mkv", size: 2000)],
+                               session: session, episode: target)
+        for name in ["Show.S02E34Sample.mkv", "Show.S02E34.1080pSample.mkv", "Show.S02E34.4KSample.mkv",
+                     "Show.S02E34.Sample4K.mkv", "Show.S02E34.SampleClip01.mkv"] {
+            try await selectorCase("a unique remap cannot select \(name)", selector: "/Show/i", selected: nil,
+                                   videos: [.init(id: 9, name: name, size: 2000)], session: session, episode: target)
+        }
+        try await selectorCase("select a complete episode alongside a sample", selector: nil, selected: 9,
+                               videos: [.init(id: 7, name: "Show.S02E34.sample720p.mkv", size: 3000),
+                                        .init(id: 9, name: "Sample Pack/Show.S02E34.mkv", size: 2000)],
+                               session: session, episode: target)
+        try await selectorCase("overlong unrelated path vetoes even an explicit selection", selector: "/Show/i", selected: nil,
+                               videos: [.init(id: 7, name: String(repeating: "a", count: 4097), size: 100),
+                                        .init(id: 9, name: "Show.S02E34.mkv", size: 2000)],
+                               session: session, episode: target)
     }
 
     static func pendingSelectorCase(session: URLSession) async throws {

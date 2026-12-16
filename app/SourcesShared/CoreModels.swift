@@ -1663,7 +1663,7 @@ enum EpisodePlaybackIdentity {
     }
 
     private static func episodeMatchScore(filename: String, season: Int, episode: Int) -> Int {
-        let lower = filename.lowercased()
+        let lower = normalizedFileIdentity(filename).name
         let sxe = "(?<![0-9])s0*\(season)e0*\(episode)(?![0-9])"
         if lower.range(of: sxe, options: .regularExpression) != nil { return 3 }
         let oneX = "(?<![0-9])\(season)x0*\(episode)(?![0-9])"

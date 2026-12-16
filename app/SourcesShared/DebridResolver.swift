@@ -73,6 +73,47 @@ struct DebridFile: Sendable, Equatable {
     let size: Int64
     let mimetype: String?
 
+    /// Count every row, including non-video files. A repeated provider basename is already
+    /// included in the path. A distinct alias consumes its own share of the inventory.
+    struct InventoryBudget {
+        static let maximumRows = 16_384
+        private var remaining = 8 * 1024 * 1024
+
+        mutating func admit(_ name: String?, _ shortName: String?) -> Bool {
+            let path = name ?? "", alias = shortName ?? ""
+            let count = path.utf8.count, extra = alias.utf8.count
+            guard count <= 4096, extra <= 4096 else { return false }
+            remaining -= count
+            if extra > 0, !alias.utf8.elementsEqual(path.utf8) {
+                let leaf = path.utf8.lastIndex { $0 == 47 || $0 == 92 }.map { path.utf8.index(after: $0) } ?? path.startIndex
+                if !alias.utf8.elementsEqual(path.utf8[leaf...]) { remaining -= extra }
+            }
+            return remaining >= 0
+        }
+    }
+
+    static func withinBudget(_ files: [DebridFile]) -> Bool {
+        var budget = InventoryBudget()
+        return files.count <= InventoryBudget.maximumRows && files.allSatisfy { budget.admit($0.name, $0.shortName) }
+    }
+
+    fileprivate static let episodeExpression = try? NSRegularExpression(
+        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
+    )
+    private static let sample = try? NSRegularExpression(
+        pattern: #"(?i)(?:^|[^\p{L}\p{N}]|[0-9][pik]?)sample(?:s|clip)?(?:[0-9]+[pik]?)?(?=$|[^\p{L}\p{N}])"#
+    )
+
+    var isSample: Bool {
+        guard let pattern = Self.sample else { return true }
+        return [name, shortName].contains { raw in
+            let path = raw.removingPercentEncoding ?? raw
+            guard let leaf = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { return false }
+            let label = String(leaf)
+            return pattern.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil
+        }
+    }
+
     /// A second record for the same hash cannot overwrite conflicting evidence.
     /// Keep an empty entry so further duplicates stay unconfirmed for this round.
     static func recordCacheHit(_ files: [DebridFile], hash: String, requested: Set<String>,
@@ -80,7 +121,7 @@ struct DebridFile: Sendable, Equatable {
         let key = hash.lowercased()
         guard !key.isEmpty, requested.contains(key) else { return }
         var ids = Set<Int>()
-        let valid = hits[key] == nil && files.allSatisfy { $0.id >= 0 && $0.size >= 0 && ids.insert($0.id).inserted }
+        let valid = hits[key] == nil && withinBudget(files) && files.allSatisfy { $0.id >= 0 && $0.size >= 0 && ids.insert($0.id).inserted }
         hits[key] = valid ? files : []
     }
 
@@ -354,6 +395,59 @@ enum DebridResolve {
         try Task.checkCancellation()
     }
 
+    protocol InventoryRow: Decodable {
+        var inventoryNames: (String?, String?) { get }
+    }
+
+    /// Reject a whole inventory rather than turning a partial prefix into a unique match.
+    struct Inventory<Row: InventoryRow>: Decodable {
+        let rows: [Row]
+
+        init(from decoder: Decoder) throws {
+            var list = try decoder.unkeyedContainer()
+            let limit = DebridFile.InventoryBudget.maximumRows
+            guard (list.count ?? 0) <= limit else { throw DebridError.noMatchingFile }
+            var budget = DebridFile.InventoryBudget()
+            var decoded: [Row] = []
+            while !list.isAtEnd {
+                guard decoded.count < limit else { throw DebridError.noMatchingFile }
+                let row = try list.decode(Row.self)
+                let (path, alias) = row.inventoryNames
+                guard budget.admit(path, alias) else { throw DebridError.noMatchingFile }
+                decoded.append(row)
+            }
+            rows = decoded
+        }
+    }
+
+    /// Allow room for the file metadata and JSON framing in addition to the path budget.
+    /// Content-Length can be absent or describe compressed bytes. Bound the delivered bytes too.
+    static func decodeProvider<T: Decodable>(_ session: URLSession, _ req: URLRequest,
+                                              isolation: isolated (any Actor)? = #isolation) async throws -> T {
+        try await InstalledServiceRequest.check()
+        let (bytes, response) = try await session.bytes(for: req, delegate: nil)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let limit = 16 * 1024 * 1024
+        var data = Data()
+        do {
+            if code == 401 || code == 403 { throw DebridError.invalidKey }
+            guard (200...299).contains(code) else { throw DebridError.providerError("HTTP \(code)") }
+            guard response.expectedContentLength <= limit else { throw DebridError.noMatchingFile }
+            for try await byte in bytes {
+                guard data.count < limit else { throw DebridError.noMatchingFile }
+                if data.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+                data.append(byte)
+            }
+            try Task.checkCancellation()
+        } catch {
+            bytes.task.cancel()
+            throw error
+        }
+        do { return try JSONDecoder().decode(T.self, from: data) }
+        catch let error as DebridError { throw error }
+        catch { throw DebridError.providerError("decode: \(error.localizedDescription)") }
+    }
+
     /// Build a minimal magnet from an infohash (+ optional name / trackers). The `xt=urn:btih:` alone is
     /// enough for every provider's add/cache-check.
     static func magnet(forHash hash: String, name: String? = nil, trackers: [String] = []) -> String {
@@ -373,6 +467,7 @@ enum DebridResolve {
     /// episode or an ambiguous movie pack into a winner by size or a source-array index.
     static func verifiedFile(_ files: [DebridFile], episode: DebridEpisode?, fileID: Int? = nil,
                              deliberatePlay: Bool = false) -> DebridFile? {
+        guard DebridFile.withinBudget(files) else { return nil }
         let videos = files.filter { $0.isVideo && $0.size > 0 && $0.id >= 0 }
         let selected: DebridFile?
         if let fileID {
@@ -392,8 +487,8 @@ enum DebridResolve {
             // video remains ambiguous, and link renewal needs exact IDs for multi-file movies.
             guard deliberatePlay else { return nil }
             let features = videos.filter { file in
-                ![file.name, file.shortName].contains { name in
-                    name.range(of: #"(?i)(?:^|[\\/._ -])(?:samples?|extras?)(?=$|[\\/._ -])"#,
+                !file.isSample && ![file.name, file.shortName].contains { name in
+                    name.range(of: #"(?i)(?:^|[\\/._ -])extras?(?=$|[\\/._ -])"#,
                                options: .regularExpression) != nil
                 }
             }
@@ -403,7 +498,7 @@ enum DebridResolve {
         } else {
             selected = pickFile(videos, episode: episode)
         }
-        guard let selected, files.filter({ $0.id == selected.id }).count == 1,
+        guard let selected, !selected.isSample, files.filter({ $0.id == selected.id }).count == 1,
               episodeMatches(selected, episode: episode) else { return nil }
         return selected
     }
@@ -418,9 +513,8 @@ enum DebridResolve {
         guard let expected = EpisodePlaybackIdentity.provenEpisodeNumbers(
             season: episode.season, episode: episode.episode
         ) else { return false }
-        let pattern = #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
         let continuation = #"(?i)^(?:[\s._+&\p{Pd}]*(?:e(?:p(?:isode)?)?|x)[\s._\p{Pd}]*[0-9]{1,4}|[\s._]*[\p{Pd}+&][\s._]*[0-9]{1,4}|[\s._\p{Pd}]*(?:and|to)[\s._\p{Pd}]+(?:e)?[0-9]{1,4})(?:v[0-9]{1,2})?(?:[^a-z0-9]|$)"#
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return false }
+        guard let expression = DebridFile.episodeExpression else { return false }
         func matchesRecognizableEpisode(in name: String) -> Bool? {
             let text = name as NSString
             let matches = expression.matches(in: name, range: NSRange(location: 0, length: text.length))
@@ -471,12 +565,17 @@ enum DebridResolve {
                 guard matches else { return false }
                 recognizedBasename = true
             }
-            if let absolute, let actual = absoluteNumber(basename), absolute != actual { return false }
+            if let absolute, let actual = absoluteNumber(basename) {
+                guard absolute == actual else { return false }
+                recognizedBasename = true
+            }
         }
         // Check each directory independently. A season pack may enclose a proven member, but a
         // single conflicting parent or an out-of-range pack cannot confirm the same file.
         let pack = #"(?i)(?<![0-9])s([0-9]{1,4})e([0-9]{1,4})\s*\p{Pd}\s*e?([0-9]{1,4})(?![a-z0-9])"#
         for directory in Set(paths.flatMap({ $0.dropLast() })) {
+            if directory.range(of: #"(?i)^(?:s|season[ ._-]*)[0-9]{1,4}$"#, options: .regularExpression) != nil,
+               Int(directory.filter(\.isNumber)) != expected.season { return false }
             guard matchesRecognizableEpisode(in: directory) == false else { continue }
             guard recognizedBasename, let range = directory.range(of: pack, options: .regularExpression),
                   matchesRecognizableEpisode(in: directory.replacingCharacters(in: range, with: " ")) == nil else { return false }
@@ -484,22 +583,27 @@ enum DebridResolve {
             guard numbers.count == 3, numbers[0] == expected.season,
                   numbers[1] <= expected.episode, expected.episode <= numbers[2] else { return false }
         }
-        return true
+        // A direct stream is already tied to the episode. Its optional label is a veto only.
+        // For a provider inventory, neither a directory nor a sole file is positive proof.
+        return directRow || recognizedBasename
     }
 
     static func pickFile(_ files: [DebridFile], episode: DebridEpisode?) -> DebridFile? {
-        let candidates = files.enumerated().map { offset, file in
-            EpisodePlaybackIdentity.FileCandidate(
+        guard DebridFile.withinBudget(files) else { return nil }
+        let candidates = files.enumerated().compactMap { offset, file -> EpisodePlaybackIdentity.FileCandidate? in
+            guard file.isVideo, !file.isSample, episodeMatches(file, episode: episode) else { return nil }
+            return EpisodePlaybackIdentity.FileCandidate(
                 offset: offset,
                 name: file.name.isEmpty ? file.shortName : file.name,
                 size: file.size,
-                isVideo: file.isVideo
+                isVideo: true
             )
         }
+        // Every remaining edition proved the episode. Only an exact file hint may break a tie.
+        if episode != nil, candidates.count > 1,
+           episode?.sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { return nil }
         guard let offset = EpisodePlaybackIdentity.pickFileOffset(
-            candidates,
-            season: episode?.season,
-            episode: episode?.episode,
+            candidates, season: nil, episode: nil,
             sourceFilename: episode?.sourceFilename
         ), files.indices.contains(offset) else { return nil }
         return files[offset]
@@ -528,8 +632,9 @@ actor TorBoxResolver: DebridResolving {
     private struct Envelope<T: Decodable>: Decodable { let success: Bool; let data: T? }
     private struct Cached: Decodable {
         let hash: String
-        let files: [File]?
-        struct File: Decodable {
+        let files: DebridResolve.Inventory<File>?
+        struct File: DebridResolve.InventoryRow {
+            var inventoryNames: (String?, String?) { (name, shortName) }
             let id: Int; let name: String?; let size: Int64?; let mimetype: String?
             let shortName: String?
             enum CodingKeys: String, CodingKey { case id, name, size, mimetype; case shortName = "short_name" }
@@ -541,7 +646,7 @@ actor TorBoxResolver: DebridResolving {
     }
     private struct Item: Decodable {
         let id: Int; let hash: String?; let downloadFinished: Bool?; let downloadPresent: Bool?; let downloadState: String?
-        let files: [Cached.File]?
+        let files: DebridResolve.Inventory<Cached.File>?
         enum CodingKeys: String, CodingKey {
             case id, hash, files
             case downloadFinished = "download_finished", downloadPresent = "download_present"
@@ -571,7 +676,7 @@ actor TorBoxResolver: DebridResolving {
             guard env.success, let rows = env.data else { throw DebridError.providerError("Invalid cache response") }
             let requested = Set(chunk.map { $0.lowercased() })
             for row in rows {
-                DebridFile.recordCacheHit((row.files ?? []).map(file(from:)), hash: row.hash, requested: requested, in: &out)
+                DebridFile.recordCacheHit((row.files?.rows ?? []).map(file(from:)), hash: row.hash, requested: requested, in: &out)
             }
         }
         return out
@@ -622,7 +727,7 @@ actor TorBoxResolver: DebridResolving {
                           deliberatePlay: Bool = false, listedFile: DebridFile? = nil)
         async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         guard item.id > 0, item.hash?.lowercased() == hash, item.ready else { throw DebridError.notReady }
-        let files = (item.files ?? []).map(file(from:))
+        let files = (item.files?.rows ?? []).map(file(from:))
         guard let pick = DebridResolve.verifiedFile(files, episode: episode, fileID: fileID, deliberatePlay: deliberatePlay) else {
             throw DebridError.noMatchingFile
         }
@@ -711,13 +816,7 @@ actor TorBoxResolver: DebridResolving {
     }
 
     private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
-        try await InstalledServiceRequest.check()
-        let (data, response) = try await session.data(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 || code == 403 { throw DebridError.invalidKey }
-        guard (200...299).contains(code) else { throw DebridError.providerError("HTTP \(code)") }
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw DebridError.providerError("decode: \(error.localizedDescription)") }
+        try await DebridResolve.decodeProvider(session, req)
     }
 }
 
@@ -856,8 +955,9 @@ actor TorBoxUsenetResolver {
     private struct Envelope<T: Decodable>: Decodable { let success: Bool; let data: T? }
     private struct Cached: Decodable {
         let hash: String
-        let files: [File]?
-        struct File: Decodable {
+        let files: DebridResolve.Inventory<File>?
+        struct File: DebridResolve.InventoryRow {
+            var inventoryNames: (String?, String?) { (name, shortName) }
             let id: Int; let name: String?; let size: Int64?; let mimetype: String?
             let shortName: String?
             enum CodingKeys: String, CodingKey { case id, name, size, mimetype; case shortName = "short_name" }
@@ -866,7 +966,7 @@ actor TorBoxUsenetResolver {
     private typealias Created = TorBoxUsenetWire.Created
     private struct Item: Decodable {
         let id: Int; let hash: String?; let downloadFinished: Bool?; let downloadPresent: Bool?; let downloadState: String?
-        let files: [Cached.File]?
+        let files: DebridResolve.Inventory<Cached.File>?
         /// From 0 to 1, and seconds left. Read leniently: an odd value never fails the job read.
         let progress: TorBoxUsenetWire.LenientNumber?
         let eta: TorBoxUsenetWire.LenientNumber?
@@ -899,7 +999,7 @@ actor TorBoxUsenetResolver {
             guard env.success, let rows = env.data else { throw DebridError.providerError("Invalid cache response") }
             let requested = Set(chunk.map { $0.lowercased() })
             for row in rows {
-                DebridFile.recordCacheHit((row.files ?? []).map(file(from:)), hash: row.hash, requested: requested, in: &out)
+                DebridFile.recordCacheHit((row.files?.rows ?? []).map(file(from:)), hash: row.hash, requested: requested, in: &out)
             }
         }
         return out
@@ -983,9 +1083,9 @@ actor TorBoxUsenetResolver {
         // follows it with progress up to the wait's limit; everyone else gets the short bounded check.
         let id: Int
         let files: [DebridFile]
-        if let existing, existing.ready, !(existing.files ?? []).isEmpty {
+        if let existing, existing.ready, !(existing.files?.rows ?? []).isEmpty {
             id = existing.id
-            files = (existing.files ?? []).map(file(from:))
+            files = (existing.files?.rows ?? []).map(file(from:))
             wait?.onUpdate(.progress(TorBoxUsenetProgress.observe(state: existing.downloadState, progress: nil,
                                                                   eta: nil, ready: true)))
         } else if let wait {
@@ -1032,7 +1132,7 @@ actor TorBoxUsenetResolver {
         // A lookup failure is not permission to submit another download.
         if let item = try await fetchItem(hash: key) {
             try await validateOwner(ownerIsCurrent)
-            let ready = item.ready && !(item.files ?? []).isEmpty
+            let ready = item.ready && !(item.files?.rows ?? []).isEmpty
             if TorBoxUsenetProgress.isTerminalFailure(item.downloadState) {
                 throw DebridError.providerError(Self.jobFailed)
             }
@@ -1109,6 +1209,7 @@ actor TorBoxUsenetResolver {
     /// Raw fileIdx remains provenance: provider IDs/order are independent of the source NZB.
     private func pickUsenetFile(_ files: [DebridFile], selector: NSRegularExpression?,
                                 fileIdx: Int?, episode: DebridEpisode?) -> DebridFile? {
+        guard DebridFile.withinBudget(files) else { return nil }
         if let selector {
             // Providers may include a containing folder only in name, or expose just short_name.
             let named = files.filter { f in
@@ -1116,13 +1217,24 @@ actor TorBoxUsenetResolver {
                     !name.isEmpty && selector.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
                 }
             }
-            let matched = named.filter { DebridResolve.episodeMatches($0, episode: episode) }
-            if let strict = DebridResolve.pickFile(matched, episode: episode) { return strict }
+            if let episode, let strict = DebridResolve.pickFile(named, episode: episode) { return strict }
             // Strict found nothing: follow the add-on's own episode mapping when its pattern names exactly
             // one video, the Stremio contract for `fileMustInclude`. Anime packs number episodes differently
             // from the catalogue (catalogue S2 E53 can be a file named S04E36), and the add-on maps them.
             // A pattern naming several videos stays fail-closed rather than guessing.
-            return named.count == 1 ? named[0] : nil
+            guard named.count == 1, let only = named.first, !only.isSample else { return nil }
+            // A remap can span a directory and its file, but matching just the container
+            // cannot make an unlabelled member the requested episode.
+            guard episode == nil || [only.name, only.shortName].contains(where: { name in
+                let start = ["/", "\\", "%2f", "%5c"].compactMap {
+                    name.range(of: $0, options: [.backwards, .caseInsensitive])?.upperBound
+                }.max() ?? name.startIndex
+                let leaf = NSRange(start..., in: name)
+                return selector.matches(in: name, range: NSRange(name.startIndex..., in: name)).contains {
+                    NSIntersectionRange($0.range, leaf).length > 0
+                }
+            }) else { return nil }
+            return only
         }
         return DebridResolve.pickFile(files, episode: episode)
     }
@@ -1278,11 +1390,11 @@ actor TorBoxUsenetResolver {
         guard item.id > 0, authoritativeHash == nil || item.hash?.lowercased() == authoritativeHash else {
             throw DebridError.noMatchingFile
         }
-        let ready = item.ready && !(item.files ?? []).isEmpty
+        let ready = item.ready && !(item.files?.rows ?? []).isEmpty
         jobs.setJob(key, Job(id: item.id, waiting: !ready, ready: ready, authoritativeHash: authoritativeHash))
         let progress = TorBoxUsenetProgress.observe(state: item.downloadState, progress: item.progress?.value,
                                                     eta: item.eta?.value, ready: ready)
-        if ready { return (item, progress, (item.files ?? []).map(file(from:))) }
+        if ready { return (item, progress, (item.files?.rows ?? []).map(file(from:))) }
         if progress.stage == .failed {
             jobs.setJob(key, nil)
             throw DebridError.providerError(Self.jobFailed)
@@ -1299,13 +1411,7 @@ actor TorBoxUsenetResolver {
     }
 
     private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
-        try await InstalledServiceRequest.check()
-        let (data, response) = try await session.data(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 || code == 403 { throw DebridError.invalidKey }
-        guard (200...299).contains(code) else { throw DebridError.providerError("HTTP \(code)") }
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw DebridError.providerError("decode: \(error.localizedDescription)") }
+        try await DebridResolve.decodeProvider(session, req)
     }
 }
 
@@ -1335,9 +1441,12 @@ actor RealDebridResolver: DebridResolving {
         let id: String
         let hash: String
         let status: String
-        let files: [F]?
+        let files: DebridResolve.Inventory<F>?
         let links: [String]?
-        struct F: Decodable { let id: Int; let path: String; let bytes: Int64; let selected: Int }
+        struct F: DebridResolve.InventoryRow {
+            let id: Int; let path: String; let bytes: Int64; let selected: Int
+            var inventoryNames: (String?, String?) { (path, nil) }
+        }
     }
     private struct Unrestrict: Decodable { let download: String }
 
@@ -1355,7 +1464,7 @@ actor RealDebridResolver: DebridResolving {
             let i: Info = try await get("\(Self.base)/torrents/info/\(id)")
             guard i.id == id, i.hash.lowercased() == infoHash.lowercased() else { throw DebridError.noMatchingFile }
             if ["magnet_error", "error", "virus", "dead"].contains(i.status) { throw DebridError.providerError("status \(i.status)") }
-            if let fs = i.files, !fs.isEmpty { fileList = fs; break }
+            if let fs = i.files?.rows, !fs.isEmpty { fileList = fs; break }
         }
         guard !fileList.isEmpty else { throw DebridError.notReady }
         // Pick the ONE target file (DebridFile.id = RD's own file id) by the episode/size heuristic over the
@@ -1379,9 +1488,9 @@ actor RealDebridResolver: DebridResolving {
             guard i.id == id, i.hash.lowercased() == infoHash.lowercased() else { throw DebridError.noMatchingFile }
             if ["magnet_error", "error", "virus", "dead"].contains(i.status) { throw DebridError.providerError("status \(i.status)") }
             if i.status == "downloaded" {
-                let selected = (i.files ?? []).filter { $0.selected == 1 }
+                let selected = (i.files?.rows ?? []).filter { $0.selected == 1 }
                 guard selected.count == 1, let file = selected.first, file.id == pick.id,
-                      i.files?.filter({ $0.id == pick.id }).count == 1,
+                      i.files?.rows.filter({ $0.id == pick.id }).count == 1,
                       file.path == pick.name, file.bytes == pick.size,
                       i.links?.count == 1, let only = i.links?.first, !only.isEmpty else {
                     throw DebridError.noMatchingFile
@@ -1468,7 +1577,7 @@ actor AllDebridResolver: DebridResolving {
             guard let env: Env<InstantData> = try? await get(authed("/magnet/instant", items)),
                   env.status == "success", let magnets = env.data?.magnets else { continue }
             for m in magnets where (m.instant ?? false) {
-                let files = (m.files ?? []).compactMap { f -> DebridFile? in
+                let files = (m.files?.rows ?? []).compactMap { f -> DebridFile? in
                     guard let n = f.n else { return nil }
                     return DebridFile(id: 0, name: n, shortName: (n as NSString).lastPathComponent, size: f.s ?? 0, mimetype: nil)
                 }
@@ -1486,8 +1595,11 @@ actor AllDebridResolver: DebridResolving {
         struct InstantMagnet: Decodable {
             let hash: String
             let instant: Bool?
-            let files: [IFile]?
-            struct IFile: Decodable { let n: String?; let s: Int64? }
+            let files: DebridResolve.Inventory<IFile>?
+            struct IFile: DebridResolve.InventoryRow {
+                let n: String?; let s: Int64?
+                var inventoryNames: (String?, String?) { (n, nil) }
+            }
         }
     }
     private struct UploadData: Decodable { let magnets: [UpMagnet]?; struct UpMagnet: Decodable { let id: Int? } }
@@ -1497,10 +1609,13 @@ actor AllDebridResolver: DebridResolving {
             let id: Int
             let hash: String
             let statusCode: Int?
-            let links: [Link]?
+            let links: DebridResolve.Inventory<Link>?
             enum CodingKeys: String, CodingKey { case id, hash, statusCode, links }
         }
-        struct Link: Decodable { let link: String; let filename: String?; let size: Int64? }
+        struct Link: DebridResolve.InventoryRow {
+            let link: String; let filename: String?; let size: Int64?
+            var inventoryNames: (String?, String?) { (filename, nil) }
+        }
     }
     private struct UnlockData: Decodable { let link: String? }
 
@@ -1515,7 +1630,7 @@ actor AllDebridResolver: DebridResolving {
             let st: Env<StatusData> = try await get(authed("/magnet/status", [URLQueryItem(name: "id", value: String(id))]))
             guard st.status == "success", let m = st.data?.magnets,
                   m.id == id, m.hash.lowercased() == infoHash.lowercased() else { throw DebridError.noMatchingFile }
-            if m.statusCode == 4, let ls = m.links, !ls.isEmpty { links = ls; break }   // 4 = Ready
+            if m.statusCode == 4, let ls = m.links?.rows, !ls.isEmpty { links = ls; break }   // 4 = Ready
             if let sc = m.statusCode, sc >= 5 { throw DebridError.providerError("status \(sc)") }   // 5+ = error/expired
         }
         guard !links.isEmpty else { throw DebridError.notReady }
@@ -1597,8 +1712,9 @@ actor PremiumizeResolver: DebridResolving {
 
     private struct DirectDL: Decodable {
         let status: String
-        let content: [Item]?
-        struct Item: Decodable {
+        let content: DebridResolve.Inventory<Item>?
+        struct Item: DebridResolve.InventoryRow {
+            var inventoryNames: (String?, String?) { (path, nil) }
             let path: String?; let size: Int64?; let link: String?; let streamLink: String?
             enum CodingKeys: String, CodingKey { case path, size, link; case streamLink = "stream_link" }
         }
@@ -1608,7 +1724,7 @@ actor PremiumizeResolver: DebridResolving {
         try await DebridResolve.validateSubmission()
         let dl: DirectDL = try await form("/transfer/directdl", ["src": magnet])
         guard dl.status == "success" else { throw DebridError.providerError("directdl \(dl.status)") }
-        guard let content = dl.content, !content.isEmpty else { throw DebridError.notReady }
+        guard let content = dl.content?.rows, !content.isEmpty else { throw DebridError.notReady }
         let dfiles = content.enumerated().map { idx, c -> DebridFile in
             let name = c.path ?? ""
             return DebridFile(id: idx, name: name, shortName: (name as NSString).lastPathComponent, size: c.size ?? 0, mimetype: nil)
@@ -1690,13 +1806,7 @@ enum DebridHTTP {
     // actor-isolated conformance to the generic executor. The caller remains off the UI actor.
     static func decode<T: Decodable>(_ session: URLSession, _ req: URLRequest,
                                      isolation: isolated (any Actor)? = #isolation) async throws -> T {
-        try await InstalledServiceRequest.check()
-        let (data, response) = try await session.data(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 || code == 403 { throw DebridError.invalidKey }
-        guard (200...299).contains(code) else { throw DebridError.providerError("HTTP \(code)") }
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw DebridError.providerError("decode: \(error.localizedDescription)") }
+        try await DebridResolve.decodeProvider(session, req, isolation: isolation)
     }
 }
 
@@ -3157,7 +3267,7 @@ extension TorBoxResolver {
     }
 
     private func libraryMatch(_ item: Item, episode: DebridEpisode?) -> LibraryMatch? {
-        guard item.ready, item.id > 0, let hash = item.hash, let raw = item.files,
+        guard item.ready, item.id > 0, let hash = item.hash, let raw = item.files?.rows,
               (1...512).contains(raw.count) else { return nil }
         var ids = Set<Int>()
         var files: [DebridFile] = []
@@ -3242,7 +3352,7 @@ extension TorBoxResolver {
             guard transfer.id > 0, counts[transfer.id] == 1, transfer.ready,
                   let hash = transfer.hash, hash.utf8.count == 40,
                   hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-            let files = (transfer.files ?? []).map(file(from:))
+            let files = (transfer.files?.rows ?? []).map(file(from:))
             guard let pick = DebridResolve.pickFile(files, episode: nil),
                   pick.isVideo, pick.id >= 0, pick.size > 0, files.filter({ $0.id == pick.id }).count == 1 else { return nil }
             let name = (row.name?.isEmpty == false) ? row.name! : pick.shortName
@@ -3301,7 +3411,7 @@ extension RealDebridResolver {
         // largest video among the selected files and unrestrict its aligned link.
         let info: Info = try await get("\(Self.base)/torrents/info/\(item.providerId)")
         guard let links = info.links, !links.isEmpty else { throw DebridError.notReady }
-        let selected = (info.files ?? []).filter { $0.selected == 1 }
+        let selected = (info.files?.rows ?? []).filter { $0.selected == 1 }
         let dfiles = selected.enumerated().map { idx, f -> DebridFile in
             DebridFile(id: idx, name: f.path, shortName: (f.path as NSString).lastPathComponent, size: f.bytes, mimetype: nil)
         }

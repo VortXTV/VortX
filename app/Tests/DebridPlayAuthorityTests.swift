@@ -95,6 +95,8 @@ actor FixtureTransport {
     enum Mode { case cloud, cloudMoved, cloudQueued, cloudCachedPartial, cloudNoState, cloudZeroID, cloudBadHash,
                      cloudDuplicateID, cloudRejected, cloudEdited, cloudZeroFile, cloudNoSize, cloudReordered,
                      cloudSubtitle, cloudArchive, cloudDuplicateRow, cloudOversize, cloudMissingFlag, cloudRemoved, cloudEmpty,
+                     declaredBelow, declaredLimit, declaredOver, bytesBelow, bytesLimit, bytesOver,
+                     countBeforeDecode, lengthBeforeTail,
                      owned, empty, wrongID, wrongHash, missingFlag, partial, contradiction, noFile,
                 duplicateLink, duplicateAlias, hiddenAlias, featureSample, editions, zeroID,
                      badFile, ambiguous, auth, throttle, dropped, invisible, queued, missingHash, duplicate,
@@ -115,6 +117,7 @@ actor FixtureTransport {
 
     func reset(_ mode: Mode) {
         self.mode = mode
+        stop = Progress(totalUnitCount: 1)
         replaceAfterList = false
         duplicateJSONKey = false
         beforeReturn = nil
@@ -127,6 +130,29 @@ actor FixtureTransport {
     }
 
     func count() -> (creates: Int, links: Int, reads: Int) { (creates, links, reads) }
+
+    // Yield one byte at a time without queuing an entire boundary-sized fixture in AsyncStream.
+    struct ResponseBytes: AsyncSequence, Sendable {
+        struct Iterator: AsyncIteratorProtocol {
+            let data: Data
+            var index = 0
+            mutating func next() async -> UInt8? {
+                guard index < data.count else { return nil }
+                defer { index += 1 }
+                return data[index]
+            }
+        }
+        let data: Data
+        let task: Progress
+        func makeAsyncIterator() -> Iterator { Iterator(data: data) }
+    }
+    private var stop = Progress(totalUnitCount: 1)
+    var streamCancelled: Bool { stop.isCancelled }
+
+    func bytes(for request: URLRequest, delegate: URLSessionTaskDelegate?) async throws -> (ResponseBytes, URLResponse) {
+        let (data, response) = try await self.data(for: request)
+        return (ResponseBytes(data: data, task: stop), response)
+    }
 
     func bytes(for request: URLRequest) async throws -> (AsyncStream<UInt8>, URLResponse) {
         guard request.httpMethod == "GET", request.url?.host == "api.torbox.app",
@@ -255,6 +281,14 @@ actor FixtureTransport {
                 item["files"] = [["id": 4, "name": "Film.mkv", "size": 900],
                     ["id": 5, "name": mode == .featureSample ? "Film.sample.mkv" : "Film.cut.mkv", "size": 20]]
             }
+            if mode == .countBeforeDecode {
+                // The count must be refused before examining even the first invalid member.
+                item["files"] = Array(repeating: ["id": "invalid"], count: 16_385)
+            }
+            if mode == .lengthBeforeTail {
+                item["files"] = [["id": 4, "name": "Show.S01E02.mkv", "short_name": String(repeating: "é", count: 2049)],
+                                 ["id": "invalid"]]
+            }
             if mode == .ambiguous {
                 item["files"] = [["id": 4, "name": "Show.S01E02.mkv", "size": 900],
                                  ["id": 5, "name": "Other.S01E02.mkv", "size": 850]]
@@ -275,8 +309,21 @@ actor FixtureTransport {
         }
         if mode == .auth { status = 401 }
         if mode == .throttle { status = 429 }
-        let result = try JSONSerialization.data(withJSONObject: ["success": status == 200 && mode != .cloudRejected, "data": data])
-        return (result, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        var result = try JSONSerialization.data(withJSONObject: ["success": status == 200 && mode != .cloudRejected, "data": data])
+        var headers: [String: String]?
+        if url.lastPathComponent == "mylist" {
+            let ceiling = 16 * 1024 * 1024
+            switch mode {
+            case .declaredBelow, .declaredLimit, .declaredOver:
+                let delta = mode == .declaredLimit ? 0 : (mode == .declaredBelow ? -1 : 1)
+                headers = ["Content-Length": String(ceiling + delta)]
+            case .bytesBelow, .bytesLimit, .bytesOver:
+                let delta = mode == .bytesLimit ? 0 : (mode == .bytesBelow ? -1 : 1)
+                result.append(Data(repeating: 32, count: ceiling + delta - result.count))
+            default: break
+            }
+        }
+        return (result, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!)
     }
 }
 
@@ -837,7 +884,93 @@ enum DebridPlayAuthorityTests {
 
     @MainActor final class FixtureViewer { var isActive = true }
 
+    static func testProviderInventory() {
+        let target = DebridEpisode(season: 1, episode: 2)
+        func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
+            DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
+        }
+        let real = row(1, "Sample Pack/Show.S01E02.mkv", "Show.S01E02.mkv")
+        for name in ["Show.S01E02/opaque.mkv", "Show.S01E01-E40/opaque.mkv", "Season 2/Show.S01E02.mkv",
+                     "Show.S01E02.sAmPlE.mkv", "Show.S01E02.sample02.mkv", "Show.S01E02.01sample.mkv",
+                     "Show.S01E02.Samples.mkv", "Show.S01E02.SampleClip.mkv", "Show.S01E02.sample720p.mkv",
+                     "Show.S01E02.4KSample.mkv", "Show.S01E02.Sample4K.mkv", "Show.S01E02.SampleClip01.mkv",
+                     "Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv", "Show.S01E02.720iSaMpLe.mkv",
+                     "Show.S01E02.%73ample.mkv", "Show.S01E02\\opaque.mkv", "opaque.mkv"] {
+            let candidate = row(2, name)
+            check(DebridResolve.verifiedFile([candidate], episode: target) == nil &&
+                  DebridResolve.verifiedFile([candidate], episode: target, fileID: 2) == nil,
+                  "an unproven leaf cannot authorize either automatic selection or ID renewal \(name)")
+        }
+        for name in ["Sample Pack/Show.S01E02.mkv", "Show.Resampled.S01E02.mkv", "The.Sampler.S01E02.mkv",
+                     "Season 1/Show.S01E02.mkv", "Show.S01E01-E40\\Show.S01E02.mkv"] {
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,
+                  "a complete episode remains selectable \(name)")
+        }
+        let alias = row(3, "Show.S01E02.mkv", "Show.S01E02.SAMPLE.mkv")
+        check(DebridResolve.verifiedFile([alias], episode: target) == nil &&
+              DebridResolve.verifiedFile([alias], episode: nil, deliberatePlay: true) == nil,
+              "a sample in the provider alias cannot become an episode or a movie")
+        for name in ["Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv", "Film.4KSample.mkv",
+                     "Film.Sample4K.mkv", "Film.SampleClip01.mkv"] {
+            check(DebridResolve.verifiedFile([row(1, name)], episode: nil, deliberatePlay: true) == nil,
+                  "an attached sample suffix is not a movie \(name)")
+        }
+        let otherCut = row(4, "Other/Show.S01E02.mkv")
+        let specified = DebridEpisode(season: 1, episode: 2, sourceFilename: real.name)
+        check(DebridResolve.verifiedFile([real, otherCut], episode: target) == nil &&
+              DebridResolve.verifiedFile([otherCut, real], episode: specified)?.id == real.id &&
+              DebridResolve.verifiedFile([otherCut, real], episode: target, fileID: 4)?.id == 4,
+              "two valid cuts require precise path or saved ID evidence")
+        let raw = ["Show.S01E02/opaque.mkv", "Show.S01E03.mkv"].enumerated().map {
+            EpisodePlaybackIdentity.FileCandidate(offset: $0.offset, name: $0.element, size: 500, isVideo: true)
+        }
+        check(EpisodePlaybackIdentity.pickFileOffset(raw, season: 1, episode: 2) == nil,
+              "semantic scoring does not read an episode from a directory")
+
+        var files = [real, row(2, "Show.S01E02/opaque.mkv"), alias, row(5, "Show.S01E03.mkv"),
+                     row(6, "Show.S01E02.sample01.mkv"), row(7, "Show.S01E02.srt"), row(8, "Show.S01E02-E03.mkv")]
+        var seed: UInt64 = 1
+        var orders = Set<[Int]>()
+        var correct = 0, ambiguous = 0
+        while orders.count < 100 {
+            for i in stride(from: files.count - 1, through: 1, by: -1) {
+                seed = seed &* 6364136223846793005 &+ 1
+                files.swapAt(i, Int((seed >> 32) % UInt64(i + 1)))
+            }
+            guard orders.insert(files.map(\.id)).inserted else { continue }
+            if DebridResolve.verifiedFile(files, episode: target)?.id == real.id { correct += 1 }
+            if DebridResolve.verifiedFile(files + [otherCut], episode: target) == nil { ambiguous += 1 }
+        }
+        check(correct == 100, "the same verified file wins in 100 distinct permutations (\(correct)/100)")
+
+        check(ambiguous == 100, "two verified editions never fall through to the largest in 100 orders (\(ambiguous)/100)")
+        let leaf = "Show.S01E02.mkv"
+        let sidecar = String(repeating: "x", count: 4092) + ".txt"
+        for delta in -1...1 {
+            let count = 16_384 + delta
+            let many = [real] + (2...count).map { row($0, "notes.txt") }
+            check((DebridResolve.verifiedFile(many, episode: target) != nil) == (delta <= 0),
+                  "total provider file count \(count), including sidecars")
+            let bytes = 4096 + delta
+            let name = String(repeating: "é", count: 2000) + String(repeating: "a", count: bytes - 4001 - leaf.utf8.count) + "/" + leaf
+            check(name.utf8.count == bytes &&
+                  (DebridResolve.verifiedFile([row(1, name)], episode: target) != nil) == (delta <= 0),
+                  "provider path UTF-8 byte count \(bytes)")
+            let tail = String(sidecar.suffix(4096 + delta - leaf.utf8.count))
+            let inventory = [row(1, leaf), row(2, tail)] + (3...2049).map { row($0, sidecar) }
+            let total = inventory.reduce(0) { $0 + $1.name.utf8.count }
+            check(total == 8 * 1024 * 1024 + delta &&
+                  (DebridResolve.verifiedFile(inventory, episode: target) != nil) == (delta <= 0),
+                  "aggregate provider path bytes \(total)")
+            let prefix = String(sidecar.suffix(4096 + delta - leaf.utf8.count - 2))
+            let aliases = [row(1, prefix + "\\" + leaf, leaf), row(2, sidecar, "a")] + (3...2048).map { row($0, sidecar) }
+            check(DebridFile.withinBudget(aliases) == (delta <= 0),
+                  "an independent alias is charged, a repeated basename is counted once at \(total) bytes")
+        }
+    }
+
     static func run() async {
+        testProviderInventory()
         await testCloudLibrary()
         // The library tests deliberately switch viewers. Establish the replacement viewer's registry.
         await testInstalledServices()
@@ -852,6 +985,22 @@ enum DebridPlayAuthorityTests {
         let transport = FixtureTransport.shared
         let resolver = TorBoxResolver(apiKey: "fixture")
         let episode = DebridEpisode(season: 1, episode: 2)
+        for mode: FixtureTransport.Mode in [.declaredBelow, .declaredLimit, .declaredOver, .bytesBelow, .bytesLimit,
+                                            .bytesOver, .countBeforeDecode, .lengthBeforeTail] {
+            await transport.reset(mode)
+            let oversized = mode == .declaredOver || mode == .bytesOver
+            let deny = oversized || mode == .countBeforeDecode || mode == .lengthBeforeTail
+            var valid = false
+            do {
+                let ref = try await resolver.reresolveLink(infoHash: "chosen", torrentId: 31, fileId: 4,
+                    fileIdx: nil, episode: episode, requiresSemanticSelection: true)
+                valid = !deny && ref.fileId == 4
+            } catch { valid = deny && error as? DebridError == .noMatchingFile }
+            let count = await transport.count()
+            let stopped = await transport.streamCancelled
+            check(valid && count.reads == 1 && count.creates == 0 && count.links == (deny ? 0 : 1) && stopped == oversized,
+                  "bounded renewal refuses an invalid inventory before link creation \(mode)")
+        }
         for (file, allow) in [(nil as String?, true), ("Show.S01E02.mkv", true), ("Other.S01E02.mkv", false)] {
             await transport.reset(.ambiguous)
             let requested = DebridEpisode(season: 1, episode: 2, sourceFilename: file)
