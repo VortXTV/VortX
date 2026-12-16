@@ -27,6 +27,7 @@ class SkipTimestampStore(private val file: File) {
         val fetchedAt: Long,          // epoch millis (Apple uses a `Date`; ms keeps the TTL math trivial)
         val spans: List<StoredSpan>,
         val introEstimateMs: Int? = null,
+        val storyAware: Boolean = true,
     ) {
         companion object {
             fun miss(): Entry = Entry(System.currentTimeMillis(), emptyList(), null)
@@ -133,6 +134,7 @@ class SkipTimestampStore(private val file: File) {
     private fun Entry.toJson(): JSONObject {
         val obj = JSONObject()
         obj.put("fetchedAt", fetchedAt)
+        obj.put("storyAware", storyAware)
         val arr = JSONArray()
         for (span in spans) {
             val s = JSONObject()
@@ -172,7 +174,8 @@ class SkipTimestampStore(private val file: File) {
             if (compatible && spansArr.length() > 0 && spans.isEmpty()) return null
         }
         val estimate = if (compatible) exactMs("introEstimateMs")?.takeIf { it >= 0 } else optIntOrNull("introEstimateMs")
-        return Entry(fetchedAt = fetchedAt, spans = spans, introEstimateMs = estimate)
+        return Entry(fetchedAt = fetchedAt, spans = spans, introEstimateMs = estimate,
+            storyAware = opt("storyAware") == true)
     }
 
     private fun JSONObject.exactMs(key: String): Int? {

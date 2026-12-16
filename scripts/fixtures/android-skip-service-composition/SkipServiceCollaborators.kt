@@ -9,7 +9,8 @@ data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val 
                       val releaseMatched: Boolean = false)
 
 class SkipTimestampStore(val file: File) {
-    data class Entry(val fetchedAt: Long, val spans: List<StoredSpan>, val introEstimateMs: Int? = null) {
+    data class Entry(val fetchedAt: Long, val spans: List<StoredSpan>, val introEstimateMs: Int? = null,
+                     val storyAware: Boolean = true) {
         companion object { fun miss() = Entry(System.currentTimeMillis(), emptyList()) }
     }
     private val rows = linkedMapOf<String, Entry>()

@@ -308,7 +308,51 @@ enum SkipDBCompatibleTests {
         }
     }
 
+    static func upgradeCache() async throws {
+        // Pre-scene builds could record an apparently complete credit or a miss for this cut.
+        let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("skip-timestamps.json")
+        let now = Date().timeIntervalSinceReferenceDate
+        let edited = "skipdb:v3:tt1234567:1:2:104:104000"
+        let old = #"""
+        {
+          "vortx:v2:tt1234567:1:2:102000":{"fetchedAt":\#(now),"spans":[]},
+          "skipdb:v3:tt1234567:1:2:102:102000":{"fetchedAt":\#(now),"spans":[
+            {"kind":"intro","startMs":0,"endMs":10000,"confidence":0.9},
+            {"kind":"credits","startMs":75000,"endMs":102000,"confidence":0.9}]},
+          "skipdb:v3:tt1234567:1:2:103:103000":{"fetchedAt":\#(now),"spans":[]},
+          "\#(edited)":{"fetchedAt":\#(now),"spans":[{"kind":"intro","startMs":0,"endMs":12000,"confidence":0.9}]}
+        }
+        """#
+        try Data(old.utf8).write(to: file, options: .atomic)
+        let credits = SegmentCandidate(kind: .credits, start: 75, end: 102, source: .chapter, confidence: 1)
+        let cached = await read("", 102, status: 0)
+        let manual = SegmentResolver.timeline(cached + [credits], duration: 102)
+        expect(manual.segments.map(\.end) == [10, 102] && manual.segments.allSatisfy(\.manualOnly),
+               "offline old cues remain manual and cannot automate the local credits")
+        expect(manual.holdsAdvance(at: 101), "a pre-scene cache cannot confirm an empty tail")
+        expect(await read("", 102.001, status: 0).isEmpty, "another cut has no legacy fallback")
+        let damaged = await read("", 102, status: 0, proxy: #"{"segments":{"intro":{"start_ms":"bad"}}}"#)
+        let workerKey = "vortx:v2:tt1234567:1:2:102000"
+        expect(await SkipTimestampStore.shared.entry(for: workerKey)?.storyAware != true,
+               "a malformed worker response cannot promote an old miss")
+        expect(SegmentResolver.timeline(damaged, duration: 102).holdsAdvance(at: 101),
+               "the tail remains unverified after a malformed-only reply")
+        let fresh = #"{"segments":{"intro":{"start_ms":"bad"},"post_credit":{"start_ms":90001,"end_ms":96000}}}"#
+        let upgraded = await read(#"{"segments":{}}"#, 102, proxy: fresh)
+        let timeline = SegmentResolver.timeline(upgraded + [credits], duration: 102)
+        expect(timeline.segments.map(\.end) == [90.001] && timeline.protectedUntil == 96,
+               "worker refresh recovers a story beside a malformed opening")
+        expect(await read("", 102, requests: 0) == upgraded, "current worker and direct entries do not refetch")
+        let direct = await read(fresh, 103)
+        expect(SegmentResolver.timeline(direct, duration: 103).protectedUntil == 96,
+               "an old negative cache receives its own refreshed story")
+        await URLSession.shared.editDuringRead(edited)
+        expect(await read("", 104, status: 503).isEmpty, "an accepted edit retires offline fallback")
+    }
+
     static func main() async throws {
+        if CommandLine.arguments.last != "reload" { try await upgradeCache() }
         let storyPayload = #"{"segments":{"outro":{"start_ms":75000,"end_ms":100000},"post_credit":{"start_ms":90001,"end_ms":null}}}"#
         let story = await read(#"{"segments":{}}"#, 100, proxy: storyPayload, requests: CommandLine.arguments.last == "reload" ? 0 : 1)
         expect(SegmentResolver.resolve(story, duration: 100).map(\.end) == [90.001],

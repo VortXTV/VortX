@@ -282,13 +282,16 @@ enum AutoSkipCountdownPolicy {
 
 /// A nil kind is protection only. It can never be displayed or submitted as a skip action.
 struct SegmentCandidate: Equatable {
-    enum Source: Int { case chapter, crowdAPI, manual }
+    enum Source: Int { case incompleteCache = -1, chapter, crowdAPI, manual }
     let kind: SkipSegment.Kind?
     let start: Double
     let end: Double
     let source: Source
     let confidence: Double
     var releaseMatched = false
+
+    // Pre-scene caches supply no trustworthy tail boundary and no interval to subtract.
+    static let incompleteCache = Self(kind: nil, start: 0, end: 0, source: .incompleteCache, confidence: 0)
 
     static func story(start: Double, end: Double?, source: Source) -> Self {
         Self(kind: nil, start: start, end: end ?? .infinity, source: source, confidence: 1)
@@ -301,7 +304,7 @@ struct SkipTimeline: Equatable {
     let segments: [SkipSegment]
     let protectedUntil: Double
 
-    // Infinity is reserved for a scene whose end was not supplied. True EOF is handled separately.
+    // An unknown boundary holds until true EOF, which is handled separately.
     func holdsAdvance(at position: Double) -> Bool { position < protectedUntil }
     func terminalBoundary(pending: Bool) -> Double { pending ? .infinity : protectedUntil }
 
@@ -322,7 +325,8 @@ enum SegmentResolver {
         let stories = candidates.filter {
             $0.kind == nil && $0.start.isFinite && $0.start >= 0 && $0.start < duration && $0.end > $0.start
         }.sorted { $0.start < $1.start }
-        let last = stories.map(\.end).max() ?? 0
+        let incomplete = candidates.contains { $0.source == .incompleteCache }
+        let last = incomplete ? Double.infinity : stories.map(\.end).max() ?? 0
         var pool = candidates.compactMap { c -> SegmentCandidate? in
             guard let kind = c.kind, c.start.isFinite, c.end.isFinite, c.confidence.isFinite else { return nil }
             let start = ms(max(0, min(c.start, duration)))
@@ -366,7 +370,9 @@ enum SegmentResolver {
         for span in pool {
             guard let kind = span.kind, !result.contains(where: { $0.start < span.end && span.start < $0.end })
             else { continue }
-            result.append(SkipSegment(kind: kind, start: span.start, end: span.end, manualOnly: span.manualOnly))
+            let tail = kind == .credits || kind == .preview
+            result.append(SkipSegment(kind: kind, start: span.start, end: span.end,
+                                      manualOnly: span.manualOnly || (incomplete && tail)))
         }
         return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last)
     }

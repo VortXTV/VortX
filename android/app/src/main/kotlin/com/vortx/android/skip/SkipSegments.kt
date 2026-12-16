@@ -35,7 +35,7 @@ data class SkipSegment(val kind: Kind, val start: Double, val end: Double, val s
     }
 }
 
-/** A null kind protects a story scene. It is never submitted or displayed as a skip action. */
+/** A null kind is protection only. It is never submitted or displayed as a skip action. */
 data class SegmentCandidate(
     val kind: SkipSegment.Kind?,
     val start: Double,
@@ -45,12 +45,15 @@ data class SegmentCandidate(
     val releaseMatched: Boolean = false,
 ) {
     enum class Source(val priority: Int) {
-        CHAPTER(0), CROWD_API(1), SERVER(2), MANUAL(3),
+        CHAPTER(0), CROWD_API(1), SERVER(2), MANUAL(3), INCOMPLETE_CACHE(-1),
     }
 
     val manualOnly: Boolean get() = source == Source.CROWD_API && !releaseMatched
 
     companion object {
+        // A pre-scene cache supplies no trustworthy tail boundary and no interval to subtract.
+        val incompleteCache = SegmentCandidate(null, 0.0, 0.0, Source.INCOMPLETE_CACHE, 0.0)
+
         fun story(start: Double, end: Double?, source: Source) =
             SegmentCandidate(null, start, end ?: Double.POSITIVE_INFINITY, source, 1.0)
     }
@@ -79,6 +82,7 @@ object SegmentResolver {
     ): SkipTimeline {
         if (!duration.isFinite() || duration <= 0) return SkipTimeline(emptyList(), 0.0)
         val all = candidates + SkipSegments.chapterCandidates(chapters, duration)
+        val incomplete = all.any { it.source == SegmentCandidate.Source.INCOMPLETE_CACHE }
         val stories = all.filter { it.kind == null && it.start.isFinite() && it.start >= 0.0 &&
             it.start < duration && it.end > it.start }.sortedBy { it.start }
         val pool = all.mapNotNull { clamp(it, duration, stories) }.toMutableList()
@@ -103,9 +107,12 @@ object SegmentResolver {
         for (span in pool) {
             val kind = span.kind ?: continue
             if (result.any { it.start < span.end && span.start < it.end }) continue
-            result.add(SkipSegment(kind, span.start, span.end, span.source == SegmentCandidate.Source.SERVER, span.manualOnly))
+            val tail = kind == SkipSegment.Kind.CREDITS || kind == SkipSegment.Kind.PREVIEW
+            result.add(SkipSegment(kind, span.start, span.end, span.source == SegmentCandidate.Source.SERVER,
+                span.manualOnly || (incomplete && tail)))
         }
-        return SkipTimeline(result.sortedBy { it.start }, stories.maxOfOrNull { it.end } ?: 0.0)
+        val boundary = if (incomplete) Double.POSITIVE_INFINITY else stories.maxOfOrNull { it.end } ?: 0.0
+        return SkipTimeline(result.sortedBy { it.start }, boundary)
     }
 
     private fun clamp(c: SegmentCandidate, duration: Double, stories: List<SegmentCandidate>): SegmentCandidate? {

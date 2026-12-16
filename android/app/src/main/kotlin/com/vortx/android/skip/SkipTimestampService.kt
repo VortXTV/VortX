@@ -5,6 +5,8 @@ import android.util.Log
 import com.vortx.android.engine.OHJson
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.io.File
 import java.math.BigDecimal
@@ -107,69 +109,64 @@ object SkipTimestampService {
 
     // MARK: - Providers
 
-    /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker (edge-signed). Keyed by
-    /// `imdb:tt#:S:E` for an episode or `imdb:tt#` for a film. Fail-soft: any non-200, timeout, or parse
-    /// error yields []. Mirrors Apple `vortxSkip`.
+    // Earlier parsers discarded post-credit scenes, even when the same entry retained credits.
+    // Refresh only that exact row on use. Offline, preserve the old buttons but never automate the tail.
+    private suspend inline fun cached(
+        key: String, duration: Double, confidence: Double = 0.9, direct: Boolean = false,
+        fetch: () -> SkipTimestampStore.Entry?,
+    ): List<SegmentCandidate> {
+        val cache = store
+        val revision = cache?.revision(key) ?: 0L
+        val prior = cache?.entry(key)
+        if (prior?.storyAware == true) {
+            if (!direct) Log.i(TAG, "Skip cache hit: ${prior.spans.size} spans")
+            return candidatesFrom(prior.spans, duration, confidence, direct)
+        }
+        val entry = fetch()
+        currentCoroutineContext().ensureActive()
+        if (entry != null) {
+            if (cache?.store(entry, key, revision) == false) return emptyList()
+            return candidatesFrom(entry.spans, duration, confidence, direct)
+        }
+        if (prior == null || cache.entry(key) != prior || cache.revision(key) != revision) return emptyList()
+        return candidatesFrom(prior.spans, duration, confidence) + SegmentCandidate.incompleteCache
+    }
+
+    /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker (edge-signed).
     private suspend fun vortxSkip(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
         if (!IMDB_REGEX.matches(imdbId) || !durationSeconds.isFinite() ||
             kotlin.math.abs(durationSeconds * 1000) >= Long.MAX_VALUE.toDouble()) return emptyList()
         val key = vortxCacheKey(imdbId, season, episode, durationSeconds)
-        store?.entry(key)?.let { cached ->
-            Log.i(TAG, "VortX cache hit: ${cached.spans.size} spans")
-            return candidatesFrom(cached.spans, durationSeconds, confidence = 0.95)
+        return cached(key, durationSeconds, confidence = 0.95) {
+            val lookup = if (season != null && episode != null) "imdb:$imdbId:$season:$episode" else "imdb:$imdbId"
+            val res = SkipHttp.request("GET", "https://skip.vortx.tv/skip?key=$lookup")
+            if (res.status != 200) {
+                Log.i(TAG, "VortX skip non-200 (${res.status})")
+                return@cached null
+            }
+            val spans = parseVortXSkip(res.body) ?: return@cached null
+            Log.i(TAG, "${spans.size} spans from VortX")
+            SkipTimestampStore.Entry(System.currentTimeMillis(), spans)
         }
-
-        val cache = store
-        val revision = cache?.revision(key) ?: 0L
-        val lookup = if (season != null && episode != null) "imdb:$imdbId:$season:$episode" else "imdb:$imdbId"
-        // skip.vortx.tv is a gated host, so SkipHttp signs it. The `key` query is not part of the signed
-        // message (VortXEdgeAuth signs METHOD + path + ts only), so its values need no special encoding.
-        val url = "https://skip.vortx.tv/skip?key=$lookup"
-        val res = SkipHttp.request("GET", url)
-        if (res.status != 200) {
-            Log.i(TAG, "VortX skip non-200 (${res.status})")
-            return emptyList()
-        }
-        val spans = parseVortXSkip(res.body) ?: return emptyList()
-        Log.i(TAG, "${spans.size} spans from VortX")
-        // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
-        val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), spans, null)
-        if (cache?.store(entry, key, revision) == false) return emptyList()
-        return candidatesFrom(spans, durationSeconds, confidence = 0.95)
     }
 
-    /// Layer 2a: TheIntroDB crowd spans (any media, keyed by imdb/tmdb/tvdb id). Mirrors Apple `theIntroDB`.
+    /// Layer 2a: TheIntroDB crowd spans (any media, keyed by imdb/tmdb/tvdb id). Mirrors Apple theIntroDB.
     private suspend fun theIntroDB(metaId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
         val lookup = TheIntroDBV4.lookup(metaId, season, episode, durationSeconds) ?: return emptyList()
-        val key = lookup.cacheKey
-        store?.entry(key)?.let { cached ->
-            Log.i(TAG, "TheIntroDB cache hit: ${cached.spans.size} spans")
-            return candidatesFrom(cached.spans, durationSeconds)
-        }
-
-        val res = SkipHttp.request("GET", lookup.url)
-        return when (val result = TheIntroDBV4.read(res.status, res.body)) {
-            TheIntroDBV4.ReadResult.NotFound -> {
-                store?.store(SkipTimestampStore.Entry.miss(), key)
-                emptyList()
-            }
-            is TheIntroDBV4.ReadResult.Media -> {
-                val spans = result.spans.map { StoredSpan(it.kind, it.startMs, it.endMs) }
-                store?.store(SkipTimestampStore.Entry(System.currentTimeMillis(), spans, null), key)
-                candidatesFrom(spans, durationSeconds)
-            }
-            TheIntroDBV4.ReadResult.EpisodeList, TheIntroDBV4.ReadResult.Versions -> {
-                Log.i(TAG, "TheIntroDB v4 returned a non-timestamp response")
-                emptyList()
-            }
-            TheIntroDBV4.ReadResult.InvalidResponse -> {
-                Log.i(TAG, "TheIntroDB v4 invalid response")
-                emptyList()
-            }
-            is TheIntroDBV4.ReadResult.HttpFailure -> {
-                // Invalid requests, throttling and outages are not missing media. Never retry on v3.
-                Log.i(TAG, "TheIntroDB v4 HTTP ${result.status}")
-                emptyList()
+        return cached(lookup.cacheKey, durationSeconds) {
+            val res = SkipHttp.request("GET", lookup.url)
+            when (val result = TheIntroDBV4.read(res.status, res.body)) {
+                TheIntroDBV4.ReadResult.NotFound -> SkipTimestampStore.Entry.miss()
+                is TheIntroDBV4.ReadResult.Media -> {
+                    val spans = result.spans.map { StoredSpan(it.kind, it.startMs, it.endMs) }
+                    SkipTimestampStore.Entry(System.currentTimeMillis(), spans)
+                }
+                TheIntroDBV4.ReadResult.EpisodeList, TheIntroDBV4.ReadResult.Versions,
+                TheIntroDBV4.ReadResult.InvalidResponse, is TheIntroDBV4.ReadResult.HttpFailure -> {
+                    // Invalid requests, throttling and outages are not missing media. Never retry on v3.
+                    Log.i(TAG, "TheIntroDB v4 timestamp response unavailable")
+                    null
+                }
             }
         }
     }
@@ -255,25 +252,15 @@ object SkipTimestampService {
         imdbId: String, season: Int?, episode: Int?, durationSeconds: Double,
     ): List<SegmentCandidate> {
         val (key, query) = directLookup(cachePrefix, imdbId, season, episode, durationSeconds) ?: return emptyList()
-        store?.entry(key)?.let { cached ->
-            return candidatesFrom(cached.spans, durationSeconds, direct = true)
+        return cached(key, durationSeconds, direct = true) {
+            val headers = if (apiKey != null) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
+            // SkipHttp only signs VortX hosts. Both direct providers are third parties.
+            val res = SkipHttp.request("GET", "$base/api/segments?$query", headers = headers)
+            if (res.status == 404) return@cached SkipTimestampStore.Entry.miss()
+            if (res.status != 200) return@cached null
+            val parsed = parseSkipDB(res.body, imdbId, season, episode) ?: return@cached null
+            SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second)
         }
-
-        val cache = store
-        val revision = cache?.revision(key) ?: 0L
-        val headers = if (apiKey != null) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
-        // No VortX signing here: skipdb.tv and the custom mirror are third-party hosts (SkipHttp's sign() is
-        // a no-op for them anyway).
-        val res = SkipHttp.request("GET", "$base/api/segments?$query", headers = headers)
-        if (res.status == 404) {
-            cache?.store(SkipTimestampStore.Entry.miss(), key, revision)
-            return emptyList()
-        }
-        if (res.status != 200) return emptyList()
-        val parsed = parseSkipDB(res.body, imdbId, season, episode) ?: return emptyList()
-        val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second)
-        if (cache?.store(entry, key, revision) == false) return emptyList()
-        return candidatesFrom(parsed.first, durationSeconds, direct = true)
     }
 
     /// null intro start = from 0; null credits end = to end of file. Mirrors Apple `candidates(from:...)`.
@@ -361,6 +348,10 @@ object SkipTimestampService {
         addSpan(out, segments, wire = "outro", kind = "credits")
         addSpan(out, segments, wire = "preview", kind = "preview")
         addSpan(out, segments, wire = "post_credit", kind = "post_credit")
+        // Malformed-only replies do not confirm that this title has no story.
+        if (out.isEmpty() && listOf("intro", "recap", "outro", "preview", "post_credit").any { !segments.isNull(it) }) {
+            return null
+        }
         return out
     }
 

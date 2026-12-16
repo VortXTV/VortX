@@ -35,6 +35,21 @@ class SkipTimestampStoreTest {
         }
     }
 
+    @Test fun preSceneEntriesCannotBePromotedByAnUnrelatedWrite() = runBlocking {
+        val file = directory.newFile()
+        val now = System.currentTimeMillis()
+        val key = "skipdb:v3:tt1234567:1:2:102:102000"
+        file.writeText("""{"$key":{"fetchedAt":$now,"spans":[]}}""")
+        val store = SkipTimestampStore(file)
+        store.store(SkipTimestampStore.Entry.miss(), "other")
+        val disk = JSONObject(file.readText())
+        assertEquals(true, disk.getJSONObject("other").opt("storyAware"))
+        assertEquals(false, disk.getJSONObject(key).opt("storyAware"))
+        val cold = SkipTimestampStore(file)
+        assertEquals(store.entry(key), cold.entry(key))
+        assertEquals(store.entry("other"), cold.entry("other"))
+    }
+
     @Test fun compatibleSpansRetainEvidenceAcrossReopenAndLegacyRowsKeepTheirShape() = runBlocking {
         val file = directory.newFile()
         val direct = "skipdb:v3:tt1234567:1:2:3600:3600000"

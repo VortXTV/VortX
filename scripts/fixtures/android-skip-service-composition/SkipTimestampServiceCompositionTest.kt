@@ -32,6 +32,65 @@ class SkipTimestampServiceCompositionTest {
     private fun candidate(kind: SkipSegment.Kind, start: Double, end: Double, confidence: Double = 0.9) =
         SegmentCandidate(kind, start, end, SegmentCandidate.Source.CROWD_API, confidence)
 
+    @Test fun legacyEntriesRefreshOnceAndStayManualForOnlyThisCutOffline() = runBlocking {
+        SkipConfig.provider = "both"
+        CustomSkipProvider.base = "https://mirror.example"
+        CustomSkipProvider.hostname = "mirror.example"
+        val worker = "vortx:v2:tt1234567:1:2:102000"
+        val direct = "skipdb:v3:tt1234567:1:2:102:102000"
+        val legacy = SkipTimestampStore.Entry(1L, emptyList(), storyAware = false)
+        val local = SegmentCandidate(SkipSegment.Kind.CREDITS, 75.0, 102.0, SegmentCandidate.Source.CHAPTER, 1.0)
+        val old = listOf(StoredSpan("intro", 0, 10000, 0.9), StoredSpan("credits", 75000, 102000, 0.9))
+        cache.seed(worker, legacy)
+        cache.seed(direct, legacy.copy(spans = old))
+        cache.seed("introdb:v4:imdb_id=tt1234567:tv:1:2:102000", legacy)
+        cache.seed("customskip:v3:$mirrorHash:tt1234567:1:2:102:102000", legacy)
+        SkipHttp.reply(intro, 503)
+        SkipHttp.reply(custom, 503)
+        suspend fun lookup(seconds: Double = 102.0) = SkipTimestampService.candidates("tt1234567", 1, 2, seconds)
+        val offline = SegmentResolver.timeline(lookup() + local, 102.0)
+        assertEquals(listOf(10.0, 102.0), offline.segments.map { it.end })
+        assertTrue(offline.segments.all { it.manualOnly })
+        assertTrue(offline.holdsAdvance(101000))
+        assertTrue(lookup(102.001).isEmpty())
+        SkipHttp.reset()
+        val fresh = """{"segments":{"post_credit":{"start_ms":90001,"end_ms":96000}}}"""
+        SkipHttp.reply(vortx, 200, fresh)
+        SkipHttp.reply(custom, 200, fresh)
+        SkipHttp.reply(community, 404)
+        SkipHttp.reply(intro, 200, """{"tvdb_id":101,"type":"tv","post_credit":[{"start_ms":90001,"end_ms":96000}]}""")
+        repeat(2) {
+            val refreshed = lookup()
+            assertEquals(3, refreshed.size)
+            val next = SegmentResolver.timeline(refreshed + local, 102.0)
+            assertEquals(listOf(90.001), next.segments.map { it.end })
+            assertFalse(next.segments.single().manualOnly)
+            assertEquals(96.0, next.protectedUntil, 0.0)
+        }
+        assertEquals(listOf(1, 1, 1, 1), listOf(vortx, custom, intro, community).map(::count))
+        assertTrue(cache.snapshot().values.all { it.storyAware })
+    }
+
+    @Test fun invalidWorkerPayloadCannotTurnAnOldSceneGapIntoAConfirmedMiss() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        val key = "vortx:v2:tt1234567:1:2:102000"
+        val prior = SkipTimestampStore.Entry(1L, emptyList(), storyAware = false)
+        cache.seed(key, prior)
+        SkipHttp.reply(vortx, 200, """{"segments":{"intro":{"start_ms":"bad"}}}""")
+        val result = SkipTimestampService.candidates("tt1234567", 1, 2, 102.0)
+        assertTrue(SegmentResolver.timeline(result, 102.0).holdsAdvance(98000))
+        assertEquals(prior, cache.snapshot()[key])
+    }
+
+    @Test fun invalidatedLegacyDataStaysGoneDuringAnOfflineUpgrade() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        val key = "skipdb:v3:tt1234567:1:2:102:102000"
+        cache.seed(key, SkipTimestampStore.Entry(1L, listOf(StoredSpan("intro", 0, 10000, 0.9)), storyAware = false))
+        SkipHttp.onRequest = { if (it.startsWith(community)) cache.invalidate(key) }
+        assertTrue(SkipTimestampService.candidates("tt1234567", 1, 2, 102.0).isEmpty())
+        assertFalse(cache.snapshot().containsKey(key))
+    }
+
     @Test fun `media 200 maps nullable milliseconds and reuses its exact v4 cache entry`() = runBlocking {
         SkipHttp.reply(intro, 200, media)
         val expected = listOf(candidate(SkipSegment.Kind.INTRO, 0.0, 90.0),

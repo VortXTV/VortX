@@ -116,47 +116,56 @@ enum SkipTimestampService {
         return "vortx:v2:\(imdbId):\(coordinates):\(cut)"
     }
 
-    /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker. It aggregates SkipDB plus a
-    /// capture-on-miss pipeline server-side, so it is the leading source. Keyed by `imdb:tt#:S:E` for
-    /// an episode or `imdb:tt#` for a film. Fail-soft: any non-200, timeout, or parse error yields [].
+    // Earlier parsers discarded post-credit scenes, even when the same entry retained credits.
+    // Refresh only that exact row on use. Offline, preserve the old buttons but never automate the tail.
+    private static func cached(_ key: String, duration: Double, confidence: Double = 0.9, direct: Bool = false,
+                               fetch: () async throws -> SkipTimestampStore.Entry?) async -> [SegmentCandidate] {
+        let cache = SkipTimestampStore.shared
+        let revision = await cache.revision(for: key)
+        let prior = await cache.entry(for: key)
+        if let prior, prior.storyAware == true {
+            if !direct { log.info("Skip cache hit: \(prior.spans.count, privacy: .public) spans") }
+            return candidates(from: prior.spans, duration: duration, confidence: confidence, direct: direct)
+        }
+        do {
+            if let entry = try await fetch() {
+                guard !Task.isCancelled, await cache.store(entry, for: key, ifUnchanged: revision) else { return [] }
+                return candidates(from: entry.spans, duration: duration, confidence: confidence, direct: direct)
+            }
+        } catch {
+            log.info("Skip provider transport or response failure")
+        }
+        guard !Task.isCancelled, let prior, await cache.entry(for: key) == prior,
+              await cache.revision(for: key) == revision else { return [] }
+        return candidates(from: prior.spans, duration: duration, confidence: confidence) + [.incompleteCache]
+    }
+
+    /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker.
     private static func vortxSkip(imdbId: String, season: Int?, episode: Int?,
                                   durationSeconds: Double) async -> [SegmentCandidate] {
         guard imdbId.range(of: #"^tt\d{7,8}$"#, options: .regularExpression) != nil else { return [] }
         let key = vortxCacheKey(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
-        if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("VortX cache hit: \(cached.spans.count, privacy: .public) spans")
-            return candidates(from: cached.spans, duration: durationSeconds, confidence: 0.95)
-        }
-
-        let lookup: String
-        if let season, let episode {
-            lookup = "imdb:\(imdbId):\(season):\(episode)"
-        } else {
-            lookup = "imdb:\(imdbId)"
-        }
-        guard var components = URLComponents(string: "https://skip.vortx.tv/skip") else { return [] }
-        components.queryItems = [URLQueryItem(name: "key", value: lookup)]
-        guard let url = components.url else { return [] }
-
-        let revision = await SkipTimestampStore.shared.revision(for: key)
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.timeoutInterval = 5
-        VortXEdgeAuth.sign(&request)   // gated host (skip.vortx.tv /skip read): stamp X-VX-Ts / X-VX-Sig
-        do {
+        return await cached(key, duration: durationSeconds, confidence: 0.95) {
+            let lookup: String
+            if let season, let episode {
+                lookup = "imdb:\(imdbId):\(season):\(episode)"
+            } else {
+                lookup = "imdb:\(imdbId)"
+            }
+            guard var components = URLComponents(string: "https://skip.vortx.tv/skip") else { return nil }
+            components.queryItems = [URLQueryItem(name: "key", value: lookup)]
+            guard let url = components.url else { return nil }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+            request.timeoutInterval = 5
+            VortXEdgeAuth.sign(&request)
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 log.info("VortX skip non-200")
-                return []
+                return nil
             }
             let media = try JSONDecoder().decode(VortXSkipResponse.self, from: data)
             log.info("\(media.spans.count, privacy: .public) spans from VortX")
-            // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
-            let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans, introEstimateMs: nil)
-            guard await SkipTimestampStore.shared.store(entry, for: key, ifUnchanged: revision) else { return [] }
-            return candidates(from: media.spans, duration: durationSeconds, confidence: 0.95)
-        } catch {
-            log.info("VortX skip transport or response failure")
-            return []
+            return .init(fetchedAt: Date(), spans: media.spans)
         }
     }
 
@@ -165,39 +174,25 @@ enum SkipTimestampService {
                                    durationSeconds: Double) async -> [SegmentCandidate] {
         guard let lookup = TheIntroDBV4.lookup(metaId: imdbId, season: season, episode: episode,
                                               durationSeconds: durationSeconds) else { return [] }
-        let key = lookup.cacheKey
-        if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("TheIntroDB cache hit: \(cached.spans.count, privacy: .public) spans")
-            return candidates(from: cached.spans, duration: durationSeconds)
-        }
-
-        var request = URLRequest(url: lookup.url)
-        request.timeoutInterval = 5
-        do {
+        return await cached(lookup.cacheKey, duration: durationSeconds) {
+            var request = URLRequest(url: lookup.url)
+            request.timeoutInterval = 5
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return [] }
+            guard let http = response as? HTTPURLResponse else { return nil }
             switch try TheIntroDBV4.read(statusCode: http.statusCode, data: data) {
             case .notFound:
-                await SkipTimestampStore.shared.store(.miss(), for: key)
-                return []
+                return .miss()
             case .media(let spans):
                 let stored = spans.map { StoredSpan(kind: $0.kind, startMs: $0.startMs, endMs: $0.endMs) }
-                let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: stored)
-                await SkipTimestampStore.shared.store(entry, for: key)
-                return candidates(from: stored, duration: durationSeconds)
+                return .init(fetchedAt: Date(), spans: stored)
             case .episodeList, .versions:
-                // A non-timestamp 200 is not a durable miss. Other selected providers still contribute.
                 log.info("TheIntroDB v4 returned a non-timestamp response")
-                return []
+                return nil
             case .httpFailure(let status):
                 // Invalid requests, throttling, and outages are not missing media. Never retry on v3.
                 log.info("TheIntroDB v4 HTTP \(status, privacy: .public)")
-                return []
+                return nil
             }
-        } catch {
-            // Do not persist transport/decode failure or expose the response/request in diagnostics.
-            log.info("TheIntroDB v4 transport or response failure")
-            return []
         }
     }
 
@@ -221,43 +216,28 @@ enum SkipTimestampService {
                                          durationSeconds: Double) async -> [SegmentCandidate] {
         guard let lookup = SkipDBLookup(imdbId: imdbId, season: season, episode: episode,
                                         durationSeconds: durationSeconds, customBase: customBase) else { return [] }
-        let key = lookup.cacheKey
-        if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            return candidates(from: cached.spans, duration: durationSeconds, direct: true)
-        }
-        let revision = await SkipTimestampStore.shared.revision(for: key)
-        let base = customBase ?? "https://api.skipdb.tv"
-        guard var components = URLComponents(string: base + "/api/segments") else { return [] }
-        components.queryItems = lookup.queryItems
-        guard let url = components.url else { return [] }
+        return await cached(lookup.cacheKey, duration: durationSeconds, direct: true) {
+            let base = customBase ?? "https://api.skipdb.tv"
+            guard var components = URLComponents(string: base + "/api/segments") else { return nil }
+            components.queryItems = lookup.queryItems
+            guard let url = components.url else { return nil }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.timeoutInterval = 5
-        if let apiKey {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        // No VortXEdgeAuth.sign here: skipdb.tv and the custom mirror are third-party hosts.
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return [] }
-            if http.statusCode == 404 {
-                _ = await SkipTimestampStore.shared.store(.miss(), for: key, ifUnchanged: revision)
-                return []
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+            request.timeoutInterval = 5
+            if let apiKey {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
-            guard http.statusCode == 200 else { return [] }
+            // No VortXEdgeAuth.sign here: skipdb.tv and the custom mirror are third-party hosts.
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return nil }
+            if http.statusCode == 404 { return .miss() }
+            guard http.statusCode == 200 else { return nil }
             let media = try JSONDecoder().decode(SkipDBResponse.self, from: data)
             // Legacy mirrors may omit the echo. An explicit mismatch is neither a hit nor a cached miss.
-            if let title = media.imdbId, title != imdbId { return [] }
-            if let coordinates = media.coordinates, coordinates.season != season || coordinates.episode != episode { return [] }
-            if media.cacheable {
-                let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans,
-                                                     introEstimateMs: media.introEstimateMs)
-                guard await SkipTimestampStore.shared.store(entry, for: key, ifUnchanged: revision) else { return [] }
-            }
-            return candidates(from: media.spans, duration: durationSeconds, direct: true)
-        } catch {
-            log.info("Direct skip provider transport or response failure")
-            return []
+            if let title = media.imdbId, title != imdbId { return nil }
+            if let coordinates = media.coordinates, coordinates.season != season || coordinates.episode != episode { return nil }
+            guard media.cacheable else { return nil }
+            return .init(fetchedAt: Date(), spans: media.spans, introEstimateMs: media.introEstimateMs)
         }
     }
 
@@ -345,31 +325,33 @@ enum SkipTimestampService {
     /// intro / recap / outro / preview / post_credit; `outro` maps to the `"credits"` kind and
     /// `post_credit` only protects playback.
     private struct VortXSkipResponse: Decodable {
-        struct Span: Decodable {
-            let start_ms: Int?
-            let end_ms: Int?
+        private enum Key: String, CodingKey {
+            case segments, intro, recap, outro, preview, post_credit, start_ms, end_ms
         }
-        struct Segments: Decodable {
-            let intro:       Span?
-            let recap:       Span?
-            let outro:       Span?   // mapped to kind "credits"
-            let preview:     Span?
-            let post_credit: Span?
-        }
-        let segments: Segments
+        let spans: [StoredSpan]
 
-        var spans: [StoredSpan] {
-            func stored(_ span: Span?, kind: String) -> StoredSpan? {
-                guard let s = span, s.start_ms != nil else { return nil }
-                return StoredSpan(kind: kind, startMs: s.start_ms, endMs: s.end_ms)
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Key.self)
+            let segments = try root.nestedContainer(keyedBy: Key.self, forKey: .segments)
+            var accepted: [StoredSpan] = []
+            var malformed = false
+            for key in [Key.intro, .recap, .outro, .preview, .post_credit] where segments.contains(key) {
+                do {
+                    if try segments.decodeNil(forKey: key) { continue }
+                    let span = try segments.nestedContainer(keyedBy: Key.self, forKey: key)
+                    let start = try span.decode(Int32.self, forKey: .start_ms)
+                    let end = try span.decodeIfPresent(Int32.self, forKey: .end_ms)
+                    accepted.append(StoredSpan(kind: key == .outro ? "credits" : key.rawValue,
+                                               startMs: Int(start), endMs: end.map(Int.init)))
+                } catch {
+                    malformed = true
+                }
             }
-            return [
-                stored(segments.intro,   kind: "intro"),
-                stored(segments.recap,   kind: "recap"),
-                stored(segments.outro,   kind: "credits"),
-                stored(segments.preview, kind: "preview"),
-                stored(segments.post_credit, kind: "post_credit"),
-            ].compactMap { $0 }
+            // Keep a valid story even if an unrelated opening is malformed. Only an actual miss is cacheable.
+            if malformed && accepted.isEmpty {
+                throw DecodingError.dataCorruptedError(forKey: .segments, in: root, debugDescription: "Invalid skip markers")
+            }
+            spans = accepted
         }
     }
 }
@@ -417,10 +399,11 @@ struct StoredSpan: Codable, Equatable {
 actor SkipTimestampStore {
     static let shared = SkipTimestampStore()
 
-    struct Entry: Codable {
+    struct Entry: Codable, Equatable {
         let fetchedAt: Date
         let spans: [StoredSpan]
         var introEstimateMs: Int? = nil         // intro_length_estimate_ms from SkipDB (nil = not set or no data)
+        var storyAware: Bool? = true            // An absent field decodes as a pre-scene entry.
         static func miss() -> Entry { Entry(fetchedAt: Date(), spans: [], introEstimateMs: nil) }
     }
 
@@ -483,7 +466,7 @@ actor SkipTimestampStore {
 
     /// Isolate damaged cache rows. A direct cache hit must still carry the evidence we accepted on the wire.
     private struct DiskRow: Decodable {
-        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, kind, startMs, endMs, confidence, releaseMatched }
+        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, storyAware, kind, startMs, endMs, confidence, releaseMatched }
         let entry: Entry?
 
         init(from decoder: Decoder) {
@@ -514,7 +497,8 @@ actor SkipTimestampStore {
                 guard items.currentIndex == 0 || !spans.isEmpty else { entry = nil; return }
                 let estimate = try? fields.decode(Int32.self, forKey: .introEstimateMs)
                 entry = Entry(fetchedAt: date, spans: spans,
-                              introEstimateMs: estimate.flatMap { $0 >= 0 ? Int($0) : nil })
+                              introEstimateMs: estimate.flatMap { $0 >= 0 ? Int($0) : nil },
+                              storyAware: try? fields.decode(Bool.self, forKey: .storyAware))
             } catch {
                 entry = nil
             }
