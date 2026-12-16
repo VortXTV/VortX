@@ -5,6 +5,7 @@ import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.downloads.ServerDownloads
 import com.vortx.android.engine.VortxServer
+import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
@@ -18,6 +19,12 @@ internal object RepairOptIn {
     class Grant(val account: DebridOwnerToken, val epoch: PlaybackOwnerToken, val viewer: String)
 
     val local = Session { eligible(it.account, it.epoch, it.viewer) }
+
+    fun offers(source: StreamSource) =
+        source.isUsenet && !source.isTorrent && !source.communityJsTransport &&
+            source.sourceInstallation?.usenetRouteSlot != null && source.usenetServers.isEmpty() &&
+            source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
+            !ServerDownloads.requiresConsent(source)
 
     fun eligible(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean {
         if (account == null || epoch == null || viewer == null || VortxServer.protectedTrial ||
@@ -35,11 +42,22 @@ internal object RepairOptIn {
         fun current(grant: Grant?): Boolean = grant != null && chosen.value === grant &&
             accepts(grant) && chosen.value === grant
 
-        fun change(previous: Grant?, next: Grant?) {
+        // Revocation during an asynchronous capability check must invalidate even a null-to-null transition.
+        @Volatile private var version = Any()
+        fun revision() = version
+
+        fun change(previous: Grant?, next: Grant?, expected: Any = revision()) {
             if (next != null && !accepts(next)) return
-            if (chosen.compareAndSet(previous, next) && next != null && !current(next)) chosen.compareAndSet(next, null)
+            synchronized(this) {
+                if (expected !== version || !chosen.compareAndSet(previous, next)) return
+                version = Any()
+            }
+            if (next != null && !current(next)) chosen.compareAndSet(next, null)
         }
 
-        fun revoke() { chosen.value = null }
+        fun revoke() = synchronized(this) {
+            version = Any()
+            chosen.value = null
+        }
     }
 }

@@ -134,6 +134,24 @@ class ProtectedNzbCommandsTest {
         )
     }
 
+    @Test fun sessionOptInChecksOnlyTheIsolatedRecoveryCapabilityAndStopsIt() = runBlocking {
+        for (mode in listOf("ready", "disabled", "older", "incomplete", "refusedStop")) {
+            val fake = Fake()
+            if (mode == "older") fake.dropBeforeExecution += "startRecovery"
+            if (mode == "incomplete") fake.launch = { it.replace("downloadRecovery", "other") }
+            if (mode == "refusedStop") fake.stopped = { null }
+            val runtime = DownloadRecoveryRuntime { fake.adapter() }
+            assertEquals(mode, mode == "ready", runtime.available { mode != "disabled" })
+            assertTrue(fake.ops.none { it in setOf("start", "submit", "lookup") })
+            if (mode == "ready") assertEquals(listOf("startRecovery", "attach", "retire", "stop"), fake.ops)
+            if (mode == "disabled") assertTrue(fake.ops.isEmpty())
+            if (mode == "refusedStop") {
+                assertFalse(runtime.available { true })
+                assertEquals(1, fake.ops.count { it == "startRecovery" })
+            }
+        }
+    }
+
     @Test fun recoveryRequiresAnExactIsolatedLaunchBeforeAnyProviderRequest() = runBlocking {
         for (version in listOf("true", "1.0", "1e0", "\"1\"", "2", "null")) {
             val fake = Fake()
@@ -166,6 +184,7 @@ class ProtectedNzbCommandsTest {
             val authority = checkNotNull(trial.capture())
             val consent = AtomicBoolean(mode != "noConsent")
             var copies = 0
+            var reads = 0
             var result: ByteArray? = null
             val input = RecoveryInput(expected.copyOf().also { it[12] = 0 }, packets.copyOf(), hash)
             if (mode == "old") fake.dropBeforeExecution += "startRecovery"
@@ -199,6 +218,7 @@ class ProtectedNzbCommandsTest {
             try {
                 val saved = runtime.repair(authority, trial.urls.single(), file, {
                     assertTrue(consent.get())
+                    reads++
                     input
                 }, consent::get) { bytes, extension, digest, live ->
                     assertTrue(live())
@@ -215,9 +235,12 @@ class ProtectedNzbCommandsTest {
                 assertTrue(fake.ops.none { it in setOf("start", "forgetMemory", "lookup") })
                 if (mode == "noConsent") assertTrue(fake.ops.isEmpty())
                 else {
-                    assertTrue(input.original.all { it == 0.toByte() } && input.parity.all { it == 0.toByte() })
-                    if (mode == "old" || mode == "missing") assertFalse("submit" in fake.ops)
-                    else {
+                    if (mode == "old" || mode == "missing") {
+                        assertFalse("submit" in fake.ops)
+                        assertEquals("An unsupported engine cannot open either document", 0, reads)
+                    } else {
+                        assertEquals(1, reads)
+                        assertTrue(input.original.all { it == 0.toByte() } && input.parity.all { it == 0.toByte() })
                         assertEquals(1, fake.ops.count { it == "submit" })
                         assertTrue("retire" in fake.ops && "stop" in fake.ops)
                     }
@@ -232,6 +255,38 @@ class ProtectedNzbCommandsTest {
                 input.close()
                 trial.scope.cancel()
             }
+        }
+    }
+
+    @Test fun deniedLengthOrFileFailureRetiresTheExactOperationWithoutRepair() = runBlocking {
+        for (mode in listOf("tooLarge", "tooSmall", "shortOnSpace", "failed", "expired")) {
+            val fake = Fake()
+            val trial = Trial()
+            val runtime = DownloadRecoveryRuntime { fake.adapter() }
+            fake.command = {
+                val post = "c".repeat(64)
+                """{"kind":"reply","status":200,"body":{"key":"$key","postHash":"$post","segmentHealth":{"missingParts":1},"selectedGapBytes":20}}"""
+            }
+            try {
+                var opens = 0
+                val saved = runtime.repair(checkNotNull(trial.capture()), trial.urls.single(), NativeNzbTransport.Selection(1),
+                    { accepts ->
+                        assertEquals("submit", fake.ops.last())
+                        opens++
+                        if (mode == "failed") throw java.io.IOException()
+                        if (mode == "expired") trial.revision++
+                        assertFalse(accepts(when (mode) {
+                            "tooLarge" -> RecoveryInput.LIMIT + 1L
+                            "tooSmall" -> 20L
+                            "shortOnSpace" -> 3000L
+                            else -> 100L
+                        }))
+                        null
+                    }, { true }) { _, _, _, _ -> error("No output expected") }
+                assertFalse(saved)
+                assertEquals(1, opens)
+                assertEquals(listOf("remove", "retire", "stop"), fake.ops.takeLast(3))
+            } finally { trial.scope.cancel() }
         }
     }
 
@@ -280,6 +335,7 @@ class ProtectedNzbCommandsTest {
             val trial = Trial()
             val runtime = DownloadRecoveryRuntime { fake.adapter() }
             var allowed = mode != "cancelled"
+            var reads = 0
             var repairs = 0
             var publications = 0
             var encoded: ByteArray? = null
@@ -289,7 +345,12 @@ class ProtectedNzbCommandsTest {
             fake.command = {
                 assertEquals("submit", it)
                 val hashField = if (mode == "missingPost") "" else ",\"postHash\":\"$post\""
-                val gap = if (mode == "noGap") 0 else 1
+                if (mode == "filled") trial.free = 1
+                val gap = when (mode) {
+                    "noGap" -> 0
+                    "impossibleGap" -> RecoveryInput.LIMIT
+                    else -> 1
+                }
                 val extra = if (mode == "conflict") ",\"selectedGapBytes\":0" else ""
                 """{"kind":"reply","status":200,"body":{"key":"$key"$hashField,"segmentHealth":{"missingParts":1$extra},"selectedGapBytes":$gap}}"""
             }
@@ -340,7 +401,7 @@ class ProtectedNzbCommandsTest {
                 val file = if (mode == "unselected") NativeNzbTransport.Selection()
                     else NativeNzbTransport.Selection(2, null, 1, 3)
                 val saved = runtime.repair(authority, trial.urls.single(), file,
-                    { input }, { allowed }) { bytes, container, digest, live ->
+                    { reads++; input }, { allowed }) { bytes, container, digest, live ->
                     assertTrue(live())
                     assertEquals(hash, digest)
                     assertEquals("mp4", container)
@@ -353,7 +414,12 @@ class ProtectedNzbCommandsTest {
                 assertEquals(mode, if (success) 1 else 0, publications)
                 val submitted = mode !in setOf("full", "cancelled", "unsupported", "unselected")
                 assertEquals(mode, if (submitted) 1 else 0, fake.ops.count { it == "submit" })
-                assertEquals(mode, if (submitted && mode !in setOf("missingPost", "noGap", "conflict")) 1 else 0, repairs)
+                val admitted = submitted && mode !in setOf("missingPost", "noGap", "conflict", "filled", "impossibleGap")
+                assertEquals("document opens for $mode", if (admitted) 1 else 0, reads)
+                assertEquals(mode, if (admitted) 1 else 0, repairs)
+                if (mode in setOf("noGap", "filled", "impossibleGap", "missingPost")) {
+                    assertEquals(listOf("remove", "retire", "stop"), fake.ops.takeLast(3))
+                }
                 if (submitted) assertTrue("remove" in fake.ops || "retire" in fake.ops)
                 assertTrue(encoded?.all { it == 0.toByte() } != false)
                 assertTrue(output?.all { it == 0.toByte() } != false)
@@ -364,7 +430,7 @@ class ProtectedNzbCommandsTest {
             } finally { trial.scope.cancel() }
         }
         for (version in listOf(null, "true", "1.0", "1e0", "\"1\"", "2")) exercise("unsupported", version)
-        for (mode in listOf("confirm", "missingPost", "noGap", "unselected", "oldSymbol", "cancelled", "full", "corrupt",
+        for (mode in listOf("confirm", "missingPost", "noGap", "filled", "impossibleGap", "unselected", "oldSymbol", "cancelled", "full", "corrupt",
             "short", "stale", "cancel", "denied", "conflict")) exercise(mode)
     }
 
@@ -377,6 +443,10 @@ class ProtectedNzbCommandsTest {
         assertNull(permission.state.value)
         permission.change(null, RepairOptIn.Grant(account, epoch, "second"))
         assertNull(permission.state.value)
+        val staleRequest = permission.revision()
+        permission.revoke()
+        permission.change(null, original, staleRequest)
+        assertNull("A disabled check cannot later grant permission", permission.state.value)
         permission.change(null, original)
         assertTrue(permission.current(original))
         permission.revoke()
@@ -402,7 +472,7 @@ class ProtectedNzbCommandsTest {
         val input = RecoveryInput(ByteArray(32), "PAR2\u0000PKT".toByteArray().copyOf(100), "b".repeat(64))
         try {
             assertTrue(owner.launch.downloadRecovery)
-            assertNull(commands.recover(owner, body, input, { 2048L to 4096L }, { error("bound") }) { true })
+            assertNull(commands.recover(owner, body, { input }, { 2048L to 4096L }, { error("bound") }) { true })
             assertFalse("submit" in fake.ops)
         } finally {
             input.close()

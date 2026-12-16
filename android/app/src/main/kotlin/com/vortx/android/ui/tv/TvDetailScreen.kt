@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -96,6 +97,7 @@ import com.vortx.android.ui.viewmodel.Playback
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import kotlinx.coroutines.Job
 import com.vortx.android.ui.screens.DownloadedDetailFallback
+import com.vortx.android.ui.screens.RecoveryDialog
 import com.vortx.android.ui.screens.heroDownload
 import com.vortx.android.ui.screens.rememberCompletedTitleDownloads
 import kotlinx.coroutines.delay
@@ -453,6 +455,15 @@ private fun TvDetailContent(
     val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
+    val recovery by viewModel.recovery.collectAsStateWithLifecycle()
+    recovery?.let { prompt ->
+        key(prompt) {
+            RecoveryDialog(prompt, { if (viewModel.recovery.value === prompt) viewModel.dismissRecovery() }) { original, parity, digest ->
+                viewModel.confirmRecovery(prompt, original, parity, digest)
+            }
+        }
+    }
+    DisposableEffect(viewModel) { onDispose { viewModel.dismissRecovery() } }
 
     // View-local Person overlay + TMDB cast enrichment, mirroring the phone [DetailScreen] (held in the view,
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's

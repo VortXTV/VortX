@@ -353,7 +353,7 @@ object DownloadManager {
 
     /** One foreground recovery occupies a real transfer slot. No WorkManager replay or retry. */
     internal suspend fun recoverCopy(
-        offer: RecoveryOffer, readInput: () -> com.vortx.android.usenet.RecoveryInput,
+        offer: RecoveryOffer, readInput: com.vortx.android.usenet.RecoveryDocuments,
     ): Boolean {
         val id = UUID.randomUUID().toString()
         val generation = newTransferGeneration()

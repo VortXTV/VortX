@@ -29,6 +29,29 @@ class RecoveryInputTest {
         assertTrue(input.original.all { it == 0.toByte() } && input.parity.all { it == 0.toByte() })
     }
 
+    @Test fun documentsRequireAnApprovedExactLengthAndAConfirmedDamagedOriginalBeforeParity() {
+        for (mode in listOf("denied", "revoked", "healthy", "damaged", "changed", "readFailure")) {
+            var permit = mode != "denied"
+            var parityReads = 0
+            val raw = media.copyOf().also { if (mode != "healthy") it[7] = 1 }
+            val result = runCatching {
+                RecoveryInput.open(hash(media), { it == media.size.toLong() && permit }, {
+                    if (mode == "denied") error("read without disk allowance")
+                    if (mode == "revoked") permit = false
+                    if (mode == "changed") raw.copyOf(30) else raw
+                }, {
+                    parityReads++
+                    if (mode == "readFailure") error("document revoked")
+                    packets.copyOf()
+                }, media.size.toLong())
+            }.getOrNull()
+            assertEquals(mode, mode == "damaged", result != null)
+            assertEquals(mode, if (mode == "damaged" || mode == "readFailure") 1 else 0, parityReads)
+            result?.close()
+            if (mode !in listOf("changed", "denied")) assertTrue(raw.all { it == 0.toByte() })
+        }
+    }
+
     @Test fun noDigestInferenceFromParityOrFilename() {
         for (digest in listOf("", "0".repeat(64), "a".repeat(63), "f".repeat(65), "g".repeat(64)))
             assertFalse(RecoveryInput(media, packets, digest).valid())

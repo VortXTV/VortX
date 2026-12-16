@@ -367,11 +367,12 @@ internal class ProtectedNzbCommands(
     /** Always acquire a fresh saved-provider operation. No playback handle is accepted.
      * The session owns cleanup, including cancellation while the JNI call is busy. */
     suspend fun recover(
-        owner: Owner, body: ByteArray, input: RecoveryInput, disk: () -> Pair<Long?, Long?>,
+        owner: Owner, body: ByteArray, read: RecoveryDocuments, disk: () -> Pair<Long?, Long?>,
         bind: (Lease?) -> Unit, permitted: () -> Boolean,
-    ): ByteArray? {
-        fun allowed() = owner.port == 0 && owner.launch.downloadRecovery && owner.launch.selectedGapBytes && current(owner) && permitted()
-        if (!allowed() || !input.valid() || input.allowance(disk()) == null) return null
+    ): RecoveryInput.Verified? {
+        fun allowed() = owner.port == 0 && owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
+            current(owner) && permitted()
+        if (!allowed() || RecoveryInput.allowance(12, disk()) == null) return null
         val reply = submitOperation(owner, Route.SAVED, body, 0L, { null }, null, null,
             NativeNzbRouting.LocalBudget(), true, ::allowed) ?: return null
         bind(reply.lease)
@@ -380,22 +381,38 @@ internal class ProtectedNzbCommands(
             val result = Obj(reply.body)
             val gap = reply.selectedGapBytes ?: return null
             if (result.keys != setOf("key", "postHash", "segmentHealth") ||
-                gap !in 1L until input.original.size.toLong() ||
+                gap !in 1L until RecoveryInput.LIMIT.toLong() ||
                 NativeNzbTransport.selectedMissingParts(reply.body.toString(Charsets.UTF_8)) == null) return null
             val post = attempt { result.identifier("postHash", 64) } ?: return null
             val key = attempt { result.identifier("key", 32) } ?: return null
-            val (requested, free) = input.allowance(disk()) ?: return null
-            val control = Obj().number("version", 1).field("runtime", owner.runtime).field("owner", owner.token)
-                .field("operationId", lease.operationId).field("key", key).field("postHash", post)
-                .field("sha256", input.digest).number("requestedBytes", requested).number("freeBytes", free).encoded()
-            try {
-                currentCoroutineContext().ensureActive()
-                if (!allowed() || control.size > MAX_CONTROL) return null
-                // Never hold the ordinary control mutex across the solver. The watcher can remove
-                // this exact operation on cancellation, sign-out or a provider change.
-                attempt { nativeRecover(control, input.original, input.parity) }
-            } finally {
-                control.fill(0)
+            fun accepts(length: Long) = length > gap && allowed() && RecoveryInput.allowance(length, disk()) != null
+            if (!accepts(maxOf(12L, gap + 1))) return null
+            // A healthy or unselected file must never cause a document open. Repeat the
+            // space check against the exact original before reading and before the solver.
+            val documents = attempt { read(::accepts) } ?: return null
+            documents.use { input ->
+                if (!allowed() || !input.valid() || gap >= input.original.size) return null
+                val (requested, free) = input.allowance(disk()) ?: return null
+                val control = Obj().number("version", 1).field("runtime", owner.runtime).field("owner", owner.token)
+                    .field("operationId", lease.operationId).field("key", key).field("postHash", post)
+                    .field("sha256", input.digest).number("requestedBytes", requested).number("freeBytes", free).encoded()
+                try {
+                    currentCoroutineContext().ensureActive()
+                    if (!allowed() || control.size > MAX_CONTROL) return null
+                    // Do not hold the control mutex across verification. The cancellation watcher
+                    // can retire this exact owner while native code is running.
+                    val output = attempt { nativeRecover(control, input.original, input.parity) } ?: return null
+                    var handedOff = false
+                    try {
+                        if (!allowed()) return null
+                        val container = input.verifiedContainer(output) ?: return null
+                        RecoveryInput.Verified(output, container, input.digest).also { handedOff = true }
+                    } finally {
+                        if (!handedOff) output.fill(0)
+                    }
+                } finally {
+                    control.fill(0)
+                }
             }
         } finally {
             reply.body.fill(0)

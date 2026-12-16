@@ -61,7 +61,9 @@ import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.usenet.editedForTls
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,10 +121,13 @@ internal fun UsenetServersSettingsScreen(
     val shownEpoch = viewerEpoch
     val shownViewer = ProfileStore.sharedOrNull()?.takeUnless { it.needsPicker }?.active?.takeUnless { it.isKids }?.id
     var checking by remember { mutableStateOf<String?>(null) }
+    var repairCheck by remember { mutableStateOf<Job?>(null) }
     var loginJob by remember { mutableStateOf<Job?>(null) }
     var result by remember { mutableStateOf<Pair<String, UsenetLoginResult>?>(null) }
 
     fun cancelLogin() {
+        repairCheck?.cancel()
+        repairCheck = null
         loginJob?.cancel()
         loginJob = null
         checking = null
@@ -269,10 +274,30 @@ internal fun UsenetServersSettingsScreen(
                             "then confirm the local video, PAR2 file and original checksum. Leave the app to cancel.")
                         if (!ready) Text("Use only unmetered, encrypted servers to enable repair.")
                     }
-                    Switch(checked = enabled, enabled = enabled || ready,
+                    Switch(checked = enabled, enabled = enabled || (ready && repairCheck == null),
                         modifier = Modifier.semantics { contentDescription = label }, onCheckedChange = { checked ->
-                        if (isRenderedCurrent() && store.isCurrent(renderedOwner, renderedRead.revision)) {
-                            RepairOptIn.local.change(grant, if (checked && ready) RepairOptIn.Grant(renderedOwner, epoch, viewer) else null)
+                        fun current() = screenOpen.get() && foreground.value.isAtLeast(Lifecycle.State.RESUMED) &&
+                            RepairOptIn.eligible(renderedOwner, epoch, viewer) &&
+                            store.isCurrent(renderedOwner, renderedRead.revision)
+                        if (isRenderedCurrent() && current()) {
+                            if (!checked) RepairOptIn.local.change(grant, null)
+                            else if (ready && repairCheck == null) {
+                                val revision = RepairOptIn.local.revision()
+                                repairCheck = scope.launch {
+                                    try {
+                                        val supported = withContext(Dispatchers.IO) {
+                                            com.vortx.android.usenet.DownloadRecoveryRuntime.local.available(::current)
+                                        }
+                                        if (isActive && current() && isRenderedCurrent()) {
+                                            if (supported) RepairOptIn.local.change(grant,
+                                                RepairOptIn.Grant(renderedOwner, epoch, viewer), revision)
+                                            else message = "Download repair is unavailable on this device."
+                                        }
+                                    } finally {
+                                        if (isActive) repairCheck = null
+                                    }
+                                }
+                            }
                         }
                     })
                 }

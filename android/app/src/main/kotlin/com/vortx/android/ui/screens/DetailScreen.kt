@@ -2888,13 +2888,13 @@ private fun StreamRowWithPinMenu(
             )
             val repair = com.vortx.android.usenet.RepairOptIn.local.state.collectAsStateWithLifecycle().value
             if (com.vortx.android.usenet.RepairOptIn.local.current(repair) &&
-                source.isUsenet && !source.isTorrent && !source.communityJsTransport &&
-                source.sourceInstallation?.usenetRouteSlot != null && source.usenetServers.isEmpty() &&
-                source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
-                !com.vortx.android.downloads.ServerDownloads.requiresConsent(source)) {
+                com.vortx.android.usenet.RepairOptIn.offers(source)) {
                 DropdownMenuItem(
                     text = { Text("Repair a local download…") },
-                    onClick = { onDismissMenu(); onRecover(source) },
+                    onClick = {
+                        onDismissMenu()
+                        if (com.vortx.android.usenet.RepairOptIn.local.current(repair)) onRecover(source)
+                    },
                 )
             }
             DropdownMenuItem(

@@ -44,6 +44,8 @@ import com.vortx.android.debrid.TorBoxWaitRow
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.usenet.RepairOptIn
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
@@ -460,6 +462,9 @@ private fun TvSourceListContent(
             onPlay = onPlay,
             onPlayWithEngine = onPlayWithEngine,
             onDownload = onDownload,
+            onRecover = libraryModel?.let { model ->
+                { source -> if (onLibraryCheck()) model.offerRecovery(source) }
+            },
             onPin = onPin,
             onUnpin = onUnpin,
             modifier = Modifier.fillMaxWidth().weight(1f),
@@ -523,6 +528,7 @@ private fun TvSourceResultsList(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    onRecover: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     modifier: Modifier,
@@ -644,6 +650,7 @@ private fun TvSourceResultsList(
                             onPlay = { pressed(menuKey, it); onPlay(it) },
                             onPlayWithEngine = { source, engine -> pressed(menuKey, source); onPlayWithEngine(source, engine) },
                             onDownload = onDownload,
+                            onRecover = onRecover,
                             onPin = onPin,
                             onUnpin = onUnpin,
                             onFocused = onFocused,
@@ -1045,6 +1052,7 @@ private fun TvSourceDepthRow(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    onRecover: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     onFocused: () -> Unit,
@@ -1218,6 +1226,16 @@ private fun TvSourceDepthRow(
                 },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
+            val repair = RepairOptIn.local.state.collectAsStateWithLifecycle().value
+            if (onRecover != null && RepairOptIn.local.current(repair) && RepairOptIn.offers(source)) {
+                DropdownMenuItem(
+                    text = { Text("Repair a local download…") },
+                    onClick = {
+                        onDismissMenu()
+                        if (RepairOptIn.local.current(repair)) onRecover(source)
+                    },
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Pin for this $entryNoun") },
                 onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },

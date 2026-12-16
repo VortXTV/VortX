@@ -431,7 +431,7 @@ fun TvSettingsScreen(
 
     if (route == TvSettingsRoute.USENET_SERVERS) {
         BackHandler { route = TvSettingsRoute.ROOT }
-        ConfiguredUsenetServersSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
+        ConfiguredUsenetServersSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showDownloadRepair = true)
         return
     }
 

@@ -1,6 +1,7 @@
 package com.vortx.android.ui.screens
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +32,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private fun recoveryDocument() = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+    addCategory(Intent.CATEGORY_OPENABLE)
+    putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+    type = "*/*"
+}
+
+internal fun localRecoveryPicker(context: Context): Boolean =
+    runCatching { recoveryDocument().resolveActivity(context.packageManager) != null }.getOrDefault(false)
 
 /** Deliberately not saveable. A new screen cannot inherit document access or confirmation. */
 @Composable
@@ -63,11 +73,7 @@ internal fun RecoveryDialog(
         if (it.resultCode == Activity.RESULT_OK && !busy) parity = it.data?.data
     }
     fun choose(original: Boolean) {
-        val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-            type = "*/*"
-        }
+        val request = recoveryDocument()
         error = null
         try {
             if (original) chooseRaw.launch(request) else chooseParity.launch(request)
