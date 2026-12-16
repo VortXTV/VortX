@@ -6,14 +6,14 @@ import CryptoKit
 @MainActor
 final class PlexMultipartGrant {
     private static var routes: [URL: PlexMultipartGrant] = [:]
-    private struct Version: Hashable {
+    private struct Item: Hashable {
         let server: UUID
         let key: String
         let owner: MediaServerOwner
     }
     private static var issued: UInt64 = 0
     private static var active: Set<UInt64> = []
-    private static var newest: [Version: UInt64] = [:]
+    private static var newest: [Item: UInt64] = [:]
 
     /// Keep ordering receipts only while an earlier metadata or DNS lookup could still return.
     static func beginLookup() -> UInt64 {
@@ -30,27 +30,25 @@ final class PlexMultipartGrant {
 
     /// A later single, incomplete or contradictory declaration also supersedes a split.
     static func observe(_ result: MediaServerMatches, server: UUID, owner: MediaServerOwner, serial: UInt64) {
-        for (item, versions) in result.declarations {
-            for media in versions.keys {
-                let key = "plex|\(item)|\(media)"
-                let version = Version(server: server, key: key, owner: owner)
-                guard (newest[version] ?? 0) <= serial else { continue }
-                newest[version] = serial
-                let digest = result.hits.first { $0.editionKey == key }?.multipart?.digest
-                for old in routes.values where old.server == server && old.owner == owner && old.editionKey == key {
-                    if old.edition.digest != digest { old.retired = true }
+        for item in result.declarations.keys {
+            let key = Item(server: server, key: item, owner: owner)
+            guard (newest[key] ?? 0) <= serial else { continue }
+            newest[key] = serial
+            for old in routes.values where old.server == server && old.owner == owner && old.itemID == item {
+                if !result.hits.contains(where: { $0.multipart?.digest == old.edition.digest }) {
+                    old.retired = true
                 }
             }
         }
     }
 
     static func accepts(_ hit: MediaServerHit, owner: MediaServerOwner, serial: UInt64) -> Bool {
-        hit.kind != .plex || newest[Version(server: hit.serverId, key: hit.editionKey, owner: owner)] == serial
+        hit.kind != .plex || newest[Item(server: hit.serverId, key: hit.itemId, owner: owner)] == serial
     }
 
     let edition: PlexMultipart
     private let server: UUID
-    private let editionKey: String
+    private let itemID: String
     private let owner: MediaServerOwner
     private let login: SHA256.Digest
     private let files: [PinnedHTTPClient.LinkedServerFile]
@@ -61,7 +59,7 @@ final class PlexMultipartGrant {
     private init(_ edition: PlexMultipart, key: String, config: MediaServerConfig,
                  owner: MediaServerOwner, files: [PinnedHTTPClient.LinkedServerFile]) {
         self.edition = edition
-        self.editionKey = key
+        self.itemID = key
         self.files = files
         self.owner = owner
         self.server = config.id
@@ -75,7 +73,7 @@ final class PlexMultipartGrant {
               let files = try? await PinnedHTTPClient.plexFiles(base: edition.base, keys: edition.segments.map(\.key)),
               owner.allows(config.id), !Task.isCancelled,
               (try? await CommunityStreamGateway.shared.prepareLinkedFile()) != nil else { return nil }
-        let grant = PlexMultipartGrant(edition, key: hit.editionKey, config: config, owner: owner, files: files)
+        let grant = PlexMultipartGrant(edition, key: hit.itemId, config: config, owner: owner, files: files)
         guard grant.credential != nil, !Task.isCancelled, accepts(hit, owner: owner, serial: serial) else { return nil }
         routes = routes.filter { !$0.value.retired && $0.value.owner == owner && $0.value.expires > Date() }
         if routes.count >= 128, let oldest = routes.min(by: { $0.value.expires < $1.value.expires }) {
@@ -114,11 +112,12 @@ final class PlexMultipartGrant {
     private func validate(_ head: PinnedHTTPClient.ResponseHead, range: String?, index: Int) throws -> PinnedHTTPClient.ResponseHead {
         let total = edition.segments[index].bytes
         let fields = head.headers
-        let type = (fields["content-type"] ?? "application/octet-stream").lowercased()
-            .split(separator: ";").first.map(String.init) ?? ""
+        let media = (fields["content-type"] ?? "application/octet-stream").lowercased()
+        let type = media.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces)
         let marker = fields["etag"] ?? ""
         guard Self.matches(status: head.statusCode, fields: fields, range: range, total: total),
-              type == "application/octet-stream" || type.range(of: #"\Avideo/[a-z0-9.+-]+\z"#, options: .regularExpression) != nil,
+              media.range(of: #"\A(?:video/[a-z0-9.+-]+|application/octet-stream)(?:[ \t]*;[ \t]*[a-z0-9._-]+=(?:"[^"\r\n]*"|[a-z0-9.+_-]+))*\z"#,
+                          options: .regularExpression) != nil,
               fields["content-encoding"]?.lowercased() ?? "identity" == "identity",
               validators[index].map({ $0 == marker }) ?? true else {
             retired = true

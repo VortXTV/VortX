@@ -143,6 +143,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var revokeOnChunk = false
         var partEntity = "edition-1"
         var wrongTotal = false
+        var partType = "video/mp4"
         var approved: Bool?
         var networkError = false
     }
@@ -162,7 +163,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let snap = edit { $0.wire.append(String(decoding: wire, as: UTF8.self)); return $0 }
         let seek = req.headers["Range"] == "bytes=2-4"
         if req.url.path.contains("/library/parts/") {
-            var headers = ["content-type": "video/mp4", "etag": snap.partEntity, "set-cookie": token,
+            var headers = ["content-type": snap.partType, "etag": snap.partEntity, "set-cookie": token,
                            "content-length": seek ? "3" : "17"]
             if seek { headers["content-range"] = snap.wrongTotal ? "bytes 2-4/18" : "bytes 2-4/17" }
             try await onHead(.init(statusCode: snap.status == 200 && seek ? 206 : snap.status, headers: headers))
@@ -742,6 +743,24 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                       "a rejected, inconsistent or revoked part cannot yield bytes or continue")
             }
         }
+        let aliasEdition = #"{"id":"050","Part":[{"id":66,"key":"/library/parts/66/1/file.mp4"}]}"#
+        let conflicting = await load(plex([stack, aliasEdition, sibling]))
+        check(conflicting.0.map(\.editionID) == ["77"], "a padded media ID also counts as an edition claim")
+        let format = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        guard let format, let formatLease = format.open(0) else { throw URLError(.badURL) }
+        ServerFixture.edit { $0.partType = #"video/mp4; codecs="avc1.42,mp4a.40""# }
+        try await fetch(formatLease, Output())
+        ServerFixture.edit { $0.partType = "video/mp4; param=x, text/html" }
+        let contradictory = Output()
+        try? await fetch(formatLease, contradictory)
+        let contradictoryBytes = await contradictory.data
+        let omittedRoute = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        _ = await load(plex([sibling]))
+        let emptyRoute = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        _ = await load(plex([]))
+        check(omittedRoute?.current == false && emptyRoute?.current == false,
+              "a matched item with omitted or empty versions revokes disappeared assemblies")
+        check(contradictoryBytes.isEmpty && !format.current, "only a single video type reaches the decoder")
         let previous = await load(plex([stack])).0.first?.playbackRoute
         let changed = await load(plex([stack.replacingOccurrences(of: "/56/2/", with: "/56/8/")]))
         check(changed.0.first?.editionDigest != joined.first?.editionDigest &&

@@ -228,9 +228,18 @@ actor PlexProvider: MediaServerProviding {
             }
         }
         for item in items {
-            guard let id = item.ratingKey, MediaServerResolve.validID(id), !id.contains(token),
-                  let versions = item.media, !versions.isEmpty else { matches.omitted = true; continue }
-            matches.record(versions.map(\.entry), itemID: id)
+            guard let id = item.ratingKey, MediaServerResolve.validID(id), !id.contains(token)
+            else { matches.omitted = true; continue }
+            let versions = item.media ?? []
+            // Even an empty Media list supersedes previous versions for this item.
+            var declarations = matches.declarations[id] ?? [:]
+            for version in versions {
+                // A malformed padded ID still collides with its canonical sibling.
+                let claimed = Set(version.entry.identifiers.compactMap { Int64($0).map(String.init) })
+                for key in claimed { declarations[key, default: 0] += 1 }
+            }
+            matches.declarations[id] = declarations
+            guard !versions.isEmpty else { matches.omitted = true; continue }
             for version in versions {
                 guard let media = version.entry.value, let parts = media.part, !parts.isEmpty,
                       media.partCount == nil || media.partCount == parts.count,
