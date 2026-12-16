@@ -255,8 +255,10 @@ check(ordered(hls, ['if record.isHLSOffline || record.localFilename.hasSuffix(".
 const settle = slice(manager, '    func settleLaunchBoundary() {', '\n    }\n');
 check(ordered(settle, [
   'guard !launchBoundarySettled else { return }',
+  'guard let owner = VortXSyncManager.shared.launchDownloadOwner else {',
   'launchBoundarySettled = true',
-  'guard let owner = VortXSyncManager.shared.launchDownloadOwner else { return }',
+  'retireDetachedPeers()',
+  'return',
   'applyAccountBoundary(owner)',
 ]), 'the launch boundary applies the owner the saved session names, once');
 check(count(manager, 'DownloadAccountBoundary.isFirstOwner(') === 1 && count(manager, 'firstOwner: firstOwner') === 1

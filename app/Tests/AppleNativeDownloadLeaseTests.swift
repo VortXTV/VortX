@@ -195,10 +195,6 @@ struct CoreStream {
 }
 enum StreamRanking { static func signature(_ stream: CoreStream) -> String? { nil } }
 enum EpisodePlaybackIdentity {
-    static func playableTorrentFileIndex(fileIdx: Int?, isEpisode: Bool) -> Int? {
-        if let fileIdx { return fileIdx >= 0 ? fileIdx : nil }
-        return isEpisode ? nil : 0
-    }
     static func usesSeriesLifecycle(type: String) -> Bool { type == "series" }
     static func provenEpisodeNumbers(season: Int?, episode: Int?) -> (season: Int, episode: Int)? {
         guard let season, season >= 0, let episode, episode > 0 else { return nil }
@@ -251,7 +247,6 @@ final class CredentialScopeRegistry: @unchecked Sendable {
 }
 @MainActor enum NodeServer {
     static var nativeDownloadPublication: UUID? = UUID()
-    static var nativeBaseURL: String? = StremioServer.embedded
 }
 @MainActor enum PlaybackSettings { static var torrentsDisabled = false }
 struct PlaybackMutationTarget {
@@ -282,6 +277,7 @@ final class URLSessionConfiguration: @unchecked Sendable {
 }
 class URLSessionTask: @unchecked Sendable {
     var request: URLRequest?
+    var response: URLResponse?
     var originalRequest: URLRequest? { request }
     let taskIdentifier: Int; var taskDescription: String?; var cancelled = false; var started = false
     init(id: Int) { taskIdentifier = id }
@@ -320,6 +316,7 @@ final class HLSBackgroundEventBarrier: @unchecked Sendable {}
 let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
 @MainActor final class DownloadStore {
     static var shared = DownloadStore(); var records: [DownloadRecord] = []
+    var onBind: (() -> Void)?
     nonisolated static func fileURL(forFilename filename: String) -> URL { fixtureRoot.appendingPathComponent(filename) }
     nonisolated static func ensureDownloadsDirectoryExists() throws { try FileManager.default.createDirectory(at: fixtureRoot, withIntermediateDirectories: true) }
     func fileURL(for record: DownloadRecord) -> URL { Self.fileURL(forFilename: record.localFilename) }
@@ -341,6 +338,7 @@ let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
     func update(id: UUID, persistIndex: Bool = true, _ mutation: (inout DownloadRecord) -> Void) {
         guard let index = records.firstIndex(where: { $0.id == id }) else { return }
         mutation(&records[index]); if persistIndex { wrote() }
+        if records[index].taskIdentifier != nil { onBind?() }
     }
     #if !BASELINE
     func update(ids: [UUID], _ mutation: (inout DownloadRecord) -> Void) {
@@ -379,11 +377,12 @@ final class MacExternalDownloadTransfer: Sendable {
     }
     let completion: @Sendable (Result<StagedFile, Failure>) -> Void
     @MainActor private var reserve: (@Sendable (UInt64) async -> Bool)?
-    let followsRedirects: Bool
-    init(request: URLRequest, directory: URL, locationID: UUID, filename: String, followsRedirects: Bool = true,
+    let admitsPeer: (@MainActor @Sendable () -> Bool)?
+    init(request: URLRequest, directory: URL, locationID: UUID, filename: String,
+         admitsPeer: (@MainActor @Sendable () -> Bool)? = nil,
          progress: @escaping @Sendable (Int64, Int64) -> Void,
          completion: @escaping @Sendable (Result<StagedFile, Failure>) -> Void) {
-        self.followsRedirects = followsRedirects
+        self.admitsPeer = admitsPeer
         self.completion = completion
     }
     @MainActor func start(reserve: @escaping @Sendable (UInt64) async -> Bool) { self.reserve = reserve }
@@ -486,6 +485,60 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
               manager.store.record(id: row.id)?.state == .failed)
         manager.cancel(id: row.id)
 
+        for incoming in [otherURL, URL(string: "\(StremioServer.embedded)/\(hash)/3")!] {
+            let title = meta()
+            let stopped = await admit(peer, title: title)
+            manager.pause(id: stopped.id)
+            stream.fileIdx = 3
+            let next = await admit(incoming, title: title)
+            stream.fileIdx = 2
+            check("a different selection cannot resume the paused peer", stopped.id != next.id &&
+                  manager.taskForRecord[stopped.id] == nil && manager.taskForRecord[next.id]?.request?.url == incoming)
+            manager.cancel(id: stopped.id)
+            if stopped.id != next.id { manager.cancel(id: next.id) }
+        }
+        let title = meta()
+        let pausedRemote = await admit(otherURL, title: title)
+        manager.pause(id: pausedRemote.id)
+        let selectedPeer = await admit(peer, title: title)
+        check("an explicit peer selection never resumes an unrelated remote source",
+              manager.taskForRecord[pausedRemote.id] == nil && manager.taskForRecord[selectedPeer.id]?.request?.url == peer)
+        manager.cancel(id: pausedRemote.id)
+        if selectedPeer.id != pausedRemote.id { manager.cancel(id: selectedPeer.id) }
+
+        manager.store.onBind = { NodeServer.nativeDownloadPublication = UUID() }
+        let staleAtDispatch = await admit(peer)
+        manager.store.onBind = nil
+        check("listener lost between task creation and dispatch never starts the transfer", staleAtDispatch.state == .failed &&
+              manager.taskForRecord[staleAtDispatch.id] == nil)
+        manager.cancel(id: staleAtDispatch.id)
+        stream.fileIdx = nil
+        let unselected = await admit(URL(string: "\(StremioServer.embedded)/\(hash)/0")!)
+        check("implicit movie file zero is not a download choice", unselected.state == .failed)
+        manager.cancel(id: unselected.id)
+        stream.fileIdx = 2
+        for (status, url, fields, valid) in [
+            (200, peer, ["Content-Type": "video/mp4", "Content-Length": "8"], true),
+            (206, peer, ["Content-Range": "bytes 2-7/8", "Content-Length": "6"], true),
+            (206, peer, ["Content-Range": "bytes 0-7/16", "Content-Length": "8"], false),
+            (206, peer, ["Content-Range": "bytes 2-7/8", "Content-Length": "3"], false),
+            (200, peer, ["Content-Type": "application/json"], false),
+            (200, peer, ["Content-Length": "88"], false),
+            (200, otherURL, ["Content-Type": "video/mp4"], false),
+            (404, peer, ["Content-Type": "text/plain"], false),
+            (410, peer, ["Content-Type": "application/json"], false)
+        ] {
+            let transfer = await admit(peer)
+            let current = manager.taskForRecord[transfer.id]!
+            current.response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: fields)
+            manager.urlSession(manager.foregroundSession, downloadTask: current, didFinishDownloadingTo: try bytes("response.bin"))
+            await flush()
+            check("peer status \(status) must prove the entire selected file, valid=\(valid)",
+                  manager.store.record(id: transfer.id)?.state == (valid ? .completed : .failed) &&
+                  FileManager.default.fileExists(atPath: manager.store.fileURL(for: transfer).path) == valid)
+            manager.cancel(id: transfer.id)
+        }
+
         let captured = NativeDownloadOwner()
         NodeServer.nativeDownloadPublication = UUID()
         let stale = await admit(peer, owner: captured)
@@ -521,6 +574,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         manager.cancel(id: queued.id)
         let finishing = await admit(peer)
         if let task = manager.taskForRecord[finishing.id] {
+            task.response = HTTPURLResponse(url: peer, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length": "8"])
             manager.urlSession(manager.foregroundSession, downloadTask: task, didFinishDownloadingTo: try bytes("old-peer.bin"))
             NodeServer.nativeDownloadPublication = UUID()
             await flush()
@@ -543,7 +597,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         MacDownloadLocations.shared.roots[location] = fixtureRoot
         let external = await admit(peer)
         let writing = manager.macExternalTasks[external.id]!
-        check("external local source cannot follow a redirect", !writing.transfer.followsRedirects)
+        check("external local source requires the nonredirecting peer gate", writing.transfer.admitsPeer != nil)
         NodeServer.nativeDownloadPublication = UUID()
         let reserved = await writing.transfer.reserveFile()
         check("external reservation cannot start on the next listener", !reserved &&
@@ -551,6 +605,15 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         writing.transfer.completion(.failure(.cancelled))
         await flush()
         manager.cancel(id: external.id)
+        let lateExternal = await admit(peer)
+        let lateWriter = manager.macExternalTasks[lateExternal.id]!
+        let reservedLive = await lateWriter.transfer.reserveFile()
+        check("external dispatch opens while its publication is live", reservedLive && (lateWriter.transfer.admitsPeer?() ?? true))
+        NodeServer.nativeDownloadPublication = UUID()
+        check("external dispatch rechecks again after successful reservation", !(lateWriter.transfer.admitsPeer?() ?? true))
+        lateWriter.transfer.completion(.failure(.cancelled))
+        await flush()
+        manager.cancel(id: lateExternal.id)
         MacDownloadLocations.shared.selectedLocationID = nil
         MacDownloadLocations.shared.roots[location] = nil
         for raw in ["https://cdn.invalid/file", "http://192.168.1.45:11470/\(hash)/2"] {
@@ -559,21 +622,31 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
                   remote.headers == stream.requestHeaders && manager.taskForRecord[remote.id]?.request?.url?.absoluteString == raw)
             manager.cancel(id: remote.id)
         }
-        for state in [DownloadState.paused, .failed, .queued, .downloading, .completed] {
-            let fresh = reset()
-            var legacy = row
-            legacy.state = state
-            legacy.remoteURL = peer.absoluteString
-            legacy.headers = stream.requestHeaders
-            fresh.store.upsert(legacy)
-            fresh.applyAccountBoundary(.noAccount)
-            fresh.fillAvailableSlots()
-            if state != .completed { fresh.resume(id: legacy.id) }
-            let restored = fresh.store.record(id: legacy.id)!
-            check("restored \(state) peer forgets the old endpoint and never contacts it",
-                  restored.state == (state == .completed ? .completed : .failed) &&
-                  !restored.remoteURL.contains(hash) && restored.headers == nil &&
-                  fresh.foregroundSession.requests.isEmpty && fresh.retryAction(for: restored) == nil)
+        let sync = VortXSyncManager.shared
+        let beforeOwner = sync.launchDownloadOwner
+        defer { sync.launchDownloadOwner = beforeOwner }
+        for entry in ["automatic", "unreadable", "direct"] {
+            for state in [DownloadState.paused, .failed, .queued, .downloading, .completed] {
+                let fresh = reset()
+                var legacy = row
+                legacy.state = state
+                legacy.remoteURL = peer.absoluteString
+                legacy.headers = stream.requestHeaders
+                fresh.store.upsert(legacy)
+                sync.launchDownloadOwner = entry == "unreadable" ? nil : .noAccount
+                if entry == "direct" { fresh.applyAccountBoundary(.noAccount) } else { fresh.settleLaunchBoundary() }
+                let sanitized = fresh.store.record(id: legacy.id)!
+                check("\(entry) launch forgets the detached peer before any retry",
+                      !sanitized.remoteURL.contains(hash) && sanitized.headers == nil &&
+                      sanitized.state == (state == .completed ? .completed : .failed))
+                fresh.fillAvailableSlots()
+                if state != .completed { fresh.resume(id: legacy.id) }
+                let restored = fresh.store.record(id: legacy.id)!
+                check("restored \(state) peer forgets the old endpoint and never contacts it",
+                      restored.state == (state == .completed ? .completed : .failed) &&
+                      !restored.remoteURL.contains(hash) && restored.headers == nil &&
+                      fresh.foregroundSession.requests.isEmpty && fresh.retryAction(for: restored) == nil)
+            }
         }
     }
     #endif

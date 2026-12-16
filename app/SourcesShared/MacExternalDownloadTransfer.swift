@@ -236,7 +236,7 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
     }
 
     private let request: URLRequest
-    private let followsRedirects: Bool
+    private let admitsPeer: (@MainActor @Sendable () -> Bool)?
     private let directory: URL
     private let locationID: UUID
     private let filename: String
@@ -259,12 +259,12 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         directory: URL,
         locationID: UUID,
         filename: String,
-        followsRedirects: Bool = true,
+        admitsPeer: (@MainActor @Sendable () -> Bool)? = nil,
         progress: @escaping @Sendable (Int64, Int64) -> Void,
         completion: @escaping @Sendable (Result<StagedFile, Failure>) -> Void
     ) {
         self.request = request
-        self.followsRedirects = followsRedirects
+        self.admitsPeer = admitsPeer
         self.directory = directory
         self.locationID = locationID
         self.filename = filename
@@ -315,7 +315,18 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         byteRequest.cachePolicy = .reloadIgnoringLocalCacheData
         // File lengths and Content-Range are in the on-disk representation.
         byteRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        session.dataTask(with: byteRequest).resume()
+        let task = session.dataTask(with: byteRequest)
+        guard let admitsPeer else { task.resume(); return }
+        // Disk reservation and session setup are asynchronous. Recheck at dispatch on the same actor
+        // that changes the viewer and owns the transfer. A refused task never leaves suspension.
+        reservation = Task { @MainActor [self] in
+            guard !Task.isCancelled, task.state == .suspended, admitsPeer() else {
+                task.cancel()
+                cancel()
+                return
+            }
+            task.resume()
+        }
     }
 
     func cancel() {
@@ -360,7 +371,7 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         // Let Foundation supply the redirect request (including its credential handling).
         // Only HTTP(S) responses are useful to this byte transport.
         let scheme = request.url?.scheme?.lowercased()
-        completionHandler(followsRedirects && self.session === session && !finished &&
+        completionHandler(admitsPeer == nil && self.session === session && !finished &&
                           (scheme == "http" || scheme == "https") ? request : nil)
     }
 
@@ -371,7 +382,10 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         guard self.session === session, !finished, !receivedResponse,
-              let http = response as? HTTPURLResponse else {
+              let http = response as? HTTPURLResponse,
+              admitsPeer == nil || (http.url == request.url && http.statusCode == 200 &&
+                (http.mimeType == nil || http.mimeType?.hasPrefix("video/") == true ||
+                 http.mimeType?.hasPrefix("audio/") == true || http.mimeType == "application/octet-stream")) else {
             completionHandler(.cancel)
             if self.session === session { finish(.failure(.invalidResponse)) }
             return
