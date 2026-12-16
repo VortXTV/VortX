@@ -452,21 +452,51 @@ enum AddonPairingClient {
     /// session, and plaintext UserDefaults is captured by Finder/iCloud device backups. Resume is only
     /// needed while the app process is alive (sheet close then reopen), so a static holder is enough,
     /// and it leaves no on-disk trace to back up. `nil` = no session to resume.
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var storedSession: Session?
-
-    static func persist(_ session: Session) {
-        lock.lock(); defer { lock.unlock() }
-        storedSession = session
+    struct Presentation: Equatable, Sendable {
+        let viewer: AddonPairingReducer.Viewer
+        let id = UUID()
     }
 
-    static func persistedSession() -> Session? {
-        lock.lock(); defer { lock.unlock() }
-        return storedSession
+    /// Only effects from this sheet may reuse its guarded response in the shared installer.
+    @TaskLocal static var previewPresentation: Presentation?
+    @MainActor private static var active: Presentation?
+    @MainActor private static var storedSession: (viewer: AddonPairingReducer.Viewer, session: Session)?
+
+    @MainActor static func begin(for viewer: AddonPairingReducer.Viewer) -> Presentation {
+        if storedSession?.viewer != viewer { storedSession = nil }
+        let presentation = Presentation(viewer: viewer)
+        active = presentation
+        return presentation
     }
 
-    static func clearPersistedSession() {
-        lock.lock(); defer { lock.unlock() }
+    @MainActor static func isCurrent(_ presentation: Presentation, viewer: AddonPairingReducer.Viewer?) -> Bool {
+        active == presentation && presentation.viewer == viewer
+    }
+
+    @MainActor static func end(_ presentation: Presentation, viewer: AddonPairingReducer.Viewer?) {
+        guard active == presentation else { return }
+        active = nil
+        if presentation.viewer != viewer { storedSession = nil }
+    }
+
+    @MainActor static func retireViewer() {
+        active = nil
+        storedSession = nil
+    }
+
+    @MainActor static func persist(_ session: Session, for presentation: Presentation) {
+        guard active == presentation, AddonPairingProtocol.isMutationID(session.authoritySession) else { return }
+        storedSession = (presentation.viewer, session)
+    }
+
+    @MainActor static func persistedSession(for presentation: Presentation) -> Session? {
+        guard active == presentation, let storedSession, storedSession.viewer == presentation.viewer,
+              AddonPairingProtocol.isMutationID(storedSession.session.authoritySession) else { return nil }
+        return storedSession.session
+    }
+
+    @MainActor static func clearPersistedSession(for presentation: Presentation, token: String) {
+        guard active == presentation, storedSession?.session.token == token else { return }
         storedSession = nil
     }
 

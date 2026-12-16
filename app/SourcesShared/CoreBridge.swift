@@ -1622,6 +1622,7 @@ final class CoreBridge: ObservableObject {
         // Existing nonmetadata plain resets finish BEFORE the first callout.
         discoverPublishedFingerprint = nil; resetDiscoverPagination(); searchLoaded = false
         rawAddonsByUrl = [:]; manifestPreviewCache = [:]
+        AddonPairingClient.retireViewer()
         boardCatalogTotal = 0; boardPageInFlight = false; boardRowPageInFlight = [:]; boardRowExhausted = []
         deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         beforeNotifications() // synchronous,nonescaping; only original detached handles
@@ -1785,7 +1786,7 @@ final class CoreBridge: ObservableObject {
 
     /// Short-lived cache of a manifest preview so QR preview -> confirmed install uses the same guarded
     /// response instead of fetching a mutable/remote URL twice. The cache is consume-once and bounded.
-    private var manifestPreviewCache: [String: (manifest: [String: Any], canonicalURL: String, fetchedAt: Date)] = [:]
+    private var manifestPreviewCache: [String: (presentationID: UUID, manifest: [String: Any], canonicalURL: String, fetchedAt: Date)] = [:]
     private static let manifestCacheTTL: TimeInterval = 60
     private static let manifestCacheCap = 64
     private static let accountTransitionMessage = String(localized: "Your account is switching or signing out. Try again in a moment.")
@@ -2453,10 +2454,26 @@ final class CoreBridge: ObservableObject {
         let alreadyInstalled: Bool
     }
 
+    @MainActor
+    func captureAddonPairingViewer() -> AddonPairingReducer.Viewer? {
+        let publication = capturePublicationToken()
+        guard let target = captureNativeAddonEditTarget(requirePublishedOrder: false),
+              nativeNavigationTargetIsCurrent(target.viewer), addonMutationStillAllowed(publication) else { return nil }
+        let viewer = target.viewer.owner
+        return .init(profileID: viewer.owner.profileID, profileGeneration: viewer.binding.profileGeneration,
+                     accountGeneration: viewer.binding.accountGeneration, installation: viewer.owner.sessionGeneration,
+                     credentialGeneration: viewer.owner.credential.generation, publicationEpoch: publication.epoch)
+    }
+
     /// Typed preview used by the durable QR reducer. It caches a guarded, final-redirect identity for the
     /// following install, while the legacy optional facade below preserves existing callers' behavior.
     @MainActor
     func previewAddonManifestResult(urlString: String) async -> AddonPreviewOutcome {
+        let presentation = AddonPairingClient.previewPresentation
+        guard !Task.isCancelled, let viewer = captureAddonPairingViewer(),
+              presentation.map({ AddonPairingClient.isCurrent($0, viewer: viewer) }) ?? true else {
+            return .rejected(retryable: true, message: Self.accountTransitionMessage)
+        }
         // Same install-boundary configuration-page guard as installAddonConfirmed, so a /configure link relayed
         // through QR previews as needs-configuration instead of resolving a dead default manifest.
         if isAddonConfigurationPageURL(urlString) {
@@ -2465,7 +2482,12 @@ final class CoreBridge: ObservableObject {
         guard let normalized = normalizedAddonURL(urlString), let url = URL(string: normalized) else {
             return .rejected(retryable: false, message: "Enter a valid add-on URL (https://…/manifest.json).")
         }
-        switch await AddonURLGuard.fetch(url) {
+        let result = await AddonURLGuard.fetch(url)
+        guard !Task.isCancelled, viewer == captureAddonPairingViewer(),
+              presentation.map({ AddonPairingClient.isCurrent($0, viewer: viewer) }) ?? true else {
+            return .rejected(retryable: true, message: Self.accountTransitionMessage)
+        }
+        switch result {
         case .failure(let rejection):
             return .rejected(retryable: Self.isRetryable(rejection), message: rejection.message)
         case .success(let (data, finalURL)):
@@ -2478,8 +2500,10 @@ final class CoreBridge: ObservableObject {
                 return .rejected(retryable: false, message: "That URL did not return a valid add-on manifest.")
             }
             let identity = normalizedAddonURL(finalURL.absoluteString) ?? normalized
-            storeCachedManifest(normalized, manifest: manifest, canonicalURL: identity)
             let alreadyInstalled = addons.contains { $0.transportUrl == normalized || $0.transportUrl == identity }
+            if !alreadyInstalled, let presentation {
+                storeCachedManifest(normalized, manifest: manifest, canonicalURL: identity, presentationID: presentation.id)
+            }
             return alreadyInstalled ? .alreadyInstalled(name: name) : .ready(name: name)
         }
     }
@@ -2569,13 +2593,21 @@ final class CoreBridge: ObservableObject {
 
     @MainActor
     private func takeCachedManifest(_ normalizedURL: String) -> (manifest: [String: Any], canonicalURL: String)? {
-        guard let cached = manifestPreviewCache.removeValue(forKey: normalizedURL) else { return nil }
+        guard !Task.isCancelled, let presentation = AddonPairingClient.previewPresentation,
+              AddonPairingClient.isCurrent(presentation, viewer: captureAddonPairingViewer()),
+              manifestPreviewCache[normalizedURL]?.presentationID == presentation.id,
+              let cached = manifestPreviewCache.removeValue(forKey: normalizedURL) else { return nil }
         guard Date().timeIntervalSince(cached.fetchedAt) < Self.manifestCacheTTL else { return nil }
         return (cached.manifest, cached.canonicalURL)
     }
 
     @MainActor
-    private func storeCachedManifest(_ normalizedURL: String, manifest: [String: Any], canonicalURL: String) {
+    func discardPairingPreviews(_ presentation: AddonPairingClient.Presentation) {
+        manifestPreviewCache = manifestPreviewCache.filter { $0.value.presentationID != presentation.id }
+    }
+
+    @MainActor
+    private func storeCachedManifest(_ normalizedURL: String, manifest: [String: Any], canonicalURL: String, presentationID: UUID) {
         let now = Date()
         manifestPreviewCache = manifestPreviewCache.filter {
             now.timeIntervalSince($0.value.fetchedAt) < Self.manifestCacheTTL
@@ -2584,7 +2616,7 @@ final class CoreBridge: ObservableObject {
            let oldest = manifestPreviewCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
             manifestPreviewCache.removeValue(forKey: oldest)
         }
-        manifestPreviewCache[normalizedURL] = (manifest, canonicalURL, now)
+        manifestPreviewCache[normalizedURL] = (presentationID, manifest, canonicalURL, now)
     }
 
     /// True when the engine has NO stream-capable add-on installed (every title would report "no

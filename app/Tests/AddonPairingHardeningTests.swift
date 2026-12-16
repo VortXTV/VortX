@@ -17,6 +17,7 @@ struct AddonPairingHardeningTests {
 
     static func main() async {
         createdSessionRetainsRelayAuthority()
+        pairingSessionStaysWithTheOriginalViewer()
         durableDeliveryReplayIsIdempotent()
         wrongSessionIsRejected()
         invalidClaimCannotStartInstall()
@@ -112,6 +113,57 @@ struct AddonPairingHardeningTests {
             .resolvedDurable(ticket: ticket, outcome: outcome),
             normalize: normalize
         )
+    }
+
+    @MainActor
+    private static func pairingSessionStaysWithTheOriginalViewer() {
+        typealias Client = AddonPairingClient
+        let profile = UUID(), stay = UUID(), account = UUID(), installation = UUID()
+        func owner(_ id: UUID, _ generation: UUID, _ accountGeneration: UUID, _ session: UUID,
+                   _ credential: UInt64 = 1, _ publication: UInt64 = 1) -> AddonPairingReducer.Viewer {
+            .init(profileID: id, profileGeneration: generation, accountGeneration: accountGeneration,
+                  installation: session, credentialGeneration: credential, publicationEpoch: publication)
+        }
+        let original = owner(profile, stay, account, installation)
+        let token = "abcdefghijklmnopqrstuvwx"
+        let valid = Client.Session(token: token, pageUrl: "https://add.vortx.tv/p#\(token)",
+            expiresAtMs: 1, generation: 1, authoritySession: "relay-issued")
+        let legacy = Client.Session(token: token, pageUrl: valid.pageUrl, expiresAtMs: 1, generation: 1)
+
+        Client.retireViewer()
+        defer { Client.retireViewer() }
+        let a = Client.begin(for: original)
+        Client.persist(legacy, for: a)
+        expect(Client.persistedSession(for: a) == nil, "pairing: cannot mint authority for an unproven session")
+        Client.persist(valid, for: a)
+        Client.end(a, viewer: original)
+        let resumed = Client.begin(for: original)
+        expect(Client.persistedSession(for: resumed) == valid, "pairing: exact viewer resumes the original relay claim")
+        Client.clearPersistedSession(for: a, token: token)
+        Client.end(a, viewer: nil)
+        Client.clearPersistedSession(for: resumed, token: "other")
+        expect(Client.persistedSession(for: resumed) == valid, "pairing: superseded sheet and old token cannot clear a replacement")
+        Client.end(resumed, viewer: nil)
+        let denied = Client.begin(for: original)
+        expect(Client.persistedSession(for: denied) == nil, "pairing: permission loss retires the saved session")
+
+        let changes = [owner(UUID(), stay, account, installation), owner(profile, UUID(), account, installation),
+                       owner(profile, stay, UUID(), installation), owner(profile, stay, account, UUID()),
+                       owner(profile, stay, account, installation, 2), owner(profile, stay, account, installation, 1, 2)]
+        for (index, changed) in changes.enumerated() {
+            let first = Client.begin(for: original)
+            Client.persist(valid, for: first)
+            expect(!Client.isCurrent(first, viewer: changed), "pairing: owner change \(index) fences suspended work")
+            let replacement = Client.begin(for: changed)
+            Client.persist(valid, for: first)
+            expect(Client.persistedSession(for: replacement) == nil && Client.persistedSession(for: first) == nil,
+                   "pairing: owner change \(index) rejects saved tokens and late writes")
+        }
+        let current = Client.begin(for: original)
+        Client.persist(valid, for: current)
+        Client.retireViewer()
+        expect(!Client.isCurrent(current, viewer: original) && Client.persistedSession(for: Client.begin(for: original)) == nil,
+               "pairing: native publication retirement drops both sheet and resume")
     }
 
     private static func createdSessionRetainsRelayAuthority() {

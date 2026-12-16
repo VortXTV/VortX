@@ -84,6 +84,16 @@ enum AddonPreviewOutcome: Equatable {
 /// remains available for existing hosts. The durable API (`deliveries`, `installFinishedAttempt`,
 /// `sessionClosed`) is the path used by the hardened QR view.
 enum AddonPairingReducer {
+    /// One uninterrupted editing session. Add-on order may change during a batch.
+    struct Viewer: Equatable, Sendable {
+        let profileID: UUID
+        let profileGeneration: UUID
+        let accountGeneration: UUID
+        let installation: UUID
+        let credentialGeneration: UInt64
+        let publicationEpoch: UInt64
+    }
+
 
     // MARK: State
 

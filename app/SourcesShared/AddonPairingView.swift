@@ -26,7 +26,9 @@ struct AddonPairingView: View {
     private let core = CoreBridge.shared
     @Environment(\.dismiss) private var dismiss
 
-    // Session + QR.
+    // Session + QR. A Retry belongs to the viewer who opened this sheet.
+    @State private var viewer = CoreBridge.shared.captureAddonPairingViewer()
+    @State private var presentation: AddonPairingClient.Presentation?
     @State private var session: AddonPairingClient.Session?
     @State private var qrImage: CGImage?
     @State private var creating = false
@@ -294,19 +296,30 @@ struct AddonPairingView: View {
     /// Feed one event through the reducer and perform whatever effects it emits. The reducer is the ONLY thing
     /// that mutates `pairing`; the view just performs I/O and reports results back as more events.
     private func dispatch(_ event: AddonPairingReducer.Event) {
+        guard isCurrent(generation) else { return }
         var next = pairing
         let effects = AddonPairingReducer.reduce(&next, event, normalize: core.normalizedAddonURL)
         pairing = next   // one @State write per event; effect results feed back as later events
         for effect in effects { perform(effect) }
     }
 
+    private func pairingTask(_ gen: Int, action: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            guard let presentation else { return }
+            await AddonPairingClient.$previewPresentation.withValue(presentation) {
+                guard isCurrent(gen) else { return }
+                await action()
+            }
+        }
+    }
+
     private func perform(_ effect: AddonPairingReducer.Effect) {
         switch effect {
         case let .resolve(rowId, url):
             let gen = generation
-            let task = Task { @MainActor in
+            let task = pairingTask(gen) {
                 let preview = await core.previewAddonManifestResult(urlString: url)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 let outcome: AddonPairingReducer.ResolveOutcome
                 switch preview {
                 case let .ready(name):
@@ -321,9 +334,9 @@ struct AddonPairingView: View {
             track(task)
         case let .resolveDurable(ticket, url):
             let gen = generation
-            let task = Task { @MainActor in
+            let task = pairingTask(gen) {
                 let preview = await core.previewAddonManifestResult(urlString: url)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 let outcome: AddonPairingReducer.ResolveOutcome
                 switch preview {
                 case let .ready(name):
@@ -338,11 +351,11 @@ struct AddonPairingView: View {
             track(task)
         case let .install(rowId, url):
             let gen = generation
-            let task = Task { @MainActor in
+            let task = pairingTask(gen) {
                 // The ONE installer: fetches + validates + dispatches into the engine's add-on collection
                 // (idempotent - an already-present add-on is a no-op).
                 let error = await core.installAddon(urlString: url)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 if error == nil {
                     dispatch(.installFinished(rowId: rowId, outcome: .installed))
                 } else if let identity = pairing.rows.first(where: { $0.id == rowId })?.identity,
@@ -356,13 +369,13 @@ struct AddonPairingView: View {
             track(task)
         case let .claim(deliveryID, token, deliveryRevision, authoritySession, authorityGeneration):
             let gen = generation
-            let task = Task { @MainActor in
+            let task = pairingTask(gen) {
                 let authority = AddonPairingClient.Authority(id: authoritySession, generation: authorityGeneration)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 let success = await AddonPairingClient.claim(token: token, authority: authority,
                                                              deliveryIDs: [deliveryID],
                                                              deliveryRevision: deliveryRevision)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 dispatch(.claimFinished(rowId: deliveryID,
                                         authoritySession: authoritySession,
                                         authorityGeneration: authorityGeneration,
@@ -373,9 +386,9 @@ struct AddonPairingView: View {
             track(task)
         case let .installAttempt(rowId, url, attempt):
             let gen = generation
-            let task = Task { @MainActor in
+            let task = pairingTask(gen) {
                 let result = await core.installAddonConfirmed(urlString: url)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 let outcome: AddonPairingReducer.InstallOutcome
                 switch result {
                 case .installed, .alreadyInstalled:
@@ -389,8 +402,8 @@ struct AddonPairingView: View {
         case let .ack(deliveryID, token, status, authoritySession, authorityGeneration,
                       attempt, deliveryRevision, revision, retryable, mutationID, requiresClaim):
             let gen = generation
-            let task = Task { @MainActor in
-                guard gen == generation, !Task.isCancelled else { return }
+            let task = pairingTask(gen) {
+                guard isCurrent(gen) else { return }
                 let authority = AddonPairingClient.Authority(id: authoritySession, generation: authorityGeneration)
                 var wireAttempt = max(1, attempt)
                 var wireDeliveryRevision = deliveryRevision
@@ -400,7 +413,7 @@ struct AddonPairingView: View {
                                                                        deliveryRevision: deliveryRevision)
                     // Fence immediately after the await. Cancellation is cooperative and a relay claim may
                     // complete after stop(); neither a late success nor a late failure may mutate reducer state.
-                    guard AddonPairingReducer.canDispatchAckClaimCompletion(
+                    guard isCurrent(gen), AddonPairingReducer.canDispatchAckClaimCompletion(
                         pairing,
                         deliveryID: deliveryID,
                         authoritySession: authoritySession,
@@ -429,13 +442,13 @@ struct AddonPairingView: View {
                                                deliveryRevision: claimed.deliveryRevision,
                                                mutationID: mutationID,
                                                success: true))
-                    guard gen == generation, !Task.isCancelled,
+                    guard isCurrent(gen),
                           pairing.pendingAcks[deliveryID]?.mutationID == mutationID,
                           pairing.pendingAcks[deliveryID]?.requiresClaim == false else { return }
                     wireAttempt = claimed.attempt
                     wireDeliveryRevision = claimed.deliveryRevision
                 }
-                guard gen == generation, !Task.isCancelled,
+                guard isCurrent(gen),
                       pairing.pendingAcks[deliveryID]?.mutationID == mutationID else { return }
                 let wireAck = AddonPairingClient.DeliveryAck(
                     deliveryId: deliveryID,
@@ -448,7 +461,7 @@ struct AddonPairingView: View {
                 )
                 let success = await AddonPairingClient.ack(token: token, authority: authority,
                                                            deliveries: [wireAck], mutationID: mutationID)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 dispatch(.ackFinished(deliveryID: deliveryID,
                                       token: token,
                                       status: status,
@@ -464,19 +477,19 @@ struct AddonPairingView: View {
             track(task)
         case let .poll(token, authoritySession, authorityGeneration):
             let gen = generation
-            let task = Task { @MainActor in
-                guard gen == generation, !Task.isCancelled else { return }
+            let task = pairingTask(gen) {
+                guard isCurrent(gen) else { return }
                 let authority = AddonPairingClient.Authority(id: authoritySession, generation: authorityGeneration)
                 switch await AddonPairingClient.poll(token: token, authority: authority) {
                 case let .ok(poll):
-                    guard gen == generation, !Task.isCancelled else { return }
+                    guard isCurrent(gen) else { return }
                     merge(poll, token: token)
                 case let .staleGeneration(currentGeneration):
                     guard let recovered = AddonPairingClient.authorityForStaleGeneration(
                         authority,
                         currentGeneration: currentGeneration
                     ) else { return }
-                    guard gen == generation, !Task.isCancelled else { return }
+                    guard isCurrent(gen) else { return }
                     self.authority = recovered
                     dispatch(.authorityChanged(session: recovered.id, generation: recovered.generation))
                 case .gone, .failed:
@@ -488,13 +501,15 @@ struct AddonPairingView: View {
             track(task)
         case let .releaseSession(token, authoritySession, authorityGeneration, mutationID):
             let gen = generation
-            let task = Task { @MainActor in
+            let task = pairingTask(gen) {
                 let authority = AddonPairingClient.Authority(id: authoritySession, generation: authorityGeneration)
                 let success = await AddonPairingClient.release(token: token, authority: authority,
                                                                mutationID: mutationID)
-                guard gen == generation, !Task.isCancelled else { return }
+                guard isCurrent(gen) else { return }
                 dispatch(.releaseFinished(sessionToken: token, success: success))
-                if success, session?.token == token { AddonPairingClient.clearPersistedSession() }
+                if success, session?.token == token, let presentation {
+                    AddonPairingClient.clearPersistedSession(for: presentation, token: token)
+                }
             }
             track(task)
         }
@@ -507,14 +522,30 @@ struct AddonPairingView: View {
 
     // MARK: - Session lifecycle
 
+    private func isCurrent(_ gen: Int) -> Bool {
+        guard AddonPairingClient.canApplyLifecycleResult(expectedGeneration: gen, currentGeneration: generation,
+                                                         taskIsCancelled: Task.isCancelled),
+              let presentation else { return false }
+        guard AddonPairingClient.isCurrent(presentation, viewer: core.captureAddonPairingViewer()) else {
+            stop()
+            dismiss()
+            return false
+        }
+        return true
+    }
+
     private func startSession() {
         stop()
+        guard let viewer, viewer == core.captureAddonPairingViewer() else { dismiss(); return }
+        presentation = AddonPairingClient.begin(for: viewer)
         authority = AddonPairingClient.newAuthority()
         dispatch(.authorityChanged(session: authority.id, generation: authority.generation))
         creating = true
         createFailed = false
 
+        let gen = generation
         pollTask = Task { @MainActor in
+            guard isCurrent(gen) else { return }
             await createAndPollLoop()
         }
     }
@@ -523,31 +554,21 @@ struct AddonPairingView: View {
     /// closed), rotate to a fresh one so the QR on screen is always live.
     private func createAndPollLoop() async {
         let lifecycleGeneration = generation
-        guard AddonPairingClient.canApplyLifecycleResult(
-            expectedGeneration: lifecycleGeneration,
-            currentGeneration: generation,
-            taskIsCancelled: Task.isCancelled
-        ) else { return }
+        guard isCurrent(lifecycleGeneration), let presentation else { return }
         var rollbackSession: AddonPairingClient.Session?
         // Resume the persisted session FIRST, if the relay still knows it: a manifest the phone added after
         // this sheet was last closed is sitting unread in that session, and minting a fresh QR here would
         // orphan it forever. One poll decides; a dead token falls through to a new session. A transient poll
         // failure keeps the old session as the rollback target instead of replacing it speculatively.
-        if let saved = AddonPairingClient.persistedSession() {
-            if AddonPairingProtocol.isMutationID(saved.authoritySession) {
-                // A sheet reopen in the same process must retain the authority that owns any live server claim.
-                authority = AddonPairingClient.Authority(id: saved.authoritySession, generation: 0)
-            }
+        if let saved = AddonPairingClient.persistedSession(for: presentation) {
+            // Keep the relay authority for the original viewer's live claim.
+            authority = AddonPairingClient.Authority(id: saved.authoritySession, generation: 0)
             let savedPollResult = await AddonPairingClient.poll(token: saved.token)
-            guard AddonPairingClient.canApplyLifecycleResult(
-                expectedGeneration: lifecycleGeneration,
-                currentGeneration: generation,
-                taskIsCancelled: Task.isCancelled
-            ) else { return }
+            guard isCurrent(lifecycleGeneration) else { return }
             switch savedPollResult {
             case .ok(let initialPoll):
                 guard !initialPoll.released else {
-                    AddonPairingClient.clearPersistedSession()
+                    AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
                     session = nil
                     qrImage = nil
                     break
@@ -559,11 +580,7 @@ struct AddonPairingView: View {
                     // session returns the same generation, and the persisted authority makes an existing claim
                     // resumable rather than competing with it under a new owner.
                     let reopenedResult = await AddonPairingClient.reopen(token: saved.token, authority: authority)
-                    guard AddonPairingClient.canApplyLifecycleResult(
-                        expectedGeneration: lifecycleGeneration,
-                        currentGeneration: generation,
-                        taskIsCancelled: Task.isCancelled
-                    ) else { return }
+                    guard isCurrent(lifecycleGeneration) else { return }
                     guard let reopened = reopenedResult else {
                         session = saved
                         qrImage = QRCodeImage.make(saved.pageUrl)
@@ -573,11 +590,7 @@ struct AddonPairingView: View {
                     }
                     authority = reopened
                     let refreshedResult = await AddonPairingClient.poll(token: saved.token, authority: authority)
-                    guard AddonPairingClient.canApplyLifecycleResult(
-                        expectedGeneration: lifecycleGeneration,
-                        currentGeneration: generation,
-                        taskIsCancelled: Task.isCancelled
-                    ) else { return }
+                    guard isCurrent(lifecycleGeneration) else { return }
                     guard case .ok(let refreshed) = refreshedResult else {
                         session = saved
                         qrImage = QRCodeImage.make(saved.pageUrl)
@@ -586,7 +599,7 @@ struct AddonPairingView: View {
                         return
                     }
                     guard !refreshed.released else {
-                        AddonPairingClient.clearPersistedSession()
+                        AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
                         session = nil
                         qrImage = nil
                         break
@@ -607,17 +620,13 @@ struct AddonPairingView: View {
                 merge(poll, token: saved.token)
                 if !poll.closed || pairing.isInFlight(sessionToken: saved.token) {
                     let ended = await pollSession(token: saved.token, expiresAt: poll.expiresAt)
-                    guard AddonPairingClient.canApplyLifecycleResult(
-                        expectedGeneration: lifecycleGeneration,
-                        currentGeneration: generation,
-                        taskIsCancelled: Task.isCancelled
-                    ) else { return }
+                    guard isCurrent(lifecycleGeneration) else { return }
                     if !ended { return }   // cancelled (view dismissed)
                 }
                 if poll.closed { rollbackSession = resumed }
-                AddonPairingClient.clearPersistedSession()
+                AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
             case .gone:
-                AddonPairingClient.clearPersistedSession()
+                AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
             case .staleGeneration:
                 // The initial resume poll carries no authority generation, so a stale response cannot be
                 // recovered safely here; the regular lifecycle poll handles authenticated generation rebases.
@@ -631,23 +640,15 @@ struct AddonPairingView: View {
             }
         }
         while !Task.isCancelled {
-            guard AddonPairingClient.canApplyLifecycleResult(
-                expectedGeneration: lifecycleGeneration,
-                currentGeneration: generation,
-                taskIsCancelled: Task.isCancelled
-            ) else { return }
+            guard isCurrent(lifecycleGeneration) else { return }
             creating = true
             let createdResult = await AddonPairingClient.createSession()
-            guard AddonPairingClient.canApplyLifecycleResult(
-                expectedGeneration: lifecycleGeneration,
-                currentGeneration: generation,
-                taskIsCancelled: Task.isCancelled
-            ) else { return }
+            guard isCurrent(lifecycleGeneration) else { return }
             guard let created = createdResult else {
                 if let rollbackSession {
                     session = rollbackSession
                     qrImage = QRCodeImage.make(rollbackSession.pageUrl)
-                    AddonPairingClient.persist(rollbackSession)
+                    AddonPairingClient.persist(rollbackSession, for: presentation)
                 }
                 creating = false
                 createFailed = true
@@ -665,7 +666,7 @@ struct AddonPairingView: View {
             createFailed = false
             latestRevision = 0
             dispatch(.authorityChanged(session: authority.id, generation: authority.generation))
-            AddonPairingClient.persist(persisted)   // survives sheet close, so a late add still arrives
+            AddonPairingClient.persist(persisted, for: presentation)   // survives sheet close, so a late add still arrives
             // A fresh session token means any not-yet-terminal row from a PRIOR session can never complete (its
             // phone page is dead); drop those so a wrong-session submission leaves no stuck state and Done is
             // not pinned "Installing…" forever. Terminal rows stay as visible history.
@@ -674,11 +675,7 @@ struct AddonPairingView: View {
             // Poll THIS session until it dies, then loop to mint a fresh one. NOTE the polarity: pollSession
             // returns true when the session ENDED (expired / gone / closed) and false when cancelled.
             let ended = await pollSession(token: created.token, expiresAt: created.expiresAt)
-            guard AddonPairingClient.canApplyLifecycleResult(
-                expectedGeneration: lifecycleGeneration,
-                currentGeneration: generation,
-                taskIsCancelled: Task.isCancelled
-            ) else { return }
+            guard isCurrent(lifecycleGeneration) else { return }
             if ended { continue }
             return   // cancelled
         }
@@ -690,7 +687,7 @@ struct AddonPairingView: View {
         var deadline = expiresAt
         var closed = false
         let pollGeneration = generation
-        while !Task.isCancelled {
+        while isCurrent(pollGeneration) {
             // A closed relay session remains live until every ACK and the server release mutation are
             // confirmed. It must still poll first: a phone-side reopen increments generation and clears claims,
             // while an old-authority poll otherwise falls into a sleep-only loop and never reaches the structured
@@ -699,7 +696,7 @@ struct AddonPairingView: View {
             if !closed && Date() >= deadline { return true }
             let pollAuthority: AddonPairingClient.Authority? = authority.generation >= 1 ? authority : nil
             let result = await AddonPairingClient.poll(token: token, authority: pollAuthority)
-            guard pollGeneration == generation, !Task.isCancelled else { return false }
+            guard isCurrent(pollGeneration) else { return false }
             switch result {
             case .gone:
                 return true
@@ -736,8 +733,19 @@ struct AddonPairingView: View {
         pollTask = nil
         for task in sideEffectTasks { task.cancel() }
         sideEffectTasks = []
-        // The session is deliberately LEFT ALIVE on the relay (it self-expires): a manifest the phone adds
-        // after this sheet closes is picked up by the persisted-session resume on the next open.
+        let current = core.captureAddonPairingViewer()
+        if viewer != current || presentation.map({ !AddonPairingClient.isCurrent($0, viewer: current) }) == true {
+            session = nil
+            qrImage = nil
+            pairing = .init()
+            authority = AddonPairingClient.newAuthority()
+            latestRevision = 0
+        }
+        if let presentation {
+            core.discardPairingPreviews(presentation)
+            AddonPairingClient.end(presentation, viewer: current)
+            self.presentation = nil
+        }
     }
 
     /// Keep cancellation handles for resolve/install/ack work, pruning cancelled entries before appending.
@@ -749,7 +757,7 @@ struct AddonPairingView: View {
     /// Convert one relay poll into durable reducer deliveries. Unknown relay statuses are rejected as a whole
     /// poll so no unclassified remote state can enter the install path.
     private func merge(_ poll: AddonPairingClient.Poll, token: String) {
-        guard session?.token == token,
+        guard isCurrent(generation), session?.token == token,
               poll.generation >= authority.generation else { return }
         guard poll.manifests.allSatisfy({ manifest in
             AddonPairingProtocol.isOpaqueIdentifier(manifest.deliveryId, maxLength: 128) &&
