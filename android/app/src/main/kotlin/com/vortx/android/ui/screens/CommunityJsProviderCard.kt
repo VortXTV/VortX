@@ -10,7 +10,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -18,22 +18,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.vortx.android.communityjs.CommunityJsProviderStore
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.launch
 
+@Composable
+internal fun rememberCommunityJsSettingsStore(): CommunityJsProviderStore {
+    val context = LocalContext.current.applicationContext
+    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsState()?.value
+    return remember(context, roster) { CommunityJsProviderStore(context).forSettings() }
+}
+
 /** Phone management surface for user-installed community JavaScript providers. */
 @Composable
 internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
-    val context = LocalContext.current.applicationContext
-    val store = remember(context) { CommunityJsProviderStore(context) }
+    val store = rememberCommunityJsSettingsStore()
+    if (!store.canManage) return
     val scope = rememberCoroutineScope()
-    var manifest by remember { mutableStateOf(store.manifestUrl) }
-    var message by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var revision by remember { mutableIntStateOf(0) }
-    val providers = remember(revision) { store.installedProviders() }
+    var manifest by remember(store) { mutableStateOf(store.manifestUrl) }
+    var message by remember(store) { mutableStateOf<String?>(null) }
+    var busy by remember(store) { mutableStateOf(false) }
+    val revision by store.changes.collectAsState()
+    var removePending by remember(store, revision) { mutableStateOf(false) }
+    val providers = remember(store, revision) { store.installedProviders() }
     val colors = VortXTheme.colors
 
     SurfaceCard(modifier = modifier.fillMaxWidth()) {
@@ -43,7 +52,7 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
         ) {
             Text("Community JavaScript providers", style = VortXTheme.type.cardTitle)
             Text(
-                "Install only a manifest you trust. Providers run with bounded network access and stay off until enabled.",
+                "Use a trusted HTTPS manifest with SHA-256 digests. Providers stay off until enabled for this profile.",
                 style = VortXTheme.type.body.copy(color = colors.textSecondary),
             )
             OutlinedTextField(
@@ -69,7 +78,6 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                             val result = store.install(manifest)
                             message = result.message
                             manifest = store.manifestUrl
-                            revision += 1
                             busy = false
                         }
                     },
@@ -77,14 +85,26 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                 Chip(
                     label = if (store.userEnabled) "Turn off" else "Turn on",
                     selected = store.userEnabled,
-                    enabled = !busy,
+                    enabled = !busy || store.userEnabled,
                     onClick = {
                         store.userEnabled = !store.userEnabled
-                        revision += 1
                     },
                 )
             }
-            if (!store.featureEnabled) {
+            if (store.manifestUrl.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    Chip(label = if (removePending) "Confirm removal" else "Remove manifest", selected = false, onClick = {
+                        if (removePending) {
+                            store.clear()
+                            manifest = ""
+                            message = null
+                        }
+                        removePending = !removePending
+                    })
+                    if (removePending) Chip(label = "Cancel", selected = false, onClick = { removePending = false })
+                }
+            }
+            if (store.userEnabled && !store.featureEnabled) {
                 Text("Unavailable until enabled by the app configuration.", style = VortXTheme.type.label.copy(color = colors.textTertiary))
             }
             message?.let { Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary)) }
@@ -96,7 +116,6 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                         selected = provider.enabled,
                         onClick = {
                             store.setProviderEnabled(provider.id, !provider.enabled)
-                            revision += 1
                         },
                     )
                 }

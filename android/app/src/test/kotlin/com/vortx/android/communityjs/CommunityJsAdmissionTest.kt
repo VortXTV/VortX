@@ -1,0 +1,320 @@
+package com.vortx.android.communityjs
+
+import com.vortx.android.profile.LayoutMemoryPreferences
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CommunityJsAdmissionTest {
+    private val root = "https://fixtures.example/addons/manifest.json"
+    private val code = "module.exports.getStreams = () => []"
+    private val digest = MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
+        .joinToString("") { "%02x".format(it) }
+    private val prefs = LayoutMemoryPreferences()
+    private val adult = CommunityJsProviderStore.Owner("one", "profile", Any(), Any())
+    private var viewer: CommunityJsProviderStore.Owner? = adult
+    private var rollout = true
+    private val requests = mutableListOf<String>()
+    private var download: (String) -> String? = { if (it == root) manifest(entry()) else code }
+    private fun store() = CommunityJsProviderStore({ prefs }, { requests += it; download(it) }, { rollout }, { viewer })
+
+    private fun entry(id: String = "sample") = JSONObject()
+        .put("id", id).put("filename", "$id.js").put("sha256", digest)
+    private fun manifest(vararg entries: JSONObject) = JSONObject().put("scrapers", JSONArray(entries.toList())).toString()
+    private fun respond(vararg entries: JSONObject) {
+        requests.clear()
+        download = { if (it == root) manifest(*entries) else code }
+    }
+
+    @Test fun `only omission defaults to both media types and rejected entries cannot fetch code`() = runBlocking {
+        val store = store()
+        for (value in listOf(JSONObject.NULL, "movie", JSONArray(), JSONArray("[0]"),
+            JSONArray("[\"series\"]"), JSONArray("[\"movie\",false]"), JSONArray("[\"tv\",\"other\"]"))) {
+            respond(entry().put("supportedTypes", value))
+            assertTrue(store.install(root).failed)
+            assertEquals(listOf(root), requests)
+        }
+        respond(entry("first"), entry("second").put("supportedTypes", JSONArray("[\"TV\"]")))
+        assertEquals(2, store.install(root).installed)
+        assertEquals(listOf(setOf("movie", "tv"), setOf("tv")), store.installedProviders().map { it.supportedTypes })
+        assertFalse(store.userEnabled)
+    }
+
+    @Test fun `reject ambiguous identities and malformed grants before downloading scripts`() = runBlocking {
+        val store = store()
+        for (bad in listOf(entry().put("enabled", "true"), entry().put("enabled", JSONObject.NULL),
+            entry().put("enabled", false), entry().put("id", 5), entry().put("sha256", "bad"),
+            entry().apply { remove("sha256") }, entry().put("filename", "https://other.example/sample.js"))) {
+            respond(bad)
+            store.install(root)
+            assertEquals(listOf(root), requests)
+        }
+        respond(entry(), entry())
+        assertTrue(store.install(root).failed)
+        assertEquals(listOf(root), requests)
+    }
+
+    @Test fun `digest failure cannot admit edited code and valid peers stay ordered`() = runBlocking {
+        val store = store()
+        download = { when (it) {
+            root -> manifest(entry("a"), entry("b"), entry("c"))
+            else -> if (it.endsWith("b.js")) "$code " else code
+        } }
+        assertEquals(2, store.install(root).installed)
+        assertEquals(listOf("a", "c"), store.installedProviders().map { it.id })
+    }
+
+    @Test fun `cache never widens malformed permissions or accepts altered code and duplicate IDs`() = runBlocking {
+        val store = store()
+        assertEquals(1, store.install(root).installed)
+        val key = prefs.all.keys.single { (prefs.all[it] as? String)?.startsWith("[") == true }
+        val original = prefs.getString(key, null)!!
+        fun altered(update: (JSONArray, JSONObject) -> Unit) {
+            val value = JSONArray(original)
+            update(value, value.getJSONObject(0))
+            prefs.edit().putString(key, value.toString()).apply()
+            assertTrue(store.installedProviders().isEmpty())
+        }
+        altered { _, item -> item.put("types", JSONArray("[\"unknown\"]")) }
+        altered { _, item -> item.put("types", JSONObject.NULL) }
+        altered { _, item -> item.put("enabled", "true") }
+        altered { _, item -> item.put("code", "$code ") }
+        altered { array, item -> array.put(item) }
+    }
+
+    @Test fun `refresh cannot reenable an opted out provider or download its script`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        store.setProviderEnabled("sample", false)
+        respond(entry(), entry("other"))
+        assertFalse(store().refresh().failed)
+        assertFalse(store.installedProviders().first { it.id == "sample" }.enabled)
+        assertEquals(listOf(root, "https://fixtures.example/addons/other.js"), requests)
+        assertEquals(listOf("other"), store.providers().filter { it.enabled }.map { it.id })
+    }
+
+    @Test fun `temporary omission from a refresh does not undo an explicit provider opt out`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        store.setProviderEnabled("sample", false)
+        respond(entry("other"))
+        assertEquals(1, store.refresh().installed)
+        respond(entry("sample"), entry("other"))
+        store.refresh()
+        assertFalse(requests.any { it.endsWith("sample.js") })
+        assertEquals(listOf("other"), store.providers().map { it.id })
+    }
+
+    @Test fun `an interrupted body cannot take out good peers or replace the registry after cancellation`() = runBlocking {
+        val store = store()
+        download = { when {
+            it == root -> manifest(entry("missing"), entry("accepted"))
+            it.endsWith("missing.js") -> throw IOException("interrupted")
+            else -> code
+        } }
+        assertEquals(1, store.install(root).installed)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        download = {
+            if (it == root) manifest(entry("late"), entry("never"))
+            else {
+                entered.complete(Unit)
+                check(release.await(3, TimeUnit.SECONDS))
+                code
+            }
+        }
+        val job = launch { store.refresh() }
+        try {
+            withTimeout(3_000) { entered.await() }
+            job.cancel()
+        } finally { release.countDown() }
+        withTimeout(3_000) { job.join() }
+        assertFalse(requests.any { it.endsWith("never.js") })
+        assertEquals("accepted", store.installedProviders().single().id)
+    }
+
+    @Test fun `reviewed URL retains configured query and blocks credential or cross origin scripts`() {
+        assertEquals("$root?variant=small", CommunityJsUrlPolicy.manifestUrl("$root?variant=small"))
+        assertEquals("$root?variant=small", CommunityJsUrlPolicy.manifestUrl("https://fixtures.example/addons?variant=small"))
+        assertEquals(null, CommunityJsUrlPolicy.manifestUrl("https://user@fixtures.example/manifest.json"))
+        assertEquals(null, CommunityJsUrlPolicy.providerUrl(root, "//other.example/a.js"))
+        assertEquals(null, CommunityJsUrlPolicy.providerUrl(root, "%2e%2e/a.js"))
+    }
+
+    @Test fun `newest same manifest wins across store instances`() = runBlocking {
+        val store = store()
+        download = {
+            respond(entry("newer"))
+            runBlocking { assertEquals(1, store().install(root).installed) }
+            manifest(entry("older"))
+        }
+        assertTrue(store.install(root).failed)
+        assertEquals("newer", store.installedProviders().single().id)
+        assertFalse(requests.any { it.endsWith("older.js") })
+    }
+
+    @Test fun `remove disable and account replacement retire in flight updates before another fetch`() = runBlocking {
+        val store = store()
+        val actions = listOf<() -> Unit>(
+            { store().clear() }, { store().setProviderEnabled("sample", false) },
+            { store().userEnabled = false }, { viewer = adult.copy(lifetime = Any()) },
+            { viewer = adult.copy(account = "other") }, { viewer = null }, { rollout = false },
+        )
+        for (action in actions) {
+            viewer = adult
+            rollout = true
+            store.userEnabled = true
+            respond(entry())
+            store.clear()
+            assertEquals(1, store.install(root).installed)
+            requests.clear()
+            download = { if (it == root) manifest(entry("a"), entry("b")) else { action(); code } }
+            assertTrue(store.refresh().failed)
+            assertFalse(requests.any { it.endsWith("b.js") })
+            assertFalse(store.installedProviders().any { it.id == "a" })
+        }
+    }
+
+    @Test fun `a queued settings action cannot follow the user into a second account`() = runBlocking {
+        val screen = store().forSettings()
+        viewer = adult.copy(account = "other")
+        val other = store()
+        other.userEnabled = true
+        assertEquals(1, other.install(root).installed)
+        requests.clear()
+        screen.clear()
+        screen.userEnabled = false
+        assertTrue(screen.install(root).failed)
+        assertTrue(requests.isEmpty())
+        assertTrue(other.featureEnabled)
+        assertEquals("sample", other.providers().single().id)
+    }
+
+    @Test fun `an unconfirmed or different viewer cannot use or clear another grant`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        for (other in listOf(null, adult.copy(account = "other"), adult.copy(profile = "other"))) {
+            viewer = other
+            assertFalse(store.featureEnabled)
+            assertTrue(store.installedProviders().isEmpty())
+            assertTrue(store.manifestUrl.isEmpty())
+            store.clear()
+        }
+        viewer = null
+        requests.clear()
+        assertTrue(store.install(root).failed)
+        assertTrue(requests.isEmpty())
+        viewer = adult
+        assertEquals("sample", store.providers().single().id)
+    }
+
+    private fun stream(headers: Map<String, String> = emptyMap()) = CommunityJsRuntime.ProviderStream(
+        null, null, "https://media.example/movie.m3u8", null, null, headers, emptyList(),
+    )
+
+    @Test fun `one URL retains each distinct request but case and order alone do not split it`() {
+        val provider = CommunityJsProviderStore.Provider("a", "A", setOf("movie"), code, true)
+        val first = stream(mapOf("Referer" to "one", "Origin" to "origin"))
+        val second = stream(mapOf("Referer" to "two", "Origin" to "origin"))
+        val duplicate = stream(mapOf("origin" to "origin", "referer" to "two"))
+        val base = CommunityJsProviderSource.mapGroup(provider, listOf(first))!!
+        val extra = CommunityJsProviderSource.mapGroup(provider, listOf(first, second, duplicate))!!
+        val merged = CommunityJsProviderSource.merge(listOf(base), listOf(extra))
+        assertEquals(listOf(first.headers, second.headers), merged.flatMap { it.streams }.map { it.requestHeaders })
+    }
+
+    @Test fun `an old lookup with a reused generation cannot execute or clear the next result`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        val source = CommunityJsProviderSource(store, { id, _ ->
+            if (id == "tt1234567") {
+                entered.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+                finished.complete(Unit)
+                "1"
+            } else "2"
+        }, { invocation ->
+            CommunityJsRuntime.Result.Success(listOf(stream(mapOf("Origin" to invocation.tmdbId))))
+        })
+        try {
+            source.refresh(this, "tt1234567", "movie", null, null, 1)
+            withTimeout(3_000) { entered.await() }
+            source.refresh(this, "tt2345678", "movie", null, null, 1)
+            withTimeout(3_000) { source.settled.first { it } }
+            release.complete(Unit)
+            withTimeout(3_000) { finished.await() }
+            assertEquals("2", source.groups.value.single().streams.single().requestHeaders["Origin"])
+            store().userEnabled = false
+            assertTrue(withTimeout(3_000) { source.groups.first { it.isEmpty() } }.isEmpty())
+        } finally {
+            release.complete(Unit)
+            source.close()
+        }
+    }
+
+    @Test fun `owner retirement during execution rejects subsequent script calls and publication`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        respond(entry(), entry("second"))
+        assertEquals(2, store.install(root).installed)
+        val calls = mutableListOf<String>()
+        val source = CommunityJsProviderSource(store, { _, _ -> "1" }, { invocation ->
+            calls += invocation.provider.id
+            assertTrue(invocation.admitted())
+            viewer = adult.copy(access = Any())
+            assertFalse(invocation.admitted())
+            CommunityJsRuntime.Result.Success(listOf(stream()))
+        })
+        source.refresh(this, "tt1234567", "movie", null, null, 1)
+        withTimeout(3_000) { source.settled.first { it } }
+        assertEquals(listOf("sample"), calls)
+        assertTrue(source.groups.value.isEmpty())
+        source.close()
+    }
+
+    @Test fun `no title lookup while off or unsupported and no stale publication after revocation`() = runBlocking {
+        val store = store()
+        respond(entry().put("supportedTypes", JSONArray("[\"movie\"]")), entry("second").put("supportedTypes", JSONArray("[\"movie\"]")))
+        assertEquals(2, store.install(root).installed)
+        var lookups = 0
+        val invoked = mutableListOf<String>()
+        val source = CommunityJsProviderSource(store, { _, _ -> lookups++; "42" }, {
+            invoked += it.provider.id
+            store().clear()
+            CommunityJsRuntime.Result.Success(listOf(stream()))
+        })
+        suspend fun refresh(generation: Long, media: String) {
+            source.refresh(this, "tt1234567", media, null, null, generation)
+            withTimeout(3_000) { source.settled.first { it } }
+        }
+        refresh(1, "movie")
+        store.userEnabled = true
+        refresh(2, "tv")
+        assertEquals(0, lookups)
+        refresh(3, "movie")
+        assertEquals(listOf("sample"), invoked)
+        assertTrue(source.groups.value.isEmpty())
+        source.close()
+    }
+}

@@ -37,6 +37,7 @@ class CommunityJsRuntime(
         val season: Int?,
         val episode: Int?,
         val settingsJson: String = "{}",
+        val admitted: () -> Boolean,
     )
 
     data class ProviderStream(
@@ -57,11 +58,14 @@ class CommunityJsRuntime(
     }
 
     suspend fun execute(invocation: Invocation): Result {
+        if (!invocation.provider.enabled || !invocation.provider.supports(invocation.mediaType) || !invocation.admitted()) {
+            return Result.Failure("Provider is unavailable.")
+        }
         if (invocation.provider.code.toByteArray().size > MAX_SOURCE_BYTES ||
             invocation.provider.code.length > CommunityJsBinderPayloads.MAX_EXECUTE_CODE_CHARS
         ) return Result.Failure("Provider source exceeds the limit.")
         if (invocation.mediaType !in setOf("movie", "tv") || invocation.tmdbId.toIntOrNull() == null) return Result.Failure("Invalid media identity.")
-        val host = NativeFetchImpl(timeoutMs)
+        val host = NativeFetchImpl(timeoutMs, invocation.admitted)
         val cancellation = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause is CancellationException) host.cancel()
         }
@@ -119,6 +123,11 @@ class CommunityJsRuntime(
         }
                 connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                if (host.isCancelled()) {
+                    binding.terminate()
+                    if (continuation.isActive) continuation.resume(FAILURE_ENVELOPE)
+                    return
+                }
                 val connectedBroker = ICommunityJsBroker.Stub.asInterface(service)
                 val lease = executionAdmission.reserveIfActive(
                     broker = connectedBroker,
@@ -169,15 +178,16 @@ class CommunityJsRuntime(
         fun isCancelled(): Boolean
     }
 
-    private class NativeFetchImpl(private val invocationTimeoutMs: Long) : NativeFetch {
+    private class NativeFetchImpl(private val invocationTimeoutMs: Long, private val admitted: () -> Boolean) : NativeFetch {
         private var requestCount = 0
         @Volatile private var cancelled = false
 
         fun cancel() { cancelled = true }
 
-        override fun isCancelled(): Boolean = cancelled
+        override fun isCancelled(): Boolean = cancelled || !admitted()
 
         override fun fetch(url: String, optionsJson: String, remainingTimeoutMs: Long): String {
+            if (isCancelled()) return EMPTY_RESPONSE
             if (++requestCount > MAX_REQUEST_COUNT) return responseJson(0, "Request limit reached", "", emptyMap())
             if (!CommunityJsUrlPolicy.isPublicHttpUrl(url)) return responseJson(0, "Blocked URL", "", emptyMap())
             val options = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
@@ -209,6 +219,7 @@ class CommunityJsRuntime(
                 body = request.body,
                 timeoutMs = minOf(invocationTimeoutMs, remainingTimeoutMs).coerceAtLeast(1),
                 maxBytes = MAX_RESPONSE_BYTES,
+                allowed = { !isCancelled() },
             )?.let { response ->
                 responseJson(response.status, response.statusText, response.body, response.headers)
             } ?: responseJson(0, "Network error", "", emptyMap())
