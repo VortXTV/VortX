@@ -8295,6 +8295,10 @@ struct iOSSourceList: View {
                                         meta: playbackMeta, isEpisode: isEpisode, filter: sourceFilter)
                                 }
                                 SourceQuickFilterControls(selection: quickFilters, change: onQuickFiltersChange)
+                                if let meta = playbackMeta, !LiveTypes.contains(meta.type) {
+                                    SourceFileComparisonControls(groups: visibleGroups, selection: quickFilters,
+                                                                 compare: onQuickFiltersChange)
+                                }
                             }
                             .padding(.vertical, Theme.Space.xs)
                         }

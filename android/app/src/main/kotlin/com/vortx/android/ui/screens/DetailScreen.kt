@@ -2656,6 +2656,7 @@ private fun SourcesSection(
                         }
                         SourceQuickFilterControls(
                             filters = quickFilters,
+                            comparisonGroups = facetGroups,
                             onChange = {
                                 quickFilters = it
                                 quickFilterMemory.remember(it)

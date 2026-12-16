@@ -46,6 +46,44 @@ struct SourceQuickFilterControls: View {
     }
 }
 
+/// Compute candidate sets only on request. Selecting a file narrows the existing list,
+/// leaving each installation's play, download, pin and quality controls in their usual place.
+struct SourceFileComparisonControls: View {
+    let groups: [SourceQuickFilterPolicy.Group]
+    let selection: SourceQuickFilterPolicy.Selection
+    let compare: @MainActor (SourceQuickFilterPolicy.Selection) -> Void
+    @State private var open = false
+
+    var body: some View {
+        if selection.comparison != nil {
+            Button("Show all files") { var next = selection; next.comparison = nil; compare(next) }
+                .buttonStyle(ChipButtonStyle(selected: true))
+        } else if groups.count > 1 {
+            Button("Compare routes") { open = true }
+                .buttonStyle(ChipButtonStyle())
+                .confirmationDialog("Same file from different add-ons", isPresented: $open, titleVisibility: .visible) {
+                    if open {
+                        let choices = SourceQuickFilterPolicy.comparisons(in: groups)
+                        if choices.isEmpty {
+                            Button("No matching files", role: .cancel) {}
+                        } else {
+                            let rows = Dictionary(groups.flatMap(\.rows).map { ($0.id, $0.stream) },
+                                                  uniquingKeysWith: { first, _ in first })
+                            ForEach(Array(choices.enumerated()), id: \.element.first) { offset, file in
+                                let quality = rows[file.first].map(StreamRanking.qualityLabel) ?? "Other"
+                                Button("File \(offset + 1) · \(quality) · \(file.ids.count) sources") {
+                                    var next = selection
+                                    next.comparison = file
+                                    compare(next)
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+    }
+}
+
 struct SourceQuickFilterHelp: View {
     var body: some View {
         Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")

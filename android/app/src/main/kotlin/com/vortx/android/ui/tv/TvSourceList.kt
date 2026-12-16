@@ -382,6 +382,7 @@ private fun TvSourceListContent(
             }
             TvSourceControlsRow(
                 groups = groups,
+                comparisonGroups = facetGroups,
                 anime = anime?.takeUnless { resolving || serverOnly },
                 sort = sort,
                 onSortChange = onSortChange,
@@ -857,6 +858,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
 @Composable
 private fun TvSourceControlsRow(
     groups: List<StreamGroup>,
+    comparisonGroups: List<StreamGroup>,
     anime: AnimeReleasePicker?,
     sort: String,
     onSortChange: (String) -> Unit,
@@ -967,6 +969,7 @@ private fun TvSourceControlsRow(
         item(key = "source-quick-filters") {
             SourceQuickFilterControls(
                 filters = quickFilters,
+                comparisonGroups = comparisonGroups,
                 onChange = onQuickFiltersChange,
                 button = { label, selected, click -> TvFilterChip(label = label, selected = selected, onClick = click) },
             )

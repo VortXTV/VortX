@@ -25,11 +25,12 @@ internal data class SourceQuickFilters(
     val codec: SourceCodecFacet? = null,
     /** The typed source search: a list filter like the chips, so Reset clears it, and never remembered. */
     val search: SourceSearchQuery = SourceSearchQuery.EMPTY,
+    val comparison: SourceFileComparison? = null,
 ) {
-    val active: Boolean get() = cache != SourceCacheFacet.ALL || range != null || codec != null || search.isActive
+    val active: Boolean get() = comparison != null || cache != SourceCacheFacet.ALL || range != null || codec != null || search.isActive
 
     /** The chips alone, without the search: what Remember filters may keep for the next title. */
-    val pills: SourceQuickFilters get() = copy(search = SourceSearchQuery.EMPTY)
+    val pills: SourceQuickFilters get() = copy(search = SourceSearchQuery.EMPTY, comparison = null)
 
     internal fun acceptsCache(confirmedCached: Boolean): Boolean =
         (cache == SourceCacheFacet.ALL ||
@@ -40,6 +41,41 @@ internal data class SourceQuickFilters(
         acceptsCache(confirmedCached) &&
             (range == null || range in facts.ranges) &&
             (codec == null || codec in facts.codecs)
+}
+
+/** A comparison belongs to this snapshot. Equal IDs and copied sources carry no authority. */
+internal class SourceFileComparison(val first: StreamSource, rows: List<StreamSource>) {
+    private val members = java.util.IdentityHashMap<StreamSource, Boolean>().apply { rows.forEach { put(it, true) } }
+    val count: Int get() = members.size
+    operator fun contains(row: StreamSource): Boolean = members.containsKey(row)
+}
+
+/** Only compare explicit indexed torrent files from distinct installations. Release
+ * text and hints may veto a match, never prove it. No merged stream is produced. */
+internal fun sourceFileComparisons(groups: List<StreamGroup>): List<SourceFileComparison> {
+    data class Key(val hash: String, val index: Int, val labels: List<String?>, val size: Long?)
+    val matches = linkedMapOf<Key, MutableList<Pair<String, StreamSource>>>()
+    for (group in groups) {
+        if (group.base.isEmpty()) continue
+        for (row in group.streams) {
+            val index = row.indexedTorrentEvidence ?: continue
+            val hash = row.infoHash ?: continue
+            if (!row.isTorrent || row.isMediaServer || row.vortxProvider != null || row.communityJsTransport ||
+                row.url != null || row.ytId != null || row.externalUrl != null || row.fileIdx != index ||
+                row.nzbUrl != null || row.nzbUrls.isNotEmpty() || row.usenetServers.isNotEmpty() ||
+                row.usenetKnownHash != null || row.fileMustInclude != null || row.requestHeaders.isNotEmpty() ||
+                row.externalSubtitles.isNotEmpty() || row.externalSubtitleTracks.isNotEmpty() || row.notWebReady == true ||
+                hash.length != 40 || hash.all { it == '0' } || hash.any { it !in "0123456789abcdefABCDEF" }) continue
+            val key = Key(hash.lowercase(Locale.ROOT), index, listOf(row.title, row.description, row.quality,
+                row.filename, row.bingeGroup, row.videoHash), row.videoSize)
+            matches.getOrPut(key) { mutableListOf() }.add(group.base to row)
+        }
+    }
+    return matches.values.mapNotNull { pairs ->
+        val first = pairs.first()
+        if (pairs.none { it.first != first.first && it.second !== first.second }) null
+        else SourceFileComparison(first.second, pairs.map { it.second })
+    }
 }
 
 internal data class SourceQuickFilterFacts(
@@ -82,7 +118,8 @@ internal class SourceQuickFilterIndex(
                     source.takeIf { filters.accepts(facts, sourceConfirmedCacheIsCurrent(source, currentCacheRevision)) }
                 }
             }
-            if (sources.size == group.streams.size) group else group.copy(streams = sources)
+            val shown = filters.comparison?.let { comparison -> sources.filter { it in comparison } } ?: sources
+            if (shown.size == group.streams.size) group else group.copy(streams = shown)
         }
     }
 

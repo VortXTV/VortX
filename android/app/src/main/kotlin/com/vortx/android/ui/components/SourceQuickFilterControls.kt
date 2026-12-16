@@ -12,6 +12,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import com.vortx.android.engine.StreamRanking
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.sources.sourceFileComparisons
 import com.vortx.android.sources.SourceCacheFacet
 import com.vortx.android.sources.SourceCodecFacet
 import com.vortx.android.sources.SourceQuickFilters
@@ -22,6 +25,7 @@ import com.vortx.android.ui.theme.VortXTheme
 @Composable
 internal fun SourceQuickFilterControls(
     filters: SourceQuickFilters,
+    comparisonGroups: List<StreamGroup>,
     onChange: (SourceQuickFilters) -> Unit,
     button: @Composable (String, Boolean, () -> Unit) -> Unit,
 ) {
@@ -41,6 +45,26 @@ internal fun SourceQuickFilterControls(
             choices = listOf<Pair<String, SourceCodecFacet?>>("All" to null) + SourceCodecFacet.entries.map { it.label to it }, selected = filters.codec,
             onSelect = { onChange(filters.copy(codec = it)) }, button = button,
         )
+        if (filters.comparison != null) {
+            button("Show all files", true) { onChange(filters.copy(comparison = null)) }
+        } else if (comparisonGroups.count { it.streams.isNotEmpty() } > 1) {
+            var open by remember { mutableStateOf(false) }
+            Box {
+                button("Compare routes", false) { open = true }
+                if (open) DropdownMenu(expanded = true, onDismissRequest = { open = false }) {
+                    val choices = sourceFileComparisons(comparisonGroups)
+                    if (choices.isEmpty()) DropdownMenuItem(
+                        text = { Text("No matching files across these add-ons") }, onClick = { open = false },
+                    )
+                    choices.forEachIndexed { index, choice ->
+                        DropdownMenuItem(
+                            text = { Text("File ${index + 1} · ${StreamRanking.qualityLabel(choice.first)} · ${choice.count} sources") },
+                            onClick = { open = false; onChange(filters.copy(comparison = choice)) },
+                        )
+                    }
+                }
+            }
+        }
         if (filters.active) button("Reset list filters", false) { onChange(SourceQuickFilters()) }
     }
 }

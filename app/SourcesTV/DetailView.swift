@@ -5272,6 +5272,10 @@ struct CoreStreamList: View {
                         onManual: { randomPlayIntent?.revoke() })
                 }
                 SourceQuickFilterControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters)
+                if !isLive {
+                    SourceFileComparisonControls(groups: sourceFilter == nil ? sourceList.quickFilterGroups : [],
+                                                 selection: sourceList.quickFilters, compare: sourceList.setQuickFilters)
+                }
             }
             .padding(.vertical, Theme.Space.xs)
         }

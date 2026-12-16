@@ -68,7 +68,8 @@ enum SourceQuickFilterPolicy {
         /// The typed source search. It is part of the list filters, so Reset clears it, and it is never
         /// remembered: a new title always opens with an empty search.
         var search: SourceSearch.Query = .empty
-        var isActive: Bool { confirmedCacheOnly || range != nil || codec != nil || search.isActive }
+        var comparison: Comparison?
+        var isActive: Bool { comparison != nil || confirmedCacheOnly || range != nil || codec != nil || search.isActive }
         /// Editing or clearing the field leaves the current chips in place.
         func searching(_ text: String) -> Self {
             var next = self
@@ -95,6 +96,49 @@ enum SourceQuickFilterPolicy {
         let rows: [Row]
         var id: String { group.id }
     }
+    /// A choice holds only the row identities from the current visible list. Replacements
+    /// and newly arrived providers must never inherit an earlier comparison.
+    struct Comparison: Equatable, Sendable {
+        let ids: Set<UUID>
+        let first: UUID
+    }
+
+    /// One explicit file within this title, from at least two installations. Metadata can
+    /// veto a match, never establish it. Each result keeps its own route and playback facts.
+    static func comparisons(in groups: [Group]) -> [Comparison] {
+        struct Key: Hashable {
+            let hash: String
+            let index: Int
+            let labels: [String?]
+            let size: Int64?
+            let reported: [String]
+        }
+        var matches: [Key: [Row]] = [:]
+        var order: [Key] = []
+        for group in groups where !group.id.isEmpty {
+            for row in group.rows {
+                let s = row.stream
+                let hints = s.behaviorHints
+                guard s.isTorrent, s.url == nil, s.externalUrl == nil, s.ytId == nil, s.vortxProvider == nil,
+                      s.nzbUrl == nil, s.nzbUrls == nil, s.servers == nil, s.fileMustInclude == nil,
+                      hints?.proxyHeaders == nil, hints?.notWebReady != true,
+                      let index = s.fileIdx, index >= 0, index <= Int(Int32.max),
+                      let hash = s.infoHash, hash.utf8.count == 40, hash.utf8.contains(where: { $0 != 48 }),
+                      hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
+                let key = Key(hash: hash.lowercased(), index: index,
+                              labels: [s.name, s.description, hints?.filename, hints?.bingeGroup, hints?.videoHash],
+                              size: hints?.videoSize, reported: row.tags)
+                if matches[key] == nil { order.append(key) }
+                matches[key, default: []].append(row)
+            }
+        }
+        return order.compactMap { key in
+            guard let rows = matches[key], let first = rows.first,
+                  rows.contains(where: { $0.groupID != first.groupID }) else { return nil }
+            return Comparison(ids: Set(rows.map(\.id)), first: first.id)
+        }
+    }
+
     /// Equality uses the complete actual record, not CoreStream.id (which omits transport hints).
     /// Hash every stored field to keep duplicate-ID buckets bounded; equality still resolves collisions.
     private struct RecordKey: Hashable, Sendable {
@@ -178,7 +222,8 @@ enum SourceQuickFilterPolicy {
                 let rows = group.rows.filter { row in
                     let confirmed = row.cacheHash.map(cachedHashes.contains) == true
                         || row.cacheURLs.contains(where: cachedUsenetURLs.contains)
-                    return (!selection.confirmedCacheOnly || confirmed)
+                    return (selection.comparison?.ids.contains(row.id) ?? true)
+                        && (!selection.confirmedCacheOnly || confirmed)
                         && (selection.range.map(row.ranges.contains) ?? true)
                         && (selection.codec.map(row.codecs.contains) ?? true)
                         && (!selection.search.isActive
