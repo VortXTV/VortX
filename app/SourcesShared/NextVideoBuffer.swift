@@ -422,7 +422,8 @@ final class NextVideoPreloader {
             if let window = ready.renewWithin(at: checked, remaining: remaining) {
                 guard remaining <= window, permitted(), allow() else { return }
                 self.ready = nil
-                begin(key, expectedSize: expectedSize, permitted: permitted, current: current, previous: ready.video)
+                begin(key, position: position, duration: duration, expectedSize: expectedSize,
+                      permitted: permitted, current: current, previous: ready.video)
                 return
             }
             guard age >= maxAge - 120, ready.canContinue(at: checked) else { return }
@@ -444,16 +445,28 @@ final class NextVideoPreloader {
         guard attempt == nil, permitted(), allow() else { return }
         attempt = key
         DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
-        begin(key, expectedSize: expectedSize, permitted: permitted, current: current, previous: nil)
+        begin(key, position: position, duration: duration, expectedSize: expectedSize,
+              permitted: permitted, current: current, previous: nil)
     }
 
-    private func begin(_ key: Key, expectedSize: Int64?, permitted: @escaping Owner,
-                       current: @escaping Owner, previous: NextVideoBuffer?) {
+    private func begin(_ key: Key, position: Double, duration: Double, expectedSize: Int64?,
+                       permitted: @escaping Owner, current: @escaping Owner, previous: NextVideoBuffer?) {
         let started = now()
         task = Task(priority: .utility) { [weak self, prepare] in
             defer { if !Task.isCancelled { self?.task = nil } }
             do {
-                guard !Task.isCancelled, permitted() else { return }
+                let admitted = !Task.isCancelled && permitted()
+                guard admitted else { return }
+                #if canImport(VortxEngine)
+                if SourceDecisions.warmingEnabled {
+                    // Both player shells have excluded live and same-episode requests before begin.
+                    let retry = previous != nil
+                    let proceed = await Task.detached(priority: .utility) {
+                        SourceDecisions.warm(position: position, duration: duration, retry: retry, current: admitted)
+                    }.value
+                    guard proceed, !Task.isCancelled, permitted() else { return }
+                }
+                #endif
                 let video = try await prepare(key.source, expectedSize, { await permitted() })
                 if let previous {
                     let same = await Task.detached(priority: .utility) { video.sameOpening(as: previous) }.value
