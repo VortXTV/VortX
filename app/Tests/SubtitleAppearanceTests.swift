@@ -192,6 +192,55 @@ enum SubtitleAppearanceTests {
                 check(label.attributedStringValue.attribute(.strokeWidth, at: 0, effectiveRange: nil) != nil,
                       "\(width) \(position) strong edge drawn on live text")
             }
+            if width == 1280 && bar == 0 {
+                var active = extras
+                active.position = .bottom
+                _ = SubtitleAppearanceActions()!.perform(.change(active))
+                overlay.applyStyle()
+                func baseline() -> CGFloat {
+                    overlay.layoutSubtreeIfNeeded()
+                    let frame = label.alignmentRect(forFrame: label.frame)
+                    return overlay.isFlipped ? height - frame.maxY : frame.minY
+                }
+                let file = SubtitleReferenceNativeQuery.RetimedFile(
+                    originalJob: UUID(), srt: Data("1\n00:00:00,000 --> 00:00:03,000\nOne\n\n2\n00:00:01,000 --> 00:00:02,000\nTwo\n\n".utf8),
+                    cues: [.init(startMs: 0, endMs: 3000, text: "One"), .init(startMs: 1000, endMs: 2000, text: "Two")],
+                    offsetMs: 0, driftPpm: 0, confidence: 1000)
+                let prepared = try SubtitleReferencePresentation.prepare(file)
+                var clock = SubtitleReferencePresentation.Clock()
+                let pair = clock.sample(prepared, mediaSeconds: 1.5, manualDelaySeconds: 0).presentation
+                overlay.setPreparedPresentation(pair)
+                let saved = baseline()
+                overlay.setControlsHeight(180)
+                check(pair?.activeCueCount == 2 && abs(baseline() - saved) < 1.1, "overlapping captions retain their placement")
+                overlay.setPreparedPresentation(clock.sample(prepared, mediaSeconds: 2.5, manualDelaySeconds: 0).presentation)
+                check(baseline() >= 180, "a single remaining cue clears visible controls")
+                let renderer = SubtitleCueRenderer()
+                renderer.load(cues: SubtitleCueRenderer.parse(text: """
+                WEBVTT
+
+                00:00.000 --> 00:01.000 line:75% position:60%
+                Again
+
+                00:01.000 --> 00:02.000
+                Again
+
+                00:02.000 --> 00:03.000
+                {\\an8}Again
+                """))
+                overlay.setCue(renderer.activeCue(atClock: 0.5))
+                check(label.stringValue == "Again" && abs(baseline() - saved) < 1.1, "WebVTT placement opts out of the lift")
+                overlay.setCue(renderer.activeCue(atClock: 1.5))
+                check(label.stringValue == "Again" && baseline() >= 180, "same text can regain automatic clearance")
+                overlay.setCue(renderer.activeCue(atClock: 2))
+                check(baseline() >= 180, "adjacent timestamps do not make a caption jump for one tick")
+                overlay.setCue(renderer.activeCue(atClock: 2.5))
+                check(abs(baseline() - saved) < 1.1, "inline positioning survives text cleanup")
+                overlay.setCue(renderer.activeCue(atClock: 0.25))
+                overlay.applyStyle()
+                check(abs(baseline() - saved) < 1.1, "seek and style changes preserve cue eligibility")
+                overlay.setControlsHeight(0)
+            }
             if width == 320 && bar > 0 {
                 let longCue = "I didn't think we'd make the last train.\nBut we have ten minutes to spare."
                 let marked = "<u>I</u>" + longCue.dropFirst()

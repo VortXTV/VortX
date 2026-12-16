@@ -4137,7 +4137,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard let self, let item, self.player.currentItem === item,
                   self.itemGeneration == generation, !self.externalSubActive,
                   self.alignedSubtitlePublication?.isRevoked != true else { return }
-            self.subtitleOverlay?.setText(text)
+            self.subtitleOverlay?.setText(text, followsControls: self.nativeSubtitleOverlayBridge?.followsControls == true)
         }
         DiagnosticsLog.log("avplayer", "WebVTT overlay attached: app-local subtitle appearance; native suppression waits for text")
     }
@@ -4291,7 +4291,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // A manual timing/visibility decision reveals the SAME retained ordinary requested file.
         // Retirement never mounts a file, selects a native row, changes Off, or adopts a new owner.
         if externalSubActive {
-            subtitleOverlay?.setText(subtitleRenderer.activeText(atClock: RemuxResumePolicy.presented(
+            subtitleOverlay?.setCue(subtitleRenderer.activeCue(atClock: RemuxResumePolicy.presented(
                 playerSeconds: player.currentTime().seconds, origin: remuxTimelineOrigin)))
         }
         originalPublication?.close()
@@ -4868,7 +4868,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             if update.changed { subtitleOverlay?.setPreparedPresentation(update.presentation) }
             return
         }
-        subtitleOverlay?.setText(subtitleRenderer.activeText(atClock: clock))
+        subtitleOverlay?.setCue(subtitleRenderer.activeCue(atClock: clock))
     }
 
     // MARK: Chapters / media info

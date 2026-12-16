@@ -19,6 +19,7 @@ struct SubtitleCue: Sendable {
     let start: TimeInterval
     let end: TimeInterval
     let text: String
+    var followsControls = true
 }
 
 /// Parses SRT and WebVTT text into `[SubtitleCue]`, and (given an AVPlayer clock time and a manual delay)
@@ -83,6 +84,10 @@ final class SubtitleCueRenderer {
     /// ended (`end < t`), so the first non-skipped cue is still the earliest-start cue that hasn't ended (identical
     /// result to a full scan from 0). A backward jump resets the cursor before scanning.
     func activeText(atClock clock: TimeInterval) -> String? {
+        activeCue(atClock: clock)?.text
+    }
+
+    func activeCue(atClock clock: TimeInterval) -> SubtitleCue? {
         guard !cues.isEmpty, clock.isFinite else { return nil }
         let t = clock - offset
         if t < lastLookupTime { searchHint = 0 }   // backward seek: the cursor may have overshot; restart
@@ -91,9 +96,15 @@ final class SubtitleCueRenderer {
         while searchHint < cues.count && cues[searchHint].end < t { searchHint += 1 }
         var i = searchHint
         while i < cues.count {
-            let cue = cues[i]
+            var cue = cues[i]
             if t < cue.start { break }        // cues are sorted; nothing further can contain t
-            if t <= cue.end { return cue.text }
+            if t <= cue.end {
+                // Keep the first cue steady if a second cue has begun during its lifetime.
+                if i + 1 < cues.count, cues[i + 1].start < cue.end, cues[i + 1].start <= t {
+                    cue.followsControls = false
+                }
+                return cue
+            }
             i += 1
         }
         return nil
@@ -144,15 +155,17 @@ final class SubtitleCueRenderer {
             // Find the timing line ("start --> end"); everything after it is the cue body. A leading numeric
             // index (SRT) or cue identifier (VTT) sits before it and is ignored.
             guard let timingIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
-            guard let (start, end) = parseTiming(lines[timingIdx]) else { continue }
+            guard let (start, end, plain) = parseTiming(lines[timingIdx]) else { continue }
             let bodyLines = Array(lines[(timingIdx + 1)...])
-            let cleaned = cleanText(bodyLines.joined(separator: "\n"))
+            let body = bodyLines.joined(separator: "\n")
+            let cleaned = cleanText(body)
             guard !cleaned.isEmpty, cleaned.unicodeScalars.count <= maximumCueTextScalars,
                   start.isFinite, end.isFinite, start >= 0, end > start,
                   start <= maximumTimelineSeconds,
                   end - start <= maximumCueDuration,
                   end <= maximumTimelineSeconds else { continue }
-            cues.append(SubtitleCue(start: start, end: end, text: cleaned))
+            cues.append(SubtitleCue(start: start, end: end, text: cleaned,
+                                    followsControls: plain && !body.contains("{\\")))
         }
         return boundedCues(stripLeakedASSMetadata(from: cues))
     }
@@ -195,7 +208,7 @@ final class SubtitleCueRenderer {
                   end - start <= maximumCueDuration else { continue }
             let cleaned = cleanASSText(fields[textIdx])
             guard !cleaned.isEmpty, cleaned.unicodeScalars.count <= maximumCueTextScalars else { continue }
-            cues.append(SubtitleCue(start: start, end: end, text: cleaned))
+            cues.append(SubtitleCue(start: start, end: end, text: cleaned, followsControls: false))
         }
         return boundedCues(cues)
     }
@@ -314,15 +327,15 @@ final class SubtitleCueRenderer {
     }
 
     /// Parse a timing line "HH:MM:SS,mmm --> HH:MM:SS,mmm" (SRT) or "HH:MM:SS.mmm --> HH:MM:SS.mmm ..." (VTT,
-    /// possibly with trailing cue settings like `line:90% align:middle` which are ignored). Hours are optional.
-    nonisolated private static func parseTiming(_ line: String) -> (TimeInterval, TimeInterval)? {
+    /// possibly with trailing cue settings). Settings opt the cue out of automatic positioning.
+    nonisolated private static func parseTiming(_ line: String) -> (TimeInterval, TimeInterval, Bool)? {
         guard let arrowRange = line.range(of: "-->") else { return nil }
         let lhs = String(line[..<arrowRange.lowerBound])
         // The end side may carry cue settings after a space; take the first token only.
         let rhsFull = String(line[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-        let rhs = rhsFull.split(separator: " ").first.map(String.init) ?? rhsFull
-        guard let start = parseTimestamp(lhs), let end = parseTimestamp(rhs) else { return nil }
-        return (start, end)
+        let parts = rhsFull.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard let rhs = parts.first, let start = parseTimestamp(lhs), let end = parseTimestamp(String(rhs)) else { return nil }
+        return (start, end, parts.count == 1)
     }
 
     /// Parse one timestamp: `[HH:]MM:SS[,.]mmm`. Accepts both `,` (SRT) and `.` (VTT) as the millisecond
@@ -587,6 +600,7 @@ final class SubtitleOverlayView: UIView {
     /// current gravity. Zero when the video fills the height (fill/zoom/stretch, or an exact aspect match).
     private var letterboxBottom: CGFloat = 0
     private var controlsHeight: CGFloat = 0
+    private var followsControls = true
     /// Last text pushed into the label, so `setText` can skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged.
     private var lastText: String?
@@ -645,7 +659,8 @@ final class SubtitleOverlayView: UIView {
     /// The overlay is refreshed ~4x/second while an external sub is active, but the cue text is unchanged on
     /// the vast majority of ticks (a cue spans many ticks); early-return on an unchanged value so we don't
     /// invalidate the label's intrinsic size / re-run auto-layout on every tick for no visual change.
-    func setText(_ text: String?) {
+    func setText(_ text: String?, followsControls: Bool = true) {
+        updateClearance(followsControls)
         let wasPrepared = usesPreparedPresentation
         usesPreparedPresentation = false
         preparedPresentation = nil
@@ -663,6 +678,7 @@ final class SubtitleOverlayView: UIView {
     /// Render the complete prepared active set. Identical ticks perform no string/font/layout work.
     func setPreparedPresentation(_ presentation: SubtitleReferencePresentation.Presentation?) {
         guard !usesPreparedPresentation || preparedPresentation !== presentation else { return }
+        updateClearance(presentation?.activeCueCount == 1)
         usesPreparedPresentation = true
         preparedPresentation = presentation
         lastText = nil
@@ -710,7 +726,7 @@ final class SubtitleOverlayView: UIView {
             redrawPreparedPresentation()
         } else if let text = lastText {
             lastText = nil
-            setText(text)
+            setText(text, followsControls: followsControls)
         }
     }
 
@@ -751,6 +767,7 @@ final class SubtitleOverlayView: NSView {
     private var styledSize = CGSize.zero
     private var letterboxBottom: CGFloat = 0
     private var controlsHeight: CGFloat = 0
+    private var followsControls = true
     /// Last text pushed into the label; lets `setText` skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged. See the UIKit twin.
     private var lastText: String?
@@ -800,7 +817,8 @@ final class SubtitleOverlayView: NSView {
     // The overlay never eats clicks (playback tap-to-toggle passes through to the video surface below).
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func setText(_ text: String?) {
+    func setText(_ text: String?, followsControls: Bool = true) {
+        updateClearance(followsControls)
         let wasPrepared = usesPreparedPresentation
         usesPreparedPresentation = false
         preparedPresentation = nil
@@ -817,6 +835,7 @@ final class SubtitleOverlayView: NSView {
     /// AppKit uses the same complete active-set projection as UIKit, without a parser round trip.
     func setPreparedPresentation(_ presentation: SubtitleReferencePresentation.Presentation?) {
         guard !usesPreparedPresentation || preparedPresentation !== presentation else { return }
+        updateClearance(presentation?.activeCueCount == 1)
         usesPreparedPresentation = true
         preparedPresentation = presentation
         lastText = nil
@@ -863,7 +882,7 @@ final class SubtitleOverlayView: NSView {
             redrawPreparedPresentation()
         } else if let text = lastText {
             lastText = nil
-            setText(text)
+            setText(text, followsControls: followsControls)
         }
     }
 
@@ -891,6 +910,16 @@ final class SubtitleOverlayView: NSView {
 #endif
 
 extension SubtitleOverlayView {
+    func setCue(_ cue: SubtitleCue?) {
+        setText(cue?.text, followsControls: cue?.followsControls == true)
+    }
+
+    private func updateClearance(_ allowed: Bool) {
+        guard followsControls != allowed else { return }
+        followsControls = allowed
+        if controlsHeight > 0 { refreshAppearance() }
+    }
+
     /// Only this app's text overlay follows the transport. No embedded, bitmap or
     /// authored subtitle track is modified and the viewer's saved position stays intact.
     func setControlsHeight(_ value: CGFloat) {
@@ -912,7 +941,7 @@ private extension SubtitleOverlayView {
         let saved = position.inset(height: bounds.height, letterbox: letterboxBottom, normal: normal)
         let top = position == .top
         let clearance = min(bounds.height * 0.48, controlsHeight + 12)
-        let inset = top || controlsHeight == 0 ? saved : max(saved, clearance)
+        let inset = top || !followsControls || controlsHeight == 0 ? saved : max(saved, clearance)
         if labelTop.isActive != top {
             if top { labelBottom.isActive = false } else { labelTop.isActive = false }
             if top { labelTop.isActive = true } else { labelBottom.isActive = true }
