@@ -37,7 +37,8 @@ struct ServerOriginal: Sendable {
         let kind = config.kind
         let duration: Int64
         if kind == .plex {
-            guard [item, source, part].allSatisfy(Self.positiveID), let ms = hit.durationMS, ms > 0,
+            guard hit.originalDownloadAllowed != false, [item, source, part].allSatisfy(Self.positiveID),
+                  let ms = hit.durationMS, ms > 0,
                   params == [URLQueryItem(name: "X-Plex-Token", value: config.apiKey)],
                   let base = config.urls.compactMap(Self.safeBase).first(where: {
                       hit.streamURL.absoluteString.hasPrefix("\($0)/library/parts/")
@@ -183,7 +184,8 @@ struct ServerOriginal: Sendable {
                 guard let number = file.identifier("id"), Self.positiveID(number), partIDs.insert(number).inserted
                 else { return false }
                 if id != source { continue }
-                guard files.count == 1, version.absentOr("partCount", "1"), part == number,
+                guard version.absentOr("canDownload", "true"), file.absentOr("canDownload", "true"),
+                      files.count == 1, version.absentOr("partCount", "1"), part == number,
                       file.string("key") == partKey, file.literal("size") == String(bytes),
                       (file.literal("duration") ?? version.literal("duration")) == String(duration),
                       (file.string("container") ?? version.string("container"))?.lowercased() == container,

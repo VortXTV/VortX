@@ -33,6 +33,7 @@ class ServerVersionDownloadTest {
         assertEquals(listOf(group, version), picked.verificationItems())
         val current = item(group, source(version), source(group))
         assertTrue(picked.matches(current))
+        assertFalse(picked.matches(item(group, source(group), source(version).put("RequiresClosing", true))))
         assertFalse(picked.matches(current.put("MediaSourceCount", 3)))
         assertFalse(picked.matches(item(group, source(version), source(version.uppercase()))))
         assertFalse(picked.matches(item(group, source(group), source(version).put("RunTimeTicks", 12345679))))
@@ -85,6 +86,7 @@ class ServerVersionDownloadTest {
 
     @Test fun plexRevalidatesPartStampSizeMembershipAndMediaBeforeItCanAskForDownload() {
         assertTrue(original.matches(movie(media(52, 102), media(51, 101))))
+        assertFalse(original.matches(movie(media(52, 102).put("canDownload", false), media(51, 101))))
         assertFalse(original.matches(movie(media(51, 101), media(52, 102)).put("type", "episode")))
         assertFalse(original.matches(movie(media(51, 102), media(52, 102))))
         assertFalse(original.matches(movie(media(52, 101), media(52, 102))))

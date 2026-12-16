@@ -196,6 +196,21 @@ class MediaServerEditionsTest {
         assertNull(original(linked, selected.copy(canDownload = false)))
     }
 
+    @Test fun plexDiscoveryRefusalSurvivesEvenWhenALaterResponseOmitsTheFlag() = runBlocking {
+        val linked = config.copy(kind = MediaServerKind.PLEX)
+        val provider = PlexProvider(linked, "fixture", http)
+        for (level in 0..2) {
+            val version = media(52, 102).put("container", "mkv")
+            val item = movie("1", listOf(version))
+            listOf(item, version, version.getJSONArray("Part").getJSONObject(0))[level].put("canDownload", false)
+            plex(listOf(item))
+            val hit = provider.editionsByImdb("tt123", null, null).single()
+            assertEquals(false, hit.canDownload)
+            assertNull(original(linked, hit))
+            assertEquals("102", hit.partId)
+        }
+    }
+
     @Test fun invalidOrDuplicateEditionsNeverBecomeAnImplicitFirstFile() = runBlocking {
         val provider = JellyfinProvider(config, http)
         val lone = listOf(cut("single"))

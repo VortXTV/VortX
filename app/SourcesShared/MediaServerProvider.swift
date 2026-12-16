@@ -55,6 +55,13 @@ struct MediaServerConfig: Sendable, Equatable {
     }
 }
 
+struct ServerDownloadPermission: Decodable, Sendable {
+    let allowed: Bool
+    init(from decoder: Decoder) {
+        allowed = (try? decoder.singleValueContainer().decode(Bool.self)) == true
+    }
+}
+
 /// A matched media-server item with its resolved direct-play URL. The `streamURL` is the static
 /// direct-play endpoint (`?static=true`), i.e. the original file streamed without transcoding.
 struct MediaServerHit: Sendable, Equatable {
@@ -318,13 +325,6 @@ actor JellyfinProvider: MediaServerProviding {
     /// `GET /Items` envelope.
     private struct ItemsResponse: Decodable { let items: [Item]?; enum CodingKeys: String, CodingKey { case items = "Items" } }
 
-    private struct DownloadPermission: Decodable {
-        let allowed: Bool
-        init(from decoder: Decoder) {
-            allowed = (try? decoder.singleValueContainer().decode(Bool.self)) == true
-        }
-    }
-
     private var fileFields: String {
         kind == .jellyfin ? "ProviderIds,Path,MediaSources,Etag,CanDownload,PlayAccess" : "ProviderIds,Path,MediaSources"
     }
@@ -352,7 +352,7 @@ actor JellyfinProvider: MediaServerProviding {
         let playAccess: String?
         let etag: String?
         let sourceCount: Int?
-        let canDownload: DownloadPermission?
+        let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
             case sourceCount = "MediaSourceCount"
             case id = "Id", name = "Name", type = "Type"
@@ -390,7 +390,7 @@ actor JellyfinProvider: MediaServerProviding {
         let size, bitrate, ticks: Int64?
         let partCount: Int?
         let direct, opening, closing: Bool?
-        let canDownload: DownloadPermission?
+        let canDownload: ServerDownloadPermission?
         let requiredHeaders: [String: String]?
         let mediaStreams: [MediaStream]?
         enum CodingKeys: String, CodingKey {

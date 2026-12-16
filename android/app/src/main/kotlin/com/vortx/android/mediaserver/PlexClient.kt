@@ -252,6 +252,8 @@ class PlexProvider internal constructor(config: MediaServerConfig, private val c
             editionId = editionId,
             partId = partId,
             mediaSourceCount = m.mediaCount,
+            // A denial is binding. An affirmative metadata hint alone never grants a download.
+            canDownload = if (m.downloadDenied || media.plexDownloadDenied() || part.plexDownloadDenied()) false else null,
             editionLabel = m.editionTitle,
             hasAlternateCuts = m.editionTitle != null,
             width = width,
@@ -316,6 +318,7 @@ class PlexProvider internal constructor(config: MediaServerConfig, private val c
         val base: String,
         val editionTitle: String?,
         val mediaCount: Int,
+        val downloadDenied: Boolean,
         val media: List<JSONObject>,
     ) {
         fun matches(guid: String, allowAbsent: Boolean): Boolean {
@@ -347,6 +350,7 @@ class PlexProvider internal constructor(config: MediaServerConfig, private val c
             base = base,
             editionTitle = (o.opt("editionTitle") as? String).serverText(token),
             mediaCount = media?.length() ?: 0,
+            downloadDenied = o.plexDownloadDenied(),
             media = if (media == null) emptyList() else (0 until media.length()).mapNotNull { media.optJSONObject(it) },
         )
     }

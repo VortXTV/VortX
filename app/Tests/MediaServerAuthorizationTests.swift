@@ -722,6 +722,14 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(timedHit.0.first?.editionDigest?.count == 64 && timedHit.0.first?.durationMS == 61000 &&
               timedHit.0.first?.editionDigest != replaced.0.first?.editionDigest,
               "Plex binds the actual part duration and exact replacement path")
+        let permittedShape = one.replacingOccurrences(of: #""id":11"#,
+            with: #""id":11,"duration":100,"container":"mkv""#)
+        for level in [#""ratingKey":"72""#, #""id":11"#, #""id":51"#] {
+            let denied = plex([permittedShape]).replacingOccurrences(of: level, with: level + #","canDownload":false"#)
+            let candidate = await load(denied)
+            check(candidate.0.count == 1 && candidate.0.first?.originalDownloadAllowed == false,
+                  "Plex download refusal survives discovery without hiding playback")
+        }
         let (copies, ignored) = await load(plex([split, two, one]))
         check(copies.map(\.editionID) == ["11", "12"] && ignored &&
               copies[0].streamURL.path.hasSuffix("/51/1/file.mkv") &&

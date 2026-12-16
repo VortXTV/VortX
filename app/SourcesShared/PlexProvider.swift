@@ -55,8 +55,10 @@ actor PlexProvider: MediaServerProviding {
         let guid: [GuidEntry]?
         let editionTitle: String?
         let media: [MediaDeclaration]?
+        let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
             case ratingKey, title, type, year, index, parentIndex, editionTitle
+            case canDownload
             case grandparentRatingKey, scalarGUID = "guid", guid = "Guid", media = "Media"
         }
         /// The scalar legacy guid and newer Guid array may coexist. Every
@@ -131,8 +133,10 @@ actor PlexProvider: MediaServerProviding {
         let width, height: Int?
         let duration, bitrate: Int64?
         let part: [Part]?
+        let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
             case id, videoResolution, container, width, height, duration, bitrate, part = "Part"
+            case canDownload
         }
     }
     private struct Part: Decodable {
@@ -141,8 +145,10 @@ actor PlexProvider: MediaServerProviding {
         let size, duration: Int64?
         let accessible, exists: Bool?
         let stream: [Track]?
+        let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
             case id, key, file, container, size, duration, accessible, exists, stream = "Stream"
+            case canDownload
         }
     }
     private struct Track: Decodable {
@@ -244,6 +250,7 @@ actor PlexProvider: MediaServerProviding {
         let profile = video?.DOVIProfile.map { "Dolby Vision profile \($0)" } ?? video?.profile
         let subtitles = part.stream?.filter { $0.streamType == 3 && $0.key?.isEmpty == false }.count ?? 0
         let resolution = MediaServerResolve.resolution(media.width, media.height) ?? Self.plexHeight(media.videoResolution)
+        let denied = [item.canDownload, media.canDownload, part.canDownload].contains { $0?.allowed == false }
         return MediaServerHit(kind: kind, itemId: id, name: MediaServerResolve.label(item.title, token: token) ?? "Plex",
             type: item.type == "episode" ? "episode" : "movie",
             container: MediaServerResolve.label(part.container ?? media.container, token: token),
@@ -253,7 +260,8 @@ actor PlexProvider: MediaServerProviding {
             durationMS: (part.duration ?? media.duration).flatMap { $0 > 0 ? $0 : nil }, externalSubtitleCount: subtitles,
             formatDetails: MediaServerResolve.format(width: media.width, height: media.height,
                 range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token))
-            .boundEdition(token: token, user: userId, part: String(partNumber), version: nil, count: item.media?.count)
+            .boundEdition(token: token, user: userId, part: String(partNumber), version: nil,
+                          count: item.media?.count, canDownload: denied ? false : nil)
     }
 
     private func streamURL(base: String, partKey: String) -> URL? {

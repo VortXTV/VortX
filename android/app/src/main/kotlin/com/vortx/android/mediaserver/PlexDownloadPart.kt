@@ -3,6 +3,8 @@ package com.vortx.android.mediaserver
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
+internal fun JSONObject.plexDownloadDenied() = has("canDownload") && opt("canDownload") != true
+
 /** A playback URL can identify a PMS part. Only a separate download request can authorise it. */
 internal class PlexDownloadPart private constructor(
     val base: String,
@@ -45,7 +47,7 @@ internal class PlexDownloadPart private constructor(
     fun matches(data: JSONObject, season: Int?, episode: Int?): Boolean {
         if (data.serverId("ratingKey") != item || data.opt("type") != (if (episode == null) "movie" else "episode") ||
             episode != null && (data.opt("parentIndex") != season || data.opt("index") != episode) ||
-            data.has("canDownload") && data.opt("canDownload") != true) return false
+            data.plexDownloadDenied()) return false
         val rows = data.optJSONArray("Media") ?: return false
         if (rows.length() != count) return false
         var selected = false
@@ -61,7 +63,8 @@ internal class PlexDownloadPart private constructor(
                 val partId = file.serverId("id") ?: return false
                 if (!partIds.add(partId)) return false
                 if (id != media) continue
-                if (parts.length() != 1 || row.has("partCount") && row.serverAmount("partCount") != 1L ||
+                if (row.plexDownloadDenied() || file.plexDownloadDenied() ||
+                    parts.length() != 1 || row.has("partCount") && row.serverAmount("partCount") != 1L ||
                     partId != part || file.opt("key") != key ||
                     file.serverAmount("size") != bytes || (file.serverAmount("duration") ?: row.serverAmount("duration")) != durationMs ||
                     ((file.opt("container") ?: row.opt("container")) as? String)?.lowercase() != container ||

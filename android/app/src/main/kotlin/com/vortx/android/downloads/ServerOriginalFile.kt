@@ -160,6 +160,7 @@ internal data class ServerOriginalFile(
             (ticks == null || selected.number("RunTimeTicks") == ticks) &&
             (!selected.has("SupportsDirectPlay") || selected.opt("SupportsDirectPlay") == true) &&
             (!selected.has("RequiresOpening") || selected.opt("RequiresOpening") == false) &&
+            (!selected.has("RequiresClosing") || selected.opt("RequiresClosing") == false) &&
             (selected.opt("Container") as? String)?.lowercase() == container &&
             (!selected.has("CanDownload") || selected.opt("CanDownload") == true) &&
             (!selected.has("PartCount") || selected.number("PartCount") == 1L)

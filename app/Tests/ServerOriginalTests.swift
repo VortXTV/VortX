@@ -73,6 +73,7 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
         }
         guard let jelly = candidate(.jellyfin, 2), let emby = candidate(.emby, 1), let plex = candidate(.plex, 2, allowed: nil)
         else { fatalError("Missing eligible file") }
+        precondition(candidate(.plex, 2, allowed: false) == nil)
         precondition(candidate(.emby, 2) == nil && candidate(.jellyfin, 2, allowed: nil) == nil)
         precondition(candidate(.emby, 1, allowed: false) == nil && candidate(.jellyfin, 1) == nil)
         let parent = item(group, [media(alternate), media(group)])
@@ -89,6 +90,10 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
         precondition(emby.matches(Data(item("77", [media("77")]).utf8), at: 0))
         precondition(emby.download.value(forHTTPHeaderField: "X-Emby-Token") == token)
         precondition(plex.matches(Data(pms.utf8), at: 0))
+        for level in [#""ratingKey":"1""#, #""id":52"#, #""id":102"#] {
+            let denied = pms.replacingOccurrences(of: level, with: level + #","canDownload":false"#)
+            precondition(!plex.matches(Data(denied.utf8), at: 0))
+        }
         for (before, after) in [("1700", "1800"), ("101", "102"), ("6000", "6001"), ("\"size\":8", "\"size\":9")] {
             precondition(!plex.matches(Data(pms.replacingOccurrences(of: before, with: after).utf8), at: 0))
         }
