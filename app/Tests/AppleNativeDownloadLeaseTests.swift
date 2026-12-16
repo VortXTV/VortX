@@ -180,6 +180,7 @@ enum AppleNativeDownloadLeaseTests {
     struct Row { let id: String }
     struct Series {
         let id = "tt1234567"
+        let type = "series"
         let videos: [Row]? = [Row(id: "tt1234567:1:2"), Row(id: "tt1234567:1:3")]
     }
     struct History { let videoId = "tt1234567:1:3" }
@@ -188,6 +189,9 @@ enum AppleNativeDownloadLeaseTests {
     final class Core {
         let metaDetails: Details? = Details()
         var requests: [String] = []
+        func detailEpisodePosition(id: String, type: String) -> History? {
+            id == Series().id && type == Series().type ? metaDetails?.libraryItem?.state : nil
+        }
         func loadMeta(type: String, id: String, streamType: String, streamId: String) { requests.append(streamId) }
     }
     struct Profiles { let activeUsesEngineHistory = true; let watch: [String: History] = [:] }
