@@ -239,6 +239,33 @@ enum SubtitleAppearanceTests {
                 overlay.setCue(renderer.activeCue(atClock: 0.25))
                 overlay.applyStyle()
                 check(abs(baseline() - saved) < 1.1, "seek and style changes preserve cue eligibility")
+                let mixed = SubtitleCueRenderer.parse(text: """
+                WEBVTT
+
+                00:00.000 --> 00:01.000 line:75%
+                Sign
+
+                00:01.000 --> 00:02.000
+                5,Default,Hello
+
+                00:02.000 --> 00:03.000
+                6,Default,Hello
+
+                00:03.000 --> 00:04.000
+                7,Default,Hello
+                """)
+                check(mixed.map(\.text) == ["Sign", "Hello", "Hello", "Hello"] &&
+                      mixed.map(\.followsControls) == [false, true, true, true],
+                      "cleaning leaked style fields keeps the opt-out on positioned cues")
+                renderer.load(cues: [.init(start: 0, end: 3, text: "One"),
+                                     .init(start: 1, end: 2, text: "Two"),
+                                     .init(start: 2.6, end: 2.8, text: "Three")])
+                for time in [2.5, 1.5, 2.5, 2.7, 2.9] {
+                    overlay.setCue(renderer.activeCue(atClock: time))
+                    let overlapping = time == 1.5 || time == 2.7
+                    check(label.stringValue == "One" && (overlapping ? abs(baseline() - saved) < 1.1 : baseline() >= 180),
+                          "ordinary and adjusted captions track only current overlaps at \(time)")
+                }
                 overlay.setControlsHeight(0)
             }
             if width == 320 && bar > 0 {

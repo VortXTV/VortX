@@ -54,17 +54,16 @@ final class SubtitleCueRenderer {
         }
     }
 
-    /// Resume cursor into `cues` for forward playback: the index of the earliest cue that could still be active.
-    /// Because playback advances monotonically, a remembered cursor makes the lookup near-O(1) instead of walking
-    /// the whole (start-sorted) array from 0 on every ~4 Hz tick. Reset to 0 on a backward jump (seek) and on
-    /// any cue-set change. See `activeText`.
+    /// The next cue yet to begin and the bounded set still on screen, both in start order.
     private var searchHint = 0
+    private var active: [SubtitleCue] = []
     /// The last shifted lookup time, to detect a backward seek and reset the cursor.
     private var lastLookupTime: TimeInterval = -.infinity
 
     /// Replace the loaded cues (e.g. after parsing a freshly downloaded file). Resets the search cursor.
     func load(cues newCues: [SubtitleCue]) {
         cues = Self.boundedCues(newCues)
+        active.removeAll(keepingCapacity: true)
         searchHint = 0
         lastLookupTime = -.infinity
     }
@@ -72,6 +71,7 @@ final class SubtitleCueRenderer {
     /// Drop all cues (external sub turned off / player torn down).
     func clear() {
         cues = []
+        active.removeAll()
         searchHint = 0
         lastLookupTime = -.infinity
     }
@@ -80,9 +80,7 @@ final class SubtitleCueRenderer {
 
     /// The cue text to display at AVPlayer clock time `clock`, or nil when none is active. Applies `offset`, then
     /// finds a cue whose [start, end] contains the shifted time; if two cues overlap, the first in start order wins.
-    /// Uses a resume cursor so forward playback is near-O(1): the cursor only advances past cues that have fully
-    /// ended (`end < t`), so the first non-skipped cue is still the earliest-start cue that hasn't ended (identical
-    /// result to a full scan from 0). A backward jump resets the cursor before scanning.
+    /// Forward playback visits each cue once. A backward jump resets the cursor before scanning.
     func activeText(atClock clock: TimeInterval) -> String? {
         activeCue(atClock: clock)?.text
     }
@@ -90,24 +88,23 @@ final class SubtitleCueRenderer {
     func activeCue(atClock clock: TimeInterval) -> SubtitleCue? {
         guard !cues.isEmpty, clock.isFinite else { return nil }
         let t = clock - offset
-        if t < lastLookupTime { searchHint = 0 }   // backward seek: the cursor may have overshot; restart
-        lastLookupTime = t
-        // Advance the cursor past cues that have fully ended; they can never match again on a forward tick.
-        while searchHint < cues.count && cues[searchHint].end < t { searchHint += 1 }
-        var i = searchHint
-        while i < cues.count {
-            var cue = cues[i]
-            if t < cue.start { break }        // cues are sorted; nothing further can contain t
-            if t <= cue.end {
-                // Keep the first cue steady if a second cue has begun during its lifetime.
-                if i + 1 < cues.count, cues[i + 1].start < cue.end, cues[i + 1].start <= t {
-                    cue.followsControls = false
-                }
-                return cue
-            }
-            i += 1
+        if t < lastLookupTime {
+            searchHint = 0
+            active.removeAll(keepingCapacity: true)
         }
-        return nil
+        lastLookupTime = t
+        active.removeAll { $0.end < t }
+        while searchHint < cues.count, cues[searchHint].start <= t {
+            let cue = cues[searchHint]
+            if cue.end >= t { active.append(cue) }
+            searchHint += 1
+        }
+        guard var first = active.first else { return nil }
+        // Keep the established inclusive text boundary, but touching endpoints are not an overlap.
+        if active.dropFirst().contains(where: { $0.start < first.end && $0.end > t }) {
+            first.followsControls = false
+        }
+        return first
     }
 
     // MARK: - Parsing
@@ -322,7 +319,8 @@ final class SubtitleCueRenderer {
                 }
                 .filter { !$0.isEmpty }
             guard !cleanedLines.isEmpty else { return nil }
-            return SubtitleCue(start: cue.start, end: cue.end, text: cleanedLines.joined(separator: "\n"))
+            return SubtitleCue(start: cue.start, end: cue.end, text: cleanedLines.joined(separator: "\n"),
+                               followsControls: cue.followsControls)
         }
     }
 
