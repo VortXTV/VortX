@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Usage: verify-native-engine-abi.sh apple <xcframework> [resource-host|owner-history|protected-server]
-#        verify-native-engine-abi.sh android <libvortx_ffi.so> [resource-host|owner-history|protected-server]
+# Usage: verify-native-engine-abi.sh apple <xcframework> [resource-host|owner-history|protected-server|protected-recovery]
+#        verify-native-engine-abi.sh android <libvortx_ffi.so> [resource-host|owner-history|protected-server|protected-recovery]
 # owner-history includes every existing state/resource-host requirement on BOTH platforms.
 # It gates artifact availability only; it never enables an app/runtime routing flag.
 platform="${1:?platform required}" artifact="${2:?artifact required}" mode="${3:-state}"
 # Protected server builds retain the complete owner-history surface.
 protected_server=0
+protected_recovery=0
+if [[ "$mode" == protected-recovery ]]; then
+    protected_recovery=1
+    mode=protected-server
+fi
 if [[ "$mode" == protected-server ]]; then
     protected_server=1
     mode=owner-history
@@ -51,6 +56,9 @@ if [[ "$platform" == apple || "$platform" == apple-macos-arm64-staged ]]; then
         [[ "$mode" != owner-history ]] || expected+=("${owner_history_symbols[@]}")
         if [[ "$protected_server" == 1 && "$slice" != macos-arm64 ]]; then
             expected+=(vortx_server_protected_v1)
+            if [[ "$protected_recovery" == 1 ]]; then
+                expected+=(vortx_server_protected_capabilities_v1 vortx_server_recovery_control_v1 vortx_server_recover_file_v1)
+            fi
         fi
         for symbol in "${expected[@]}"; do
             printf '%s\n' "$exports" | grep -Fxq "_$symbol" || { echo "missing export $symbol: $archive" >&2; exit 1; }
@@ -74,10 +82,11 @@ elif [[ "$platform" == android ]]; then
     [[ "$mode" != owner-history ]] || expected+=(nativeOwnerHistoryCanonicalize nativeOwnerHistoryOpen nativeOwnerHistoryFork nativeOwnerHistoryRequest nativeOwnerHistoryClose)
     if [[ "$protected_server" == 1 ]]; then
         expected+=(nativeProtectedV1 nativeRecoverV1)
+        [[ "$protected_recovery" != 1 ]] || expected+=(nativeProtectedCapabilitiesV1)
     fi
     for symbol in "${expected[@]}"; do
         case "$symbol" in
-            nativeProtectedV1|nativeRecoverV1) owner=VortxServer ;;
+            nativeProtectedV1|nativeRecoverV1|nativeProtectedCapabilitiesV1) owner=VortxServer ;;
             *) owner=VortxCore ;;
         esac
         awk -v wanted="Java_com_vortx_android_engine_${owner}_$symbol" '$4 == "FUNC" && ($5 == "GLOBAL" || $5 == "WEAK") && ($6 == "DEFAULT" || $6 == "PROTECTED") && $7 ~ /^[0-9]+$/ && $7 > 0 && $8 == wanted { found=1 } END { exit !found }' <<< "$exports" || {

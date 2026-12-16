@@ -50,6 +50,9 @@ NATIVE_058_BETA2_TAG = "v0.5.8-beta.2"
 NATIVE_058_TAGS = (NATIVE_058_BETA1_TAG, NATIVE_058_BETA2_TAG)
 NATIVE_058_BETA1_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
 NATIVE_058_BETA2_ENGINE = "e398eb352b9396ae02e86557a9edd191d51065e9"
+# Incremental evidence only. Never admit this tag via a direct release.
+NATIVE_058_BETA3_TAG = "v0.5.8-beta.3"
+NATIVE_058_BETA3_ENGINE = "15053d17e6d2dac0c5f0de378b28f41d04ef4e76"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
     NATIVE_BETA12_TAG: ("v0.5.6-beta.12-candidate.3", "283", "beta12-candidate-preflight"),
@@ -492,9 +495,16 @@ def expected_engine(tag):
     return ENGINE
 
 
+def receipt_engine(tag):
+    return NATIVE_058_BETA3_ENGINE if tag == NATIVE_058_BETA3_TAG else expected_engine(tag)
+
+
 def jni_tables(tag):
     """Exact hosted Android JNI roster for a protected tag: classes, real JNI subset, executed and real totals."""
-    if tag == NATIVE_058_BETA2_TAG:
+    if tag == NATIVE_058_BETA3_TAG:
+        classes = {**BETA058_2_JNI_CLASSES, MUTATION_JNI_CLASS: 22}
+        subset = {**BETA058_2_JNI_SUBSET, MUTATION_JNI_CLASS: 22}
+    elif tag == NATIVE_058_BETA2_TAG:
         classes, subset = BETA058_2_JNI_CLASSES, BETA058_2_JNI_SUBSET
     elif tag == NATIVE_058_BETA1_TAG:
         classes, subset = BETA058_JNI_CLASSES, BETA058_JNI_SUBSET
@@ -509,7 +519,7 @@ def aether_resolutions(tag):
     Earlier tags keep their frozen two-pin receipt. Each 0.5.8 beta binds its own four linked
     packages and records LibTrueHD absent.
     """
-    if tag == NATIVE_058_BETA2_TAG:
+    if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG):
         return ((BETA058_2_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
     if tag == NATIVE_058_BETA1_TAG:
         return ((BETA058_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
@@ -808,7 +818,8 @@ def android_regression_proof(log, step, tag):
     suites = {}
     expected_suites = {NATIVE_BETA14_TAG: BETA14_ANDROID_SUITES, NATIVE_BETA15_TAG: BETA15_ANDROID_SUITES,
                        NATIVE_058_BETA1_TAG: BETA058_ANDROID_SUITES,
-                       NATIVE_058_BETA2_TAG: BETA058_ANDROID_SUITES}[tag]
+                       NATIVE_058_BETA2_TAG: BETA058_ANDROID_SUITES,
+                       NATIVE_058_BETA3_TAG: BETA058_ANDROID_SUITES}[tag]
     for suite in expected_suites:
         prefix = f"Verified protected Android regression: {suite} "
         pattern = re.escape(prefix) + r"\(([1-9][0-9]{0,3}) cases\); XML SHA256 ([0-9a-f]{64})"
@@ -856,7 +867,7 @@ def protected_apple_gate(contents, pointer, tag, source):
                 "runID": str(pointer["runId"]), "attempt": str(pointer["attempt"])}
     require(canonical(outcome) == canonical({**identity, "stepOutcome": "success"}), "Apple protected gate outcome differs")
     require(all(gate.get(key) == value for key, value in identity.items()) and
-            gate.get("nativeSourceRevision") == expected_engine(tag) and gate.get("status") == "PASS" and
+            gate.get("nativeSourceRevision") == receipt_engine(tag) and gate.get("status") == "PASS" and
             gate.get("sdkUnchanged") is True and gate.get("sdkBefore") == gate.get("sdkAfter") and
             set(gate["sdkBefore"]) == {"headerSHA256", "librarySHA256"}, "Apple protected gate source/SDK differs")
     present = {f"app/SourcesShared/{name}.swift": True for name in (
@@ -934,10 +945,10 @@ def junit_cases(raw, class_name, count):
 
 def protected_android_gate(contents, tag, source):
     reports = "reports/native-sync-host/"
-    toolchain = "nightly-2026-12-13" if tag == NATIVE_058_BETA2_TAG else "nightly-2026-07-19"
+    toolchain = "nightly-2026-12-13" if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG) else "nightly-2026-07-19"
     host, accepted = (json.loads(contents[reports + name]) for name in ("host-jni.json", "host-jni-accepted.json"))
     require(host.get("schema") == 1 and host.get("appSource") == source and
-            host.get("engineSource") == expected_engine(tag) and host.get("features") == "jni,server,resource-host" and
+            host.get("engineSource") == receipt_engine(tag) and host.get("features") == "jni,server,resource-host" and
             host.get("toolchain") == toolchain and host.get("hostTarget") == "x86_64-unknown-linux-gnu" and
             all(accepted.get(key) == value for key, value in host.items()), "Android host JNI identity differs")
     library, source_inputs = sha(host["librarySha256"]), sha(host["sourceInputsSha256"])
@@ -958,8 +969,11 @@ def protected_android_gate(contents, tag, source):
         required = names[class_name]
         require(isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
                 set(required) <= cases, "Android JUnit exact roster or real JNI subset differs")
-        if tag == NATIVE_058_BETA2_TAG and class_name == MUTATION_JNI_CLASS:
+        if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG) and class_name == MUTATION_JNI_CLASS:
             require(BETA058_2_MUTATION_CASES <= set(required), "Android Beta 2 mutation cases missing")
+            if tag == NATIVE_058_BETA3_TAG:
+                require("direct removal honours the exact reviewed installation and keeps configured peers" in required,
+                        "Android Beta 3 removal case missing")
         observed[class_name] = len(required)
         xml_hashes[name] = hashlib.sha256(raw).hexdigest()
     require(accepted.get("junitXmlSha256") == xml_hashes, "Android original JUnit bytes differ")

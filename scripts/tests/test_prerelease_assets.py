@@ -123,6 +123,73 @@ class Admission(unittest.TestCase):
             verify.reviewed_tag(TAG)
 
 
+def current_jni_contents(source, engine, *, replace_removal=False):
+    """Include the current four required mutation names and recompute both proof hashes."""
+    d = verify.direct
+    classes, subset, _, _ = d.jni_tables(TAG)
+    contents = fixtures.NativeBeta058Beta2Contract.jni_contents(
+        TAG, source, classes, subset, engine, toolchain="nightly-2026-12-13")
+    suite = d.MUTATION_JNI_CLASS
+    xml = f"test-results/testPlayDebugUnitTest/TEST-{suite}.xml"
+    accepted = "reports/native-sync-host/host-jni-accepted.json"
+    proof = json.loads(contents[accepted])
+    names = proof["realJniCaseNames"][suite]
+    for index, name in enumerate([*sorted(d.BETA058_2_MUTATION_CASES),
+                                  "another mutation" if replace_removal else
+                                  "direct removal honours the exact reviewed installation and keeps configured peers"]):
+        raw = contents[xml]
+        old = f'name="{names[index]}"'.encode()
+        assert raw.count(old) == 1
+        contents[xml] = raw.replace(old, f'name="{name}"'.encode())
+        names[index] = name
+    proof["junitXmlSha256"][Path(xml).name] = hashlib.sha256(contents[xml]).hexdigest()
+    contents[accepted] = json.dumps(proof).encode()
+    return contents
+
+
+class IncrementalEvidence(unittest.TestCase):
+    def test_incremental_pin_and_roster_do_not_change_direct_releases(self):
+        d = verify.direct
+        self.assertEqual(verify.CURRENT, TAG)
+        self.assertEqual(verify.ENGINE, d.receipt_engine(TAG))
+        self.assertNotEqual(verify.ENGINE, d.expected_engine(verify.BASELINE))
+        self.assertEqual(d.jni_tables(verify.BASELINE)[2:], (119, 64))
+        self.assertEqual(d.jni_tables(TAG)[2:], (120, 65))
+        self.assertEqual(d.aether_resolutions(TAG), d.aether_resolutions(verify.BASELINE))
+        with self.assertRaises(ValueError):
+            d.expected_engine(TAG)
+        with self.assertRaises(ValueError):
+            d.receipt_engine("v0.5.8-beta.4")
+
+    def test_same_size_substitution_and_old_proofs_do_not_admit_release(self):
+        d = verify.direct
+        row = d.protected_android_gate(current_jni_contents(SOURCE, verify.ENGINE), TAG, SOURCE)
+        self.assertEqual((row["executed"], row["realJniCases"]), (120, 65))
+        old_classes, old_subset, _, _ = d.jni_tables(verify.BASELINE)
+        old = fixtures.NativeBeta058Beta2Contract.jni_contents(
+            verify.BASELINE, SOURCE, old_classes, old_subset, verify.ENGINE)
+        for label, evidence in [
+            ("old roster", old),
+            ("different method", current_jni_contents(SOURCE, verify.ENGINE, replace_removal=True)),
+            ("old engine", current_jni_contents(SOURCE, d.expected_engine(verify.BASELINE))),
+            ("another revision", current_jni_contents("2" * 40, verify.ENGINE)),
+        ]:
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                d.protected_android_gate(evidence, TAG, SOURCE)
+
+    def test_working_tree_has_one_exact_build_and_engine(self):
+        project = (ROOT / "app/project.yml").read_text()
+        gradle = (ROOT / "android/app/build.gradle.kts").read_text()
+        self.assertEqual(verify.source_build(TAG, project, gradle), "307")
+        with self.assertRaises(ValueError):
+            verify.source_build(TAG, project.replace('"307"', '"308"'), gradle.replace("307", "308"))
+        for path in (*assets.WORKFLOWS.values(), ".github/workflows/android.yml",
+                     "android/native-sync-hosted.init.gradle", "android/owner-history-hosted.init.gradle",
+                     "scripts/verify-native-android-artifacts.sh"):
+            with self.subTest(path=path):
+                self.assertIn(verify.ENGINE, (ROOT / path).read_text())
+
+
 class Frameworks(unittest.TestCase):
     def test_live_abi_uses_a_dylib_and_the_packaged_sdk_uses_a_static_archive(self):
         d = verify.direct
@@ -455,8 +522,7 @@ class Attach(unittest.TestCase):
         job_run = run("android")
         snapshot = plan("android")
         d = verify.direct
-        classes, subset, _, _ = d.jni_tables(verify.BASELINE)
-        evidence = fixtures.NativeBeta058Beta2Contract.jni_contents(verify.BASELINE, source, classes, subset, verify.ENGINE)
+        evidence = current_jni_contents(source, verify.ENGINE)
         stamp = "2026-12-15T01:11:00Z"
         job = {"name": "release-android", "run_id": 812, "run_attempt": 2, "head_sha": source, "id": 32,
                "status": "completed", "conclusion": "success",
@@ -491,7 +557,7 @@ class Attach(unittest.TestCase):
         messages = [verify.admission_marker(snapshot), f"SHA256 digest of uploaded artifact is {sha}",
                     "Artifact VortX-Android-release successfully finalized. Artifact ID 414",
                     f"Artifact VortX-Android-release has been successfully uploaded! Final size is {size} bytes. Artifact ID is 414",
-                    "Verified exact JUnit XML: 119 executed, 64 real-JNI-required cases; zero skips/failures/errors",
+                    "Verified exact JUnit XML: 120 executed, 65 real-JNI-required cases; zero skips/failures/errors",
                     "Verified protected Android backup CAS: 16 cases; XML SHA256 " + "f" * 64,
                     *[f"Verified protected Android regression: {suite} (1 cases); XML SHA256 " + "b" * 64
                       for suite in d.BETA058_ANDROID_SUITES],
@@ -518,7 +584,7 @@ class Attach(unittest.TestCase):
             checked = json.loads(output.read_text().splitlines()[0].removeprefix("plan="))
             output.unlink()
             marker = next(line for line in log.splitlines(keepends=True) if b"Verified exact JUnit XML:" in line)
-            for replacement in [b"", marker.replace(b"119", b"118"), marker.replace(b"64 real", b"63 real"), marker * 2]:
+            for replacement in [b"", marker.replace(b"120", b"119"), marker.replace(b"65 real", b"64 real"), marker * 2]:
                 raw["actions/jobs/32/logs"] = log.replace(marker, replacement)
                 with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, "gate log marker"):
                     verify.verify(event)

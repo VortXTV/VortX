@@ -67,14 +67,16 @@ def main():
         # The new normal SDK must expose every real owner-history JNI function on EACH ABI.
         # Mutate only a copied ELF's .dynstr spelling; do not compile a fake native library or
         # replace the actual callable-export predicate with text fixtures.
-        if args.source_sha in {"e398eb352b9396ae02e86557a9edd191d51065e9", "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac", "2ea2e0f27dd2e53b7b28228435ca35a70f92831f", "d2ca37b89556c732da6edc1e5ca1f5908cf5d508", "0c30f4782aee544a2b7e33169ad60d03630d4097", "a3169f338f3f05da4ad3adb39a1e557c3ddcac33"}:
+        if args.source_sha in {"15053d17e6d2dac0c5f0de378b28f41d04ef4e76", "e398eb352b9396ae02e86557a9edd191d51065e9", "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac", "2ea2e0f27dd2e53b7b28228435ca35a70f92831f", "d2ca37b89556c732da6edc1e5ca1f5908cf5d508", "0c30f4782aee544a2b7e33169ad60d03630d4097", "a3169f338f3f05da4ad3adb39a1e557c3ddcac33"}:
             owner_methods = (
                 "nativeOwnerHistoryCanonicalize", "nativeOwnerHistoryOpen",
                 "nativeOwnerHistoryFork", "nativeOwnerHistoryRequest", "nativeOwnerHistoryClose",
             )
             methods = [("VortxCore", name) for name in owner_methods]
-            if args.source_sha == "e398eb352b9396ae02e86557a9edd191d51065e9":
+            if args.source_sha in {"15053d17e6d2dac0c5f0de378b28f41d04ef4e76", "e398eb352b9396ae02e86557a9edd191d51065e9"}:
                 methods.extend([("VortxServer", "nativeProtectedV1"), ("VortxServer", "nativeRecoverV1")])
+            if args.source_sha == "15053d17e6d2dac0c5f0de378b28f41d04ef4e76":
+                methods.append(("VortxServer", "nativeProtectedCapabilitiesV1"))
             for abi in ABIS:
                 sections_for_abi = subprocess.check_output([
                     str(args.ndk_bin / "llvm-readelf"), "--wide", "--sections",

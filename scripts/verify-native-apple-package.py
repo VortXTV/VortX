@@ -161,6 +161,17 @@ def version(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in value.split("."))
 
 
+def verify_runtime_exports(symbols: str, exports: str) -> None:
+    # These functions are resolved by name after launch. A symbol in a static
+    # archive or a local text symbol alone does not prove dyld can find it.
+    for name in ("vortx_server_protected_v1", "vortx_server_protected_capabilities_v1",
+                 "vortx_server_recovery_control_v1", "vortx_server_recover_file_v1", "vortx_string_free"):
+        if not re.search(rf"\bT[ \t]+_{name}$", symbols, re.MULTILINE):
+            raise ValueError(f"native executable lacks callable {name}")
+        if len(re.findall(rf"^[ \t]*0x[0-9A-Fa-f]+[ \t]+_{name}$", exports, re.MULTILINE)) != 1:
+            raise ValueError(f"native executable must export {name} exactly once")
+
+
 def verify_app(manifest: dict, app: Path, platform: str, link_map: Path) -> dict:
     verify_inputs(manifest)
     loaded = verify_link_map(manifest, platform, link_map)
@@ -203,6 +214,8 @@ def verify_app(manifest: dict, app: Path, platform: str, link_map: Path) -> dict
                         "vortx_resource_host_new", "vortx_resource_host_load_json", "vortx_resource_host_free"]
     if transport == "in-process":
         required_symbols += ["vortx_server_start", "vortx_server_port", "vortx_server_base_url", "vortx_server_stop"]
+        if manifest["engineSourceRevision"] == "15053d17e6d2dac0c5f0de378b28f41d04ef4e76":
+            verify_runtime_exports(symbols, run("xcrun", "dyld_info", "-exports", str(binary)))
     for symbol in required_symbols:
         if not re.search(rf"\b[Tt]\s+_{symbol}$", symbols, re.MULTILINE):
             raise ValueError(f"native executable lacks callable {symbol}")

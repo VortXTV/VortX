@@ -12,7 +12,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
-const normalNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
+const normalNative = '15053d17e6d2dac0c5f0de378b28f41d04ef4e76';
 const beta058FirstNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
 // Keep a separate desktop pin so a mobile change cannot advance the Tauri server implicitly.
 const desktopNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
@@ -274,7 +274,7 @@ function assertNativeWiring(text = workflow, android = androidWorkflows) {
   assert(abi.includes('EXPECTED_NATIVE_REVISION: ${{ steps.native_source.outputs.revision }}'));
   const abiScript = script('Verify complete native engine ABI', text);
   assert(abiScript.includes('case "$EXPECTED_NATIVE_REVISION" in'));
-  assert(abiScript.includes(`${normalNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-server ;;`));
+  assert(abiScript.includes(`${normalNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-recovery ;;`));
   assert(abiScript.includes(`${beta058FirstNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework owner-history ;;`));
   const rust = script('Rust nightly with rust-src (tvOS is a tier 3 target)', text);
   assert(rust.includes(`${normalNative}) toolchain=nightly-2026-12-13 ;;`));
@@ -384,7 +384,7 @@ test('normal and historical native selection wiring rejects scoped workflow muta
     ['Validate immutable Beta 1 source recovery', `native_revision=${historicalNative}`, `native_revision=${normalNative}`],
     ['Cache vortx-ffi xcframework', '${{ env.VORTX_ENGINE_SOURCE_REVISION }}', 'unbound'],
     ['Rust nightly with rust-src (tvOS is a tier 3 target)', 'nightly-2026-12-13', 'nightly-2026-07-19'],
-    ['Verify complete native engine ABI', 'VortxEngine.xcframework protected-server ;;', 'VortxEngine.xcframework owner-history ;;'],
+    ['Verify complete native engine ABI', 'VortxEngine.xcframework protected-recovery ;;', 'VortxEngine.xcframework owner-history ;;'],
     ['Verify complete native engine ABI', 'VortxEngine.xcframework owner-history ;;', 'VortxEngine.xcframework resource-host ;;'],
     ['Verify complete native engine ABI', '${{ steps.native_source.outputs.revision }}', '${{ inputs.recovery_source_commit }}'],
   ];
@@ -786,7 +786,7 @@ test('actual Apple ABI gate binds the new server contract and both historical mo
   const receipt = join(dir, 'abi-arguments');
   writeFileSync(join(dir, 'scripts/verify-native-engine-abi.sh'),
     '#!/usr/bin/env bash\nset -euo pipefail\nprintf "%s\\n" "$*" > "$ABI_ARGUMENTS"\n', { mode: 0o755 });
-  for (const [revision, mode] of [[normalNative, 'protected-server'], [beta058FirstNative, 'owner-history'],
+  for (const [revision, mode] of [[normalNative, 'protected-recovery'], [beta058FirstNative, 'owner-history'],
     [historicalNative, 'resource-host'],
     ['', null], ['main', null], ['af29b22e4c45740a1f5b6cb415b81f8430f55b9f', null], ['a'.repeat(40), null]]) {
     writeFileSync(receipt, '');
