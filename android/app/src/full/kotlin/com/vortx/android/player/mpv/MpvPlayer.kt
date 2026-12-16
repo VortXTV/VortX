@@ -45,6 +45,7 @@ import com.vortx.android.player.EngineFailureResolution
 import com.vortx.android.player.PerformanceMode
 import com.vortx.android.player.PlayerChapter
 import com.vortx.android.player.PlayerEngine
+import com.vortx.android.player.DownloadCaptionRenderer
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.PlaybackStartupEvidence
@@ -74,6 +75,7 @@ import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleMountLedger
 import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
+import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.player.SubtitleSelectionAuthority
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.VideoScaleMode
@@ -148,7 +150,7 @@ class MpvPlayer private constructor(
     private val mpv: MPVLib,
     private val appContext: Context,
     caBundlePath: String,
-) : PlayerEngine {
+) : PlayerEngine, DownloadCaptionRenderer {
 
     private val sessionAudioPreset = SessionAudioPresetSession()
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
@@ -157,7 +159,7 @@ class MpvPlayer private constructor(
     override val canCheckSubtitleTiming: Boolean = true
     override val audioDelayAvailable: Boolean = true
     override val audioOutputModeAvailable: Boolean = true
-    override val secondarySubtitleAvailable: Boolean = true
+    override val secondarySubtitleAvailable: Boolean get() = !downloadedCaptions.active
     override val hardwareDecodingAvailable: Boolean = true
     override val hdrToneMapAvailable: Boolean = true
 
@@ -307,6 +309,8 @@ class MpvPlayer private constructor(
     // All mutation/retirement and final local-file/native property admission use the EXISTING gate.
     // The receipt helper itself performs no IO/callback and holds no lock across a native call.
     private val subtitleSelections = SubtitleSelectionAuthority()
+    @Volatile private var downloadClock: MpvDownloadCaptionClock? = null
+    private val downloadedCaptions = MpvDownloadCaptionOverlay()
     private var originalPlaybackOwner: PlaybackOwnerToken? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -821,6 +825,8 @@ class MpvPlayer private constructor(
             if (released.get() || originalPlaybackOwner?.isActive != true) return
             retireAlignment = automaticSubtitleAlignment.takeRetirement()
             val generation = subtitleLoadGeneration.incrementAndGet()
+            downloadClock = null
+            downloadedCaptions.clear()
             if (!subtitleRetirements.beginSource(generation)) return
             val original = subtitleSelections.beginSource(generation) ?: return
             synchronized(prefetchLock) { keptOpenPosition.reset() }
@@ -975,6 +981,11 @@ class MpvPlayer private constructor(
                 mpv.getPropertyString("playlist/0/id")?.toLongOrNull()?.takeIf { it != previousEntryID }
             } else null
             metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID, clockFallback)
+            val admission = playable.downloadedPlaybackAdmission
+            if (admission != null && admission.ownerToken === originalPlaybackOwner && admission.ownerToken.isActive &&
+                target == playable.url && target.startsWith("file:") && metadataEntryID != null && metadataEntryID >= 0) {
+                downloadClock = MpvDownloadCaptionClock(admission, MpvMetadataLoadIdentity.Read(loadGeneration, metadataEntryID))
+            }
             reconcileSessionAudioPresetLocked()
             loadTimingLedger.issued(metadataEntryID)
         }
@@ -1122,6 +1133,7 @@ class MpvPlayer private constructor(
         val captured = synchronized(subtitleGenerationGate) {
             if (released.get() || originalPlaybackOwner?.isActive != true) return null
             val request = subtitleSelections.beginChoice() ?: return null
+            downloadedCaptions.clear()
             request to automaticSubtitleAlignment.takeRetirement()
         }
         captured.second()
@@ -1140,6 +1152,52 @@ class MpvPlayer private constructor(
         !released.get() && originalPlaybackOwner?.isActive == true && subtitleSelections.isCurrent(request) &&
             request.sourceContext == subtitleLoadGeneration.get()
 
+    override val hasUnlistedPrimarySubtitle: Boolean get() = downloadedCaptions.active
+
+    override fun downloadLoad(playable: Playable): Any? = synchronized(subtitleGenerationGate) {
+        val admission = playable.downloadedPlaybackAdmission ?: return@synchronized null
+        if (released.get() || originalPlaybackOwner !== admission.ownerToken || !admission.ownerToken.isActive ||
+            playable.url != lastLoadedUrl) return@synchronized null
+        downloadClock?.takeIf {
+            it.accepts(admission, metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID()))
+        }
+    }
+
+    override fun retainsDownloadLoad(load: Any) = !released.get() && downloadClock === load
+
+    override fun setCaptionTransportHeight(height: Int) = downloadedCaptions.setTransportHeight(height)
+
+    /** Hide the held native track without changing sid or writing a file. Off retires the same choice. */
+    @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    override fun selectDownloadCaption(source: PlayerAddonSubtitleSource, request: PlayerSubtitleSelection):
+        PlayerExternalSubtitleSelectionResult = synchronized(subtitleGenerationGate) {
+        val clock = downloadClock ?: return@synchronized PlayerExternalSubtitleSelectionResult.FAILED
+        if (!source.identityUrl.endsWith(".${ViewerSubtitleFile.IDENTITY_DOMAIN}/")) {
+            return@synchronized PlayerExternalSubtitleSelectionResult.FAILED
+        }
+        val snapshot = source.snapshotIfCurrent() ?: return@synchronized PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        fun current() = downloadClock === clock && isSubtitleSelectionCurrentLocked(request) && snapshot.isCurrent()
+        fun ownsEntry() = current() &&
+            clock.owns(metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID()))
+        fun retained() = synchronized(subtitleGenerationGate) {
+            ownsEntry() && mpv.getPropertyString(PROP_SECONDARY_SID) == "no" &&
+                mpv.getPropertyString(PROP_SUB_VISIBILITY) == "no"
+        }
+        fun frame(): MpvDownloadCaptionClock.Frame? = synchronized(subtitleGenerationGate) {
+            if (!retained()) null else clock.sample(::current, mpv::getPropertyDouble)?.takeIf { ownsEntry() }
+        }
+        if (!ownsEntry()) return@synchronized PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        if (mpv.getPropertyString(PROP_SECONDARY_SID) != "no" ||
+            clock.sample(::current, mpv::getPropertyDouble) == null || !ownsEntry()) {
+            return@synchronized PlayerExternalSubtitleSelectionResult.FAILED
+        }
+        mpv.setPropertyString(PROP_SUB_VISIBILITY, "no")
+        if (frame() == null) return@synchronized PlayerExternalSubtitleSelectionResult.FAILED
+        downloadedCaptions.mount(snapshot.presentation, ::retained, ::frame)
+        PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+    }
+
     /// Viewer picks: null (or a negative id) is Off, any other id is shown.
     override fun selectSubtitleTrack(id: Int?, request: PlayerSubtitleSelection): Boolean =
         applySubtitleDecision(id, visible = id != null && id >= 0, request = request)
@@ -1151,6 +1209,7 @@ class MpvPlayer private constructor(
     override fun applySubtitleDecision(track: Int?, visible: Boolean, request: PlayerSubtitleSelection): Boolean =
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(request)) return@synchronized false
+            downloadedCaptions.clear()
             for ((name, value) in mpvPrimarySubtitleWrites(mpv.getPropertyInt(PROP_SID), track, visible)) {
                 mpv.setPropertyString(name, value)
             }
@@ -1604,8 +1663,11 @@ class MpvPlayer private constructor(
         }
     }
 
+    override fun subtitleDelayReceipt(): PlayerSubtitleSelection? =
+        if (downloadedCaptions.active) captureSubtitleSelection() else beginSubtitleSelection()
+
     override fun setSubtitleDelay(seconds: Double) {
-        val original = beginSubtitleSelection() ?: return
+        val original = subtitleDelayReceipt() ?: return
         setSubtitleDelay(seconds, original)
     }
 
@@ -1633,6 +1695,7 @@ class MpvPlayer private constructor(
     /// republishes [PlayerState.subtitleTracks] so the chrome re-reads [secondarySubtitleId]. Mirrors Apple
     /// `setSecondarySubtitleTrack`.
     override fun setSecondarySubtitleTrack(id: Int?) {
+        if (downloadedCaptions.active) return
         val original = beginSubtitleSelection() ?: return
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(original)) return
@@ -1701,7 +1764,9 @@ class MpvPlayer private constructor(
     /// Re-apply the persisted subtitle appearance live (mpv `sub-*` properties). The same values are set as
     /// options pre-init; this overwrites them for a live Settings change. Mirrors Apple `applySubtitleStyle`.
     override fun applySubtitleStyle() {
-        for ((name, value) in SubtitleStyle.current(appContext).mpvOptions()) {
+        val style = SubtitleStyle.current(appContext)
+        downloadedCaptions.restyle(style)
+        for ((name, value) in style.mpvOptions()) {
             mpv.setPropertyString(name, value)
         }
     }
@@ -2128,6 +2193,8 @@ class MpvPlayer private constructor(
             if (!released.compareAndSet(false, true)) return
             retireAlignment = automaticSubtitleAlignment.takeRetirement()
             subtitleSelections.retire()
+            downloadClock = null
+            downloadedCaptions.clear()
             subtitleRetirements.retire()
             subtitleLoadGeneration.incrementAndGet()
             metadataLoadIdentity.retire()
@@ -2398,6 +2465,7 @@ class MpvPlayer private constructor(
                 }
             },
         )
+        downloadedCaptions.Surface(modifier)
     }
 
     companion object {

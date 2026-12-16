@@ -2141,9 +2141,7 @@ fun PlayerScreen(
     val subtitleTimingFiles = remember(playbackSessionKey, engine) { ConcurrentHashMap<String, SubtitleTimingFile>() }
     // The original lines of the add-on file last fetched, kept in app memory for the hand timing tools.
     val subtitleTimingKeptLines = remember(playbackSessionKey, engine) { AtomicReference<Pair<String, List<TimedCue>>?>(null) }
-    // The viewer's own file (design S6): its plain SRT becomes a guarded source drawn like an add-on file, as plain
-    // SRT on libmpv and on the app overlay on Media3. FAILED when the player could not take it; null when the
-    // player was never asked. Nothing here reaches the network or the community pool.
+    // Keep a private download's viewer file on the app overlay. Other playback uses its normal mount.
     suspend fun mountOwnSubtitleFileRaw(file: ViewerSubtitleFile.Result.Loaded, key: String,
         original: PlayerSubtitleSelection, preparationCancelled: AtomicBoolean,
         permitsUse: () -> Boolean): PlayerExternalSubtitleSelectionResult? {
@@ -2159,6 +2157,10 @@ fun PlayerScreen(
                 latestSubtitleEngine === engine && engine.isSubtitleSelectionCurrent(original)
             }) return null
         source ?: return PlayerExternalSubtitleSelectionResult.FAILED
+        if (currentPlayable.downloadedPlaybackAdmission != null &&
+            engine is DownloadCaptionRenderer && engine !is ExoPlayerEngine) {
+            return engine.selectDownloadCaption(source, original)
+        }
         source.snapshotIfCurrent()?.cues?.let { subtitleTimingKeptLines.set(key to it) }
         return engine.selectAddonSubtitle(source, "", original, key)
     }
@@ -2216,7 +2218,10 @@ fun PlayerScreen(
             else -> SubtitleTimingMemory.addonSubtitleKey(sub.url)
         }
         key ?: return null
-        subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile)
+        val localDownload = ownFile != null && engine is DownloadCaptionRenderer &&
+            currentPlayable.downloadedPlaybackAdmission != null
+        val privateOverlay = localDownload && engine !is ExoPlayerEngine
+        if (!privateOverlay) subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile)
         val preparationCancelled = AtomicBoolean(false)
         val preparation = subtitlePoolScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -2225,10 +2230,9 @@ fun PlayerScreen(
                 }
                 if (!admitMount()) return@launch
                 subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-                subtitleTimingHost.mount(key, kind, eligible = true, record = savedSubtitleTiming(key),
-                    request = original, admit = admitMount,
-                    localDownload = ownFile != null && engine is ExoPlayerEngine &&
-                        currentPlayable.downloadedPlaybackAdmission != null) {
+                subtitleTimingHost.mount(key, kind, eligible = !privateOverlay,
+                    record = if (privateOverlay) null else savedSubtitleTiming(key),
+                    request = original, admit = admitMount, localDownload = localDownload) {
                     val result = mountAddonSubtitleRaw(sub, key, original, permitsUse, preparationCancelled, ownFile)
                     subtitleTimingHost.mountEnded(original, result)
                 }
@@ -4019,7 +4023,7 @@ fun PlayerScreen(
             // Also withheld in PiP: the tiny window gets video only (the system draws the PiP
             // controls; ours would be unreachable dead pixels under them).
             controlsVisible = controlsVisible && !controlsLocked && !pip.isInPip,
-            onCaptionTransportHeight = remember(engine) { (engine as? ExoPlayerEngine)?.let { it::setCaptionTransportHeight } },
+            onCaptionTransportHeight = remember(engine) { (engine as? DownloadCaptionRenderer)?.let { it::setCaptionTransportHeight } },
             // Continuous interactions the chrome owns internally (scrubber drags, sheet opens) re-arm
             // the auto-hide timer through this seam; the discrete actions below re-arm via [showControls].
             onInteraction = { showControls() },

@@ -52,8 +52,9 @@ internal fun rememberDownloadCaptions(
     admit: () -> Boolean, onOpen: () -> Unit,
 ): DownloadCaptionActions? {
     val admission = playable.downloadedPlaybackAdmission ?: return null
-    if (engine !is ExoPlayerEngine || viewer == null || viewer.epoch !== admission.ownerToken) return null
+    if (engine !is DownloadCaptionRenderer || viewer == null || viewer.epoch !== admission.ownerToken) return null
     if (evidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
+        evidence != PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK &&
         evidence != PlaybackStartupEvidence.SAME_MEDIA_REMOUNT) return null
     val load = engine.downloadLoad(playable) ?: return null
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return null

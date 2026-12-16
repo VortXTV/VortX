@@ -1,7 +1,6 @@
 package com.vortx.android.player
 
 import android.content.Context
-import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -52,7 +51,6 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import com.vortx.android.player.warm.PreparedTransportFallback
@@ -124,7 +122,7 @@ internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = Tra
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context) : PlayerEngine {
+class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer {
 
     private val appContext = context.applicationContext
 
@@ -466,7 +464,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
 
     /** A file URL alone cannot authorize a saved caption. Match the admitted load on the player looper. */
-    internal fun downloadLoad(playable: Playable): Any? {
+    override fun downloadLoad(playable: Playable): Any? {
         val admission = playable.downloadedPlaybackAdmission ?: return null
         if (subtitleReleased || !admission.ownerToken.isActive || admission.ownerToken !== originalPlaybackOwner ||
             Looper.myLooper() !== player.applicationLooper || player.isPlayingAd ||
@@ -475,7 +473,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         return embeddedReferenceLoad?.takeIf { it === item.tag && item.uri.toString() == playable.url }
     }
 
-    internal fun retainsDownloadLoad(load: Any) = embeddedReferenceLoad === load
+    override fun retainsDownloadLoad(load: Any) = embeddedReferenceLoad === load
 
     /** Capture on the player looper. Workers compare only the one-way load identity. */
     internal fun captureServerLoad(lease: com.vortx.android.mediaserver.MediaServerPlayback): (() -> Boolean)? {
@@ -1193,7 +1191,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
 
     /** No external track URL, alignment attempt or unguarded prepared variant for a saved local SRT. */
-    internal fun selectDownloadCaption(source: PlayerAddonSubtitleSource, request: PlayerSubtitleSelection):
+    override fun selectDownloadCaption(source: PlayerAddonSubtitleSource, request: PlayerSubtitleSelection):
         PlayerExternalSubtitleSelectionResult {
         val snapshot = source.snapshotIfCurrent() ?: return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         return mountOverlay(request, snapshot.presentation, snapshot.cues, null, "", attempt = false, permitsUse = snapshot::isCurrent)
@@ -1582,7 +1580,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private var liftNativeCaption = false
     private var liftOwnedCaption = false
 
-    internal fun setCaptionTransportHeight(height: Int) {
+    override fun setCaptionTransportHeight(height: Int) {
         if (subtitleReleased || height == captionTransportHeight) return
         captionTransportHeight = height.coerceAtLeast(0)
         placeCaptions()
@@ -1621,15 +1619,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val views = listOfNotNull(playerView?.subtitleView, ownedSubtitleView)
         val style = SubtitleStyle.current(appContext)
         captionStyle = style
-        val edgeType = when (style.edge) {
-            CaptionEdge.OFF -> CaptionStyleCompat.EDGE_TYPE_NONE
-            CaptionEdge.STRONG -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
-            CaptionEdge.DEFAULT -> if (style.isModern) CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE
-        }
-        val caption = CaptionStyleCompat(
-            style.foregroundColorArgb, style.backgroundColorArgb, AndroidColor.TRANSPARENT,
-            edgeType, AndroidColor.BLACK, if (style.adjustments.bold) android.graphics.Typeface.DEFAULT_BOLD else null,
-        )
+        val caption = style.asMedia3Style()
         for (view in views) {
             view.setApplyEmbeddedStyles(view === ownedSubtitleView)
             view.setStyle(caption)
