@@ -149,23 +149,23 @@ const INFO_HASH = /^[0-9a-f]{40}$/;
 const MAX_FILE_INDEX = 0xffff_ffff;
 
 type TorrentItem = { type: string; id: string; resumeId?: string };
-type TorrentFile = { infoHash: string; fileIdx: number; sources?: string[] };
+type TorrentIntent = { infoHash: string; sources?: string[] };
+type TorrentFile = TorrentIntent & { fileIdx: number };
 
-/** Capture one exact file before changing a player or waiting in the native queue. An absent index
- *  means file zero only for a positively identified film. A malformed field never means absent. */
-export function torrentFile(stream: Stream, item?: TorrentItem): TorrentFile | null {
+function torrentIntent(stream: Stream): TorrentIntent | null {
   const hash = stream.infoHash;
-  if (stream.url || stream.ytId || stream.externalUrl || !currentServer() || typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
-  let index: number | undefined;
-  if (Object.prototype.hasOwnProperty.call(stream, "fileIdx")) {
-    index = stream.fileIdx;
-  } else if (!("fileIdx" in stream) && item?.type === "movie" && typeof item.id === "string" && item.id.trim() &&
-    (item.resumeId === undefined || item.resumeId === item.id)) {
-    index = 0;
-  }
-  if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > MAX_FILE_INDEX) return null;
+  if (stream.url || stream.ytId || stream.externalUrl || !currentServer() ||
+      typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
   const sources = stream.sources;
-  return { infoHash: hash.toLowerCase(), fileIdx: index, sources: Array.isArray(sources) ? sources.slice() : undefined };
+  return { infoHash: hash.toLowerCase(), sources: Array.isArray(sources) ? sources.slice() : undefined };
+}
+
+/** An unindexed movie can be checked from Detail. It is never itself a playable file. */
+export function torrentFile(stream: Stream): TorrentFile | null {
+  const intent = torrentIntent(stream);
+  const index = Object.prototype.hasOwnProperty.call(stream, "fileIdx") ? stream.fileIdx : undefined;
+  return intent && typeof index === "number" && Number.isInteger(index) && index >= 0 && index <= MAX_FILE_INDEX
+    ? { ...intent, fileIdx: index } : null;
 }
 
 function fileUrl(base: string, file: TorrentFile): string {
@@ -173,14 +173,14 @@ function fileUrl(base: string, file: TorrentFile): string {
 }
 
 /** The embedded server's file URL for a torrent stream, or null when it cannot be played here. */
-export function torrentUrl(stream: Stream, item?: TorrentItem): string | null {
-  const file = torrentFile(stream, item);
+export function torrentUrl(stream: Stream): string | null {
+  const file = torrentFile(stream);
   const owner = currentServer();
   return owner && file ? fileUrl(owner.base, file) : null;
 }
 
-/** Films only prime discovery. A requested episode must prove its selected file from this same response. */
-async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSignal): Promise<unknown> {
+/** The same tracker-bearing request returns the file list when the source needs verification. */
+async function prepareTorrent(base: string, file: TorrentIntent, check?: AbortSignal): Promise<unknown> {
   const hash = file.infoHash;
   const controller = new AbortController();
   if (check?.aborted) return;
@@ -199,7 +199,8 @@ async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSign
       }),
     });
     if (!check) return;
-    if (response.status !== 200 || response.redirected || response.url !== base + "/" + hash + "/create") {
+    if (response.status !== 200 || response.redirected || response.headers.has("Content-Range") ||
+        response.url !== base + "/" + hash + "/create") {
       void response.body?.cancel().catch(() => {});
       return;
     }
@@ -212,6 +213,7 @@ async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSign
       let bytes = 0, text = "";
       while (!controller.signal.aborted) {
         const { done, value } = await reader.read();
+        if (controller.signal.aborted) return;
         if (done) return JSON.parse(text + decoder.decode());
         bytes += value.byteLength;
         if (bytes > limit) return;
@@ -219,7 +221,7 @@ async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSign
       }
     } finally { void reader.cancel().catch(() => {}); }
   } catch {
-    // A failed check never starts an episode. A film can still start discovery from the file request.
+    // No verified list. Leave the source available for a deliberate retry.
   } finally {
     check?.removeEventListener("abort", abort);
     clearTimeout(timeout);
@@ -227,9 +229,11 @@ async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSign
   }
 }
 
-const EPISODE_MEDIA = /\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i;
+const TORRENT_MEDIA = /\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i;
 
-export interface EpisodeFile {
+export interface CheckedTorrentFile {
+  index: number;
+  length: number;
   path: string;
   needsChoice: boolean;
   permits(file: TorrentFile, videoId?: string): boolean;
@@ -241,7 +245,7 @@ function episodeName(path: string, season: number, episode: number): "match" | "
   path = path.normalize("NFKC").replace(/[\p{Pd}−]/gu, "-");
   if (/\p{Nd}/u.test(path.replace(/\d/g, ""))) return null;
   const leaf = path.slice(path.lastIndexOf("/") + 1);
-  if (!EPISODE_MEDIA.test(leaf) ||
+  if (!TORRENT_MEDIA.test(leaf) ||
       /(?:^|[ ._/-])(?:sample|trailer|preview)(?:[ ._/-]|$)/i.test(path)) return null;
   let confirmed = false;
   for (const part of path.toLowerCase().split("/")) {
@@ -261,7 +265,7 @@ function episodeName(path: string, season: number, episode: number): "match" | "
 }
 
 export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: AbortSignal,
-  declaredName?: string, title?: string): Promise<EpisodeFile | null> {
+  declaredName?: string, title?: string): Promise<CheckedTorrentFile | null> {
   const owner = currentServer();
   const exact = torrentFile(file);
   const { id, season, episode } = video;
@@ -271,7 +275,7 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
       !episodeName(declaredName.replace(/\\/g, "/"), season, episode))) return null;
   if (typeof title === "string") {
     const label = title.split(/\r?\n/, 1)[0].trim();
-    if (EPISODE_MEDIA.test(label) &&
+    if (TORRENT_MEDIA.test(label) &&
         !episodeName(label, season, episode)) return null;
   }
   const { infoHash, fileIdx } = exact;
@@ -291,9 +295,50 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
       path.slice(path.lastIndexOf("/") + 1) !== selected.name) return null;
   const decision = episodeName(path, season, episode);
   if (!decision) return null;
-  return { path, needsChoice: decision === "choose", permits: (next, videoId) =>
+  return { index: fileIdx, length: selected.length, path, needsChoice: decision === "choose", permits: (next, videoId) =>
     !signal.aborted && owner === currentServer() && next.infoHash === infoHash && next.fileIdx === fileIdx && videoId === id &&
     video.id === id && video.season === season && video.episode === episode };
+}
+
+const MOVIE_EXTRA = /(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])|(?:^|[^a-z0-9])(?:s\d{1,3}[ ._-]*e\d{1,4}|\d{1,2}x\d{1,3})(?!\d)/iu;
+
+function movieHeight(text: string): string[] {
+  return Array.from(text.toLowerCase().matchAll(/(?:^|[^a-z0-9])(4k|uhd|2160p|1080p|720p|480p)(?![a-z0-9])/g),
+    ([, value]) => value === "4k" || value === "uhd" ? "2160" : value.replace(/p$/, ""));
+}
+
+/** Only a viewer's unindexed movie needs this check. The server array is positional, including
+ *  artwork, extras and empty files. Never compact it before capturing the file number. */
+export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal: AbortSignal): Promise<CheckedTorrentFile[]> {
+  const owner = currentServer(), intent = torrentIntent(stream), id = movie.id;
+  if (!owner || !intent || "fileIdx" in stream || movie.type !== "movie" || typeof id !== "string" || !id.trim() ||
+      (movie.resumeId !== undefined && movie.resumeId !== id)) return [];
+  const { infoHash } = intent;
+  const result = await prepareTorrent(owner.base, intent, signal) as { infoHash?: unknown; files?: unknown } | undefined;
+  if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
+      result.infoHash.toLowerCase() !== infoHash || !Array.isArray(result.files) || result.files.length > 4096) return [];
+  const options: CheckedTorrentFile[] = [];
+  const declared = stream.behaviorHints?.filename?.split(/[\\/]/).pop();
+  const heights = [...new Set(movieHeight([declared, stream.name, stream.title, stream.description].join("\n")))];
+  for (const [index, row] of result.files.entries()) {
+    if (!row || typeof row !== "object" || ("fileIdx" in row && row.fileIdx !== index) ||
+        ("index" in row && row.index !== index) || !Number.isSafeInteger(row.length) || row.length < 0 ||
+        ("offset" in row && (!Number.isSafeInteger(row.offset) || row.offset < 0 ||
+          !Number.isSafeInteger(row.offset + row.length)))) return [];
+    const name = row.name, path = row.path === undefined ? name : row.path;
+    if (typeof name !== "string" || typeof path !== "string" || path.length > 4096 ||
+        /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(path) ||
+        path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
+        path.slice(path.lastIndexOf("/") + 1) !== name) return [];
+    if (!row.length || !TORRENT_MEDIA.test(name) || MOVIE_EXTRA.test(path.normalize("NFKC"))) continue;
+    if (options.length === 64) return [];
+    const actual = movieHeight(name);
+    options.push({ index, length: row.length, path: name, needsChoice: !!declared && declared !== name ||
+      heights.some(expected => actual.some(height => height !== expected)),
+      permits: (next, videoId) => !signal.aborted && owner === currentServer() && !("fileIdx" in stream) &&
+        next.infoHash === infoHash && next.fileIdx === index && videoId === id && movie.id === id && movie.type === "movie" });
+  }
+  return options;
 }
 
 // ---- Native mpv sessions ----------------------------------------------------------------------------
@@ -333,12 +378,12 @@ export function nativePlaybackOwned(): boolean {
 
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
-export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem, checked?: EpisodeFile,
+export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem, checked?: CheckedTorrentFile,
   admitted: () => boolean = () => true): Promise<boolean> {
   const owner = currentServer();
-  const file = torrentFile(stream, item);
+  const file = torrentFile(stream);
   if (!owner || !file) return Promise.resolve(false);
-  const permitted = () => admitted() && (item?.type !== "series" || checked?.permits(file, item.resumeId) === true);
+  const permitted = () => admitted() && (checked ? checked.permits(file, item?.resumeId ?? item?.id) : item?.type !== "series");
   if (!permitted()) return Promise.resolve(false);
   const url = fileUrl(owner.base, file);
   preparing?.abort();

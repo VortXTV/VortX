@@ -143,7 +143,8 @@ interface DetailState {
   // listed with a note until the viewer acts.
   bingeHeld: boolean;
   torrentRejected: boolean;
-  torrentCheck?: { controller: AbortController; path?: string; confirm?: () => Promise<void> };
+  torrentCheck?: { controller: AbortController; path?: string; movies?: desktop.CheckedTorrentFile[];
+    confirm?: (index?: string) => Promise<void> };
 }
 
 /** Who started a play: the viewer (a press, a row, a variant) or the binge (the next episode on its own). */
@@ -774,8 +775,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
-  if (hit.action === "confirm-torrent-file") {
-    if (hostEl?.contains(hit.node)) await state.torrentCheck?.confirm?.();
+  if (hit.action === "confirm-torrent-file" || hit.action === "choose-movie-file") {
+    if (hostEl?.contains(hit.node)) await state.torrentCheck?.confirm?.(hit.node.dataset.file);
     return true;
   }
   cancelTorrentCheck(state);
@@ -1319,12 +1320,15 @@ function providerIssues(): string {
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
   if (state.torrentCheck) {
-    const file = state.torrentCheck.path;
+    const { path: file, movies } = state.torrentCheck;
     return `<div class="stream-note" data-torrent-check>
-      ${file ? `<p>Check the file before playing this episode</p>
+      ${movies ? `<p>Choose the movie file to play</p>${movies.map(movie =>
+        `<button type="button" class="chip" data-action="choose-movie-file" data-file="${movie.index}">
+          File ${movie.index + 1} · <bdi dir="auto">${escapeHtml(movie.path)}</bdi> · ${Math.ceil(movie.length / 1048576)} MiB</button>`).join("")}`
+      : file ? `<p>Check the file before playing this episode</p>
       <bdi dir="auto">${escapeHtml(file)}</bdi>
       <button type="button" class="btn-primary" data-action="confirm-torrent-file">Play this file</button>`
-      : `<span role="status">Checking the episode file…</span>`}
+      : `<span role="status">Checking the ${state.openEpisode ? "episode" : "movie"} file…</span>`}
       <button type="button" class="btn-secondary" data-action="cancel-torrent-file">Cancel</button>
     </div>`;
   }
@@ -1356,7 +1360,7 @@ function qualityHeld(groups: RankedGroup[]): boolean {
   return streamCount(groups) > 0 && streamCount(automaticGroups(groups)) === 0;
 }
 
-const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Choose another source.";
+const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Try again or choose another source.";
 
 /** Why the next episode is waiting on the viewer (see playNextPick). */
 const BINGE_HELD_NOTE =
@@ -2060,8 +2064,8 @@ function cancelTorrentCheck(owner: DetailState): void {
 
 // Verify before spending the deep link or replacing the current player. A confirmation belongs
 // to the exact file, viewer and listing that rendered it, even across a slow native start.
-async function checkDesktopEpisode(owner: DetailState, stream: Stream,
-  file: NonNullable<ReturnType<typeof desktop.torrentFile>>, how: PlayHow): Promise<void> {
+async function checkDesktopFile(owner: DetailState, stream: Stream,
+  file: ReturnType<typeof desktop.torrentFile>, how: PlayHow): Promise<void> {
   cancelTorrentCheck(owner);
   const video = owner.openEpisode, meta = owner.meta, groups = owner.groups;
   const reject = () => {
@@ -2071,10 +2075,13 @@ async function checkDesktopEpisode(owner: DetailState, stream: Stream,
     render();
     announceOnPage(TORRENT_FILE_NOTE);
   };
-  if (!video || !meta || !isSeries(owner.type) || meta.id !== owner.id || !isSeries(meta.type) ||
-      isSchedule(meta) || owner.liveEpisodes.has(video)) return reject();
+  const movie = torrentMovie(owner);
+  if (!meta || meta.id !== owner.id || isSchedule(meta)) return reject();
+  if (movie ? (file || how !== "viewer" || movie.type !== "movie") :
+      (!file || !video || !isSeries(owner.type) || !isSeries(meta.type) || owner.liveEpisodes.has(video))) return reject();
   const action = detailActionToken, token = currentPlayToken();
-  const identity = () => JSON.stringify([stream.infoHash, stream.fileIdx, stream.sources, stream.url, stream.ytId,
+  const identity = () => JSON.stringify([meta.id, meta.type, !!torrentMovie(owner), "fileIdx" in stream,
+    stream.infoHash, stream.fileIdx, stream.sources, stream.url, stream.ytId,
     stream.externalUrl, stream.name, stream.title, stream.description, stream.behaviorHints, sourceRules(getSettings())]);
   const original = identity();
   const sameRow = () => state === owner && owner.openEpisode === video && owner.groups === groups &&
@@ -2091,40 +2098,40 @@ async function checkDesktopEpisode(owner: DetailState, stream: Stream,
     cancelTorrentCheck(owner);
     return false;
   };
-  const proof = await desktop.checkEpisodeFile(file, video, check.controller.signal, stream.behaviorHints?.filename, stream.title);
+  const signal = check.controller.signal;
+  const proof = file && video ? await desktop.checkEpisodeFile(file, video, signal, stream.behaviorHints?.filename, stream.title) : null;
+  const choices = movie ? await desktop.checkMovieFiles(stream, movie, signal) : proof ? [proof] : [];
   if (!retained()) return;
-  if (!proof || (proof.needsChoice && how !== "viewer")) return reject();
-  const start = async () => {
+  if (!choices.length) return reject();
+  const start = async (choice: desktop.CheckedTorrentFile) => {
     if (!retained()) return;
-    if (!proof.permits(file, video.id)) return reject();
+    const selected = desktop.torrentFile({ ...stream, fileIdx: choice.index });
+    if (!selected || !choice.permits(selected, video?.id ?? meta.id)) return reject();
     owner.torrentCheck = undefined;
     hostEl?.querySelector("[data-torrent-check]")?.remove();
     await playStream(stream, how, null, undefined, {
-      ...proof, permits: (next, id) => !!sameRow() && proof.permits(next, id),
+      ...choice, permits: (next, id) => !!sameRow() && choice.permits(next, id),
     });
   };
-  if (!proof.needsChoice) return start();
-  check.path = proof.path;
-  check.confirm = start;
-  renderFocusing({ action: "confirm-torrent-file" });
+  if (choices.length === 1 && !choices[0].needsChoice) return start(choices[0]);
+  if (how !== "viewer") return reject();
+  if (movie) check.movies = choices;
+  else check.path = choices[0].path;
+  check.confirm = async index => {
+    const choice = movie ? choices.find(row => String(row.index) === index) : choices[0];
+    if (choice) await start(choice);
+  };
+  renderFocusing({ action: movie ? "choose-movie-file" : "confirm-torrent-file" });
 }
 
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
-  checkedEpisode?: desktop.EpisodeFile): Promise<void> {
+  checkedFile?: desktop.CheckedTorrentFile): Promise<void> {
   const owner = state;
   const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
-  const file = torrent ? desktop.torrentFile(stream, movie) : null;
-  if (torrent && !file) {
-    if (owner) {
-      owner.torrentRejected = true;
-      render();
-      announceOnPage(TORRENT_FILE_NOTE);
-    }
-    return;
-  }
+  const file = torrent ? desktop.torrentFile(checkedFile ? { ...stream, fileIdx: checkedFile.index } : stream) : null;
   // The exact listing now belongs to file verification and playback. Retire background
   // lookups before the first await, including the gap before the native player takes over.
   if (owner && (owner.retrying?.size || owner.backups?.busy)) {
@@ -2133,7 +2140,17 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     if (owner.backups) owner.backups.busy = false;
     render();
   }
-  if (file && !movie && owner && !checkedEpisode) return checkDesktopEpisode(owner, stream, file, how);
+  if (torrent && owner && !checkedFile && (movie ? !("fileIdx" in stream) : file)) {
+    return checkDesktopFile(owner, stream, file, how);
+  }
+  if (torrent && !file) {
+    if (owner) {
+      owner.torrentRejected = true;
+      render();
+      announceOnPage(TORRENT_FILE_NOTE);
+    }
+    return;
+  }
   if (how === "viewer") ++detailActionToken;
   else useLinkOffer(owner?.openEpisode?.id); // Rolling on discards a link's time only after admission.
   if (owner && how === "viewer") {
@@ -2169,7 +2186,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
     await playNative(file, title, {
-      checkedEpisode,
+      checkedFile,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
       startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta

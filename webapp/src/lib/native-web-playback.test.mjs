@@ -721,7 +721,7 @@ for (const ended of [false, true]) {
   });
 }
 
-test("only an identified standalone movie may default to zero and a direct URL stays in the webview", async () => {
+test("only an identified standalone movie can resolve a sole video and a direct URL stays in the webview", async () => {
   const f = await setup();
   f.rows = async () => rows(unindexed);
   for (const [route, type, id] of [["series", "series", "tt9"], ["movie", "series", "tt5"],
@@ -736,6 +736,7 @@ test("only an identified standalone movie may default to zero and a direct URL s
     assert.deepEqual(f.starts, []);
   }
   f.metadata = null;
+  f.manifest = () => Response.json(filmFiles("Film.mkv"));
   await open("#/watch/movie/tt5?t=6");
   await press();
   assert.deepEqual(f.starts, [6]);
@@ -1230,3 +1231,134 @@ for (const input of ["desktop", "TV"]) {
     assert.deepEqual(f.starts, [75, 75], "a fresh press can choose that source");
   });
 }
+
+const filmLink = "#/watch/movie/tt5?t=6";
+const filmChoice = '[data-action="choose-movie-file"]';
+const filmFiles = (...names) => ({infoHash:torrent.infoHash,files:names.map((name,i)=>({
+  path:"Title/"+name,name,length:1000,offset:i*1000,
+}))});
+async function filmSource(...names) {
+  const f = await setup();
+  const row = {...unindexed};
+  f.rows = async () => rows(row);
+  const files = filmFiles(...names);
+  f.manifest = () => Response.json(files);
+  await open(filmLink);
+  assert.deepEqual(f.creates, [], "browsing never prepares a torrent");
+  return {f, files, row};
+}
+
+test("a local movie uses its sole full video at the original index with one create and one resume", async () => {
+  const {f} = await filmSource("sample.mkv", "movie.srt", "Film.1080p.mkv", "Title.Trailer.mp4");
+  await press();
+  assert.deepEqual(f.urls.map(url=>url.split("/").pop()),["2"]);
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,1);
+  assert.equal(f.detail.querySelector(filmChoice),null);
+});
+
+test("movie editions keep their original indices and require a deliberate current choice", async () => {
+  const {f,row} = await filmSource("Movie.720p.mp4", "Preview.MKV", "Other & <cut>.mkv");
+  await press();
+  const choices=f.detail.querySelectorAll(filmChoice);
+  assert.equal(choices.length,2);
+  assert.match(f.detail.innerHTML,/Other &amp; &lt;cut&gt;/);
+  assert.doesNotMatch(f.detail.textContent,/Preview\.MKV|Title\//);
+  assert.deepEqual(f.addresses,[]);
+  assert.deepEqual(f.starts,[]);
+  await handleDetailClick(choices[1]);
+  await handleDetailClick(choices[0]);
+  assert.deepEqual(f.urls.map(url=>url.split("/").pop()),["2"]);
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,1);
+  assert.equal("fileIdx" in row,false);
+});
+
+test("an unverified film never guesses zero or spends the viewer's time, and can be retried",async()=>{
+  const {f}=await filmSource("sample.mov");
+  for (const bad of [
+    () => new Response("no", {status:503}), () => new Response("broken"),
+    () => Response.json(filmFiles("Sample.MKV","Extras/bonus.mp4","movie.srt")),
+    () => Response.json(filmFiles("movie.srt")), () => Response.json(filmFiles("trailer-2.mp4")),
+    () => Response.json({...filmFiles("Film.mkv"),infoHash:"b".repeat(40)}),
+    ...[ {index:2},{fileIdx:"0"},{length:0},{length:0.1},{offset:-1},{path:"../Film.mkv"},
+         {path:"other.mkv"},{path:"sample/Film.mkv"},{path:"\u202e/Film.mkv"} ].map(change=>()=>{
+      const m=filmFiles("Film.mkv"); Object.assign(m.files[0], change); return Response.json(m);
+    }),
+  ]) {
+    f.manifest=bad;
+    await press();
+    assert.deepEqual(f.urls,[]);
+    assert.deepEqual(f.addresses,[]);
+    assert.equal(f.detail.querySelector(filmChoice),null);
+  }
+  f.manifest=()=>Response.json(filmFiles("Film.mkv"));
+  await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.ok(f.urls[0].endsWith("/0"));
+});
+
+test("an apparent quality change needs a choice even for a single movie file", async()=>{
+  const {f}=await filmSource("Title.720p.mkv");
+  await press();
+  assert.deepEqual(f.starts,[]);
+  await press(filmChoice);
+  assert.deepEqual(f.starts,[6]);
+});
+
+test("movie file grants do not cross viewer, selected row, listing or cancel boundaries",async()=>{
+  const {f,row}=await filmSource("Film.mkv","Film.mp4");
+  await press();
+  const dismissed=f.detail.querySelector(filmChoice);
+  assert.ok(dismissed);
+  await press('[data-action="cancel-torrent-file"]');
+  await handleDetailClick(dismissed);
+  await press();
+  const first=f.detail.querySelector(filmChoice);
+  await open(filmLink);
+  await handleDetailClick(first);
+  await press();
+  row.fileIdx=0;
+  await press(filmChoice);
+  delete row.fileIdx;
+  await press();
+  f.profile.nativeBinding="B";
+  await press(filmChoice);
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+});
+
+test("a late movie manifest cannot replace the player, a changed source or an explicit zero",async()=>{
+  const {f,row,files}=await filmSource("trailer.mp4","Feature.mkv");
+  const gate=later();
+  f.manifest=async()=>{await gate.promise;return Response.json(files);};
+  const pending=press();
+  await flush();
+  row.fileIdx=0;
+  gate.release();
+  await pending;
+  assert.deepEqual(f.urls,[]);
+  await press();
+  assert.equal(f.creates.length,2);
+  assert.ok(f.urls[0].endsWith("/0"));
+  const count=f.commands.length;
+  await native.playNative(unindexed,"Missing",{item:{id:"film",type:"movie"}});
+  assert.equal(f.commands.length,count);
+});
+
+test("a movie file grant expires while waiting for the native queue and never defaults on a partial response",async()=>{
+  const {f,files,row}=await filmSource("Sample.avi","Film.1080p.mkv");
+  f.manifest=()=>Response.json(files,{headers:{"Content-Range":"bytes 0-256/1000"}});
+  await press();
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+  f.manifest=()=>Response.json(files);
+  f.delayed=later();
+  const pending=press();
+  await flush();
+  assert.equal(f.stopped,true);
+  row.infoHash="b".repeat(40);
+  f.delayed.release();
+  await pending;
+  assert.deepEqual(f.urls,[]);
+});

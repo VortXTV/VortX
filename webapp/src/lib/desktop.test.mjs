@@ -40,7 +40,7 @@ test("only a numeric loopback base unlocks torrents", async () => {
 
 test("the torrent route is exact and validated", () => {
   assert.equal(desktop.torrentUrl({ infoHash: HASH.toUpperCase(), fileIdx: 3 }), `http://127.0.0.1:54321/${HASH}/3`);
-  assert.equal(desktop.torrentUrl({ infoHash: HASH }, movie), `http://127.0.0.1:54321/${HASH}/0`);
+  assert.equal(desktop.torrentUrl({ infoHash: HASH }, movie), null, "a film needs a checked movie file");
   assert.equal(desktop.torrentUrl({ infoHash: "not-a-hash" }), null);
   assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx: -1 }), null);
   assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx: 1.5 }), null);
@@ -48,7 +48,7 @@ test("the torrent route is exact and validated", () => {
   assert.equal(desktop.torrentUrl({ url: "https://cdn.example/a.mkv", infoHash: HASH }), null, "url streams stay in the webview");
 });
 
-test("only standalone films may omit the index and only own numeric uint32 indexes are files", () => {
+test("only own numeric uint32 indexes form playable file URLs", () => {
   const missing = { infoHash: HASH };
   for (const context of [undefined, { type: "series", id: "tt5" }, { type: "movie", id: "" },
     { ...movie, resumeId: "tt5:1:2" }]) {

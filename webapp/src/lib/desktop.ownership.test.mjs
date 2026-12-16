@@ -39,7 +39,7 @@ function deferred(value = undefined) {
   gates.push(gate);
   return gate;
 }
-function request(stream = { infoHash: HASH }, context = { id: "tt5", type: "movie" }) {
+function request(stream = { infoHash: HASH, fileIdx: 0 }, context = { id: "tt5", type: "movie" }) {
   const pending = desktop.playTorrent(stream, 0, context);
   requests.push(pending);
   void pending.catch(() => undefined);
