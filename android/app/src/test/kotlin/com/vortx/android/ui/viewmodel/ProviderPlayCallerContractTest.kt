@@ -36,22 +36,44 @@ class ProviderPlayCallerContractTest {
         assertTrue(admission.contains("debridKeys.currentCredentialRevision() == revision"))
     }
 
+    @Test fun aDeliberateNextStillChecksTheWatchedReleaseBeforeWarmOrColdResolution() {
+        val screen = source("player/PlayerScreen")
+        val model = source("ui/viewmodel/DetailViewModel")
+        val resolver = model.substringAfter("suspend fun resolveEpisodeSwitch(")
+            .substringBefore("private fun preparedEpisodeResolution(")
+        val check = resolver.indexOf("if (automatic || advance) automaticChoiceForAdvance(target.id)")
+        assertTrue("Playback intent must not be the only reason to enforce quality", check >= 0)
+        assertTrue(resolver.indexOf("preparedEpisodeSlot.claim(target.id)") > check)
+        assertTrue(resolver.indexOf("selection?.eligible(groups)") > check)
+        assertTrue(resolver.contains("providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner)"))
+        assertTrue(screen.contains("providerGesture = request.providerGesture, advance = true"))
+        val denied = screen.substringBefore("currentOnEpisodeSources(pending.episode.id)").substringAfterLast("acknowledgePublished()")
+        assertTrue("a failed Play now or keyboard Next must offer sources", denied.contains("pending.deniedAdvance(previous, accepted)"))
+        assertTrue(denied.contains("!playerExitRequested") && denied.contains("sourceSwitchCoordinator.isCurrent(pending.authority)"))
+        assertTrue(screen.contains("requestEpisodeSwitch(episode, advance = shortcut == PlayerKeyboardShortcut.NEXT_EPISODE)"))
+        for (body in listOf(resolver, model.substringAfter("private fun preparedEpisodeResolution("))) {
+            assertTrue(body.contains("bingeMeasuredHeight = selection?.proof?.measuredHeight"))
+            assertTrue(body.contains("bingeQualityFloor = selection?.qualityFloor(preference?.resolution)"))
+            assertTrue(body.contains("inheritedAudioIntent = selection?.inheritedAudioIntent"))
+        }
+    }
+
     @Test fun bothPlayerSwitchesCarryManualIntentAndRejectExpiredAuthorityBeforeDispatch() {
         val player = source("player/PlayerScreen")
         assertTrue(player.contains("resolver?.invoke(source, playAdmission, pending.automatic)"))
-        assertTrue(player.contains("resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry)"))
+        assertTrue(player.contains("resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance)"))
         assertTrue(player.contains("if (pending.automatic) null else"))
         assertTrue(player.contains("if (pending.automatic || pending.retry) null else"))
         assertTrue(player.contains("beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)"))
         val state = source("player/PlayerSourceSwitching")
-        assertTrue(state.contains("PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture)"))
+        assertTrue(state.contains("PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture, advance)"))
         assertTrue(player.contains("providerGesture = request.providerGesture"))
         assertTrue(player.split("pending.providerGesture?.invoke() == true").size >= 3)
         assertTrue(player.split("sourceSwitchCoordinator.isCurrent(pending.authority)").size >= 3)
         for (shell in listOf("ui/VortXApp", "ui/tv/TvApp")) {
             val app = source(shell)
             assertTrue(app.contains("vm.resolveSourceSwitch(source, playAdmission, automatic)"))
-            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)"))
+            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)"))
         }
         val vm = source("ui/viewmodel/DetailViewModel")
         val switches = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("private fun preparedEpisodeResolution(")

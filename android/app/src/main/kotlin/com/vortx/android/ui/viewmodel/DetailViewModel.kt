@@ -3013,6 +3013,7 @@ class DetailViewModel(
         episodeId: String,
         switchIsCurrent: (() -> Boolean)? = null,
         automatic: Boolean = false,
+        advance: Boolean = false,
     ): Result<PlayerSourceSwitchResolution> {
         if (type != MediaType.SERIES || _playback.value is Playback.Resolving) {
             return Result.failure(IllegalStateException())
@@ -3021,7 +3022,8 @@ class DetailViewModel(
             ?: return Result.failure(IllegalStateException())
         val target = detail.videos.firstOrNull { it.id == episodeId }
             ?: return Result.failure(IllegalStateException())
-        val selection = if (automatic) automaticChoiceForAdvance(target.id)
+        // Play now and keyboard Next are deliberate gestures, but neither chooses a different release.
+        val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode.")) else null
         // Claim before startSourceLoad advances the outgoing request fence. A warm hit does not
         // load providers or resolve again; host acceptance alone installs its source-list context.
@@ -3042,7 +3044,7 @@ class DetailViewModel(
         _selectedSeason.value = target.season
         pendingAutoPick = false
         pendingAdvanceHint = null
-        startSourceLoad(target.id, switchAddon = if (automatic) null else bingePreference()?.addon)
+        startSourceLoad(target.id, switchAddon = if (selection != null) null else bingePreference()?.addon)
         val request = sourceRequestFence.currentToken()
             ?: return Result.failure(IllegalStateException())
         val actionOwner = debridKeys.ownerToken()

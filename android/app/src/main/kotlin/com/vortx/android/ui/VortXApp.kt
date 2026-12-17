@@ -1373,12 +1373,12 @@ fun VortXApp(
                         }
                     },
                     onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
-                        { episodeId, playAdmission, automatic ->
+                        { episodeId, playAdmission, automatic, advance ->
                             // A manual episode target makes the current warm irrelevant immediately.
                             // The accepted transition re-keys the owner; a failed resolver may later
                             // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
                             preloadTaskOwner.cancel()
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,

@@ -894,13 +894,13 @@ fun TvApp(
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission, automatic ->
+                    { episodeId, playAdmission, automatic, advance ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         val sequence = ++episodeResolveSequence
                         advancingEpisode = true
-                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic) } finally {
+                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance) } finally {
                             if (sequence == episodeResolveSequence) advancingEpisode = false
                         }
                     }

@@ -262,7 +262,7 @@ fun PlayerScreen(
     onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
-    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean, advance: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
@@ -1366,7 +1366,7 @@ fun PlayerScreen(
         sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
             sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, request.episode, authority, request.automatic,
-                providerGesture = request.providerGesture)
+                providerGesture = request.providerGesture, advance = true)
             currentOnEpisodeHandoffQueued(request.sequence)
         }
     }
@@ -1381,7 +1381,7 @@ fun PlayerScreen(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
             resolver = { episode ->
-                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry)
+                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance)
                     ?: Result.failure(IllegalStateException())
             },
             currentState = { sourceSwitchState },
@@ -1404,9 +1404,8 @@ fun PlayerScreen(
                 }
                 sourceSwitchState = accepted
                 acknowledgePublished()
-                if ((pending.automatic || pending.retry) && !playerExitRequested &&
-                    previous.pendingEpisodeSwitch == pending && accepted.pendingEpisodeSwitch == null &&
-                    accepted.failedEpisode == pending.episode && sourceSwitchCoordinator.isCurrent(pending.authority)) {
+                if (!playerExitRequested && pending.deniedAdvance(previous, accepted) &&
+                    sourceSwitchCoordinator.isCurrent(pending.authority)) {
                     currentOnEpisodeSources(pending.episode.id)
                 }
                 acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->
@@ -3328,7 +3327,7 @@ fun PlayerScreen(
     }
     val consumedKeyboardKeys = remember { mutableSetOf<Pair<Int, Int>>() }
 
-    fun requestEpisodeSwitch(episode: Episode) {
+    fun requestEpisodeSwitch(episode: Episode, advance: Boolean = false) {
         val resolver = currentOnSwitchEpisode
         val currentRef = sourceSwitchState.playable.mediaRef
         if (
@@ -3338,7 +3337,7 @@ fun PlayerScreen(
             cancelAddonSubtitlePreparation()
             sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
             sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-                sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, episode, authority)
+                sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, episode, authority, advance = advance)
             }
         }
     }
@@ -3417,7 +3416,7 @@ fun PlayerScreen(
                     episodeOptions, sourceSwitchState.playable.mediaRef,
                     next = shortcut == PlayerKeyboardShortcut.NEXT_EPISODE,
                 ) ?: return false
-                requestEpisodeSwitch(episode)
+                requestEpisodeSwitch(episode, advance = shortcut == PlayerKeyboardShortcut.NEXT_EPISODE)
             }
         }
         return true
@@ -4349,7 +4348,7 @@ fun PlayerScreen(
                     }
                 }
             },
-            onSwitchEpisode = ::requestEpisodeSwitch,
+            onSwitchEpisode = { requestEpisodeSwitch(it) },
             // The explicit PiP entry (user action); null on devices/hosts that cannot PiP, which
             // hides the control entirely. Home-press entry rides auto-enter / onUserLeaveHint.
             onEnterPip = if (pip.supported) {

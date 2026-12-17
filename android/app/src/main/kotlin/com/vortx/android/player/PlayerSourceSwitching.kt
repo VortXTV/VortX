@@ -102,7 +102,13 @@ internal data class PendingPlayerEpisodeSwitch(
     val automatic: Boolean = false,
     val retry: Boolean = false,
     val providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
-)
+    val advance: Boolean = false,
+) {
+    /** A denied Next offers sources for its target. Browsing other episodes stays in the player. */
+    fun deniedAdvance(previous: PlayerSourceSwitchState, result: PlayerSourceSwitchState): Boolean =
+        (automatic || retry || advance) && previous.pendingEpisodeSwitch == this &&
+            result.pendingEpisodeSwitch == null && result.failedEpisode == episode
+}
 
 /** A shell's Up Next request enters the same pending/accepted host state as an episode-menu pick. */
 data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false) {
@@ -444,9 +450,10 @@ internal fun beginPlayerEpisodeSwitch(
     automatic: Boolean = false,
     retry: Boolean = false,
     providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
+    advance: Boolean = false,
 ): PlayerSourceSwitchState = state.copy(
     pendingSwitch = null,
-    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture),
+    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture, advance),
     errorMessage = null,
 )
 
