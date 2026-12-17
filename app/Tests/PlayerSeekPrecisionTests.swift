@@ -17,6 +17,32 @@ import Foundation
             Step(owner: id, generation: generation, position: position, delta: delta,
                  limit: 120, now: now, previous: previous)
         }
+        var preview = PlayerSeekPreview<String>()
+        preview.begin(owner: "one")
+        check(preview.holds("one") && !preview.holds("two"), "preview is bound to its player")
+        check(preview.holds("one"), "superseding the input cannot make a preview publishable")
+        preview.adopted(owner: "two")
+        check(preview.holds("one"), "a different player's callback cannot release a pending preview")
+        preview.adopted(owner: "one")
+        check(!preview.holds("one"), "adopting a physical sample releases the preview")
+        let gesture = PlayerScrubOwner(owner: "episode", generation: 3)
+        check(gesture?.accepts("episode", generation: 3) == true, "a scrub can commit on its own mounted player")
+        check(gesture?.accepts("episode", generation: 4) == false && gesture?.accepts("different", generation: 3) == false,
+              "an old timer cannot scrub a new player or replacement")
+        check(PlayerScrubOwner<String>(owner: nil, generation: 3) == nil, "a gesture requires a live owner")
+        let scrub = Step(mpvOwner: "episode", destination: 104.146, now: 11)
+        check(scrub?.holdsProgress(for: "episode") == true && scrub?.holdsProgress(for: "next") == false,
+              "pause and exit cannot save a scrub preview or block the next episode")
+        check(scrub?.receipt(owner: "episode", generation: 0, position: 104.146, physical: false,
+                             attributed: false, now: 15) == .waiting,
+              "a failed range cannot release the scrub on the echoed destination")
+        check(scrub?.receipt(owner: "episode", generation: 0, position: 104.167, physical: true,
+                             attributed: true, now: 15) == .landed,
+              "only the real paused position releases a delayed scrub")
+        check(step(-10, after: scrub, at: 11.2, generation: 0)?.target == 94.146,
+              "a quick rewind uses the scrub destination")
+        check(Step(mpvOwner: "episode", destination: .nan, now: 10) == nil,
+              "invalid destinations cannot hold a write")
         let first = step(10)
         let second = step(10, after: first, at: 10.1)
         check(first?.target == 50 && first?.replacesPending == false, "first input uses the native relative command")

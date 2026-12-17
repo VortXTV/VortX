@@ -2562,6 +2562,7 @@ struct PlayerScreen: View {
     @State private var playbackGateToken = UUID()
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var pendingPlayerStep: PlayerSeekStep<PlayerLoadToken>?
+    @State private var pendingMPVPreview = PlayerSeekPreview<PlayerLoadToken>()
     @State private var aetherProgressOwner: PlayerLoadToken?
     /// Only the existing receiver progress callback can mint this receipt. Its original
     /// source/account/load currency is rechecked before a Cast exit retires the manager.
@@ -4945,7 +4946,9 @@ struct PlayerScreen: View {
                 let d = event.seconds
                 updateWatchedDwell(with: event)
                 guard d.isFinite, d >= 0 else { return }
-                // Recovery retains the last settled position; the UI can still show raw seek targets.
+                // An earlier request can echo its destination during a new seek. A thumb
+                // preview may move immediately, but this clock also drives history and Next.
+                if event.mpvSeekSettlement != nil && !event.positionSettled { return }
                 if event.positionSettled {
                     lastRawTimePos = d
                     lastRawTimePosOwner = event.loadToken
@@ -5149,6 +5152,9 @@ struct PlayerScreen: View {
                     fetchSkipTimestamps()           // crowd intro/outro spans (disk-cached, non-blocking)
                     fetchAddonSubtitles()
                 }
+                if pendingMPVPreview.holds(event.loadToken),
+                   let mpv = coordinator.player as? MPVMetalViewController,
+                   !mpv.stillOwnsSeekPosition(event) { return }
                 var landedStep = false
                 if let step = pendingPlayerStep {
                     let generation = (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0
@@ -5161,6 +5167,9 @@ struct PlayerScreen: View {
                 }
                 if !scrubbing {
                     currentTime = d
+                    if event.positionSettled && pendingMPVPreview.holds(event.loadToken) {
+                        pendingMPVPreview.adopted(owner: event.loadToken)
+                    }
                     if assetSanityDeferredStartToken == event.loadToken,
                        !assetSanityAttempt.isAccepted(owner: event.loadToken),
                        !assetSanityAttempt.isRejected(owner: event.loadToken),
@@ -5211,7 +5220,7 @@ struct PlayerScreen: View {
                     // bogus offset (or drop a fake Continue-Watching entry).
                     if landedStep && !isAetherEngineActive {
                         reportSeek(d)
-                    } else if automaticHistoryAllowed, !effectivelyLive,
+                    } else if !holdsSeekProgress(event.loadToken), automaticHistoryAllowed, !effectivelyLive,
                        duration > 0, landedStep || d - lastReported >= 20 || pendingAetherSeekProgressOwner == event.loadToken {   // push progress ~every 20s, the tvOS cadence
                         // Each report is a full native-engine transaction (state hydrate + validation), so a
                         // 5 s cadence kept a core busy during playback. Pause, seek and exit still report at once.
@@ -5382,7 +5391,7 @@ struct PlayerScreen: View {
                 // nothing else (no resume-point write). Additive + fail-soft + gated inside the coordinator;
                 // a no-op with empty creds. Live content is excluded (parity with the start/stop hooks).
                 // SIMKL has no live scrobble, so it is skipped by capability.
-                if callbackBelongsToCommittedMedia(loadToken),
+                if !holdsSeekProgress(loadToken), callbackBelongsToCommittedMedia(loadToken),
                    assetSanityAttempt.isAccepted(owner: loadToken),
                    let historyDuration = automaticHistoryDuration(owner: loadToken),
                    let m = curMeta, !effectivelyLive {
@@ -5612,7 +5621,7 @@ struct PlayerScreen: View {
             // External sync (Trakt/SIMKL): scrobble STOP at end-of-file (a completion). Additive + fail-soft +
             // gated + once-latched inside the coordinator (dedupes against the watched record above), no-op
             // with empty creds. Fired for the finishing episode before any in-place advance opens a new session.
-            if !effectivelyLive, let m = curMeta { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
+            if !effectivelyLive, let m = curMeta, !holdsSeekProgress(loadToken) { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
             if completionOnly { return }
             if sleepAtEpisodeEnd {
                 // Sleep timer set to "End of episode": this one finished, so stop here. Do NOT auto-advance,
@@ -7955,6 +7964,9 @@ struct PlayerScreen: View {
         case .normal: return false
         case .ignore: return true
         case .deferred(let target):
+            if let mpv = coordinator.player as? MPVMetalViewController {
+                pendingMPVPreview.begin(owner: mpv.activeLoadToken)
+            }
             deferredResumeAttempt.invalidate()
             appliedInitialResume = true
             retireAbandonedResumeForUserSeek()
@@ -7966,6 +7978,9 @@ struct PlayerScreen: View {
             currentTime = target; lastReported = target
             DiagnosticsLog.log("playback", "user seek updated deferred resume target=\(target)")
         case .absolute(let target):
+            if let mpv = coordinator.player as? MPVMetalViewController {
+                pendingMPVPreview.begin(owner: mpv.activeLoadToken)
+            }
             cancelPendingResumeForUserSeek()
             if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
                 assetSanityRequestedResume = target
@@ -12112,6 +12127,16 @@ struct PlayerScreen: View {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
+        if coordinator.player is MPVMetalViewController {
+            let owner = coordinator.player?.activeLoadToken
+            if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
+                pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: target,
+                                                   now: ProcessInfo.processInfo.systemUptime)
+                pendingMPVPreview.begin(owner: owner)
+            } else if reason == "skip" || reason.hasPrefix("skip-") || reason == "automatic-skip" || reason == "restart" {
+                pendingMPVPreview.begin(owner: owner)
+            }
+        }
         if handleDeferredResumeUserSeek(.absolute(target)) { return }
         cancelPendingResumeForUserSeek()
         if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
@@ -16108,7 +16133,12 @@ struct PlayerScreen: View {
     /// keeps the real resume point only in `suppressedResumeFloor`; without this the periodic saves and the
     /// exit flush would overwrite the account resume with the restarted-low position. The floor clears once
     /// the playhead passes it (the viewer caught up) or on the next source/episode load.
+    private func holdsSeekProgress(_ owner: PlayerLoadToken?) -> Bool {
+        pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
+    }
+
     private func admittedStopPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {
+        if holdsSeekProgress(owner) { return nil }
         guard isAetherEngineActive || (owner != nil && owner == aetherProgressOwner) else {
             return max(requested, suppressedResumeFloor ?? 0)
         }
@@ -16119,6 +16149,7 @@ struct PlayerScreen: View {
     }
 
     private func admittedProgressPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {
+        if holdsSeekProgress(owner) { return nil }
         guard isAetherEngineActive || (owner != nil && owner == aetherProgressOwner) else { return requested }
         guard isAetherEngineActive else { return nil }
         return coordinator.player?.admittedProgressPosition(requested, owner: owner)
@@ -16159,6 +16190,7 @@ struct PlayerScreen: View {
         if googleCast.state.owned { return } // persist only the receiver's confirmed seek receipt
         #endif
         let owner = coordinator.player?.activeLoadToken
+        if holdsSeekProgress(owner) { return }
         guard assetSanityAttempt.isAccepted(owner: owner),
               let historyDuration = automaticHistoryDuration(owner: owner) else { return }
         guard !hasUncommittedIssuedMedia, !persistenceBlockedForExit else { return }

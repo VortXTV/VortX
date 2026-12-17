@@ -918,6 +918,13 @@ final class MPVMetalViewController: PlatformViewController {
     /// Native SEEK + non-EOF RESTART can prove a physical position even when overlapping
     /// commands cannot be individually attributed. Preserve that distinction at UI delivery;
     /// command-driven resume/EOF/recovery decisions retain acceptsSettledPosition's stricter gate.
+    /// The opening position callback can itself dispatch a deferred user seek.
+    /// Recheck its generation after startup work and before consuming it as a landing.
+    func stillOwnsSeekPosition(_ event: PlayerTimePositionEvent) -> Bool {
+        guard let evidence = event.mpvSeekSettlement else { return false }
+        return acceptsCurrentPosition(evidence, owner: event.loadToken)
+    }
+
     private nonisolated func acceptsCurrentPosition(_ evidence: MPVSeekSettlementEvidence,
                                         owner: PlayerLoadToken) -> Bool {
         guard evidence.settled else { return false }
@@ -7456,13 +7463,18 @@ final class MPVMetalViewController: PlatformViewController {
                     let property = UnsafePointer<mpv_event_property>(OpaquePointer(data)).pointee
                     samplesPosition = String(cString: property.name) == MPVProperty.timePos
                 }
+                // Sample after a seek restart only. A failed read may unload the file while
+                // the node is being copied, so recheck both native flags afterwards.
+                let emptyRestart = eventID == MPV_EVENT_PLAYBACK_RESTART
+                    && self.seekSettlement.current?.phase == .seekObserved
+                    && MPVDemuxerCacheSnapshot.read(from: handle).contradictsSeekRestart
                 let rawSeeking = samplesPosition ? self.diagnosticFlag("seeking", handle: handle) : nil
                 // RESTART also fires with both streams at EOF; time-pos can then be last_seek_pts.
                 // Explicit non-EOF evidence is required even for an otherwise settled property sample.
                 let rawEOF = samplesPosition ? self.diagnosticFlag("eof-reached", handle: handle) : nil
                 if let owner = rawSeekOwner {
                     if eventID == MPV_EVENT_SEEK { self.seekSettlement.observeSeek(owner: owner) }
-                    if eventID == MPV_EVENT_PLAYBACK_RESTART {
+                    if eventID == MPV_EVENT_PLAYBACK_RESTART, !emptyRestart {
                         self.seekSettlement.observeRestart(owner: owner, seeking: rawSeeking, eofReached: rawEOF)
                     }
                 }

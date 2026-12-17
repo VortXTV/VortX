@@ -34,6 +34,19 @@ struct PlayerSeekStep<Owner: Equatable> {
         target = min(limit, max(0, (prior ?? position) + delta))
     }
 
+    /// Scrubs and remote party controls move the thumb immediately. Until mpv supplies
+    /// a physical sample the thumb is an input destination, including during pause or exit.
+    init?(mpvOwner: Owner?, destination: Double, now: TimeInterval) {
+        guard let mpvOwner, destination.isFinite, destination >= 0, now.isFinite else { return nil }
+        owner = mpvOwner
+        generation = 0
+        issuedAt = now
+        target = destination
+        replacesPending = false
+    }
+
+    func holdsProgress(for owner: Owner?) -> Bool { self.owner == owner }
+
     private func current(owner: Owner, generation: UInt64, now: TimeInterval) -> Bool {
         self.owner == owner && self.generation == generation && (0..<2).contains(now - issuedAt)
     }
@@ -61,5 +74,31 @@ struct PlayerSeekStep<Owner: Equatable> {
         // clock but cannot confirm this request or force a history write.
         if attributed { return .landed }
         return current(owner: owner, generation: generation, now: now) ? .observed : .retired
+    }
+}
+
+/// A new command can supersede the destination while the previous preview is still
+/// on screen. Only adopting an actual sample in the host replaces that clock.
+struct PlayerSeekPreview<Owner: Equatable> {
+    private var owner: Owner?
+    mutating func begin(owner: Owner?) { self.owner = owner }
+    func holds(_ owner: Owner?) -> Bool { owner != nil && self.owner == owner }
+    mutating func adopted(owner: Owner) {
+        if holds(owner) { self.owner = nil }
+    }
+}
+
+struct PlayerScrubOwner<Owner: Equatable> {
+    private let owner: Owner
+    private let generation: UInt64
+
+    init?(owner: Owner?, generation: UInt64) {
+        guard let owner else { return nil }
+        self.owner = owner
+        self.generation = generation
+    }
+
+    func accepts(_ owner: Owner?, generation: UInt64) -> Bool {
+        self.owner == owner && self.generation == generation
     }
 }

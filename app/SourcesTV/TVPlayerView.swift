@@ -565,6 +565,8 @@ struct TVPlayerView: View {
     @State private var appliedResume = false
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var pendingPlayerStep: PlayerSeekStep<PlayerLoadToken>?
+    @State private var pendingMPVPreview = PlayerSeekPreview<PlayerLoadToken>()
+    @State private var scrubOwner: PlayerScrubOwner<PlayerLoadToken>?
     @State private var aetherProgressOwner: PlayerLoadToken?
     @State private var lastSaved = -1.0               // last position persisted (throttle)
     @State private var showInfo = true
@@ -2740,7 +2742,7 @@ struct TVPlayerView: View {
                 // External sync (Trakt) live scrobble pause/resume, ADDED ALONGSIDE the existing persistence
                 // below (which is unchanged). Fail-soft + gated inside the coordinator; a no-op with empty
                 // creds. SIMKL has no live scrobble, so it is skipped by capability.
-                if callbackBelongsToCommittedMedia(loadToken),
+                if !holdsSeekProgress(loadToken), callbackBelongsToCommittedMedia(loadToken),
                    assetSanityAttempt.isAccepted(owner: loadToken),
                    let historyDuration = automaticHistoryDuration(owner: loadToken),
                    !isCurrentLiveStream, let m = curMeta {
@@ -2787,7 +2789,9 @@ struct TVPlayerView: View {
                 let d = event.seconds
                 updateWatchedDwell(with: event)
                 guard d.isFinite, d >= 0 else { return }
-                // Recovery retains the last settled position; the UI can still show raw seek targets.
+                // An earlier request can echo its destination during a new seek. A thumb
+                // preview may move immediately, but this clock also drives history and Next.
+                if event.mpvSeekSettlement != nil && !event.positionSettled { return }
                 if event.positionSettled {
                     lastRawTimePos = d
                     lastRawTimePosOwner = event.loadToken
@@ -2961,6 +2965,9 @@ struct TVPlayerView: View {
                     // fetch runs); the duration-event call remains for streams that deliver it first.
                     fetchAddonSubtitles()
                 }
+                if pendingMPVPreview.holds(event.loadToken),
+                   let mpv = coordinator.player as? MPVMetalViewController,
+                   !mpv.stillOwnsSeekPosition(event) { return }
                 var landedStep = false
                 if let step = pendingPlayerStep {
                     let generation = (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0
@@ -2977,7 +2984,7 @@ struct TVPlayerView: View {
                 // first so the post-first-frame resume watchdog can still see the real playhead.
                 if let target = inFlightSeekTarget {
                     let landedNearTarget = abs(d - target) <= inFlightSeekSnapRadius
-                    if landedNearTarget
+                    if landedStep || landedNearTarget
                         || Date().timeIntervalSinceReferenceDate - inFlightSeekIssuedAt > inFlightSeekSettleWindow {
                         inFlightSeekTarget = nil   // settled near the target, or the window expired: trust ticks again
                         if landedNearTarget && event.transportSettled {
@@ -2994,6 +3001,9 @@ struct TVPlayerView: View {
                     }
                 }
                 currentTime = d
+                if event.positionSettled && pendingMPVPreview.holds(event.loadToken) {
+                    pendingMPVPreview.adopted(owner: event.loadToken)
+                }
                 if assetSanityDeferredStartToken == event.loadToken,
                    !assetSanityAttempt.isAccepted(owner: event.loadToken),
                    !assetSanityAttempt.isRejected(owner: event.loadToken),
@@ -3048,7 +3058,7 @@ struct TVPlayerView: View {
                 maybeCaptureLocalTrickplay(at: d)
                 // Live: no progress is persisted (saveProgress no-ops) and nothing is reported
                 // to the engine - a live stream has no meaningful watch position.
-                if assetSanityAccepted, !isCurrentLiveStream, let historyDuration,
+                if !holdsSeekProgress(event.loadToken), assetSanityAccepted, !isCurrentLiveStream, let historyDuration,
                    skipTimeline.permitsHistory(at: d, duration: historyDuration, pending: skipTimingPending),
                    (landedStep || lastSaved < 0 || abs(d - lastSaved) >= 20 || pendingAetherSeekProgressOwner == event.loadToken) {   // persist ~every 20s
                     pendingAetherSeekProgressOwner = nil
@@ -3417,7 +3427,7 @@ struct TVPlayerView: View {
             // External sync (Trakt/SIMKL): scrobble STOP at end-of-file (a completion). Additive + fail-soft +
             // gated + once-latched inside the coordinator (dedupes against the watched record above), no-op with
             // empty creds. Fired for the finishing episode before any in-place advance opens a new session.
-            if !isCurrentLiveStream, let m = curMeta { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
+            if !isCurrentLiveStream, let m = curMeta, !holdsSeekProgress(loadToken) { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
             if completionOnly {
                 // Route was .outgoingCommittedWhileResolving: the outgoing completion is now persisted +
                 // scrobbled, but we cannot advance or exit while the requested next target resolves. Arm the
@@ -9200,6 +9210,9 @@ struct TVPlayerView: View {
         case .normal: return false
         case .ignore: return true
         case .deferred(let target):
+            if let mpv = coordinator.player as? MPVMetalViewController {
+                pendingMPVPreview.begin(owner: mpv.activeLoadToken)
+            }
             retireAbandonedResumeForUserSeek()
             // Keep the original no-frame deadline; repeated remote taps must not extend it forever.
             pendingLibmpvResumeSeek = target
@@ -9213,6 +9226,9 @@ struct TVPlayerView: View {
             inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
             DiagnosticsLog.log("playback", "user seek updated deferred resume target=\(target)")
         case .absolute(let target):
+            if let mpv = coordinator.player as? MPVMetalViewController {
+                pendingMPVPreview.begin(owner: mpv.activeLoadToken)
+            }
             cancelPendingLibmpvResumeForUserSeek()
             resumeSeconds = target
             if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
@@ -14871,7 +14887,12 @@ struct TVPlayerView: View {
     /// value until a detail-page load happened to sync. Sequenced INSIDE the save task so the pull can
     /// never race ahead of the write it needs to fetch. Exit-only: the periodic 20s / pause saves must
     /// not each trigger an API library sync.
+    private func holdsSeekProgress(_ owner: PlayerLoadToken?) -> Bool {
+        pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
+    }
+
     private func admittedStopPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {
+        if holdsSeekProgress(owner) { return nil }
         guard isAetherEngineActive || (owner != nil && owner == aetherProgressOwner) else {
             return max(requested, suppressedResumeFloor ?? 0)
         }
@@ -14882,6 +14903,7 @@ struct TVPlayerView: View {
     }
 
     private func admittedProgressPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {
+        if holdsSeekProgress(owner) { return nil }
         guard skipTimeline.permitsHistory(at: requested, duration: duration, pending: skipTimingPending) else { return nil }
         guard isAetherEngineActive || (owner != nil && owner == aetherProgressOwner) else { return requested }
         guard isAetherEngineActive else { return nil }
@@ -14948,6 +14970,16 @@ struct TVPlayerView: View {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
+        if coordinator.player is MPVMetalViewController {
+            let owner = coordinator.player?.activeLoadToken
+            if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
+                pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: target,
+                                                   now: ProcessInfo.processInfo.systemUptime)
+                pendingMPVPreview.begin(owner: owner)
+            } else if reason == "skip" || reason.hasPrefix("skip-") || reason == "automatic-skip" || reason == "restart" {
+                pendingMPVPreview.begin(owner: owner)
+            }
+        }
         let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
         if handleDeferredResumeUserSeek(.absolute(target)) {
             if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
@@ -15021,6 +15053,10 @@ struct TVPlayerView: View {
         let now = Date().timeIntervalSinceReferenceDate
         if !scrubbing {
             watchedDwell.reset()
+            guard let owner = PlayerScrubOwner(owner: coordinator.player?.activeLoadToken,
+                                               generation: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0)
+            else { return }
+            scrubOwner = owner
             scrubbing = true; scrubTarget = currentTime; scrubStep = 10
         } else if now - lastScrubAt < 0.4 {
             // Gentle LINEAR ramp while holding. The old 1.6x exponential hit the 120s cap in a few
@@ -15061,16 +15097,23 @@ struct TVPlayerView: View {
     private func commitScrub() {
         scrubCommit?.cancel()
         guard scrubbing else { return }
+        guard scrubOwner?.accepts(coordinator.player?.activeLoadToken,
+                                  generation: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0) == true
+        else { cancelScrub(); return }
+        scrubOwner = nil
         scrubbing = false
         issueSeek(to: scrubTarget, reason: "scrub")
-        currentTime = scrubTarget; lastSaved = scrubTarget
+        currentTime = scrubTarget
         inFlightSeekTarget = scrubTarget   // stale pre-seek ticks must not clobber this commit
         inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
-        // A commit is exactly when the position jumps by minutes, and `lastSaved = scrubTarget` above
-        // suppresses the next throttled tick - so without this the ENGINE's library copy only learned
-        // the new position at the exit flush, and an engine-side push (watched toggle, sync) in between
-        // resurrected the pre-scrub position. Report the committed position immediately; the account
-        // write keeps its pause/20s/exit cadence (network saves are unordered, so fewer is safer there).
+        // A paused mpv scrub can report a single late landing. Leave the previous save
+        // intact until the owned callback can commit that actual position, even on rewind.
+        if holdsSeekProgress(coordinator.player?.activeLoadToken) {
+            scrubThumbnails.clear()
+            flashControls()
+            return
+        }
+        lastSaved = scrubTarget
         // Attribution gate (binge-desync fix): same identity guard as the tick (:728) and exit flush
         // (:504). A scrub committed during a failed-repoint binge episode must not write the wrong
         // episode's position to the engine with a fresh mtime.
@@ -15091,7 +15134,7 @@ struct TVPlayerView: View {
     }
     private func commitScrubIfNeeded() { if scrubbing { commitScrub() } }
     /// Discard the in-progress scrub preview and keep playing where we are (Menu while scrubbing).
-    private func cancelScrub() { scrubCommit?.cancel(); scrubbing = false; scrubThumbnails.clear(); flashControls() }
+    private func cancelScrub() { scrubCommit?.cancel(); scrubOwner = nil; scrubbing = false; scrubThumbnails.clear(); flashControls() }
 
     // MARK: - Watch Party caller ownership
 
