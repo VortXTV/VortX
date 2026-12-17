@@ -950,7 +950,8 @@ internal fun PosterGrid(
                         showLabels = true.takeIf { cinemaSearch },
                         description = item.description.takeIf { cinemaSearch },
                         art = {
-                            if (cinemaSearch) CinemaLandscapeArt(item)
+                            if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
+                            else if (cinemaSearch) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                         },
                     )

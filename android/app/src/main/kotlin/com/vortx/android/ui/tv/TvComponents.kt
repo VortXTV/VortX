@@ -526,6 +526,10 @@ fun TvPosterGrid(
 /** Uses a supplied wide backdrop in landscape mode, falling back to a safe crop of poster art. */
 @Composable
 internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaItem, landscape: Boolean) {
+    if (item.serverTitleOnly) {
+        com.vortx.android.ui.components.DefaultPosterArt(item.name)
+        return
+    }
     if (!landscape) {
         PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
         return

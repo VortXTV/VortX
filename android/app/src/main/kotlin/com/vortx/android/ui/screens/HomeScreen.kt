@@ -545,6 +545,7 @@ private fun PhoneHeroHeader(
  */
 @Composable
 private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): MetaItem {
+    if (item.serverTitleOnly) return item
     if (!com.vortx.android.home.continueWatchingMayUseGenericEnrichment(item)) return seedPhoneHeroBackdrop(item)
     val context = LocalContext.current.applicationContext
     val itemIdentity = PhoneHeroPolicy.identity(item)

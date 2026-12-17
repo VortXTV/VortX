@@ -177,7 +177,15 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
             }
 
             if (adding == null) {
-                ServerEditionSwitch(viewer, boundary, servers.any { !it.needsReauth && it.id !in refused })
+                val hasServer = servers.any { !it.needsReauth && it.id !in refused }
+                val posters by MediaServerRepository.homePosters.collectAsState()
+                ServerEditionRow(
+                    title = "Look up server posters on Home",
+                    detail = "Use Cinemeta for posters by IMDb ID. Turn this off to keep server titles without poster lookups.",
+                    checked = posters.enabled,
+                    enabled = hasServer,
+                ) { MediaServerRepository.setHomePosters(viewer, boundary, it) }
+                ServerEditionSwitch(viewer, boundary, hasServer)
             }
 
             servers.forEach { record ->

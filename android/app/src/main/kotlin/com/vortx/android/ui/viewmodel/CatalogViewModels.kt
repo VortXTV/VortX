@@ -411,6 +411,14 @@ class HomeViewModel internal constructor(
             }
         }
         scope.launch {
+            MediaServerRepository.homePosters.drop(1).collectLatest {
+                mediaServerCatalogs.clear()
+                mediaServerRails = emptyList()
+                publishHome()
+                refreshPersonalizedRails()
+            }
+        }
+        scope.launch {
             MediaServerRepository.configurationBoundary.drop(1).collectLatest {
                 mediaServerRails = mediaServerCatalogs.configurationChanged(mediaServerOwner)
                 publishHome()
@@ -590,7 +598,17 @@ class HomeViewModel internal constructor(
             val traktWork = async { traktRails.refresh() }
             val simklWork = async { simklRails.refresh() }
             val viewer = com.vortx.android.player.PlaybackOwnerEpoch.capture()
-            val mediaServerWork = async { mediaServerCatalogs.refresh() }
+            fun publishServers(rows: List<Catalog>) {
+                if (!requestIsCurrent()) return
+                val serverRows = if (viewer?.isActive == true) mediaServerCatalogs.visibleRails(rows) else emptyList()
+                val changed = serverRows != mediaServerRails || mediaServerOwner !== viewer
+                mediaServerOwner = viewer
+                mediaServerRails = rows
+                if (changed) publishHome()
+            }
+            val mediaServerWork = async {
+                publishServers(mediaServerCatalogs.refresh(::publishServers).rails)
+            }
             val releaseWork = async {
                 val addonsResult = addonsWork.await()
                 if (libraryResult.isFailure || addonsResult.isFailure) return@async null
@@ -613,18 +631,14 @@ class HomeViewModel internal constructor(
             val upcoming = releaseWork.await()
             val trakt = traktWork.await()
             val simkl = simklWork.await()
-            val media = mediaServerWork.await()
+            mediaServerWork.await()
             if (!requestIsCurrent()) return@launch
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
-            val serverRows = if (viewer?.isActive == true) media.rails else emptyList()
-            val serverChanged = serverRows != mediaServerRails || mediaServerOwner !== viewer
-            mediaServerOwner = viewer
-            mediaServerRails = serverRows
             val externalChanged = traktWatchlist != trakt.items || simklWatchlist != simkl.items
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
             if (
-                serverChanged || upcomingChanged ||
+                upcomingChanged ||
                 trakt.changed || simkl.changed || externalChanged
             ) {
                 publishHome()

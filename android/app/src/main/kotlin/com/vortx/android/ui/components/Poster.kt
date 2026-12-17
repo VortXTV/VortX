@@ -210,7 +210,10 @@ fun PosterRail(
     // of ids for a localized-metadata resolve (item 9), a cheap no-op for English / when the feature is off.
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     LaunchedEffect(catalog.items) {
-        if (!catalog.readOnly) LocalizedMetadataStore.resolve(catalog.items.map { it.id })
+        if (!catalog.readOnly) {
+            val ids = catalog.items.mapNotNull { if (it.serverTitleOnly) null else it.id }
+            if (ids.isNotEmpty()) LocalizedMetadataStore.resolve(ids)
+        }
     }
     Column(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -275,7 +278,8 @@ fun PosterRail(
                         ) ({ onRemoveFromContinueWatching(item) }) else null,
                         onQuickView = onQuickView?.let { quickView -> { quickView(item) } },
                         art = {
-                            if (continueWatching) CinemaLandscapeArt(item)
+                            if (item.serverTitleOnly) DefaultPosterArt(item.name)
+                            else if (continueWatching) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
                                 fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
                         },

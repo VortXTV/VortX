@@ -25,6 +25,176 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaServerCatalogsModelTest {
+
+    @Test fun pendingServerPostersReleaseAllSlotsOnCancelWithoutLeakingCredentials() = runBlocking {
+        val held = CountDownLatch(1)
+        val active = AtomicInteger(0)
+        val ready = CompletableDeferred<Unit>()
+        val cancelled = AtomicInteger(0)
+        val calls = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("v3-cinemeta.strem.io", request.url.host)
+            assertTrue(request.url.encodedPath.startsWith("/meta/movie/tt"))
+            assertEquals(null, request.url.query)
+            assertEquals(setOf("accept"), request.headers.names().map { it.lowercase() }.toSet())
+            if (active.incrementAndGet() == 4) ready.complete(Unit)
+            val stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!chain.call().isCanceled() && System.nanoTime() < stop && !held.await(5, TimeUnit.MILLISECONDS)) Unit
+            if (chain.call().isCanceled()) cancelled.incrementAndGet()
+            throw java.io.IOException("synthetic pending cover")
+        }.build()
+        val seeds = List(12) { com.vortx.android.home.ExternalSeed("tt1000$it", MediaType.MOVIE, "Local") }
+        val task = async {
+            com.vortx.android.home.ExternalMetadataResolver.resolveServer(seeds, { true }, MediaServerHttp(calls))
+        }
+        try {
+            withTimeout(5_000) { ready.await() }
+            assertEquals(4, active.get())
+            task.cancel()
+            withTimeout(3_000) { task.join() }
+            assertEquals(4, active.get())
+            assertEquals(4, cancelled.get())
+        } finally {
+            held.countDown()
+        }
+    }
+
+    @Test fun oversizedAndRetiredServerLookupsKeepOnlyTheTitle() = runBlocking {
+        val fixture = HomeFixture()
+        val seeds = listOf(com.vortx.android.home.ExternalSeed("tt10001", MediaType.MOVIE, "Local"))
+        for (case in listOf("normal", "retired", "oversized")) {
+            var current = true
+            val calls = fixture.transport {
+                if (case == "retired") current = false
+                val padding = if (case == "oversized") " ".repeat(1_048_576) else ""
+                200 to """{"meta":{"id":"tt10001","type":"movie","poster":"https://example.invalid/art"}}$padding"""
+            }
+            val item = com.vortx.android.home.ExternalMetadataResolver.resolveServer(
+                seeds, { current }, MediaServerHttp(calls),
+            ).single()
+            assertEquals("Local", item.name)
+            assertEquals(case != "normal", item.serverTitleOnly)
+            assertEquals(case == "normal", item.poster != null)
+        }
+    }
+
+    @Test fun serverCardsAreAdmittedBeforeArtworkAndWorkWithLookupsDisabled() = runBlocking {
+        for (enabled in listOf(true, false)) {
+            val fixture = HomeFixture()
+            val calls = fixture.transport { url ->
+                if ("IncludeItemTypes=Movie" !in url) return@transport 200 to "[]"
+                200 to """[{"Type":"Movie","Name":"Local","ProviderIds":{"Imdb":"tt1"}}]"""
+            }
+            var previews = 0
+            var lookups = 0
+            val result = RepositoryMediaServerCatalogSource.fetchServer(
+                fixture.grant, calls, postersAllowed = { enabled }, onTitles = { rails ->
+                    val preview = rails.single().items.single()
+                    assertEquals("Local", preview.name)
+                    assertTrue(preview.serverTitleOnly)
+                    assertEquals(0, lookups)
+                    previews++
+                }
+            ) { seeds, current ->
+                assertTrue(current())
+                assertEquals(1, previews)
+                lookups++
+                listOf(item(seeds.single().imdb).copy(poster = "https://example.invalid/cover"))
+            }
+            assertEquals(1, previews)
+            assertEquals(if (enabled) 1 else 0, lookups)
+            assertEquals(!enabled, result.rails.single().items.single().serverTitleOnly)
+        }
+    }
+
+    @Test fun disabledDuringLookupIgnoresLatePosters() = runBlocking {
+        val fixture = HomeFixture()
+        val calls = fixture.transport { url ->
+            val type = if ("IncludeItemTypes=Movie" in url) "Movie" else "Series"
+            200 to """[{"Type":"$type","Name":"Local","ProviderIds":{"Imdb":"tt1"}}]"""
+        }
+        var allowed = true
+        var lookups = 0
+        val response = RepositoryMediaServerCatalogSource.fetchServer(
+            fixture.grant, calls, postersAllowed = { allowed },
+        ) { _, current ->
+            assertTrue(current())
+            allowed = false
+            assertFalse(current())
+            lookups++
+            listOf(item("tt1").copy(poster = "https://example.invalid/stale"))
+        }
+        assertEquals(1, lookups)
+        assertEquals(2, response.rails.size)
+        assertTrue(response.rails.flatMap { it.items }.all { it.serverTitleOnly && it.poster == null })
+    }
+
+    @Test fun previewLosesAccessAndCannotReplaceTheNextGeneration() = runBlocking {
+        val source = FakeSource(8L, Result.success(listOf(rail("one"), rail("two"))))
+        source.active = setOf("one")
+        val model = MediaServerCatalogsModel(source)
+        var preview = emptyList<Catalog>()
+        source.preview = listOf(rail("one"), rail("two"))
+        source.afterFetch = {
+            assertEquals(listOf("one"), model.visibleRails(preview).map { it.title })
+            source.posters++
+            assertTrue(model.visibleRails(preview).isEmpty())
+        }
+        assertTrue(model.refresh { preview = it }.rails.isEmpty())
+        source.afterFetch = null
+        source.active = setOf("two")
+        val fresh = model.refresh().rails
+        assertEquals(listOf("two"), model.visibleRails(fresh).map { it.title })
+        assertTrue(model.visibleRails(preview).isEmpty())
+        assertEquals(2, source.fetches)
+    }
+
+    @Test fun previewDoesNotTemporarilyReplaceAWarmRow() = runBlocking {
+        var now = 0L
+        val source = FakeSource(1L, Result.success(listOf(rail("one"))))
+        val model = MediaServerCatalogsModel(source) { now }
+        model.refresh()
+        now = 31 * 60_000L
+        source.preview = listOf(rail("one"))
+        val response = model.refresh { error("Do not flash a title over existing art") }
+        assertEquals(1, model.visibleRails(response.rails).size)
+    }
+
+    @Test fun fetchedServerPostersMustMatchTheRequestedItemAndType() {
+        val seed = com.vortx.android.home.ExternalSeed("tt1", MediaType.MOVIE, "Local")
+        fun read(key: String?, type: String?, poster: String?) =
+            com.vortx.android.home.ExternalMetadataResolver.serverPoster(seed, org.json.JSONObject()
+                .put("id", key).put("type", type).put("name", "External").put("poster", poster))
+        val url = "https://example.invalid/art"
+        assertEquals(url, read("tt1", "movie", url)?.poster)
+        for (bad in listOf(read(null, "movie", url), read("tt1", null, url), read("tt2", "movie", url),
+            read("tt1", "series", url), read("tt1", "movie", null), read("tt1", "movie", "file:///local"),
+            read("tt1", "movie", "https://name:pass@example.invalid/cover"))) {
+            assertEquals(null, bad)
+        }
+    }
+
+
+    @Test fun serverLabelsDoNotExposeFilesOrAllowNonAsciiOrUnboundedIds() = runBlocking {
+        val fixture = HomeFixture()
+        val calls = fixture.transport {
+            200 to """[
+                {"Type":"Movie","Name":"The Apartment","ProviderIds":{"Imdb":"tt123"}},
+                {"Type":"Movie","Name":"file:///private/clip.mp4","ProviderIds":{"Imdb":"tt2"}},
+                {"Type":"Movie","Name":"Family cut.MKV","ProviderIds":{"Imdb":"tt3"}},
+                {"Type":"Movie","Name":"Name?api_key=secret","ProviderIds":{"Imdb":"tt4"}},
+                {"Type":"Movie","Name":"Private.Film.mts","ProviderIds":{"Imdb":"tt5"}},
+                {"Type":"Movie","Name":"Secret.3gp?x","ProviderIds":{"Imdb":"tt6"}},
+                {"Type":"Movie","Name":"Bad digits","ProviderIds":{"Imdb":"tt१२"}},
+                {"Type":"Movie","Name":"Bad length","ProviderIds":{"Imdb":"tt123456789012345678901234567890"}}
+            ]"""
+        }
+        val seeds = RepositoryMediaServerCatalogSource.fetchJellyfin(
+            fixture.config, MediaType.MOVIE, fixture.grant.http(calls),
+        ).getOrThrow()
+        assertEquals(listOf("The Apartment", "tt2", "tt3", "tt4", "tt5", "tt6"), seeds.map { it.title })
+    }
+
     @Test
     fun `enrichment cannot replace an admitted title or type or append unauthorised items`() {
         val seeds = listOf(com.vortx.android.home.ExternalSeed("tt1", MediaType.MOVIE, "Server title"))
@@ -360,9 +530,14 @@ class MediaServerCatalogsModelTest {
 
         override fun configurationGeneration(): Long? = generation
 
-        override suspend fun fetch(expectedGeneration: Long, viewer: PlaybackOwnerToken): Result<HomeServerBatch> {
+        var posters = 0L
+        var preview = emptyList<Catalog>()
+        override fun posterRevision() = posters
+        override suspend fun fetch(expectedGeneration: Long, viewer: PlaybackOwnerToken,
+                                   onTitles: (List<Catalog>) -> Unit): Result<HomeServerBatch> {
             fetches += 1
             response.getOrNull()?.mapTo(answeredIds) { it.title }
+            if (preview.isNotEmpty()) onTitles(preview)
             held?.invoke()
             failure?.let { throw it }
             afterFetch?.invoke()

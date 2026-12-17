@@ -7,6 +7,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TvHomeIdentityTest {
+    @Test
+    fun focusedServerTitlesNeverBorrowArtFromOtherRowsOrAnOldSnapshot() {
+        val ordinary = Catalog("new", "New", listOf(movie("tt1", "With art")))
+        val server = Catalog("local", "Server", listOf(movie("tt1", "Server title").copy(serverTitleOnly = true)))
+        for (catalogs in listOf(listOf(server, ordinary), listOf(ordinary, server))) {
+            for (row in catalogs) {
+                val focused = TvHomeFocusKey(row.id, MediaType.MOVIE, "tt1")
+                assertEquals(row.items.single(), tvHomeFocusedHero(catalogs, focused))
+                val updated = row.copy(items = listOf(row.items.single().copy(name = "New title")))
+                assertEquals(updated.items.single(), tvHomeFocusedHero(catalogs.map { if (it.id == row.id) updated else it }, focused))
+            }
+        }
+    }
+
 
     @Test
     fun `duplicate catalog identity is first wins`() {

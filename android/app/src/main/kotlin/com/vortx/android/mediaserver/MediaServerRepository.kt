@@ -91,6 +91,20 @@ object MediaServerRepository {
     private val _configurationBoundary = MutableStateFlow(0L)
     internal val configurationBoundary: StateFlow<Long> = _configurationBoundary.asStateFlow()
 
+    internal data class HomePosters(val enabled: Boolean, val revision: Long)
+    private val _homePosters = MutableStateFlow(HomePosters(false, 0))
+    internal val homePosters: StateFlow<HomePosters> = _homePosters.asStateFlow()
+
+    // A Home-only preference must not invalidate a playback grant or alter server credentials.
+    internal fun setHomePosters(viewer: ServerSettingsViewer, boundary: Long, enabled: Boolean) = synchronized(this) {
+        val keys = accountKeys ?: return@synchronized
+        val prefs = metaPrefs ?: return@synchronized
+        val previous = _homePosters.value
+        if (boundary != configurationBoundary.value || !viewer.current() || previous.enabled == enabled) return@synchronized
+        prefs.edit().putBoolean(keys.metadata + "homePosters", enabled).apply()
+        _homePosters.value = HomePosters(enabled, previous.revision + 1)
+    }
+
     internal fun catalogSnapshot(): CatalogSnapshot {
         val captured = catalogState
         if (viewer() == null || captured !== catalogState) return CatalogSnapshot(captured.generation, emptyList())
@@ -139,6 +153,14 @@ object MediaServerRepository {
         records = emptyList()
         metadataState = null
         accountKeys = MediaServerAccountKeys.forOwner(next)
+        val allow = accountKeys?.let { keys ->
+            try {
+                metaPrefs?.getBoolean(keys.metadata + "homePosters", true)
+            } catch (_: ClassCastException) {
+                false
+            }
+        } == true
+        _homePosters.value = HomePosters(allow, _homePosters.value.revision + 1)
         _refused.value = emptyMap()
         // Storage corruption cannot tear down the shared account/Watch Next observer
         // or publish the previous account's providers under a replacement account.
