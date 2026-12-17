@@ -190,6 +190,19 @@ enum TVNativeDebridRecoveryStateMachine {
 }
 // END native-debrid recovery switch state machine
 
+/// On Apple TV the combined scene and transport overflowed the main stack during Swift
+/// metadata lookup. Defer each large subtree to its own body and keep its layout out of
+/// the parent type. Each site always renders the same concrete content type.
+private struct TVPlayerLayer: View {
+    private let render: @MainActor () -> AnyView
+
+    init<Content: View>(@ViewBuilder _ content: @escaping @MainActor () -> Content) {
+        render = { AnyView(content()) }
+    }
+
+    var body: some View { render() }
+}
+
 /// Full-screen libmpv player for tvOS. All remote input is handled at the UIKit level by a focusable
 /// `RemoteCatcher` (pressesBegan), and the control bar / options panel are driven by plain state with
 /// no SwiftUI focus, because SwiftUI `@FocusState` is unreliable inside a full-screen cover on tvOS.
@@ -1385,7 +1398,10 @@ struct TVPlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if showInfo && !showOptions && !loadFailed { controlBar }
-            if showOptions { optionsPanel }
+            if showOptions {
+                TVPlayerLayer { optionsPanel }
+                    .transition(accessibilityReduceMotion ? .identity : .move(edge: .trailing))
+            }
             if loadFailed { loadErrorOverlay }
             if refinding { refindingOverlay }
             if let seg = skipPillSegment { skipPill(seg) }
@@ -1600,7 +1616,7 @@ struct TVPlayerView: View {
     /// Watch Party and idle-timer observers on top of the player scene. Kept apart from `body` so
     /// each part of the modifier chain stays within the type checker's limits.
     private var playerSceneWithPartyObservers: some View {
-        playerSceneWithLifecycle
+        TVPlayerLayer { playerSceneWithLifecycle }
         // Sources keep arriving after playback starts (add-ons answer at their own pace), and the Sources /
         // Quality buttons must appear when they do. `streamsEpoch` bumps ONLY when the engine's ready-stream
         // set actually changed, so this is the exact, cheap edge the cached counts need: no per-body-pass walk,
@@ -4063,6 +4079,11 @@ struct TVPlayerView: View {
     }
 
     private var controlBar: some View {
+        TVPlayerLayer { controlBarContents }
+            .transition(.opacity)
+    }
+
+    private var controlBarContents: some View {
         let episodeControls = episodeControlAvailability
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: Theme.Space.lg) {
@@ -4140,7 +4161,6 @@ struct TVPlayerView: View {
             .onPreferenceChange(CaptionTransportHeight.self) { captionTransportHeight = $0 }
             .background(VortXPlayerBackdrop(platform: .television))
         }
-        .transition(.opacity)
     }
 
     /// Seekable ember bar with a knob. When the scrubber row is focused it thickens; while scrubbing it
@@ -6738,7 +6758,6 @@ struct TVPlayerView: View {
             .vortxGlassPanel(in: Rectangle(), dockedTo: .trailing)
         }
         .ignoresSafeArea()
-        .transition(accessibilityReduceMotion ? .identity : .move(edge: .trailing))
         .task(id: showOptions) {
             // Backstop: rebuild the cached rows of WHATEVER panel is open, ~1 Hz, so no async
             // completion can leave a stale row. Sources/episodes keep arriving after the panel opens
