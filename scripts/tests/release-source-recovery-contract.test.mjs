@@ -12,7 +12,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
-const normalNative = '15053d17e6d2dac0c5f0de378b28f41d04ef4e76';
+const normalNative = '7cc2401c9c7921ae89fb19cef4d61c20abfca594';
 const beta058FirstNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
 // Keep a separate desktop pin so a mobile change cannot advance the Tauri server implicitly.
 const desktopNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';

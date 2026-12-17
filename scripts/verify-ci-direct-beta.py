@@ -52,7 +52,7 @@ NATIVE_058_BETA1_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
 NATIVE_058_BETA2_ENGINE = "e398eb352b9396ae02e86557a9edd191d51065e9"
 # Incremental evidence only. Never admit this tag via a direct release.
 NATIVE_058_BETA3_TAG = "v0.5.8-beta.3"
-NATIVE_058_BETA3_ENGINE = "15053d17e6d2dac0c5f0de378b28f41d04ef4e76"
+NATIVE_058_BETA3_ENGINE = "7cc2401c9c7921ae89fb19cef4d61c20abfca594"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
     NATIVE_BETA12_TAG: ("v0.5.6-beta.12-candidate.3", "283", "beta12-candidate-preflight"),
