@@ -19,10 +19,19 @@ import SwiftUI
     var playerGlassUsesCrimson: Bool { preconditionFailure("typecheck-only theme") }
     var onAccent: Color { preconditionFailure("typecheck-only theme") }
 }
+enum VortXGlass {
+    struct Shadow {
+        static let disc = Shadow()
+    }
+}
 extension View {
     // Unrelated material implementation is deliberately not part of this focused gate.
     func vortxGlassControl<S: InsettableShape>(in shape: S, active: Bool) -> some View { self }
-    func vortxGlassInk() -> some View { self }
+    func vortxGlassInk(_ enabled: Bool = true) -> some View { self }
+    func vortxNavigationGlass<S: InsettableShape>(in shape: S, shadow: VortXGlass.Shadow) -> some View { self }
+    #if os(iOS)
+    func vortxMenuChip(selected: Bool, tint: Color) -> some View { self }
+    #endif
     func vortxGlassChip(selected: Bool, tint: Color) -> some View { self }
 }
 
