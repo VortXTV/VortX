@@ -2906,6 +2906,7 @@ struct PlayerScreen: View {
     @State private var episodeResolutionTask: Task<Void, Never>?
     @State private var episodeResolutionDeadlineTask: Task<Void, Never>?
     @State private var episodeResolutionOwner: EpisodeResolutionOwner?
+    @State private var episodeResolutionSourceIsCurrent: (@MainActor () -> Bool)?
     @State private var episodeResolutionTargetVideoID: String?
     @State private var episodeResolutionAdmitted = false
     /// Retain a resolver's target until its player command is accepted. On failure Retry must resolve
@@ -10944,6 +10945,7 @@ struct PlayerScreen: View {
             episodeResolutionTask = nil
             episodeResolutionDeadlineTask = nil
             episodeResolutionOwner = nil
+            episodeResolutionSourceIsCurrent = nil
             episodeResolutionTargetVideoID = nil
             episodeResolutionAdmitted = false
             episodeResolveGeneration = nil
@@ -10981,6 +10983,7 @@ struct PlayerScreen: View {
         episodeResolutionTask = nil
         episodeResolutionDeadlineTask = nil
         episodeResolutionOwner = nil
+        episodeResolutionSourceIsCurrent = nil
         episodeResolutionTargetVideoID = nil
         episodeResolutionAdmitted = false
     }
@@ -11071,6 +11074,20 @@ struct PlayerScreen: View {
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
                              origin: EpisodeResolutionBudget.Origin? = nil) -> Bool {
         guard downloadedPlayback == nil else { return false }
+        // Between taking the preload and issuing the load there is no pendingAdvance yet.
+        // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
+        if origin != .retry, origin != .languageRecovery, !loadFailed,
+           let owner = episodeResolutionOwner, owner.videoID == videoId,
+           episodeResolveGeneration == owner.episodeGeneration,
+           episodeResolutionTask?.isCancelled == false,
+           episodeResolutionSourceIsCurrent?() == true,
+           EpisodeResolutionBudget.protectsPendingResolution(
+               deadlineScheduled: episodeResolutionDeadlineTask?.isCancelled == false,
+               owner: owner, currentOwner: currentEpisodeResolutionOwner,
+               admitted: episodeResolutionAdmitted, exited: playbackExited) {
+            DiagnosticsLog.log("binge", "episode reentry joined before player admission")
+            return true
+        }
         // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
         let advancesEpisode = videoId != curMeta?.videoId
         episodeInventoryUnavailable = false
@@ -11161,6 +11178,7 @@ struct PlayerScreen: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
+        episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(videoId)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(retainedPreparedEpisode != nil)")
         autoRetryTask?.cancel()
         if duration > 0, currentTime > 0 { reportProgress(currentTime) }   // flush the outgoing episode (floor-guarded)
@@ -11174,6 +11192,9 @@ struct PlayerScreen: View {
             var admissionCommandIssued = false
             var admissionLeaseAdopted = false
             defer {
+                if episodeResolutionOwner == resolutionOwner {
+                    episodeResolutionSourceIsCurrent = nil
+                }
                 if PreparedTorrentAdmissionPolicy.shouldRetireLease(
                     playerCommandIssued: admissionCommandIssued,
                     leaseAdopted: admissionLeaseAdopted
@@ -11189,9 +11210,11 @@ struct PlayerScreen: View {
                     )
                 }
             }
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice) else { return }
             let resolved: PlayerEpisodeStream?
-            if let retainedPreparedEpisode,
+            if !sourceOwner.isCurrent || !SeriesSourceSticky.admits(choice) {
+                // Fall through to the same generation-scoped cleanup as a change during lookup.
+                resolved = nil
+            } else if let retainedPreparedEpisode,
                preparedTorrentLeaseIsAdmissible(
                     retainedPreparedEpisode,
                     requestedEpisodeID: videoId
