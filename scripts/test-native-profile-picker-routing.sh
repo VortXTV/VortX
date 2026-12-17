@@ -122,6 +122,8 @@ replacements = {
   '/* ACTUAL_PICKER_PIN_INITIALIZER */' => pin_initializers.first,
   '/* ACTUAL_PICKER_PRESENTATION_STATE */' => store_state,
   '/* ACTUAL_PICKER_NEEDED */' => needed,
+  '/* ACTUAL_CURRENT_CONFIRMATION */' => 'func canConfirmActiveProfile(' +
+    between(store_source, 'func canConfirmActiveProfile(', "\n    }\n") + "\n    }\n",
   '/* ACTUAL_IOS_PICKER_DISMISSAL */' => root_dismissals[0],
   '/* ACTUAL_TV_PICKER_DISMISSAL */' => root_dismissals[1],
   '/* ACTUAL_METHODS */' => methods,

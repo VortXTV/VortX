@@ -620,6 +620,20 @@ final class ProfileStore: ObservableObject {
     func removeNative(_ profile: UserProfile, admission: CoreBridge.NativeProfileActionAdmission) async -> Bool {
         await prepareNativeAction(admission, operation: "remove") { await self.removeNative(profile, target: $0) }
     }
+    /// Only the picker can confirm an already mounted viewer. Editors and real switches still
+    /// take the full outgoing preference journal and authenticated native switch path.
+    @MainActor
+    func canConfirmActiveProfile(_ profile: UserProfile, target: PlaybackMutationTarget) -> Bool {
+        guard activeID == profile.id, active == profile, nativeProfileError == nil,
+              nativeSwitchPreferenceCapture == nil, continueWatchingMigration == nil,
+              continueWatchingMigrationAttempt == nil,
+              nativePlaybackProjectionRepresents(profile), nativeDiscoveryProjectionRepresents(profile),
+              nativePublishedPlayback == currentPlaybackPrefs(),
+              nativePublishedDiscovery == currentDiscoveryPrefs(),
+              nativePublishedTheme == currentNativeThemeProjection() else { return false }
+        return nativePreferenceProjectionMatches(target)
+    }
+
     @MainActor
     func selectNative(_ profile: UserProfile, admission: CoreBridge.NativeProfileActionAdmission, finishPicker: Bool = true) async -> Bool {
         await prepareNativeAction(admission, operation: "open") { await self.selectNative(profile, target: $0, finishPicker: finishPicker) }
