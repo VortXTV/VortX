@@ -3,15 +3,33 @@ import Foundation
 
 @MainActor final class IPTVPlaylistStore {
     var playlists: [IPTVPlaylist] = []
-    func remove(slug: String) { playlists.removeAll { $0.id == slug } }
+    var phases: [String: IPTVPlaylist.RemovalPhase] = [:]
+    var canFinish = true
+    var canSave = true
+    func removalPhase(_ item: IPTVPlaylist, owner: Data) -> IPTVPlaylist.RemovalPhase? {
+        phases[item.removalKey(owner: owner)!]
+    }
+    func markRemoval(_ phase: IPTVPlaylist.RemovalPhase, for item: IPTVPlaylist, owner: Data,
+                     isCurrent: () -> Bool) -> Bool {
+        guard canSave, isCurrent(), playlists.filter({ $0.id == item.id }) == [item] else { return false }
+        phases[item.removalKey(owner: owner)!] = phase
+        return true
+    }
+    func finishRemoval(_ item: IPTVPlaylist, owner: Data, isCurrent: @escaping () -> Bool) -> Bool {
+        guard canFinish, isCurrent(), playlists == [item], removalPhase(item, owner: owner) == .revoked else { return false }
+        phases.removeValue(forKey: item.removalKey(owner: owner)!)
+        playlists = []
+        return true
+    }
 }
 @MainActor enum IPTVConverterClient {
     static var revoked: [String] = []
     static var whileRevoking: (() -> Void)?
+    static var serviceConfirmed = true
     @discardableResult static func revoke(slug: String) async -> Bool {
         revoked.append(slug)
         whileRevoking?()
-        return true
+        return serviceConfirmed
     }
 }
 
@@ -45,7 +63,11 @@ final class CredentialScopeRegistry {
 
 // Only the storage and queue are synthetic. Admission, bucket choice and wire action are production.
 final class VortxNativeCoreFacade: @unchecked Sendable {
-    struct Scope: Equatable { var ownerProfileID = "" }
+    struct Scope: Equatable {
+        var ownerProfileID = ""
+        var account = "fixture"
+        var authenticatedData: Data { Data((account + "\u{0}" + ownerProfileID).utf8) }
+    }
     struct Session { var scope = Scope() }
     struct RegistryBinding: Equatable { let scope: Scope; let profileID: String; let generation: UUID }
     let lock = NSRecursiveLock()
@@ -473,6 +495,71 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         IPTVConverterClient.whileRevoking = nil
         let removedPlaylist = await removePlaylist()
         precondition(removedPlaylist && IPTVConverterClient.revoked == ["feed_1", "feed_1"] && store.playlists.isEmpty)
+        IPTVConverterClient.serviceConfirmed = false
+        let offlineRemoval = await removePlaylist()
+        guard !offlineRemoval && store.playlists == [playlist] else {
+            print("Unconfirmed service removal must retain the local playlist for retry")
+            exit(1)
+        }
+        func retry(_ item: IPTVPlaylist = playlist) async -> Bool {
+            core.addonsForManagement = [installed[0], installed[2], CoreDescriptor(transportUrl: "https://iptv.vortx.tv/c/other/manifest.json")]
+            facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
+            return await IPTVPlaylistAdmission.remove(item, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
+        }
+        let serviceCount = IPTVConverterClient.revoked.count
+        let uninstallCount = facade.removals.count
+        let retryOwner = facade.session.scope.authenticatedData
+        precondition(store.removalPhase(playlist, owner: retryOwner) == .uninstalled)
+        IPTVConverterClient.serviceConfirmed = true
+        facade.session.scope.account = "replacement"
+        let wrongAccount = await retry()
+        precondition(!wrongAccount && IPTVConverterClient.revoked.count == serviceCount)
+        facade.session.scope.account = "fixture"
+        var replacement = playlist
+        replacement.name = "Replacement"
+        store.playlists = [replacement]
+        let wrongItem = await retry(replacement)
+        precondition(!wrongItem && IPTVConverterClient.revoked.count == serviceCount)
+        store.playlists = [playlist]
+        let changedCase = CoreDescriptor(transportUrl: playlist.transportUrl.replacingOccurrences(of: "iptv.", with: "IPTV."))
+        core.addonsForManagement = [changedCase]
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
+        let aliasRemoval = await IPTVPlaylistAdmission.remove(playlist, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
+        precondition(!aliasRemoval && IPTVConverterClient.revoked.count == serviceCount)
+        for url in [playlist.transportUrl + "?copy=1", playlist.transportUrl + "#copy",
+                    playlist.transportUrl.replacingOccurrences(of: ".tv/", with: ".tv:443/"),
+                    playlist.transportUrl.replacingOccurrences(of: "/c/", with: "/archive/%2e%2e/c/"),
+                    playlist.transportUrl.replacingOccurrences(of: "feed_1", with: "feed%5F1")] {
+            let other = CoreDescriptor(transportUrl: url)
+            for rows in [[other], [disabled, other]] {
+                core.addonsForManagement = rows
+                facade.acknowledge(main, account: "local_only", addons: "own", rows: rows)
+                let result = await IPTVPlaylistAdmission.remove(playlist, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
+                guard !result, IPTVConverterClient.revoked.count == serviceCount, facade.removals.count == uninstallCount else {
+                    print("Another installation still needs the same converter playlist")
+                    exit(1)
+                }
+            }
+        }
+        store.canFinish = false
+        let diskFailure = await retry()
+        precondition(!diskFailure && store.playlists == [playlist] && IPTVConverterClient.revoked.count == serviceCount + 1)
+        precondition(store.removalPhase(playlist, owner: retryOwner) == .revoked)
+        store.canFinish = true
+        let finished = await retry()
+        precondition(finished && store.playlists.isEmpty && store.phases.isEmpty)
+        precondition(IPTVConverterClient.revoked.count == serviceCount + 1 && facade.removals.count == uninstallCount)
+        store.playlists = [playlist]
+        let missingReceipt = await retry()
+        precondition(!missingReceipt && IPTVConverterClient.revoked.count == serviceCount + 1)
+        store.canSave = false
+        let unsaved = await removePlaylist()
+        precondition(!unsaved && facade.removals.count == uninstallCount)
+        store.canSave = true
+        facade.onRemoval = { _ = didRemove(); return false }
+        let unconfirmed = await removePlaylist()
+        let merelyMissing = await retry()
+        precondition(!unconfirmed && !merelyMissing && IPTVConverterClient.revoked.count == serviceCount + 1)
         let view = try String(contentsOfFile: "app/SourcesShared/IPTVSettingsView.swift", encoding: .utf8)
         precondition(!view.contains("core.installAddon(urlString: reg.manifestURL)"),
                      "An already installed slug is not a new playlist installation")
@@ -540,8 +627,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         precondition(form.contains("work?.cancel()") && form.contains(".onDisappear { clear() }"))
         let installer = bridge.components(separatedBy: "func installAddonConfirmed(")[1]
             .components(separatedBy: "let installConfirmed = await")[0]
-        precondition(installer.components(separatedBy: "!Task.isCancelled, addonMutationStillAllowed(mutationToken)").count == 4,
-                     "Cancel at entry, after fetching and before dispatch")
+        let guards = installer.components(separatedBy: "guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken)")
+        precondition(guards.count == 4 && guards[1].contains("await AddonURLGuard.fetch(url)")
+                     && guards[3].contains("dispatchCtx(action, beforeDispatch: clearTombstoneBeforeDispatch)"),
+                     "Check cancellation, the pairing and the owner at entry, after fetching and before dispatch")
         print("Both add-on import screens preserve typed receipts, failed links and the original editor")
         print("Installed add-on card order, duplicate handling, live owner, remote reorder and existing controls passed")
     }

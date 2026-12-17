@@ -605,6 +605,13 @@ final class CoreBridge: ObservableObject {
         nativeNavigationTargetIsCurrent(target.viewer) && captureNativeAddonEditTarget()?.generation == target.generation
     }
 
+    @MainActor func nativePlaylistRemovalOwner(_ target: NativeAddonEditTarget) -> Data? {
+        guard ProfileStore.shared.active?.isOwner == true, nativeAddonEditorIsCurrent(target),
+              let registry = nativeFacade?.registryBinding, registry.profileID == registry.scope.ownerProfileID,
+              !registry.scope.account.isEmpty else { return nil }
+        return registry.scope.authenticatedData
+    }
+
     @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {
         guard !descriptor.isProtected, nativeAddonEditTargetIsCurrent(target),
               let raw = rawAddonsByUrl[descriptor.transportUrl] else { return false }

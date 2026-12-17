@@ -13,6 +13,27 @@ import org.junit.Test
 /// `IPTVConverterClient` byte-for-byte (same keys, same nesting, same omission rules) and that the worker
 /// response is mapped to the same typed result.
 class IPTVConverterClientTest {
+    @Test
+    fun onlyCompletedRevocationCanRetireALocalPlaylist() {
+        for (status in listOf(0, 200, 202, 204, 206, 302, 404, 503)) {
+            assertEquals("Status $status", status == 200 || status == 204,
+                IPTVHttp.Response(status, "").confirmedRevocation)
+        }
+    }
+
+
+    @Test
+    fun savedPlaylistIdMustBeOneMatchingConverterSegment() {
+        val base = IPTVConverterClient.BASE_URL
+        for (bad in listOf("", ".", "..", "wrong/path", "feed%20name", "feed?query", "feed#copy", "föo", " slug")) {
+            assertNull(IPTVConverterClient.revokePath(bad))
+            assertTrue(IPTVConverterClient.mapRegisterResult(200, bad, "$base/c/$bad/manifest.json", null).isFailure)
+        }
+        assertTrue(IPTVConverterClient.mapRegisterResult(200, "one", "$base/c/two/manifest.json", null).isFailure)
+        val allowed = "abc_12.-~"
+        assertEquals("c/$allowed/revoke", IPTVConverterClient.revokePath(allowed))
+        assertTrue(IPTVConverterClient.mapRegisterResult(200, allowed, "$base/c/$allowed/manifest.json", null).isSuccess)
+    }
 
     // ---- M3U request shape ----
 

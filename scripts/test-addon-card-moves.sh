@@ -53,5 +53,8 @@ grep -q '^@MainActor private struct AddonCardOrder {' "$work/Cards.swift" || {
 xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/AddonReorderMove.swift \
   app/SourcesShared/ProfileAddonPreferences.swift "$work/Cards.swift" -o "$work/cards"
 "$work/cards"
+xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/IPTVConverterClient.swift \
+  app/Tests/IPTVConverterClientTests.swift -o "$work/converter"
+"$work/converter"
 xcrun swiftc -frontend -parse "$view" "$bridge" "$facade" app/SourcesShared/Profiles.swift app/SourcesShared/IPTVSettingsView.swift \
   app/SourcesShared/StremioImportView.swift app/SourcesShared/NuvioImportView.swift

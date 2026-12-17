@@ -150,7 +150,89 @@ enum Keychain {
     @MainActor static func check(_ value: Bool, _ message: String) { precondition(value, message); print("PASS: " + message) }
     static func settled(_ result: MediaServerStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
     static func settled(_ result: IPTVPlaylistStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
+    @MainActor static func playlistRemovalReceipts() throws {
+        let owner = Data("fixture-owner".utf8)
+        let item = IPTVPlaylist(id: "synthetic-playlist", name: "Channels", kind: .m3u,
+                                transportUrl: "https://iptv.vortx.tv/c/synthetic-playlist/manifest.json",
+                                createdAt: Date(timeIntervalSince1970: 1))
+        let kept = IPTVPlaylist(id: "kept", name: "Sibling", kind: .xtream,
+                                transportUrl: "https://synthetic.invalid/kept", createdAt: Date(timeIntervalSince1970: 2))
+        let key = item.removalKey(owner: owner)!
+        check(!key.contains("fixture") && !key.contains(item.id) && item.removalKey(owner: Data()) == nil,
+              "Receipt keys contain neither the account nor the playlist slug")
+        let world = World()
+        world.list = try JSONEncoder().encode([item, kept])
+        world.removed = [kept.id: 3000]
+        world.secure.values[iptvSlot] = #"{"m3uURL":"https://synthetic.invalid/old"}"#
+        let keptSlot = "vortx.iptv.cred.kept"
+        world.secure.values[keptSlot] = "kept"
+        let owns = { world.active }
+        let store = IPTVPlaylistStore(settlementFixtureIO: world.iptvIO(), playlists: [item, kept])
+        check(!store.markRemoval(.uninstalled, for: item, owner: owner, isCurrent: owns),
+              "A missing request cannot turn into an acknowledged uninstall")
+        let damaged = World()
+        let denied = IPTVPlaylistStore(settlementFixtureIO: damaged.iptvIO(), playlists: [item])
+        damaged.secure.failWrite = true
+        check(!denied.markRemoval(.requested, for: item, owner: owner, isCurrent: owns),
+              "An interrupted secure write never authorises a revoke")
+        damaged.secure.failWrite = false
+        check(!denied.markRemoval(.uninstalled, for: item, owner: owner, isCurrent: owns)
+              && denied.removalPhase(item, owner: owner) == nil,
+              "An uncertain receipt stays unavailable until the credential store confirms it")
+        world.secure.rejectTransaction = true
+        check(!store.markRemoval(.requested, for: item, owner: owner, isCurrent: owns),
+              "Unavailable receipt storage blocks an uninstall")
+        world.secure.rejectTransaction = false
+        check(store.markRemoval(.requested, for: item, owner: owner, isCurrent: owns)
+              && !store.markRemoval(.revoked, for: item, owner: owner, isCurrent: owns),
+              "The service cannot be marked revoked before native confirmation")
+        check(store.markRemoval(.uninstalled, for: item, owner: owner, isCurrent: owns)
+              && !store.finishRemoval(item, owner: owner, isCurrent: owns) && world.secure.values[iptvSlot] != nil,
+              "Unconfirmed revocation retains the credential and retry")
+        let rows = try JSONDecoder().decode([IPTVPlaylist].self, from: world.list!)
+        let reloaded = IPTVPlaylistStore(settlementFixtureIO: world.iptvIO(), playlists: rows)
+        var replacement = item
+        replacement.name = "Other"
+        check(reloaded.removalPhase(rows[0], owner: owner) == .uninstalled
+              && reloaded.removalPhase(item, owner: Data("another".utf8)) == nil
+              && reloaded.removalPhase(replacement, owner: owner) == nil
+              && reloaded.syncBlob()?.contains("uninstalled") == false,
+              "A local retry survives reopening without crossing owners, revisions or sync")
+        check(reloaded.markRemoval(.revoked, for: item, owner: owner, isCurrent: owns),
+              "A successful revoke survives a later write failure")
+        world.active = false
+        check(!reloaded.finishRemoval(item, owner: owner, isCurrent: owns) && world.secure.values[iptvSlot] != nil,
+              "A changed viewer cannot finish the local removal")
+        world.active = true
+        world.secure.rejectTransaction = true
+        check(!reloaded.finishRemoval(item, owner: owner, isCurrent: owns) && reloaded.playlists == rows
+              && world.secure.values[iptvSlot] != nil && world.secure.values[key] == "revoked",
+              "A failed credential delete retains the row and the confirmed receipt")
+        world.secure.rejectTransaction = false
+        world.persistOK = false
+        check(!reloaded.finishRemoval(item, owner: owner, isCurrent: owns) && reloaded.playlists == rows
+              && world.secure.values[iptvSlot] == nil && world.secure.values[key] == "revoked",
+              "A lost defaults acknowledgement leaves the exact retry visible")
+        world.persistOK = true
+        let saved = world.list
+        world.list = try JSONEncoder().encode([replacement])
+        check(!reloaded.finishRemoval(item, owner: owner, isCurrent: owns) && world.persistCount == 1,
+              "Retry cannot replace a different durable installation")
+        world.list = saved
+        world.secure.values[iptvSlot] = "replacement"
+        check(!reloaded.finishRemoval(item, owner: owner, isCurrent: owns)
+              && world.secure.values[iptvSlot] == "replacement",
+              "Retry refuses to delete a credential that reappeared after the local removal")
+        world.secure.values[iptvSlot] = nil
+        check(reloaded.finishRemoval(item, owner: owner, isCurrent: owns) && world.persistCount == 1
+              && reloaded.playlists == [kept] && world.secure.values[iptvSlot] == nil
+              && world.removed[item.id] != nil && world.secure.values[key] == nil
+              && world.secure.values[keptSlot] == "kept" && world.removed[kept.id] == 3000,
+              "Retry removes just its row and credential, even with a pending sibling tombstone")
+    }
+
     @MainActor static func main() async throws {
+        try playlistRemovalReceipts()
         do {
             let world = World(), profile = UUID()
             let linked = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: ["https://synthetic.invalid"],
