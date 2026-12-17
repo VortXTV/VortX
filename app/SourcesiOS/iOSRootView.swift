@@ -2011,6 +2011,12 @@ struct iOSHomeView: View {
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead; the former `core.changedFields.contains("continue_watching_preview")`
         // check was only a latest-event hint and is intentionally replaced by the durable receipt below.
+        .onReceive(core.homeProfilePublished.receive(on: DispatchQueue.main)) { target in
+            // Deferred past the profile setters. A superseded receipt cannot expose history.
+            // Player dismissal already owes a fresh selection if it was active at delivery.
+            guard !playbackGate.playerActive, target.stillOwnsCurrentContext(core: core) else { return }
+            refreshContinueWatchingAfterHistoryReceipt()
+        }
         .onValueChange(of: core.lastAcceptedHistoryReceipt?.revision) { _ in
             guard !playbackGate.playerActive else { return }
             guard core.lastAcceptedHistoryReceipt != nil else { return }

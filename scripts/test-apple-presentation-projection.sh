@@ -28,6 +28,14 @@ const models = read('app/SourcesShared/CoreModels.swift');
 const profiles = read('app/SourcesShared/Profiles.swift');
 const root = read('app/SourcesiOS/iOSRootView.swift');
 const core = read('app/SourcesShared/CoreBridge.swift');
+const readyEvent = '.onReceive(core.homeProfilePublished.receive(on: DispatchQueue.main))';
+const observer = block(root, readyEvent);
+const publication = block(core, 'private func refreshNativeProfiles(');
+const assigned = publication.indexOf('nativePublishedAccountGeneration = snapshot.generation');
+if (assigned < 0 || publication.indexOf('homeProfilePublished.send(projection)') <= assigned
+    || !block(read('app/SourcesTV/HomeView.swift'), readyEvent).includes('target.stillOwnsCurrentContext(core: core)')) {
+    throw new Error('Home must receive a checked signal after account publication on each Apple shell');
+}
 // RailItem exposes the offline download target; this fixture never opens a download, so a
 // runner-local inert stand-in keeps the shared models and downloads store out of the compile.
 const offlineTargetStub = 'struct DownloadedContinueWatchingTarget { init?(libraryID: String, type: String, cardVideoID: String?, resumeSeconds: Double?, progress: Double, isUpNext: Bool) { return nil } }';
@@ -92,6 +100,9 @@ writeFileSync(`${dir}/ProductionHomeCache.swift`, `import Foundation
   let profiles: ProfileStore
   var overlayHistory = ApplePresentationPublicationCache<[String: WatchEntry], (cw: [CoreCWItem], library: [CoreCWItem])>()
   var cachedContinueWatching: iOSCWPresentationSnapshot?
+  struct PlaybackGate { var playerActive = false }
+  var playbackGate = PlaybackGate()
+  func profilePublished(_ target: PlaybackMutationTarget) ${observer.slice(readyEvent.length).trim().replace('{ target in', '{')}
   init(core: CoreBridge, profiles: ProfileStore) { self.core = core; self.profiles = profiles }
   ${block(root, 'private var localContinueWatchingItems:').replace('private ', '')}
   ${block(root, 'private var continueWatchingSnapshot:').replace('private ', '')}

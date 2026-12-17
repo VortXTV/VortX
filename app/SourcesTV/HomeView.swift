@@ -306,6 +306,11 @@ struct HomeView: View {
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead: Home first appearing after a board event reads the
         // retained receipt above, while unrelated revisions do not fan out recommendation work.
+        .onReceive(core.homeProfilePublished.receive(on: DispatchQueue.main)) { target in
+            guard engineOpen, target.stillOwnsCurrentContext(core: core) else { return }
+            // This shell selects directly in body. Invalidate only that local presentation.
+            traktContinueWatchingRevision &+= 1
+        }
         .onChange(of: core.lastAcceptedHistoryReceipt?.revision) {
             guard core.lastAcceptedHistoryReceipt != nil else { return }
             seed()

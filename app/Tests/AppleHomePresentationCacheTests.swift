@@ -128,9 +128,45 @@ struct AppleHomePresentationCacheTests {
         race.refreshContinueWatchingAfterHistoryReceipt()
         expect(race.continueWatchingRenderSnapshot.items.count == 100,
                "receipt still admits a newly settled or retired producer using the committed source")
+        bindingSettlesWithoutHistoryChange(core: core, profiles: profiles, source: source)
         waitingPlaceholderIsNeverReused(core: core, profiles: profiles, profileID: profileID, source: source)
         waitingDiagnosticNamesOnlyTheReason(core: core, profiles: profiles, profileID: profileID, source: source)
         print("AppleHomePresentationCacheTests: \(checks) checks passed; production Home selection, card conversion, stale-intent guard and waiting placeholder recapture")
+    }
+
+    /// A sync merge can finish after the same history has already arrived. There is no
+    /// second history receipt, setting edit, view appearance or tab change to bail us out.
+    static func bindingSettlesWithoutHistoryChange(core: CoreBridge, profiles: ProfileStore, source: [CoreCWItem]) {
+        let original = core.nativeBinding!
+        let obsolete = core.captureNativePlaybackTarget()
+        core.nativeBinding = nil
+        core.continueWatching = source
+        let home = ProductionHomePresentation(core: core, profiles: profiles)
+        home.refreshContinueWatchingPresentation()
+        expect(showsWaiting(home), "no native binding must keep local history hidden")
+        core.nativeBinding = .init(profileID: original.profileID, credential: original.credential,
+                                   sessionGeneration: original.sessionGeneration, accountGeneration: UUID())
+        let published = core.captureNativePlaybackTarget()
+        let before = HomeCacheCounters.selectionPasses
+        home.profilePublished(obsolete)
+        expect(showsWaiting(home) && HomeCacheCounters.selectionPasses == before,
+               "a late receipt from a revoked account generation cannot select history")
+        home.playbackGate.playerActive = true
+        home.profilePublished(published)
+        expect(showsWaiting(home) && HomeCacheCounters.selectionPasses == before,
+               "no hidden home work while playback is active")
+        home.playbackGate.playerActive = false
+        home.profilePublished(published)
+        expect(home.continueWatchingRenderSnapshot.items.count == 100,
+               "settled native publication alone restores history without changing tabs")
+        let accepted = HomeCacheCounters.selectionPasses
+        home.profilePublished(published)
+        expect(HomeCacheCounters.selectionPasses == accepted,
+               "an unchanged profile cannot repeat a settled selection")
+        core.nativeBinding = nil
+        expect(!home.continueWatchingRenderSnapshot.provenance.intent.isCurrent(core: core, profiles: profiles),
+               "previous actions cannot survive a second retirement")
+        core.nativeBinding = original
     }
 
     /// Mac Home kept "Waiting for this profile's acknowledged account and Continue Watching settings"
