@@ -388,6 +388,7 @@ struct RootView: View {
         }
         .fullScreenCover(isPresented: pickerPresented) {
             ProfilePickerView(authentication: profileAuthentication, pickerPresentation: profiles.pickerPresentation())
+                .onAppear { DiagnosticsLog.log("profile", "TV picker appeared") }
         }
         .modifier(WatchPartyLifetime())
         .modifier(ProfilePickerRecoveryOffer(profiles: profiles, canPresent: presenter.request == nil && presentedShellCover == nil))

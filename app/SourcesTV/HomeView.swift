@@ -308,8 +308,16 @@ struct HomeView: View {
         // retained receipt above, while unrelated revisions do not fan out recommendation work.
         .onReceive(core.homeProfilePublished.receive(on: DispatchQueue.main)) { target in
             guard engineOpen, target.stillOwnsCurrentContext(core: core) else { return }
-            // This shell selects directly in body. Invalidate only that local presentation.
             traktContinueWatchingRevision &+= 1
+            seedHeroIfEmpty()
+        }
+        .onChange(of: canSeedHero) { _, ready in
+            if ready { seedHeroIfEmpty() }
+        }
+        // A replacement registry can revoke the artwork grant even when its count is unchanged.
+        // Read the new value after @Published has finished committing the replacement.
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            seedHeroIfEmpty()
         }
         .onChange(of: core.lastAcceptedHistoryReceipt?.revision) {
             guard core.lastAcceptedHistoryReceipt != nil else { return }
@@ -527,13 +535,23 @@ struct HomeView: View {
         heroTrailer.configureMetaSources(transportUrls: metaUrls)
     }
 
-    /// First render shows the page's actual first item, and Continue Watching pre-fetches its
-    /// details so heroes are rich on first focus.
-    private func seed() {
-        let localHistory = core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
-        focusModel.seedIfEmpty(localHistory.first?.focusedHero
+    private var canSeedHero: Bool { engineOpen && scenePhase == .active && !profiles.needsPicker }
+
+    private var localHeroHistory: [CoreCWItem] {
+        core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
+    }
+
+    /// The first item can predate its profile grant. Retry with the current viewer's data
+    /// without replacing a focused title or restarting prefetch and Top Shelf work.
+    private func seedHeroIfEmpty() {
+        guard canSeedHero else { return }
+        focusModel.seedIfEmpty(localHeroHistory.first?.focusedHero
                                ?? core.boardRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
-        focusModel.warm(localHistory.map(\.focusedHero))
+    }
+
+    private func seed() {
+        seedHeroIfEmpty()
+        focusModel.warm(localHeroHistory.map(\.focusedHero))
         // Mirror Continue Watching onto the tvOS Home screen's Top Shelf. Hooked HERE because `seed()`
         // is already the point every input the shelf cares about converges on: it runs on appear and on
         // each of the Continue Watching / overlay-profile-history / active-profile changes, so the shelf

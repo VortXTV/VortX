@@ -408,6 +408,35 @@ extension FocusedItemModel {
         CoreBridge.shared.grant = nil
         model.seedIfEmpty(hero("denied"))
         precondition(!model.permitsArtwork(model.artworkID))
+        // The first rail can arrive before the viewer's grant. Its ID never changes.
+        let initialArtwork = hero("initialArtwork")
+        model.seedIfEmpty(initialArtwork)
+        precondition(model.hero == nil)
+        profiles.needsPicker = true
+        CoreBridge.shared.grant = UUID()
+        model.seedIfEmpty(initialArtwork)
+        precondition(model.hero == nil)
+        profiles.needsPicker = false
+        model.seedIfEmpty(initialArtwork)
+        precondition(model.hero == initialArtwork && model.permitsArtwork(model.artworkID))
+        model.focus(hero("moved"))
+        await model.settle()
+        model.seedIfEmpty(initialArtwork)
+        precondition(model.hero?.id == "moved", "a later ready event must preserve remote focus")
+        let oldArtworkID = model.artworkID
+        CoreBridge.shared.grant = UUID()
+        model.seedIfEmpty(initialArtwork)
+        precondition(!model.permitsArtwork(oldArtworkID) && model.hero == initialArtwork && model.permitsArtwork(model.artworkID))
+        let home = try String(contentsOfFile: "app/SourcesTV/HomeView.swift", encoding: .utf8)
+        for event in ["core.homeProfilePublished.receive(on: DispatchQueue.main)",
+                      "core.$addons.dropFirst().receive(on: DispatchQueue.main)", "onChange(of: canSeedHero)"] {
+            guard let start = home.range(of: event),
+                  let end = home[start.upperBound...].range(of: "\n        }") else { fatalError("missing \(event)") }
+            let retry = home[start.upperBound..<end.lowerBound]
+            precondition(retry.contains("seedHeroIfEmpty()") && !retry.contains("seed()"),
+                         "retry just the hero on \(event)")
+        }
+        print("PASS Home can retry unchanged artwork after grant, picker and registry changes")
         let shared = try String(contentsOfFile: "app/SourcesTV/SharedUI.swift", encoding: .utf8)
         let source = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
         precondition(source.contains("maxPixel: CGFloat(size), grant: request.focus?.grant"))
