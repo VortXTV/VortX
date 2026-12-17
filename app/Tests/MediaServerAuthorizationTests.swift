@@ -47,6 +47,8 @@ struct MediaServerRecord: Identifiable, Equatable {
     nonisolated static let deviceId = "fixture-device"
     nonisolated static let plexClientIdentifier = "fixture-client"
     var syncLogins = false
+    var showHomePosters = true { didSet { homePosterRevision = UUID() } }
+    var homePosterRevision = UUID()
     var grantRevision = UUID()
     var isCurrent = true
     var servers: [MediaServerRecord] = []
@@ -74,19 +76,36 @@ struct MediaServerRecord: Identifiable, Equatable {
     }
 }
 
-struct MetaPreview: Equatable, Sendable { let id: String; let type: String }
+struct MetaPreview: Equatable, Sendable {
+    let id: String
+    let type: String
+    let name: String
+    let poster: String?
+    let posterShape: String?
+    let popularity: Double?
+}
 enum CinemetaPreviewResolver {
-    static func preview(imdb: String, type: String, fallbackTitle: String) async -> MetaPreview? {
+    static func preview(imdb: String, type: String, fallbackTitle: String, requireMatch: Bool = false) async -> MetaPreview? {
         let expire = ServerFixture.edit { state in
             state.previewTypes.append(type)
+            state.previews.append(imdb)
+            state.active += 1
+            state.peak = max(state.peak, state.active)
             return state.expireAfterPreview
+        }
+        defer { ServerFixture.edit { $0.active -= 1 } }
+        while !Task.isCancelled && ServerFixture.edit({ $0.holdPosters }) {
+            try? await Task.sleep(for: .milliseconds(4))
         }
         if let expire {
             await MainActor.run {
                 if let owner = MediaServerOwner.current { owner.expired(expire) }
             }
         }
-        return MetaPreview(id: imdb, type: type)
+        if imdb == "tt1000002" { return nil }
+        return MetaPreview(id: imdb == "tt1000001" ? "tt9876543" : imdb, type: type, name: "Online",
+                           poster: requireMatch ? "https://image.invalid/cover" : nil,
+                           posterShape: nil, popularity: nil)
     }
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) { fatalError("unexpected log") } }
@@ -163,6 +182,10 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var holdLatestUser: String?
         var latestStatus: [String: Int] = [:]
         var previewTypes: [String] = []
+        var previews: [String] = []
+        var active = 0
+        var peak = 0
+        var holdPosters = false
         var expireAfterPreview: UUID?
         var held: ServerFixture?
         var revokeOnChunk = false
@@ -450,6 +473,98 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                     $0.requests.allSatisfy { $0.url?.path == "/home/Users/user1/Items/Latest" }
             }, "retained \(kind) catalogue transport")
         }
+    }
+
+    static func posterAdmission(_ record: MediaServerRecord) async throws {
+        store.add(record, token: token)
+        ServerFixture.reset()
+        let model = MediaServerCatalogsModel()
+        var rows = (0..<32).map { i in
+            ["Type": "Movie", "Name": "Title \(i)", "ProviderIds": ["Imdb": "tt\(1000000 + i)"]] as [String: Any]
+        }
+        rows[3]["Name"] = "/private/local-name.mkv"
+        rows[4]["Name"] = "private-name.mkv"
+        rows[5]["Name"] = token
+        rows.insert(rows[0], at: 1)
+        rows.insert(["Type": "Episode", "Name": "Wrong kind", "ProviderIds": ["Imdb": "tt9876543"]], at: 0)
+        rows.insert(["Name": "Unroutable"], at: 0)
+        let movies = String(decoding: try JSONSerialization.data(withJSONObject: rows), as: UTF8.self)
+        ServerFixture.edit {
+            $0.pages = [(200, movies), (200, "[]")]
+            $0.holdPosters = true
+        }
+        model.refresh()
+        try await wait { ServerFixture.edit { $0.active >= 4 } }
+        let ids = (0..<25).map { "tt\(1000000 + $0)" }
+        check(model.rails.first?.items.map(\.id) == ids, "ordered server titles precede even the first poster")
+        let initial = model.rails[0].items
+        check(initial[0].name == "Title 0" && initial[3...5].allSatisfy { $0.name == $0.id } &&
+              initial.allSatisfy { $0.poster == nil }, "server fallback excludes paths, file names and secrets")
+        ServerFixture.edit { $0.holdPosters = false }
+        await model.fixtureRefresh?.value
+        check(ServerFixture.edit { $0.peak == 4 && $0.previews.count == 25 && Set($0.previews) == Set(ids) },
+              "bounded unique artwork requests stay inside the server cap")
+        let cards = model.rails.first?.items ?? []
+        check(cards.map(\.id) == ids && cards[0].poster != nil && cards[1] == initial[1] && cards[2] == initial[2],
+              "missing or mismatched artwork cannot erase or replace a title")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.pages = [(200, movies), (200, "[]")]; $0.holdPosters = true }
+        model.expireFixtureCache()
+        model.refresh()
+        try await wait { ServerFixture.edit { $0.active == 4 } }
+        store.showHomePosters = false
+        ServerFixture.edit { $0.holdPosters = false }
+        await model.fixtureRefresh?.value
+        check(model.rails.isEmpty && ServerFixture.edit { $0.previews.count == 4 },
+              "a changed artwork preference retires the old results and pending requests")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.pages = [(200, movies), (200, "[]")] }
+        model.refresh()
+        await model.fixtureRefresh?.value
+        check(model.rails.first?.items == initial && ServerFixture.edit { $0.previews.isEmpty },
+              "server titles work with online artwork disabled")
+        let plex = MediaServerRecord(name: "Living room", kind: .plex, urls: [base], userId: "")
+        store.add(plex, token: token)
+        ServerFixture.reset()
+        ServerFixture.edit {
+            $0.payload = #"""
+            {"MediaContainer":{"Metadata":[
+              {"type":"episode","title":"Episode","Guid":[{"id":"imdb://tt1234561"}]},
+              {"type":"season","title":"Season","Guid":[{"id":"imdb://tt1234562"}]},
+              {"type":"show","title":"Show","Guid":[{"id":"imdb://tt1234563"}]},
+              {"type":"movie","title":"Movie","Guid":[{"id":"imdb://tt1234564"}]}
+            ]}}
+            """#
+        }
+        model.refresh()
+        await model.fixtureRefresh?.value
+        check(model.rails.flatMap(\.items).map(\.id) == ["tt1234564", "tt1234563"],
+              "Plex seasons and episodes never lend their own identity to a series")
+        store.add(record, token: token)
+        store.showHomePosters = true
+        ServerFixture.reset()
+        ServerFixture.edit { $0.holdPosters = true }
+        model.refresh()
+        try await wait { ServerFixture.edit { $0.active == 1 } }
+        store.remove(id: record.id)
+        ServerFixture.edit { $0.holdPosters = false }
+        await model.fixtureRefresh?.value
+        check(model.rails.isEmpty, "removed server stays hidden even after the poster arrives")
+
+        store.add(record, token: token)
+        ServerFixture.reset()
+        ServerFixture.edit { $0.pages = [(200, movies), (200, "[]")]; $0.holdPosters = true }
+        var leaving: MediaServerCatalogsModel? = MediaServerCatalogsModel()
+        let wasReleased = { [weak leaving] in leaving == nil }
+        leaving?.refresh()
+        let task = leaving?.fixtureRefresh
+        try await wait { ServerFixture.edit { $0.active == 4 } }
+        leaving = nil
+        let released = wasReleased()
+        ServerFixture.edit { $0.holdPosters = false }
+        await task?.value
+        check(released && ServerFixture.edit { $0.previews.count == 4 },
+              "leaving Home releases the shelf and retires pending poster lookups")
     }
 
     static func cachedRefusals(_ record: MediaServerRecord) async throws {
@@ -1330,6 +1445,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
         try await link()
         try await catalogue(record)
+        try await posterAdmission(record)
         try await cachedRefusals(record)
         try await concurrent(record)
         try await play(record)

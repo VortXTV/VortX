@@ -150,6 +150,17 @@ final class MediaServerStore: ObservableObject {
         set { guard isCurrent else { return }; UserDefaults.standard.set(newValue, forKey: syncLoginsKey); nudgeSync() }
     }
 
+    // Artwork affects Home only. Changing it must not retire a playing file or sync to other devices.
+    @Published private(set) var homePosterRevision = UUID()
+    var showHomePosters: Bool {
+        get { isCurrent && (UserDefaults.standard.object(forKey: prefix + "homePosters") as? Bool ?? true) }
+        set {
+            guard isCurrent, newValue != showHomePosters else { return }
+            UserDefaults.standard.set(newValue, forKey: prefix + "homePosters")
+            homePosterRevision = UUID()
+        }
+    }
+
     // MARK: Token access (Keychain)
 
     /// The access token for a server, or nil when absent (a synced-without-token server, or one that needs

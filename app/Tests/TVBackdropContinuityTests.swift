@@ -324,6 +324,30 @@ extension FocusedItemModel {
         registry.providers = []
         registry.grant = UUID()
         model.resetFocus()
+        model.seedIfEmpty(hero("previous"))
+        var trailers: [String?] = []
+        model.onHeroIDChange = { trailers.append($0?.id) }
+        model.focusServer("one", hero: nil)
+        model.seedIfEmpty(hero("unrelated"))
+        precondition(model.hero == nil && trailers == [nil], "a title-only selection must retire the previous trailer")
+        model.refreshServer("one", hero: hero("one"))
+        await model.settle()
+        precondition(model.hero?.id == "one", "the poster arrived with no second focus movement")
+        model.refreshServer("one", hero: nil)
+        precondition(model.hero == nil && trailers == [nil, "one", nil], "an artwork opt-out retires the visible hero")
+        model.refreshServer("one", hero: hero("one"))
+        model.retireServer("one")
+        model.refreshServer("one", hero: hero("late"))
+        await model.settle()
+        precondition(model.hero == nil, "removed selection ignored its late poster")
+        model.focusServer("one", hero: hero("one"))
+        model.focus(hero("other"))
+        model.retireServer("one")
+        model.refreshServer("one", hero: hero("late"))
+        await model.settle()
+        precondition(model.hero?.id == "other", "removing a previous server card cannot take over a later focus")
+        model.onHeroIDChange = nil
+        model.resetFocus()
         model.seedIfEmpty(hero("A"))
         let first = model.artworkID
         model.focus(hero("B"))

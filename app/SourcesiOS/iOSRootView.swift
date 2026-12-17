@@ -2417,7 +2417,7 @@ struct iOSHomeView: View {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
                                              poster: $0.poster, progress: 0)
                                 },
-                                onTap: handleTap))
+                                onTap: handleTap, serverRow: true))
         }
     }
 
@@ -6536,6 +6536,7 @@ private struct PosterRailBody: View {
     /// Remote row provenance repeated in VoiceOver so account-private rows are never mistaken for
     /// local engine history.
     var accessibilityProvenance: String? = nil
+    var serverRow = false
     /// #111 (iOS mirror of tvOS): show the per-profile watched check badge + 55% dim on each card. Opt-in so
     /// only catalog/discovery rails badge, exactly as tvOS scopes it; Continue Watching keeps it off (its
     /// cards carry the resume timecode + progress stripe, not a watched badge).
@@ -6632,6 +6633,7 @@ private struct PosterRailBody: View {
     /// the card additionally becomes `.focusable()` + shows the accent ring while focused and auto-scrolls
     /// into view, all additive modifiers so touch / VoiceOver / the existing tap + long-press are unchanged.
     @ViewBuilder private func railCard(_ item: RailItem, proxy: ScrollViewProxy) -> some View {
+        let titleOnly = serverRow && item.poster == nil
         let base = Button {
             // Continue Watching carries a concrete resumed source and must never be interposed by a
             // generic preview. Catalog and Library cards can use the quick view, which routes back to
@@ -6654,14 +6656,14 @@ private struct PosterRailBody: View {
                                          resumeSeconds: item.resumeSeconds, menu: menu,
                                          isWatched: showWatchedBadges && watchedIDs.contains(item.id),
                                          onDetails: onDetails.map { od in { od(item) } },
-                                         privateArtwork: accessibilityProvenance != nil,
+                                         privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly,
                                          presentation: fixtureCardPresentation(item))
                 } else {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
                                   releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
                                   onDetails: onDetails.map { od in { od(item) } },
-                                  privateArtwork: accessibilityProvenance != nil)
+                                  privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly)
                 }
             }
         }
@@ -6748,6 +6750,7 @@ struct PosterRail: View {
     var menu: iOSPosterMenu = .none
     var onDetails: ((RailItem) -> Void)? = nil
     var accessibilityProvenance: String? = nil
+    var serverRow = false
     var showWatchedBadges: Bool = false
     var onReachEnd: (() -> Void)? = nil
     #if os(macOS)
@@ -6759,14 +6762,14 @@ struct PosterRail: View {
         #if os(macOS)
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
-                       accessibilityProvenance: accessibilityProvenance,
+                       accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
                        showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd, macFocus: macFocus
         )
         #else
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
-                       accessibilityProvenance: accessibilityProvenance,
+                       accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
                        showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd)
         #endif
@@ -7109,6 +7112,7 @@ private struct CinemaPosterCardBody: View {
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
+    var serverTitleOnly = false
     let presentation: CinemaPosterCardPresentation
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     @Environment(\.horizontalSizeClass) private var hSize
@@ -7166,7 +7170,10 @@ private struct CinemaPosterCardBody: View {
                 // retries, the blank-poster cause). Landscape uses a clean TMDB backdrop (LandscapeArtiOS);
                 // portrait crops the poster to the card so non-2:3 add-on posters fill cleanly (F37).
                 Group {
-                    if presentation.usesInertArtwork {
+                    if serverTitleOnly {
+                        ServerTitleArt(title: displayName, type: type, accent: Theme.Palette.accent,
+                                       showTitle: presentation.hidesLabels)
+                    } else if presentation.usesInertArtwork {
                         WarmCachedPosterImage(url: nil)
                     } else if landscape {
                         if privateArtwork {
@@ -7314,6 +7321,7 @@ struct PosterCardiOS: View {
     var isWatched: Bool = false
     var onDetails: (() -> Void)? = nil
     var privateArtwork = false
+    var serverTitleOnly = false
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var l10n = LocalizedMetadataStore.shared
     @EnvironmentObject private var theme: ThemeManager
@@ -7323,6 +7331,7 @@ struct PosterCardiOS: View {
             id: id, type: type, name: name, poster: poster, fallbackArt: fallbackArt, caption: caption,
             imdbRating: imdbRating, releaseInfo: releaseInfo, progress: progress, resumeSeconds: resumeSeconds,
             menu: menu, isWatched: isWatched, onDetails: onDetails, privateArtwork: privateArtwork,
+            serverTitleOnly: serverTitleOnly,
             presentation: .init(
                 landscape: catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,
                 radius: catalogPrefs.posterRadius, hidesLabels: catalogPrefs.hidePosterLabels,

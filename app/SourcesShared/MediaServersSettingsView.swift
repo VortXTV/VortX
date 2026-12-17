@@ -47,6 +47,13 @@ private struct MSAccountSettings: View {
                         .tint(Theme.Palette.accent)
                         .onValueChange(of: syncLogins) { if owner == MediaServerOwner.current { store.syncLogins = $0 } }
 
+                    Toggle("Look up server posters on Home", isOn: Binding(
+                        get: { store.showHomePosters },
+                        set: { if owner == MediaServerOwner.current { store.showHomePosters = $0 } }))
+                        .tint(Theme.Palette.accent)
+                    Text("Send IMDb IDs and title types to Cinemeta for Recently Added posters. Turn this off to show server titles only for this account on this device.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
                     if ServerEditionPlayback.shared.enabled(owner) ||
                         (ServerEditionPlayback.shared.available && store.servers.contains(where: { !$0.needsReauth })) {
                         Toggle("Remember server versions on this device", isOn: Binding(

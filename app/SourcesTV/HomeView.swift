@@ -646,7 +646,7 @@ struct HomeView: View {
                 Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
             }
             ForEach(mediaServerRails.rails) { rail in
-                StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
+                StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel, serverRowID: rail.id)
             }
         case .importedLists:
             // Imported lists (Integrations -> Import a list): each imported public list paints as its own row.
@@ -1808,6 +1808,7 @@ struct StreamingRow: View {
     let title: String
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
+    var serverRowID: String?
     @EnvironmentObject private var theme: ThemeManager
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
     @ObservedObject private var watchedIndex = WatchedIndex.shared
@@ -1818,12 +1819,21 @@ struct StreamingRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in
+                        let key = serverRowID.map { "\($0):\(item.id)" }
+                        let titleOnly = key != nil && item.poster == nil
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id),
-                                   menu: .catalog,
+                                   menu: .catalog, privateArtwork: titleOnly, serverTitleOnly: titleOnly,
                                    onFocus: focusModel.map { model in
-                                       { model.focus(hero(for: item)) }
+                                       {
+                                           if let key { model.focusServer(key, hero: titleOnly ? nil : hero(for: item)) }
+                                           else { model.focus(hero(for: item)) }
+                                       }
                                    })
+                            .onValueChange(of: item.poster) { _ in
+                                if let key { focusModel?.refreshServer(key, hero: titleOnly ? nil : hero(for: item)) }
+                            }
+                            .onDisappear { if let key { focusModel?.retireServer(key) } }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
