@@ -20,7 +20,7 @@ final class MediaServerCatalogsModel: ObservableObject {
     }
 
     enum State: Error, Sendable {
-        case empty, denied, reconnect, unavailable, noMatchingCards
+        case empty, denied, reconnect, unavailable, unsupported, noMatchingCards
 
         var message: String {
             switch self {
@@ -28,6 +28,7 @@ final class MediaServerCatalogsModel: ObservableObject {
             case .denied: return String(localized: "Access denied by the server.")
             case .reconnect: return String(localized: "Sign in again in Media servers.")
             case .unavailable: return String(localized: "Could not load recent items.")
+            case .unsupported: return String(localized: "This server does not support recently added items.")
             case .noMatchingCards: return String(localized: "No matching title cards.")
             }
         }
@@ -189,15 +190,28 @@ final class MediaServerCatalogsModel: ObservableObject {
     // MARK: Jellyfin / Emby
 
     private nonisolated static func jellyfinRecentlyAdded(_ a: ServerAuth) async throws -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
-        let movies = try await jellyfinLatest(a, includeType: "Movie")
+        // Remember compatibility only for this server and this refresh.
+        var legacy = a.kind == .emby
+        func latest(_ type: String) async throws -> [(imdb: String, title: String)] {
+            do {
+                return try await jellyfinLatest(a, includeType: type, legacy: legacy)
+            } catch State.unsupported where !legacy {
+                legacy = true
+                return try await jellyfinLatest(a, includeType: type, legacy: true)
+            }
+        }
+        let movies = try await latest("Movie")
         try Task.checkCancellation()
-        let shows = try await jellyfinLatest(a, includeType: "Series")
+        let shows = try await latest("Series")
         return (movies, shows)
     }
 
-    private nonisolated static func jellyfinLatest(_ a: ServerAuth, includeType: String) async throws -> [(imdb: String, title: String)] {
-        guard MediaServerResolve.validID(a.userId), var comps = URLComponents(string: "\(a.base)/Users/\(a.userId)/Items/Latest") else { throw State.unavailable }
-        comps.queryItems = [
+    private nonisolated static func jellyfinLatest(_ a: ServerAuth, includeType: String, legacy: Bool) async throws -> [(imdb: String, title: String)] {
+        guard MediaServerResolve.validID(a.userId) else { throw State.unavailable }
+        let scope = legacy ? "/Users/\(a.userId)" : ""
+        guard var comps = URLComponents(string: "\(a.base)\(scope)/Items/Latest") else { throw State.unavailable }
+        let viewer = legacy ? [] : [URLQueryItem(name: "userId", value: a.userId)]
+        comps.queryItems = viewer + [
             URLQueryItem(name: "IncludeItemTypes", value: includeType),
             URLQueryItem(name: "Fields", value: "ProviderIds"),
             URLQueryItem(name: "Limit", value: String(maxItems)),
@@ -218,7 +232,7 @@ final class MediaServerCatalogsModel: ObservableObject {
             var imdb: String? { providerIds?.first(where: { $0.key.lowercased() == "imdb" })?.value }
         }
         guard !Task.isCancelled, await a.owner.allows(a.id) else { throw CancellationError() }
-        let data = try await fetch(req)
+        let data = try await fetch(req, latest: true)
         guard let items = try? JSONDecoder().decode([Item].self, from: data) else { throw State.unavailable }
         return items.compactMap { item in item.imdb.map { ($0, item.name ?? "") } }
     }
@@ -256,12 +270,13 @@ final class MediaServerCatalogsModel: ObservableObject {
 
     // MARK: Shared helpers
 
-    private nonisolated static func fetch(_ request: URLRequest) async throws -> Data {
+    private nonisolated static func fetch(_ request: URLRequest, latest: Bool = false) async throws -> Data {
         let (data, response) = try await MediaServerAuth.client.data(for: request)
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: return data
         case 401: throw State.reconnect
         case 403: throw State.denied
+        case 404, 405: throw latest ? State.unsupported : State.unavailable
         default: throw State.unavailable
         }
     }

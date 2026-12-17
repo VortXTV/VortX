@@ -297,12 +297,23 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
         if (invalidUser(config))
             throw MediaServerProviderException.AuthFailed
         val user = encode(config.userId)
-        val response = http.request(
+        val fields = "IncludeItemTypes=$include&Fields=ProviderIds&Limit=$MAX_ITEMS"
+        suspend fun legacy() = http.request(
             method = "GET",
-            urlString = "$base/Users/$user/Items/Latest?IncludeItemTypes=$include&Fields=ProviderIds&Limit=$MAX_ITEMS",
+            urlString = "$base/Users/$user/Items/Latest?$fields",
             headers = config.accessHeaders(),
         )
+        val response = if (config.kind == MediaServerKind.JELLYFIN) {
+            val latest = http.request(
+                method = "GET",
+                urlString = "$base/Items/Latest?userId=$user&$fields",
+                headers = config.accessHeaders(),
+            )
+            // A fresh request checks the same Home grant again, even on an older server.
+            if (latest.status == 404 || latest.status == 405) legacy() else latest
+        } else legacy()
         requireServerAccess(response.status)
+        if (response.status == 404 || response.status == 405) throw MediaServerProviderException.Unsupported
         if (transient(response.status)) throw TransientFailure()
         check(response.isSuccess) { "Media server HTTP ${response.status}" }
         val raw = response.body.trim()

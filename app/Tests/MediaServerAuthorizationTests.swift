@@ -206,14 +206,19 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    private func isLatest(for user: String) -> Bool {
+        guard let url = request.url else { return false }
+        if url.path == "/home/Users/\(user)/Items/Latest" { return true }
+        return url.path == "/home/Items/Latest" && URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.contains(URLQueryItem(name: "userId", value: user)) == true
+    }
     override func startLoading() {
         let snap = Self.edit { state in
             state.requests.append(request)
             if let path = request.url?.path, state.waitingFor.contains(path) {
                 state.waiting[path] = self
             }
-            let heldPath = state.holdLatestUser.map { "/Users/\($0)/Items/Latest" }
-            if state.hold || heldPath.map({ request.url?.path.hasSuffix($0) == true }) == true { state.held = self }
+            if state.hold || state.holdLatestUser.map({ isLatest(for: $0) }) == true { state.held = self }
             return state
         }
         guard snap.held !== self else { return }
@@ -245,7 +250,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         case "Items": body = #"{"Items":[\#(item)]}"#
         default: body = "{}"
         }
-        let latestStatus = snap.latestStatus.first { url.path.hasSuffix("/Users/\($0.key)/Items/Latest") }?.value
+        let latestStatus = snap.latestStatus.first { isLatest(for: $0.key) }?.value
         let page = Self.edit { $0.pages.isEmpty ? nil : $0.pages.removeFirst() }
         let code = url.path.contains("/expired/") ? 401 : url.path.contains("/denied/") ? 403 : (page?.0 ?? latestStatus ?? snap.status)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
@@ -360,7 +365,51 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(model.rails[0].items.map(\.id) == ["tt1234567"] &&
               ServerFixture.edit { $0.requests.count == 2 && $0.requests.allSatisfy { single($0) } },
               "only returned catalogue IDs with one current carrier each")
+        check(ServerFixture.edit { $0.requests.allSatisfy { req in
+            guard let url = req.url, url.path == "/home/Items/Latest",
+                  let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+            return query.filter { $0.name == "userId" } == [URLQueryItem(name: "userId", value: record.userId)]
+                && query.contains(URLQueryItem(name: "Limit", value: "25"))
+        } }, "Jellyfin requests the supported operation with the current viewer and original prefix")
+        for status in [404, 405] {
+            let legacy = MediaServerCatalogsModel()
+            ServerFixture.reset()
+            ServerFixture.edit { $0.pages = [(status, "{}"), (200, "[]"), (200, "[]")] }
+            legacy.refresh()
+            await legacy.fixtureRefresh?.value
+            let requests = ServerFixture.edit { $0.requests }
+            check(legacy.notices.first?.state == .empty && requests.count == 3 &&
+                  requests.map { $0.url?.path } == ["/home/Items/Latest", "/home/Users/user1/Items/Latest",
+                      "/home/Users/user1/Items/Latest"] && requests.allSatisfy { single($0) },
+                  "unsupported Jellyfin operation \(status) uses legacy for this server only")
+        }
+        for status in [400, 403, 429, 500] {
+            let unavailable = MediaServerCatalogsModel()
+            ServerFixture.reset()
+            ServerFixture.edit { $0.status = status }
+            unavailable.refresh()
+            await unavailable.fixtureRefresh?.value
+            check(ServerFixture.edit { $0.requests.count == 1 } && unavailable.rails.isEmpty,
+                  "Jellyfin HTTP \(status) never tries a different operation")
+        }
+        let oldServer = MediaServerCatalogsModel()
+        ServerFixture.reset()
+        ServerFixture.edit { $0.status = 404 }
+        oldServer.refresh()
+        await oldServer.fixtureRefresh?.value
+        check(oldServer.notices.first?.state == .unsupported && ServerFixture.edit { $0.requests.count == 2 },
+              "two unsupported operations stop and stay distinct from an empty library")
+        let retired = MediaServerCatalogsModel()
+        ServerFixture.reset()
+        ServerFixture.edit { $0.hold = true; $0.status = 405 }
+        retired.refresh()
+        try await wait { ServerFixture.edit { $0.held != nil } }
+        let rejected = ServerFixture.edit { s in s.hold = false; return s }
         CoreBridge.shared.generation = UUID()
+        rejected.held?.respond(rejected)
+        await retired.fixtureRefresh?.value
+        check(ServerFixture.edit { $0.requests.count == 1 } && retired.rails.isEmpty,
+              "an obsolete user cannot request the fallback route")
         check(model.rails.isEmpty, "previous owner hidden immediately without a refresh")
         ServerFixture.reset()
         ServerFixture.edit { $0.hold = true }
@@ -397,7 +446,8 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
             try await wait { model.notices.first?.state == .empty }
             check(ServerFixture.edit {
                 kind == .plex ? $0.requests[0].url?.query?.contains("X-Plex-Token=") == true :
-                    $0.requests[0].value(forHTTPHeaderField: "X-Emby-Token") == token
+                    $0.requests[0].value(forHTTPHeaderField: "X-Emby-Token") == token &&
+                    $0.requests.allSatisfy { $0.url?.path == "/home/Users/user1/Items/Latest" }
             }, "retained \(kind) catalogue transport")
         }
     }
