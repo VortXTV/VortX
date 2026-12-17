@@ -95,6 +95,9 @@ pub enum PlayerState {
 struct Player {
     supervisor: Arc<Mutex<Option<SupervisedChild>>>,
     generation: u64,
+    // A single IPC sample spans multiple property reads. A seek on this same file invalidates it.
+    seek_revision: u64,
+    seeks_pending: usize,
     ipc_path: PathBuf,
     /// Owns and removes the securely-created Unix IPC directory. Windows named pipes have no
     /// filesystem directory, so this remains None there.
@@ -158,13 +161,23 @@ pub fn start_progress_reporter() {
 /// Sample mpv once and forward the position to the sink. A no-op when nothing is playing, the position
 /// is still null during load, or the duration is unknown (so a 0-duration report never lands).
 fn report_position_now() {
-    let Some((generation, path)) = PLAYER.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .map(|player| (player.generation, player.ipc_path.clone()))
+    let Some((generation, revision, path)) = PLAYER.lock().ok().and_then(|guard| {
+        let player = guard.as_ref().filter(|p| p.seeks_pending == 0)?;
+        Some((
+            player.generation,
+            player.seek_revision,
+            player.ipc_path.clone(),
+        ))
     }) else {
         return;
     };
+    // The seek command may return before mpv has left the old clock.
+    if revision != 0 {
+        let seeking = send_ipc(&path, &json!({ "command": ["get_property", "seeking"] }));
+        if seeking.ok().and_then(|reply| reply["data"].as_bool()) != Some(false) {
+            return;
+        }
+    }
     let sample = crate::playback_contract::position(
         |name| {
             let reply = send_ipc(&path, &json!({ "command": ["get_property", name] })).ok()?;
@@ -172,18 +185,31 @@ fn report_position_now() {
         },
         || {
             PLAYER.lock().is_ok_and(|guard| {
-                guard
-                    .as_ref()
-                    .is_some_and(|player| player.generation == generation)
+                guard.as_ref().is_some_and(|player| {
+                    player.generation == generation && player.seek_revision == revision
+                })
             })
         },
     );
     if let Some((time_ms, duration_ms)) = sample {
-        if let Ok(guard) = PROGRESS_SINK.read() {
-            if let Some(sink) = guard.as_ref() {
-                sink(generation, time_ms, duration_ms);
-            }
-        }
+        publish_position(generation, revision, time_ms, duration_ms);
+    }
+}
+
+fn publish_position(generation: u64, revision: u64, time_ms: u64, duration_ms: u64) {
+    // Sampling and enqueue are separate. A seek can complete even while we wait for the sink.
+    // The sink only queues the frontend event. Do not call back into the player or read mpv here.
+    let Ok(guard) = PROGRESS_SINK.read() else {
+        return;
+    };
+    let Some(sink) = guard.as_ref() else { return };
+    let Ok(parked) = PLAYER.lock() else { return };
+    if parked.as_ref().is_some_and(|player| {
+        player.generation == generation
+            && player.seek_revision == revision
+            && player.seeks_pending == 0
+    }) {
+        sink(generation, time_ms, duration_ms);
     }
 }
 
@@ -448,6 +474,8 @@ fn play_native(
         Player {
             supervisor: Arc::clone(&supervisor),
             generation,
+            seek_revision: 0,
+            seeks_pending: 0,
             ipc_path: ipc_path.clone(),
             _ipc_directory: ipc_directory,
         },
@@ -622,7 +650,24 @@ pub fn seek_relative(seconds: f64) -> Result<(), String> {
         if !seconds.is_finite() || seconds.abs() > MAX_RELATIVE_SEEK_SECONDS {
             return Err("relative seek must be finite and within 24 hours".to_owned());
         }
-        command(&json!({ "command": ["seek", seconds, "relative"] })).map(|_| ())
+        // Keep the command bound to this generation, without holding the player lock across IPC.
+        let (generation, path) = {
+            let mut guard = PLAYER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let player = guard.as_mut().ok_or("no player is running")?;
+            player.seek_revision = player.seek_revision.wrapping_add(1);
+            player.seeks_pending += 1;
+            (player.generation, player.ipc_path.clone())
+        };
+        let result = send_ipc(&path, &json!({ "command": ["seek", seconds, "relative"] }));
+        let mut guard = PLAYER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(player) = guard.as_mut().filter(|p| p.generation == generation) {
+            player.seeks_pending -= 1;
+        }
+        result.map(|_| ())
     }
 }
 
@@ -1079,6 +1124,8 @@ mod tests {
             Player {
                 supervisor: Arc::new(Mutex::new(Some(SupervisedChild::unsupervised(child)))),
                 generation,
+                seek_revision: 0,
+                seeks_pending: 0,
                 ipc_path: ipc_directory.path().join("mpv.sock"),
                 _ipc_directory: Some(ipc_directory),
             },
@@ -1481,6 +1528,102 @@ mod tests {
         assert!(seek_relative(24.0 * 60.0 * 60.0 + 1.0).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_position_read_cannot_span_a_seek_on_the_same_player() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::thread;
+
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let request = |expected: Value| -> UnixStream {
+            let start = Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < IPC_IO_TIMEOUT =>
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("waiting for {expected}: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(IPC_IO_TIMEOUT)).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["command"],
+                expected
+            );
+            stream
+        };
+        let reply = |mut socket: UnixStream, data: Value| {
+            writeln!(socket, "{}", json!({"error":"success","data":data})).unwrap();
+        };
+        let (tx, rx) = mpsc::channel();
+        set_progress_sink(Box::new(move |g, t, d| tx.send((g, t, d)).unwrap()));
+        let generation = NEXT_PLAYER_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let player = Player {
+            supervisor: Arc::new(Mutex::new(None)),
+            generation,
+            seek_revision: 0,
+            seeks_pending: 0,
+            ipc_path: path,
+            _ipc_directory: Some(directory),
+        };
+        assert!(PLAYER.lock().unwrap().replace(player).is_none());
+
+        let reading = thread::spawn(report_position_now);
+        reply(request(json!(["get_property", "time-pos"])), json!(96.0));
+        let duration = request(json!(["get_property", "duration"]));
+        let seek = thread::spawn(|| seek_relative(-60.0));
+        let command = request(json!(["seek", -60.0, "relative"]));
+        // There must be no property request while either seek is outstanding, even if one fails.
+        let next_seek = thread::spawn(|| seek_relative(-20.0));
+        let mut next = request(json!(["seek", -20.0, "relative"]));
+        writeln!(next, "{}", json!({"error":"command failed"})).unwrap();
+        assert!(next_seek.join().unwrap().is_err());
+        report_position_now();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        reply(command, Value::Null);
+        seek.join().unwrap().unwrap();
+        reply(duration, json!(100.0));
+        reading.join().unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "pre-seek progress escaped after rewind"
+        );
+
+        // This sample passed both property reads just before seek, then waited to enqueue.
+        publish_position(generation, 0, 96_000, 100_000);
+        assert!(
+            rx.try_recv().is_err(),
+            "late pre-seek sample reached the sink"
+        );
+
+        for seeking in [true, false] {
+            let reading = thread::spawn(report_position_now);
+            reply(request(json!(["get_property", "seeking"])), json!(seeking));
+            if !seeking {
+                reply(request(json!(["get_property", "time-pos"])), json!(36.0));
+                reply(request(json!(["get_property", "duration"])), json!(100.0));
+            }
+            reading.join().unwrap();
+            if seeking {
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        assert_eq!(rx.try_recv().unwrap(), (generation, 36_000, 100_000));
+        PLAYER.lock().unwrap().take();
+        PROGRESS_SINK.write().unwrap().take();
+    }
+
     #[test]
     fn stop_during_spawn_waits_then_removes_the_parked_child() {
         let _guard = TEST_GUARD
@@ -1632,6 +1775,8 @@ mod tests {
             Player {
                 supervisor: Arc::clone(&supervisor),
                 generation,
+                seek_revision: 0,
+                seeks_pending: 0,
                 ipc_path: ipc_directory.path().join("mpv.sock"),
                 _ipc_directory: Some(ipc_directory),
             },
