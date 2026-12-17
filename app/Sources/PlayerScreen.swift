@@ -2561,6 +2561,7 @@ struct PlayerScreen: View {
     /// This screen's identity in FullscreenPlaybackGate, so a repeated onAppear counts it once.
     @State private var playbackGateToken = UUID()
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
+    @State private var pendingPlayerStep: PlayerSeekStep<PlayerLoadToken>?
     @State private var aetherProgressOwner: PlayerLoadToken?
     /// Only the existing receiver progress callback can mint this receipt. Its original
     /// source/account/load currency is rechecked before a Cast exit retires the manager.
@@ -5116,16 +5117,23 @@ struct PlayerScreen: View {
                         togglePause: { viewerToggleFromWatchPartyInput() },
                         seekBy: { delta in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
-                            if let visible = currentSkip, !visible.contains(currentTime + delta) { currentSkip = nil }
-                            if handleDeferredResumeUserSeek(.relative(delta)) { return }
+                            let step = playerStep(by: delta)
+                            let target = step?.target ?? currentTime + delta
+                            if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
+                            if handleDeferredResumeUserSeek(.relative(delta)) { pendingPlayerStep = nil; return }
                             cancelPendingResumeForUserSeek()
-                            let target = currentTime + delta
-                            coordinator.player?.seek(by: delta)
+                            if let step, step.replacesPending || coordinator.player is AVPlayerEngineController {
+                                coordinator.player?.seek(to: step.target)
+                            } else {
+                                coordinator.player?.seek(by: delta)
+                            }
+                            rememberDispatchedStep(step)
                             if target.isFinite { publishWatchPartyControl("seek", position: max(0, target)) }
                         },
                         seekTo: { position in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
                             if let visible = currentSkip, !visible.contains(position) { currentSkip = nil }
+                            pendingPlayerStep = nil
                             if handleDeferredResumeUserSeek(.absolute(position)) { return }
                             cancelPendingResumeForUserSeek()
                             coordinator.player?.seek(to: position)
@@ -5140,6 +5148,16 @@ struct PlayerScreen: View {
                     startStallWatchdog()            // arm mid-playback freeze detection
                     fetchSkipTimestamps()           // crowd intro/outro spans (disk-cached, non-blocking)
                     fetchAddonSubtitles()
+                }
+                var landedStep = false
+                if let step = pendingPlayerStep {
+                    let generation = (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0
+                    let receipt = step.receipt(owner: event.loadToken, generation: generation, position: d,
+                                               physical: event.positionSettled, attributed: event.transportSettled,
+                                               now: ProcessInfo.processInfo.systemUptime)
+                    if receipt == .retired || receipt == .landed { pendingPlayerStep = nil }
+                    guard event.positionSettled, receipt != .waiting else { return }
+                    landedStep = receipt == .landed
                 }
                 if !scrubbing {
                     currentTime = d
@@ -5191,8 +5209,10 @@ struct PlayerScreen: View {
                     // Live streams must NOT write a resume offset: their "position" is just elapsed
                     // wall-clock of the buffer, and persisting it would make a later open seek into a
                     // bogus offset (or drop a fake Continue-Watching entry).
-                    if automaticHistoryAllowed, !effectivelyLive,
-                       duration > 0, d - lastReported >= 20 || pendingAetherSeekProgressOwner == event.loadToken {   // push progress ~every 20s, the tvOS cadence
+                    if landedStep && !isAetherEngineActive {
+                        reportSeek(d)
+                    } else if automaticHistoryAllowed, !effectivelyLive,
+                       duration > 0, landedStep || d - lastReported >= 20 || pendingAetherSeekProgressOwner == event.loadToken {   // push progress ~every 20s, the tvOS cadence
                         // Each report is a full native-engine transaction (state hydrate + validation), so a
                         // 5 s cadence kept a core busy during playback. Pause, seek and exit still report at once.
                         pendingAetherSeekProgressOwner = nil
@@ -12053,9 +12073,26 @@ struct PlayerScreen: View {
     /// The seek-step setting as seconds, falling back to 10 if the stored value is somehow unparsable.
     private var seekStepSeconds: Double { Double(seekStep) ?? 10 }
 
+    private func playerStep(by delta: Double) -> PlayerSeekStep<PlayerLoadToken>? {
+        guard !effectivelyLive else { return nil }
+        return PlayerSeekStep(
+            owner: coordinator.player?.activeLoadToken,
+            generation: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
+            position: currentTime, delta: delta, limit: duration - 1,
+            now: ProcessInfo.processInfo.systemUptime, previous: pendingPlayerStep)
+    }
+
+    private func rememberDispatchedStep(_ step: PlayerSeekStep<PlayerLoadToken>?) {
+        let av = coordinator.player as? AVPlayerEngineController
+        pendingPlayerStep = step?.afterDispatch(
+            owner: coordinator.player?.activeLoadToken, generation: av?.currentItemGeneration ?? 0,
+            requestedSource: av?.pendingRequestedSourcePositionSeconds)
+    }
+
     /// A9: single logged choke point for a seek so the exportable trail shows every jump (reason, from, to,
     /// duration). maybeResume / nudgeResume and the automatic-skip path log their own dedicated lines.
     private func issueSeek(to target: Double, reason: String) {
+        pendingPlayerStep = nil
         #if VORTX_AETHER_ENGINE
         let handlerStart = DispatchTime.now().uptimeNanoseconds
         #endif
@@ -12097,13 +12134,16 @@ struct PlayerScreen: View {
 
     private func seekBy(_ delta: Double) {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { googleCast.seek(by: delta); return }
+        if googleCast.state.owned { pendingPlayerStep = nil; googleCast.seek(by: delta); return }
         #endif
-        if handleDeferredResumeUserSeek(.relative(delta)) { scheduleHide(); return }
-        let target = min(max(currentTime + delta, 0), max(duration - 1, 0))
+        guard delta.isFinite, currentTime.isFinite else { return }
+        if handleDeferredResumeUserSeek(.relative(delta)) { pendingPlayerStep = nil; scheduleHide(); return }
+        let step = playerStep(by: delta)
+        let target = step?.target ?? min(max(currentTime + delta, 0), max(duration - 1, 0))
         issueSeek(to: target, reason: "relative")
-        currentTime = target
-        reportSeek(target)
+        rememberDispatchedStep(step)
+        // Wait for the mounted player's clock before changing history, including for a rewind.
+        if step == nil { currentTime = target }
         publishWatchPartyControl("seek", position: target)
         scheduleHide()
     }

@@ -564,6 +564,7 @@ struct TVPlayerView: View {
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
+    @State private var pendingPlayerStep: PlayerSeekStep<PlayerLoadToken>?
     @State private var aetherProgressOwner: PlayerLoadToken?
     @State private var lastSaved = -1.0               // last position persisted (throttle)
     @State private var showInfo = true
@@ -2960,6 +2961,16 @@ struct TVPlayerView: View {
                     // fetch runs); the duration-event call remains for streams that deliver it first.
                     fetchAddonSubtitles()
                 }
+                var landedStep = false
+                if let step = pendingPlayerStep {
+                    let generation = (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0
+                    let receipt = step.receipt(owner: event.loadToken, generation: generation, position: d,
+                                               physical: event.positionSettled, attributed: event.transportSettled,
+                                               now: ProcessInfo.processInfo.systemUptime)
+                    if receipt == .retired || receipt == .landed { pendingPlayerStep = nil }
+                    guard event.positionSettled, receipt != .waiting else { return }
+                    landedStep = receipt == .landed
+                }
                 // Seek-in-flight guard (see the state declaration): drop stale pre-seek ticks so they
                 // cannot clobber the freshly committed position; everything downstream of a tick
                 // (progress saves, watched-at-90%, skip spans) waits with it. The RAW position is recorded
@@ -3039,7 +3050,7 @@ struct TVPlayerView: View {
                 // to the engine - a live stream has no meaningful watch position.
                 if assetSanityAccepted, !isCurrentLiveStream, let historyDuration,
                    skipTimeline.permitsHistory(at: d, duration: historyDuration, pending: skipTimingPending),
-                   (lastSaved < 0 || abs(d - lastSaved) >= 20 || pendingAetherSeekProgressOwner == event.loadToken) {   // persist ~every 20s
+                   (landedStep || lastSaved < 0 || abs(d - lastSaved) >= 20 || pendingAetherSeekProgressOwner == event.loadToken) {   // persist ~every 20s
                     pendingAetherSeekProgressOwner = nil
                     lastSaved = d
                     saveProgress(at: d)
@@ -14911,11 +14922,24 @@ struct TVPlayerView: View {
         showControls()
     }
 
-    /// A9: single logged choke point for an ABSOLUTE seek so the exportable trail shows every jump (reason,
-    /// from, to, duration). Relative ±skips stay on `seek(by:)` below to keep their no-cache-hold behavior
-    /// (an absolute `seek(to:)` arms the cache hold and empties the forward buffer, which a small hop must
-    /// not), but they emit the same line for a complete trail. maybeResume logs its own resume line.
+    private func playerStep(by delta: Double) -> PlayerSeekStep<PlayerLoadToken>? {
+        guard !isCurrentLiveStream else { return nil }
+        return PlayerSeekStep(
+            owner: coordinator.player?.activeLoadToken,
+            generation: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
+            position: currentTime, delta: delta, limit: duration,
+            now: ProcessInfo.processInfo.systemUptime, previous: pendingPlayerStep)
+    }
+
+    private func rememberDispatchedStep(_ step: PlayerSeekStep<PlayerLoadToken>?) {
+        let av = coordinator.player as? AVPlayerEngineController
+        pendingPlayerStep = step?.afterDispatch(
+            owner: coordinator.player?.activeLoadToken, generation: av?.currentItemGeneration ?? 0,
+            requestedSource: av?.pendingRequestedSourcePositionSeconds)
+    }
+
     private func issueSeek(to target: Double, reason: String) {
+        pendingPlayerStep = nil
         #if VORTX_AETHER_ENGINE
         let handlerStart = DispatchTime.now().uptimeNanoseconds
         #endif
@@ -14950,9 +14974,12 @@ struct TVPlayerView: View {
     private func seek(_ delta: Double) {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         subtitleTiming.playbackSeeked()
-        let partyTarget = currentTime.isFinite && delta.isFinite ? max(0, currentTime + delta) : Double.nan
+        guard delta.isFinite, currentTime.isFinite else { return }
+        let step = playerStep(by: delta)
+        let partyTarget = step?.target ?? max(0, currentTime + delta)
         if let visible = currentSkip, !visible.contains(partyTarget) { currentSkip = nil }
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            pendingPlayerStep = nil
             shareWatchPartyControl("seek", at: partyTarget)
             flashControls(); return
         }
@@ -14960,9 +14987,16 @@ struct TVPlayerView: View {
         suppressRapidBufferingRecovery(reason: "user relative seek")
         DiagnosticsLog.log(
             "playback",
-            String(format: "seek reason=relative from=%.3f to=%.3f duration=%.3f", currentTime, currentTime + delta, duration)
+            String(format: "seek reason=relative from=%.3f to=%.3f duration=%.3f", currentTime, partyTarget, duration)
         )
-        coordinator.player?.seek(by: delta)
+        // Use an absolute source destination for an AV remount, a pending scrub or a repeated jump.
+        if let step, step.replacesPending || inFlightSeekTarget != nil || coordinator.player is AVPlayerEngineController {
+            inFlightSeekTarget = nil
+            coordinator.player?.seek(to: step.target)
+        } else {
+            coordinator.player?.seek(by: delta)
+        }
+        rememberDispatchedStep(step)
         shareWatchPartyControl("seek", at: partyTarget)
         flashControls()
     }
