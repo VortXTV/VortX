@@ -25,9 +25,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
@@ -35,6 +37,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import com.vortx.android.ui.theme.VortXGlass
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.max
@@ -172,7 +175,6 @@ internal fun StyledScrubber(
     tvSeekStepMs: Long = 0L,
     onTvSeekBy: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier,
-    trackColor: Color = Color.White.copy(alpha = 0.22f),
 ) {
     // Continuous motion clock (seconds, monotonic, never resets), paused for static styles and while the
     // caller freezes motion (e.g. playback paused). withInfiniteAnimationFrameMillis calls back every frame
@@ -255,20 +257,47 @@ internal fun StyledScrubber(
                 progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)
             }
     ) {
-        drawSeekBar(style, timeSeconds, progress, accent, trackColor)
-        drawBufferedBand(progress, buffered, trackColor)
-        drawSkipBands(durationSeconds, skipBands)
-        drawChapterTicks(durationSeconds, chapterStartsSeconds)
-        drawKnob(progress, accent)
+        drawScrubber(style, timeSeconds, progress, buffered, durationSeconds, accent, chapterStartsSeconds, skipBands)
     }
+}
+
+internal fun DrawScope.drawScrubber(
+    style: SeekBarStyle,
+    timeSeconds: Double,
+    progress: Float,
+    buffered: Float,
+    durationSeconds: Double,
+    accent: Color,
+    chapterStartsSeconds: List<Double>,
+    skipBands: List<SkipBand>,
+) {
+    // Give dark profile colours more lift while preserving the hue of already bright ones.
+    val brightness = accent.red * .21f + accent.green * .72f + accent.blue * .07f
+    val played = Color.White.copy(alpha = max(.16f, .52f - .7f * brightness)).compositeOver(accent)
+    drawSeekBar(style, timeSeconds, progress, played, Color.White.copy(alpha = VortXGlass.seekRemainingAlpha))
+    drawBufferedBand(progress, buffered)
+    drawSkipBands(durationSeconds, skipBands)
+    drawChapterTicks(durationSeconds, chapterStartsSeconds)
+    drawKnob(progress, played)
 }
 
 // ---------------------------------------------------------------------------------------------------
 // Overlays shared by every style (buffered band, skip bands, chapter ticks, knob).
 // ---------------------------------------------------------------------------------------------------
 
-/** The grey loaded-but-not-yet-played hint, from the playhead to the buffered edge. Apple `bufferedBand`. */
-private fun DrawScope.drawBufferedBand(progress: Float, buffered: Float, track: Color) {
+// One narrow under-stroke follows the actual artwork, including gaps between bars.
+// Its lower edge is slightly deeper so the controls float even over a white video frame.
+private val railEdge = Color.Black.copy(alpha = .80f)
+
+private fun DrawScope.raisedBar(color: Color, topLeft: Offset, size: Size, cornerRadius: CornerRadius) {
+    val edge = max(1f, this.size.height * .03f)
+    drawRoundRect(railEdge, topLeft - Offset(edge, edge * .5f),
+        Size(size.width + edge * 2f, size.height + edge * 2f), CornerRadius(cornerRadius.x + edge))
+    drawRoundRect(color, topLeft, size, cornerRadius)
+}
+
+/** Loaded but not yet played, from the playhead to the buffered edge. */
+private fun DrawScope.drawBufferedBand(progress: Float, buffered: Float) {
     if (buffered <= progress) return
     val h = size.height
     val th = max(3f, h * 0.30f)
@@ -277,8 +306,8 @@ private fun DrawScope.drawBufferedBand(progress: Float, buffered: Float, track: 
     val endX = size.width * min(1f, buffered)
     val bw = max(0f, endX - startX)
     if (bw <= 0.5f) return
-    drawRoundRect(
-        color = Color.White.copy(alpha = 0.42f),
+    raisedBar(
+        color = Color.White.copy(alpha = VortXGlass.seekBufferedAlpha),
         topLeft = Offset(startX, y),
         size = Size(bw, th),
         cornerRadius = CornerRadius(th / 2f),
@@ -287,17 +316,18 @@ private fun DrawScope.drawBufferedBand(progress: Float, buffered: Float, track: 
 
 /** Translucent coloured bands for skippable intro/recap/credits/preview segments, over the track. */
 private fun DrawScope.drawSkipBands(durationSeconds: Double, bands: List<SkipBand>) {
-    if (durationSeconds <= 0.0 || bands.isEmpty()) return
+    if (!durationSeconds.isFinite() || durationSeconds <= 0.0 || bands.isEmpty()) return
     val h = size.height
     val th = max(4f, h * 0.5f)
     val y = (h - th) / 2f
     bands.forEach { band ->
+        if (!band.startSeconds.isFinite() || !band.endSeconds.isFinite()) return@forEach
         val start = (band.startSeconds / durationSeconds).toFloat().coerceIn(0f, 1f)
         val end = (band.endSeconds / durationSeconds).toFloat().coerceIn(0f, 1f)
         val bw = max(0f, (end - start) * size.width)
         if (bw <= 0.5f) return@forEach
-        drawRoundRect(
-            color = band.color.copy(alpha = 0.55f),
+        raisedBar(
+            color = band.color.copy(alpha = VortXGlass.seekSegmentAlpha),
             topLeft = Offset(size.width * start, y),
             size = Size(bw, th),
             cornerRadius = CornerRadius(th / 4f),
@@ -307,12 +337,13 @@ private fun DrawScope.drawSkipBands(durationSeconds: Double, bands: List<SkipBan
 
 /** Thin vertical ticks at chapter boundaries (the interior ones; the 0 and end edges are skipped). */
 private fun DrawScope.drawChapterTicks(durationSeconds: Double, chapterStartsSeconds: List<Double>) {
-    if (durationSeconds <= 0.0 || chapterStartsSeconds.size < 2) return
+    if (!durationSeconds.isFinite() || durationSeconds <= 0.0 || chapterStartsSeconds.size < 2) return
     val h = size.height
     chapterStartsSeconds.forEach { startSec ->
         val f = (startSec / durationSeconds).toFloat()
-        if (f <= 0.001f || f >= 0.999f) return@forEach
+        if (!f.isFinite() || f <= 0.001f || f >= 0.999f) return@forEach
         val x = size.width * f
+        drawLine(railEdge, Offset(x, h * .15f), Offset(x, h * .85f + 1f), strokeWidth = 4f)
         drawLine(
             color = Color.White.copy(alpha = 0.85f),
             start = Offset(x, h * 0.15f),
@@ -327,6 +358,7 @@ private fun DrawScope.drawKnob(progress: Float, accent: Color) {
     val cx = size.width * progress
     val cy = size.height / 2f
     drawCircle(color = accent.copy(alpha = 0.35f), radius = size.height * 0.42f, center = Offset(cx, cy))
+    drawCircle(railEdge, radius = size.height * .32f, center = Offset(cx, cy + size.height * .025f))
     drawCircle(color = accent, radius = size.height * 0.26f, center = Offset(cx, cy))
     drawCircle(color = Color.White, radius = size.height * 0.18f, center = Offset(cx, cy))
 }
@@ -360,7 +392,7 @@ private fun DrawScope.capsule(p: Float, accent: Color, track: Color, thickness: 
     val h = size.height
     val th = max(4f, h * 0.42f * thickness)
     val y = (h - th) / 2f
-    drawRoundRect(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
+    raisedBar(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
     val fw = max(0f, w * p)
     if (glow > 0f) {
         // Layered translucent halo (blur approximation): two wider, fainter fills under the crisp one.
@@ -393,6 +425,7 @@ private fun DrawScope.wave(t: Double, p: Float, accent: Color, track: Color) {
             x += 2f
         }
     }
+    translate(top = .5f) { drawPath(curve, railEdge, style = Stroke(width = 6f)) }
     drawPath(curve, track, style = Stroke(width = 3f))
     clipRect(right = max(0.1f, w * p)) {
         drawPath(curve, accent, style = Stroke(width = 3.5f))
@@ -405,9 +438,10 @@ private fun DrawScope.heartbeat(t: Double, p: Float, accent: Color, track: Color
     val h = size.height
     val mid = h / 2f
     val amp = h * 0.40f
+    drawLine(railEdge, Offset(0f, mid + .5f), Offset(w, mid + .5f), strokeWidth = 5f)
     drawLine(track, Offset(0f, mid), Offset(w, mid), strokeWidth = 2.5f)
     clipRect(right = max(0.1f, w * p)) {
-        drawLine(accent.copy(alpha = 0.5f), Offset(0f, mid), Offset(w * p, mid), strokeWidth = 2.5f)
+        drawLine(accent, Offset(0f, mid), Offset(w * p, mid), strokeWidth = 2.5f)
     }
     val sx = ((t * 0.45) % 1.0).toFloat() * w
     val spike = Path().apply {
@@ -416,6 +450,7 @@ private fun DrawScope.heartbeat(t: Double, p: Float, accent: Color, track: Color
             -18f to 0f, -10f to amp * 0.2f, -4f to -amp, 2f to amp * 0.5f, 8f to 0f, 42f to 0f,
         ).forEach { (dx, dy) -> lineTo(sx + dx, mid + dy) }
     }
+    translate(top = .5f) { drawPath(spike, railEdge, style = Stroke(width = 5f)) }
     drawPath(spike, accent, style = Stroke(width = 3f))
     drawCircle(Color.White, radius = 3f, center = Offset(sx, mid))
 }
@@ -427,7 +462,7 @@ private fun DrawScope.ripple(t: Double, p: Float, accent: Color, track: Color) {
     val mid = h / 2f
     val th = max(4f, h * 0.34f)
     val y = (h - th) / 2f
-    drawRoundRect(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
+    raisedBar(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
     drawRoundRect(accent, Offset(0f, y), Size(max(0f, w * p), th), CornerRadius(th / 2f))
     val cx = w * p
     val maxR = h * 1.7f
@@ -454,6 +489,7 @@ private fun DrawScope.beads(t: Double, p: Float, accent: Color, track: Color) {
         val played = cx <= w * p
         val boost = if (played) max(0f, 1 - abs(cx - hx) / 36f) else 0f
         val rad = r * (if (played) 1.0f + 0.5f * boost else 0.7f)
+        drawCircle(railEdge, radius = rad + 1f, center = Offset(cx, mid + .5f))
         drawCircle(if (played) accent else track, radius = rad, center = Offset(cx, mid))
     }
 }
@@ -473,7 +509,7 @@ private fun DrawScope.equalizer(t: Double, p: Float, accent: Color, track: Color
         val base = if (played) 0.35f else 0.18f
         val amp = if (played) 0.55f else 0.12f
         val bh = h * (base + amp * (0.5f + 0.5f * sin(t * freq + phase).toFloat()))
-        drawRoundRect(
+        raisedBar(
             if (played) accent else track,
             Offset(cx - bw / 2f, (h - bh) / 2f),
             Size(bw, bh),
@@ -489,7 +525,7 @@ private fun DrawScope.comet(t: Double, p: Float, accent: Color, track: Color, ne
     val mid = h / 2f
     val th = if (neon) max(5f, h * 0.4f) else max(4f, h * 0.28f)
     val y = (h - th) / 2f
-    drawRoundRect(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
+    raisedBar(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
     val headX = w * p
     if (neon) {
         drawRoundRect(accent.copy(alpha = 0.35f), Offset(0f, y - 4f), Size(headX, th + 8f), CornerRadius((th + 8f) / 2f))
@@ -515,7 +551,7 @@ private fun DrawScope.gradientSweep(t: Double, p: Float, accent: Color, track: C
     val h = size.height
     val th = max(5f, h * 0.42f)
     val y = (h - th) / 2f
-    drawRoundRect(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
+    raisedBar(track, Offset(0f, y), Size(w, th), CornerRadius(th / 2f))
     val fw = max(0.1f, w * p)
     clipRect(right = fw, top = y, bottom = y + th) {
         drawRoundRect(accent.copy(alpha = 0.75f), Offset(0f, y), Size(fw, th), CornerRadius(th / 2f))
@@ -531,7 +567,7 @@ private fun DrawScope.liquid(t: Double, p: Float, accent: Color, track: Color) {
     val h = size.height
     val th = max(8f, h * 0.72f)
     val top = (h - th) / 2f
-    drawRoundRect(track, Offset(0f, top), Size(w, th), CornerRadius(th / 2f))
+    raisedBar(track, Offset(0f, top), Size(w, th), CornerRadius(th / 2f))
     val fw = max(0.1f, w * p)
     clipRect(right = fw, top = top, bottom = top + th) {
         val baseY = top + th * 0.2f
@@ -567,7 +603,7 @@ private fun DrawScope.runner(t: Double, p: Float, accent: Color, track: Color) {
         if (boost > 0f) {
             drawRoundRect(accent.copy(alpha = boost * 0.5f), Offset(cx - bw / 2f - 3f, y - 3f), Size(bw + 6f, bh + 6f), CornerRadius(bh / 2f))
         }
-        drawRoundRect(if (played) accent else track, Offset(cx - bw / 2f, y), Size(bw, bh), CornerRadius(bh / 2f))
+        raisedBar(if (played) accent else track, Offset(cx - bw / 2f, y), Size(bw, bh), CornerRadius(bh / 2f))
     }
 }
 
@@ -585,7 +621,7 @@ private fun DrawScope.spectrum(t: Double, p: Float, accent: Color, track: Color)
         val env = if (played) 0.92f else 0.4f
         val mod = (0.7 + 0.3 * sin(t * 4 + i * 0.5)).toFloat()
         val th = h * env * mod
-        drawRoundRect(
+        raisedBar(
             if (played) accent else track,
             Offset(cx - tw / 2f, mid - th / 2f),
             Size(tw, th),

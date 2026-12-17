@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -22,7 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.vortx.android.home.HubCategoryKey
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 
 /// Settings > Home & Discover (SET-3, Apple `iOSSettingsView.swift:1640-1672`). Content toggles + the
@@ -77,7 +76,7 @@ fun HomeDiscoverSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier
                 title = { Text("Home & Discover", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
             )

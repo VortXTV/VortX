@@ -28,13 +28,17 @@ class SourceBadgeLayoutContractTest {
         )
         order.forEach { assertTrue("Missing badge: $it", cluster.contains(it)) }
         assertTrue("Badges keep the spec order", order.map(cluster::indexOf).zipWithNext().all { (a, b) -> a < b })
-        assertTrue(source.contains("style = VortXTheme.type.label.copy(color = colors.textTertiary)"))
+        val facts = source.substringAfter("text = facts.joinToString").substringBefore("} else {")
+        assertTrue("Active facts are bright and disabled metadata stays muted",
+            facts.contains("color = if (enabled) colors.textPrimary else colors.textTertiary"))
     }
 
     @Test
     fun `status and quality badges read cream on clear glass and only quality carries an edge`() {
         val badge = read(ui + "components/Poster.kt").substringAfter("fun Badge(").substringBefore("\n}\n")
-        assertTrue(badge.contains("if (style == BadgeStyle.Neutral) colors.textSecondary else colors.textPrimary"))
+        assertTrue("All badges use the bright label", badge.contains("color = colors.textPrimary"))
+        assertTrue("Status remains legible without another fill",
+            badge.contains("shadow = if (style == BadgeStyle.Status) VortXGlass.inkShadow else null"))
         assertTrue(badge.contains("val tint = colors.control"))
         assertTrue(badge.contains("BadgeStyle.Status -> Modifier.background(tint, VortXShapes.pill)"))
         assertTrue(badge.contains(".border(1.dp, colors.accent, VortXShapes.pill)"))

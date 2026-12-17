@@ -200,7 +200,9 @@ class SourceQuickFilterCallerContractTest {
         listOf("jumpLease = null", "jumpGroupKey = null", "jumpRevision++", "pinMenuFor = null").forEach { assertTrue(change.contains(it)) }
         listOf("onPlay(", "onSortChange(", "onAudioLanguageHintChange(").forEach { assertFalse(change.contains(it)) }
         assertTrue(caller.contains("item(key = \"source-quick-filters\")"))
-        assertTrue(caller.contains("TvFilterChip(label = label, selected = selected, onClick = click)"))
+        val chip = between(caller, "item(key = \"source-quick-filters\")", "\n        }")
+        assertTrue(chip.contains("TvFilterChip(label = label, selected = selected, onClick = click,"))
+        assertTrue(chip.contains("idleAlpha = VortXGlass.sourceFillAlpha)"))
         // Empty-filter result cannot take the original no-sources early-return path and hide its reset.
         assertTrue(content.indexOf("if (total == 0)") < content.indexOf("TvSourceControlsRow("))
         assertFalse(content.contains("if (facetCount == 0) {\n        // Done"))

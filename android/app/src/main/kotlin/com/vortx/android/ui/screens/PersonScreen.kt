@@ -36,7 +36,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,6 +59,7 @@ import com.vortx.android.person.PersonSeed
 import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -361,12 +361,13 @@ private fun PersonBackChip(onBack: () -> Unit, modifier: Modifier = Modifier) {
             .padding(VortXTheme.spacing.md)
             .vortxGlass(
                 shape = VortXShapes.chip,
-                fillAlpha = VortXGlass.pillFillAlpha,
+                fillAlpha = VortXGlass.navigationFillAlpha,
+                highlight = 0.35f,
                 shadow = VortXGlass.Shadow.pill,
             ),
     ) {
         IconButton(onClick = onBack) {
-            Icon(VortXIcons.back, contentDescription = "Back", tint = Color.White)
+            GlassIcon(VortXIcons.back, contentDescription = "Back", tint = Color.White)
         }
     }
 }

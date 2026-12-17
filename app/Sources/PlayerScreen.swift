@@ -351,7 +351,7 @@ private struct PlayerBufferedBand: View {
             if ahead > head {
                 let sx = sliderInset + CGFloat(head) * trackWidth
                 let width = CGFloat(ahead - head) * trackWidth
-                Capsule().fill(.white.opacity(0.42))
+                Capsule().fill(.white.opacity(VortXGlass.seekBuffered))
                     .frame(width: max(1, width), height: 3)
                     .position(x: sx + max(1, width) / 2, y: height / 2)
                     .allowsHitTesting(false)
@@ -431,7 +431,7 @@ private struct PlayerChapterMarkers: View {
 
     var body: some View {
         ForEach(fractions, id: \.self) { fraction in
-            Capsule().fill(.white.opacity(0.55))
+            Capsule().fill(.white.opacity(0.88))
                 .frame(width: 2, height: 8)
                 .position(x: sliderInset + CGFloat(fraction) * trackWidth, y: height / 2)
         }
@@ -453,10 +453,10 @@ private struct PlayerSkipTimelineBands: View {
                 let end = CGFloat(segment.end / duration)
                 let x = 10 + start * trackWidth
                 let width = max(2, (end - start) * trackWidth)
-                Capsule().fill(segment.kind == .intro ? Color.cyan.opacity(0.45)
-                               : segment.kind == .recap ? Color.yellow.opacity(0.45)
-                               : segment.kind == .credits ? Color.purple.opacity(0.45)
-                               : Color.orange.opacity(0.45))
+                Capsule().fill(segment.kind == .intro ? Color.cyan.opacity(VortXGlass.seekSegment)
+                               : segment.kind == .recap ? Color.yellow.opacity(VortXGlass.seekSegment)
+                               : segment.kind == .credits ? Color.purple.opacity(VortXGlass.seekSegment)
+                               : Color.orange.opacity(VortXGlass.seekSegment))
                     .frame(width: width, height: 5)
                     .position(x: x + width / 2, y: size.height / 2)
             }
@@ -480,7 +480,7 @@ private struct PlayerEditedSegmentMarkers: View {
             let width = max(2, endX - x)
             let y = size.height / 2
             ZStack(alignment: .topLeading) {
-                Rectangle().fill(Color.white.opacity(0.35))
+                Rectangle().fill(Color.white.opacity(0.72))
                     .frame(width: width, height: 6)
                     .position(x: x + width / 2, y: y)
                 Capsule().fill(Color.white)
@@ -642,25 +642,28 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
         let opaque = VortXPlayerChromePolicy.requiresContrast(
             reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
             glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false))
+        let selected = active && isEnabled && !opaque
+        let tint = selected ? VortXGlass.selectedFace(Theme.Palette.accent)
+                            : Theme.Palette.accent.opacity(VortXGlass.playerControlTint)
         return content
-            .foregroundStyle(foreground)
-            .vortxGlassInk()
+            .foregroundStyle(selected ? Theme.Palette.onAccent : foreground)
+            .vortxGlassInk(!selected)
             .background {
                 if opaque {
                     shape.fill(neutral)
-                } else if onGlass {
-                    // The Mac toolbar already owns the glass. Only draw this button's rim and ink.
-                    Color.clear
-                } else if VisualEffects.reducedForAuto && glassChoice != "on" {
-                    shape.fill(VortXGlass.fill())
+                } else if onGlass || (VisualEffects.reducedForAuto && glassChoice != "on") {
+                    shape.fill(tint)
                 } else if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
-                    VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled)
+                    VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled, tint: tint)
                 } else {
                     shape.fill(.ultraThinMaterial).opacity(VortXGlass.frostOpacity)
-                        .overlay { shape.fill(VortXGlass.fill()) }
+                        .overlay { shape.fill(tint) }
                 }
             }
-            .overlay { shape.strokeBorder(border, lineWidth: active || contrast == .increased ? 2 : 0.7) }
+            .overlay {
+                shape.strokeBorder(border, lineWidth: active || contrast == .increased ? 2 : 0.7)
+                    .allowsHitTesting(false)
+            }
             .contentShape(shape)
             .shadow(color: .black.opacity(isEnabled ? 0.22 : 0.08), radius: 4, y: 2)
     }
@@ -688,6 +691,69 @@ private extension View {
                                                    prominent: Bool = false,
                                                    active: Bool = false) -> some View {
         modifier(PlayerControlSurfaceModifier(shape: shape, prominent: prominent, active: active))
+    }
+}
+
+private struct PlayerUpNextCard: View {
+    let nextEpisodeLabel: String?
+    let creditSeconds: Int?
+    let upNextRemaining: Int?
+    let watchCredits: () -> Void
+    let goToNextEpisode: () -> Void
+
+    var body: some View {
+        let details = VStack(alignment: .leading, spacing: 2) {
+            Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.94))
+            if let label = nextEpisodeLabel {
+                Text(label).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+            }
+            if let seconds = creditSeconds {
+                Text("Skipping credits in \(seconds)s")
+                    .font(.caption).foregroundStyle(.white.opacity(0.94))
+            } else if let r = upNextRemaining {
+                Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.94))
+            }
+        }
+        let credits = Button(action: watchCredits) {
+            Text("Watch Credits").font(.subheadline.weight(.bold)).foregroundStyle(Theme.Palette.onAccent)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .frame(minHeight: 44)
+                .vortxGlassControl(in: RoundedRectangle(cornerRadius: 16, style: .continuous), active: true)
+        }
+        .buttonStyle(.plain)
+        let play = Button(action: goToNextEpisode) {
+            Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.bold))
+                .foregroundStyle(Theme.Palette.onAccent)
+                .padding(.horizontal, 16).padding(.vertical, 9)
+                .frame(minHeight: 44)
+                .vortxGlassProminent(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+
+        // Preserve complete action labels when the title, text size or language needs more room.
+        let actions = HStack(spacing: 12) {
+            credits
+            play
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                details.frame(minWidth: 128, idealWidth: 168, maxWidth: .infinity, alignment: .leading)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                details.frame(idealWidth: 160, maxWidth: .infinity, alignment: .leading)
+                actions.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                details
+                credits
+                play
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .vortxUpNextPanel(radius: 18)
+        .frame(maxWidth: 480)
     }
 }
 
@@ -2840,6 +2906,7 @@ struct PlayerScreen: View {
     @State private var episodeResolutionTask: Task<Void, Never>?
     @State private var episodeResolutionDeadlineTask: Task<Void, Never>?
     @State private var episodeResolutionOwner: EpisodeResolutionOwner?
+    @State private var episodeResolutionSourceIsCurrent: (@MainActor () -> Bool)?
     @State private var episodeResolutionTargetVideoID: String?
     @State private var episodeResolutionAdmitted = false
     /// Retain a resolver's target until its player command is accepted. On failure Retry must resolve
@@ -3732,6 +3799,20 @@ struct PlayerScreen: View {
         #endif
     }
 
+    private var mpvStartOrigin: Double? {
+        guard !hasStartedPlaying else { return nil }
+        let requested = avSurfaceResumeOrigin ?? episodeResumeOrigin
+        guard requested.isFinite, requested > 0 else { return requested }
+        let transferring = avSurfaceResumeOrigin != nil || avEngineFailed || engineSurfaceUsesActiveTuple
+            || engineSurfaceTransfer != nil || pendingAdvance != nil || committedAdvanceResume != nil
+        if PlayerEngineRouter.deferEpisodeStart(url, episode: isEpisodePlaybackContext,
+                live: initialIsLive, trailer: isTrailer, torrent: recordIsTorrent,
+                sidecar: audioSidecarURL != nil, handoff: transferring) {
+            return nil
+        }
+        return requested
+    }
+
     @ViewBuilder private var mpvSurface: some View {
         MPVMetalPlayerView(coordinator: coordinator)
             // libmpv KEEPS the proxied initialPlayback tuple: the embedded server applies per-stream headers
@@ -3743,7 +3824,7 @@ struct PlayerScreen: View {
             // Open a resumed start at its origin instead of at zero plus a post-first-frame seek (~4 s on
             // a resumed 4K start). Same origin the asset-sanity attempt records for this mount, so the
             // duration handler sees an owned origin and skips the deferred libmpv resume seek.
-            .startOrigin(hasStartedPlaying ? nil : (avSurfaceResumeOrigin ?? episodeResumeOrigin))
+            .startOrigin(mpvStartOrigin)
             .initiallyPaused(enginePauseForSurface(engine: .libmpv))
             .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
             .ignoresSafeArea()
@@ -5028,18 +5109,7 @@ struct PlayerScreen: View {
                     // AVPlayer never stashes one (its resume is a pre-mount remux origin), so this is a no-op there.
                     if let t = pendingLibmpvResumeSeek {
                         pendingLibmpvResumeSeek = nil
-                        // Arm the persistence fence synchronously with the seek (mirrors nudgeResume): a low
-                        // tick or exit callback before the seek lands must not regress the stored resume.
-                        if let floor = DeferredResumeFloorPolicy.armedFloor(targetSeconds: t) {
-                            suppressedResumeFloor = max(suppressedResumeFloor ?? 0, floor)
-                            lastReported = max(lastReported, suppressedResumeFloor ?? floor)
-                        }
-                        if permitsDecoderResumeSeek {
-                            coordinator.player?.seekForResume(to: t)
-                            armPostFrameResumeSeekWatchdog(target: t)
-                        } else {
-                            reconcileUnavailableResume(target: t, actualPosition: d, owner: event.loadToken)
-                        }
+                        seekAfterFirstFrame(to: t, actualPosition: d, owner: event.loadToken)
                     }
                     // FIRST-FRAME COMMIT (binge-desync fix): the incoming episode's file actually
                     // rendered, so publish an in-flight advance NOW, before anything below
@@ -5335,13 +5405,18 @@ struct PlayerScreen: View {
                             // commit so it lands as an ordinary warm scrub, which is proven to render. If the
                             // pipeline is already warm (a deferred-duration re-injection at the first frame), seek
                             // now - that is the normal scrub path.
-                            if hasStartedPlaying {
-                                coordinator.player?.seek(to: initialResume)
-                            } else {
-                                pendingLibmpvResumeSeek = initialResume
-                            }
+                            let actualPosition = currentTime
                             currentTime = initialResume
                             lastReported = initialResume
+                            if !hasStartedPlaying {
+                                pendingLibmpvResumeSeek = initialResume
+                            } else if !isAVPlayerActive, !isAetherEngineActive, let loadToken {
+                                // Duration can arrive after the first frame. Use the same
+                                // recovery ticket and floor regardless of event order.
+                                seekAfterFirstFrame(to: initialResume, actualPosition: actualPosition, owner: loadToken)
+                            } else {
+                                coordinator.player?.seek(to: initialResume)
+                            }
                         }
                     }
                 }
@@ -6612,7 +6687,18 @@ struct PlayerScreen: View {
             u, headers: headers, live: live, resumeOrigin: resumeTarget,
             preservingAbandonedResume: true, recoveryOwner: recoveryOwner, audioRecoveryOwner: audioRecoveryOwner
         ) else { return nil }
-        if !live && resumeTarget > 5 {
+        if coordinator.player is MPVMetalViewController {
+            // The old file may have reported a duration but no frame, or neither. Once a
+            // replacement is accepted, only its ticket may seek. A refused retry above
+            // leaves the original request and any viewer adjustment intact.
+            pendingLibmpvResumeSeek = nil
+            appliedInitialResume = true
+            deferredResumeAttempt.invalidate()
+            cancelPostFrameResumeSeekWatchdog()
+            if !live, resumeTarget.isFinite, resumeTarget > 0 {
+                nudgeResume(to: resumeTarget, allowShortResume: resumeTarget <= 5, retryOwner: issuedToken)
+            }
+        } else if !live && resumeTarget > 5 {
             nudgeResume(to: resumeTarget)
         }
         return issuedToken
@@ -7172,7 +7258,9 @@ struct PlayerScreen: View {
             if let acceptedOwner = coordinator.player?.activeLoadToken, acceptedOwner != resumeRetry.owner {
                 failedResumeSeekRetry = nil
                 viewerPlay()   // release only the accepted replacement from terminal parking
-                if resumeRetry.target <= 5 { nudgeResume(to: resumeRetry.target, allowShortResume: true) }
+                if resumeRetry.target <= 5, !(coordinator.player is MPVMetalViewController) {
+                    nudgeResume(to: resumeRetry.target, allowShortResume: true)
+                }
             } else {
                 curURL = previousURL
                 loadErrorMsg = "This source could not reach your resume point. Retry or choose another source."
@@ -7880,6 +7968,21 @@ struct PlayerScreen: View {
         coordinator.player?.pause()
         loadErrorMsg = "This source could not reach your resume point. Retry or choose another source."
         presentTerminalLoadFailure()
+    }
+
+    private func seekAfterFirstFrame(to target: Double, actualPosition: Double, owner: PlayerLoadToken) {
+        guard coordinator.player?.activeLoadToken == owner else { return }
+        // A low tick or exit before the seek lands must not regress the stored resume.
+        if let floor = DeferredResumeFloorPolicy.armedFloor(targetSeconds: target) {
+            suppressedResumeFloor = max(suppressedResumeFloor ?? 0, floor)
+            lastReported = max(lastReported, suppressedResumeFloor ?? floor)
+        }
+        if permitsDecoderResumeSeek {
+            coordinator.player?.seekForResume(to: target)
+            armPostFrameResumeSeekWatchdog(target: target)
+        } else {
+            reconcileUnavailableResume(target: target, actualPosition: actualPosition, owner: owner)
+        }
     }
 
     private var permitsDecoderResumeSeek: Bool {
@@ -9010,7 +9113,7 @@ struct PlayerScreen: View {
     /// so this waits for its authoritative achieved keyframe and never seeks into forward-only bytes. Other
     /// engines keep the ordinary post-load absolute seek.
     @State private var deferredResumeAttempt = DeferredResumeAttempt()
-    private func nudgeResume(to seconds: Double, allowShortResume: Bool = false) {
+    private func nudgeResume(to seconds: Double, allowShortResume: Bool = false, retryOwner: PlayerLoadToken? = nil) {
         let ticket = deferredResumeAttempt.begin(targetSeconds: seconds)
         if let floor = DeferredResumeFloorPolicy.armedFloor(
             targetSeconds: ticket.targetSeconds, allowShortResume: allowShortResume
@@ -9028,6 +9131,10 @@ struct PlayerScreen: View {
             for _ in 0..<DeferredResumePolicy.maximumPollCount {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, deferredResumeAttempt.owns(ticket) else { return }
+                if let retryOwner, coordinator.player?.activeLoadToken != retryOwner {
+                    _ = deferredResumeAttempt.complete(ticket)
+                    return
+                }
                 if let av = coordinator.player as? AVPlayerEngineController, av.isRemuxMounted {
                     guard let origin = av.achievedRemuxTimelineOriginSeconds else { continue }
                     let retainedFloor = DeferredResumeSeekReconciliationPolicy.floorAfterAutomaticResume(
@@ -9082,11 +9189,22 @@ struct PlayerScreen: View {
                    let mpv = coordinator.player as? MPVMetalViewController {
                     guard let loadedDuration = mpv.durationForPausedRecovery(owner: owner) else { continue }
                     resumeDuration = loadedDuration
+                } else if let retryOwner {
+                    // The display and decoder can both still report the previous file’s
+                    // duration. Accept only this load’s event or a loaded-file witness.
+                    if let observed = completionEvidence.observedDuration(owner: retryOwner) {
+                        resumeDuration = observed
+                    } else if let mpv = coordinator.player as? MPVMetalViewController,
+                              mpv.durationForPausedRecovery(owner: retryOwner) != nil {
+                        resumeDuration = mpv.editionDurationSeconds()
+                    } else {
+                        continue
+                    }
                 }
                 let decision = DeferredResumePolicy.decision(
                     targetSeconds: ticket.targetSeconds,
                     observedDurationSeconds: resumeDuration,
-                    engineDurationSeconds: coordinator.player?.editionDurationSeconds() ?? 0,
+                    engineDurationSeconds: retryOwner == nil ? coordinator.player?.editionDurationSeconds() ?? 0 : 0,
                     deadlineReached: false,
                     allowShortResume: allowShortResume
                 )
@@ -9107,6 +9225,12 @@ struct PlayerScreen: View {
                         }
                         recoveryPauseTarget = target
                         pendingLibmpvResumeSeek = nil
+                    } else if hasStartedPlaying, let retryOwner {
+                        _ = deferredResumeAttempt.complete(ticket)
+                        let actualPosition = lastRawTimePosOwner == retryOwner ? lastRawTimePos : currentTime
+                        currentTime = target
+                        seekAfterFirstFrame(to: target, actualPosition: actualPosition, owner: retryOwner)
+                        return
                     } else if hasStartedPlaying {
                         coordinator.player?.seek(to: target)
                     } else {
@@ -10157,52 +10281,27 @@ struct PlayerScreen: View {
         // Read through the rendered copy: this band can show with no skip prompt, and a new epoch must
         // re-render it so its buttons capture the current one.
         let interactionEpoch = autoSkipCountdownShown.epoch
-        return HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.7))
-                if let label = nextEpisodeLabel {
-                    Text(label).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                }
-                if let segment = currentSkip, segment.kind == .credits,
-                   let remaining = autoSkipRemaining(for: segment) {
-                    Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
-                        .font(.caption).foregroundStyle(.white.opacity(0.7))
-                } else if let r = upNextRemaining {
-                    Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.7))
-                }
-            }
-            Spacer(minLength: 8)
-            Button {
+        let creditSeconds: Int?
+        if let segment = currentSkip, segment.kind == .credits, let remaining = autoSkipRemaining(for: segment) {
+            creditSeconds = max(1, Int(remaining.rounded(.up)))
+        } else {
+            creditSeconds = nil
+        }
+        return PlayerUpNextCard(
+            nextEpisodeLabel: nextEpisodeLabel, creditSeconds: creditSeconds, upNextRemaining: upNextRemaining,
+            watchCredits: {
                 guard hasStartedPlaying, !loadFailed,
                       autoSkipMediaIdentity == interactionMediaID,
                       autoSkipCountdown.epoch == interactionEpoch else { return }
                 watchCredits()
-            } label: {
-                Text("Watch Credits").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .vortxGlassControl(in: Capsule())
-            }
-            .buttonStyle(.plain)
-            Button {
+            },
+            goToNextEpisode: {
                 guard hasStartedPlaying, !loadFailed,
                       autoSkipMediaIdentity == interactionMediaID,
                       autoSkipCountdown.epoch == interactionEpoch else { return }
                 goToNextEpisode()
-            } label: {
-                Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 9)
-                    .vortxGlassControl(in: Capsule(), active: true)
             }
-            .buttonStyle(.plain)
-        }
-        .padding(16)
-        // Floating Up Next card over the video tail on the shared VortX glass card preset (warm tint + top
-        // highlight + card shadow), upgrading to Liquid Glass on OS 26. Non-interactive surface (its own
-        // buttons stay pressable). Background only; countdown / auto-advance logic unchanged.
-        .vortxGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-                    fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
-        .frame(maxWidth: 480)
+        )
         .padding(.horizontal, 24).padding(.bottom, 96)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -10231,7 +10330,7 @@ struct PlayerScreen: View {
                     .accessibilityLabel("Stop watching")
                     Button { continueStillWatching() } label: {
                         Label("Continue", systemImage: "play.fill").font(.headline.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Theme.Palette.onAccent)
                             .frame(maxWidth: .infinity).padding(.vertical, 12)
                             .vortxGlassControl(in: Capsule(), active: true)
                     }
@@ -10846,6 +10945,7 @@ struct PlayerScreen: View {
             episodeResolutionTask = nil
             episodeResolutionDeadlineTask = nil
             episodeResolutionOwner = nil
+            episodeResolutionSourceIsCurrent = nil
             episodeResolutionTargetVideoID = nil
             episodeResolutionAdmitted = false
             episodeResolveGeneration = nil
@@ -10883,6 +10983,7 @@ struct PlayerScreen: View {
         episodeResolutionTask = nil
         episodeResolutionDeadlineTask = nil
         episodeResolutionOwner = nil
+        episodeResolutionSourceIsCurrent = nil
         episodeResolutionTargetVideoID = nil
         episodeResolutionAdmitted = false
     }
@@ -10973,6 +11074,20 @@ struct PlayerScreen: View {
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
                              origin: EpisodeResolutionBudget.Origin? = nil) -> Bool {
         guard downloadedPlayback == nil else { return false }
+        // Between taking the preload and issuing the load there is no pendingAdvance yet.
+        // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
+        if origin != .retry, origin != .languageRecovery, !loadFailed,
+           let owner = episodeResolutionOwner, owner.videoID == videoId,
+           episodeResolveGeneration == owner.episodeGeneration,
+           episodeResolutionTask?.isCancelled == false,
+           episodeResolutionSourceIsCurrent?() == true,
+           EpisodeResolutionBudget.protectsPendingResolution(
+               deadlineScheduled: episodeResolutionDeadlineTask?.isCancelled == false,
+               owner: owner, currentOwner: currentEpisodeResolutionOwner,
+               admitted: episodeResolutionAdmitted, exited: playbackExited) {
+            DiagnosticsLog.log("binge", "episode reentry joined before player admission")
+            return true
+        }
         // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
         let advancesEpisode = videoId != curMeta?.videoId
         episodeInventoryUnavailable = false
@@ -11063,6 +11178,7 @@ struct PlayerScreen: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
+        episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(videoId)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(retainedPreparedEpisode != nil)")
         autoRetryTask?.cancel()
         if duration > 0, currentTime > 0 { reportProgress(currentTime) }   // flush the outgoing episode (floor-guarded)
@@ -11076,6 +11192,9 @@ struct PlayerScreen: View {
             var admissionCommandIssued = false
             var admissionLeaseAdopted = false
             defer {
+                if episodeResolutionOwner == resolutionOwner {
+                    episodeResolutionSourceIsCurrent = nil
+                }
                 if PreparedTorrentAdmissionPolicy.shouldRetireLease(
                     playerCommandIssued: admissionCommandIssued,
                     leaseAdopted: admissionLeaseAdopted
@@ -11091,9 +11210,11 @@ struct PlayerScreen: View {
                     )
                 }
             }
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice) else { return }
             let resolved: PlayerEpisodeStream?
-            if let retainedPreparedEpisode,
+            if !sourceOwner.isCurrent || !SeriesSourceSticky.admits(choice) {
+                // Fall through to the same generation-scoped cleanup as a change during lookup.
+                resolved = nil
+            } else if let retainedPreparedEpisode,
                preparedTorrentLeaseIsAdmissible(
                     retainedPreparedEpisode,
                     requestedEpisodeID: videoId
@@ -12245,7 +12366,7 @@ struct PlayerScreen: View {
                 buffer: bufferClock,
                 size: size,
                 chapterFractions: chapterFractions,
-                accent: Theme.Palette.accent,
+                accent: Theme.Palette.accentBright,
                 animated: !isPaused && controlsVisible && !isLocked,
                 skipSegments: skipSegments,
                 showSkipEditor: skipEditorTimelineValues.visible,
@@ -12613,7 +12734,7 @@ struct PlayerScreen: View {
                     } label: {
                         Text(alreadySubmitted ? "Resubmit" : "Submit")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(alreadySubmitted ? Color.yellow : Color.white)
+                            .foregroundStyle(Theme.Palette.onAccent)
                             .padding(.horizontal, 10).padding(.vertical, 5)
                             .vortxGlassControl(in: Capsule(), active: true)
                     }
@@ -12904,7 +13025,7 @@ struct PlayerScreen: View {
                         skipImmediately(latest)
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
+                            Image(systemName: "forward.fill")
                             if let remaining = autoSkipRemaining(for: segment) {
                                 Text(segment.countdownLabel(remaining: remaining))
                                     .fontWeight(.semibold).monospacedDigit()
@@ -12913,15 +13034,8 @@ struct PlayerScreen: View {
                             }
                         }
                         .padding(.leading, 22).padding(.vertical, 12).padding(.trailing, 12)
-                        // Glass ember skip pill (mockup .skippill): warm glass with an ember hairline and ember
-                        // glyph, upgrading to Liquid Glass on OS 26. Ink label, ember icon.
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
-                                    fillAlpha: VortXGlass.barFillAlpha, shadow: .pill)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                                .strokeBorder(Theme.Palette.accent.opacity(0.5), lineWidth: 1)
-                        }
+                        .foregroundStyle(Theme.Palette.onAccent)
+                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -12940,7 +13054,9 @@ struct PlayerScreen: View {
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(Theme.Palette.textPrimary)
                                 .frame(width: 44, height: 44)
-                                .contentShape(Circle())
+                                .vortxGlassControl(in: Circle(), idleTint: VortXGlass.playerControlTint)
+                            .background { Circle().fill(.black.opacity(0.48)).allowsHitTesting(false) }
+                            .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(segment.cancelLabel)
@@ -14842,13 +14958,13 @@ struct PlayerScreen: View {
                         if let badges = row.sourceBadges, badges.palette != nil {
                             badges.line.foregroundStyle(.white)
                         } else {
-                            Text(row.label).foregroundStyle(.white).lineLimit(1)
+                            Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(1)
                         }
                         Spacer()
                         if row.selected {
-                            Image(systemName: "checkmark").foregroundStyle(Theme.Palette.accent)
+                            Image(systemName: "checkmark").foregroundStyle(row.selected ? Theme.Palette.onAccent : Theme.Palette.accent)
                         } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
-                            Text(row.detail).font(.subheadline).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                            Text(row.detail).font(.subheadline).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white.opacity(0.86)).lineLimit(1)
                         }
                     }
                     .padding(.horizontal).padding(.vertical, 13)

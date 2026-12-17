@@ -602,11 +602,10 @@ struct FeaturedHeroView: View {
                 }
                     .accessibilityLabel("View Details")
                     .font(Theme.Typography.label.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.Palette.onAccent)
                     .padding(.horizontal, Theme.Space.lg)
                     .padding(.vertical, Theme.Space.sm + 2)
-                    .vortxGlassControl(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous),
-                                       active: true)
+                    .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous))
             }
             .buttonStyle(.plain)
 

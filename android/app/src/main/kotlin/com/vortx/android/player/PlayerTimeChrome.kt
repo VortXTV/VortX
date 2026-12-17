@@ -40,6 +40,7 @@ import com.vortx.android.R
 import com.vortx.android.player.extras.SkipBand
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassFill
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -171,7 +172,7 @@ internal fun PlayerTimeLabelButton(
         modifier = modifier
             .widthIn(min = 52.dp)
             .clip(shape)
-            .background(if (focused) VortXTheme.colors.control else Color.Transparent)
+            .background(if (focused) VortXTheme.colors.glassFill(VortXGlass.playerControlFillAlpha) else Color.Transparent)
             .then(if (focused) Modifier.border(2.dp, accent, shape) else Modifier)
             // The click semantics (a button, "Double-tap to switch the time shown") come from clickable; the
             // texts below are replaced by one spoken label and the mode as the button's state.

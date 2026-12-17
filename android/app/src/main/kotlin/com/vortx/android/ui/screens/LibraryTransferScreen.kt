@@ -33,6 +33,7 @@ import com.vortx.android.data.CatalogRepository
 import com.vortx.android.library.LibraryTransfer
 import com.vortx.android.model.LibraryPortability
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.Dispatchers
@@ -138,7 +139,7 @@ fun LibraryTransferScreen(
                 title = { Text("Library", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
             )

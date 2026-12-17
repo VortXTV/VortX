@@ -34,6 +34,12 @@ check(tvLabel.includes('PlayerTimeChrome.deviceLabel('), 'TV: the label text com
 const tvClock = section(tv, 'private struct TVPlayerClock: View', '\n}\n');
 check(tvClock.includes('TimelineView(.everyMinute)') && tvClock.includes('PlayerTimeChrome.deviceClock('), 'TV: the clock follows the minute');
 const bar = section(tv, 'private var controlBar: some View', '/// Seekable ember bar');
+// The Apple TV main thread overflowed while instantiating the bar's type inside the scene.
+// A computed 'some View' alone still nests that type and its temporaries in the parent.
+check(/private struct TVPlayerLayer: View \{[\s\S]*?render: @MainActor \(\) -> AnyView/.test(tv) &&
+      /TVPlayerLayer \{ controlBarContents \}/.test(bar) &&
+      tv.includes('TVPlayerLayer { playerSceneWithLifecycle }'),
+      'TV: control bar and lifecycle build in separate bodies with bounded parent types');
 check(/if showPlayerClock \{\s*TVPlayerClock\(\)/.test(bar), 'TV: the clock sits on the bar when Show clock is on');
 const loop = section(tv, 'private func startHideLoop()', '// MARK: - "Still watching?" idle guard');
 check(/PlayerBarAutoHide\.hides\([\s\S]*?paused: isPaused[\s\S]*?voiceOverRunning: PlayerAssistiveTechnology\.voiceOverRunning/s.test(loop),

@@ -60,7 +60,9 @@ import com.vortx.android.ui.screens.PersonScreen
 import com.vortx.android.ui.screens.spoilerVeiled
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.PersonViewModel
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeGridPageStart
@@ -411,22 +413,24 @@ private fun TvEpisodeCard(
                         com.vortx.android.ui.components.RatingScoresPlate(
                             it,
                             textSize = 13,
-                            modifier = Modifier.align(Alignment.TopStart).padding(8.dp).padding(end = 36.dp),
+                            modifier = Modifier.align(Alignment.TopStart).padding(8.dp).padding(end = 36.dp)
+                                .background(VortXGlass.scrimColor.copy(alpha = VortXGlass.episodeShadeAlpha), VortXShapes.pill),
                         )
                     }
                     if (isCurrent) {
+                        val selection = colors.glassAction(VortXGlass.chipSelectedAlpha)
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
                                 .padding(8.dp)
                                 .clip(VortXShapes.pill)
-                                .background(colors.control)
+                                .background(selection.fill)
                                 .border(1.dp, colors.accentBright, VortXShapes.pill)
                                 .padding(horizontal = 10.dp, vertical = 2.dp),
                         ) {
                             Text(
                                 text = "Selected",
-                                style = VortXTheme.type.eyebrow.copy(color = colors.textPrimary),
+                                style = VortXTheme.type.eyebrow.copy(color = selection.ink),
                             )
                         }
                     }
@@ -434,7 +438,7 @@ private fun TvEpisodeCard(
                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                     Text(
                         text = episodeCode(episode),
-                        style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                        style = VortXTheme.type.label.copy(color = colors.textPrimary),
                     )
                     Text(
                         text = episode.title,
@@ -447,7 +451,7 @@ private fun TvEpisodeCard(
                     summary?.takeIf { it.isNotBlank() }?.let {
                         Text(
                             text = it,
-                            style = VortXTheme.type.label.copy(color = colors.textTertiary),
+                            style = VortXTheme.type.label.copy(color = colors.textSecondary),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(top = 4.dp),

@@ -2040,6 +2040,23 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(try rotatedC.authenticatedCheckpoint(scope: scopeC) == nil)
         print("Native installation inventory: independent second-account admission, legacy/crash/corrupt/missing-index rejection, account-key isolation and install-key-loss repair passed")
         let encrypted = try VortxEncryptedCheckpointStore(directory: directory, key: key, bootstrap: archive, bootstrapScope: scope)
+        do {
+            let initial = try encrypted.readForSession(scope: scope)
+            check(initial.state == nil && initial.hostPreferences == nil && initial.profileEdits == nil)
+            check(try JSONDecoder().decode(VortxJSON.self, from: initial.material!)["schemaVersion"] != nil)
+            // The host fields, profile edits, material and snapshot all belong to one sealed file.
+            let source = Data(#"{"profileEdits":{"note":"fixture"}}"#.utf8)
+            let material = Data(#"{"schemaVersion":1,"sourceClock":2300.25}"#.utf8)
+            let bootstrap = try VortxNativeBootstrapArchive.encode(document: source, material: material)
+            let mounted = try VortxEncryptedCheckpointStore(directory: directory.deletingLastPathComponent().appendingPathComponent("mount"),
+                key: key, bootstrap: bootstrap, bootstrapScope: scope)
+            let host = try VortxNativeHostPreferences(scope: scope, actor: "00000000-0000-4000-8000-000000000001").encoded()
+            try mounted.commit(before, scope: scope, hostPreferences: host)
+            let saved = try mounted.readForSession(scope: scope)
+            check(saved.state == before && saved.hostPreferences == host)
+            check(saved.profileEdits?["note"] == .string("fixture"))
+            check(try JSONDecoder().decode(VortxJSON.self, from: saved.material!) == JSONDecoder().decode(VortxJSON.self, from: material))
+        }
         try encrypted.commit(before, scope: scope)
         check(try encrypted.read(scope: scope) == before)
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -2062,6 +2079,41 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         try coldStore.rememberAuthenticatedScope(scope)
         let offlineRecovery = try coldStore.recovery(account: scope.account)
         check(offlineRecovery?.scope == scope && offlineRecovery?.state == before && offlineRecovery?.bootstrap == archive)
+        // A successful inspection is reusable only for the exact archive. Even a same-length
+        // replacement sealed under the original key must be inspected by both readers.
+        do {
+            let file = stateFiles[0]
+            let original = try Data(contentsOf: file)
+            let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: original), using: key, authenticating: scope.authenticatedData)
+            var fields = try JSONSerialization.jsonObject(with: plain) as! [String: Any]
+            func replace() throws {
+                let data = try JSONSerialization.data(withJSONObject: fields)
+                try AES.GCM.seal(data, using: key, authenticating: scope.authenticatedData).combined!.write(to: file, options: .atomic)
+            }
+            var invalid = archive
+            invalid[invalid.startIndex] = 0x5b // "[" in place of the opening "{"
+            fields["bootstrap"] = invalid.base64EncodedString()
+            try replace()
+            for _ in 0..<2 {
+                do { _ = try coldStore.readOwnerHistory(scope: scope); fatalError("unchecked replacement archive") } catch {}
+                do { _ = try coldStore.read(scope: scope); fatalError("invalid archive considered inspected") } catch {}
+                do { _ = try coldStore.readForSession(scope: scope); fatalError("session reused old bootstrap") } catch {}
+            }
+            fields["bootstrap"] = archive.base64EncodedString()
+            fields["state"] = "{}"
+            try replace()
+            do { _ = try coldStore.read(scope: scope); fatalError("inspected archive admitted invalid state") } catch {}
+            fields["state"] = before
+            fields["hostPreferences"] = Data("invalid".utf8).base64EncodedString()
+            try replace()
+            do { _ = try coldStore.read(scope: scope); fatalError("inspected archive admitted invalid host") } catch {}
+            do { _ = try coldStore.readForSession(scope: scope); fatalError("session reused old host") } catch {}
+            do { _ = try coldStore.readOwnerHistory(scope: scope); fatalError("typed read admitted invalid host") } catch {}
+            try original.write(to: file, options: .atomic)
+            check(try coldStore.read(scope: scope) == before)
+            check(try coldStore.readOwnerHistory(scope: scope)?.snapshot == Data(before.utf8))
+            print("Cold checkpoint: changed archive, repeated refusal, separate state and host checks passed")
+        }
         check(try coldStore.recovery(account: "other-account") == nil)
         do { _ = try coldStore.authenticatedCheckpoint(scope: changedOwner); fatalError("authenticated locator owner replaced") } catch {}
         try coldStore.commit(before, scope: scope)
@@ -2075,6 +2127,8 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         // Prior raw-runtime files remain readable; their next commit adopts a sealed envelope.
         let legacySealed = try AES.GCM.seal(Data(before.utf8), using: key, authenticating: scope.authenticatedData).combined!
         try legacySealed.write(to: files[0], options: .atomic)
+        let legacyMount = try encrypted.readForSession(scope: scope)
+        check(legacyMount.state == before && legacyMount.material == nil && legacyMount.profileEdits == nil && legacyMount.hostPreferences == nil)
         check(try encrypted.read(scope: scope) == before)
         try encrypted.commit(before, scope: scope)
         check(try archived(Data(contentsOf: files[0])) == archive)

@@ -6,12 +6,21 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -21,7 +30,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /// Chrome uses one profile accent tint on every supported Android version. Solid canvas, media,
@@ -32,6 +43,42 @@ object VortXGlass {
     fun opaque(highContrast: Boolean, glassEnabled: Boolean): Boolean = highContrast || !glassEnabled
     fun control(opaque: Boolean, fallback: Color, accent: Color, alpha: Float = pillFillAlpha): Color =
         if (opaque) fallback.copy(alpha = 1f) else fill(accent, alpha)
+
+    // Only selected and primary actions use the full accent when transparency is disabled.
+    fun action(opaque: Boolean, accent: Color, alpha: Float, backdrop: Color): Action {
+        val fill = control(opaque, accent, accent, alpha)
+        val ink = if (fill.compositeOver(backdrop).luminance() > 0.179f) Color.Black else Color.White
+        return Action(fill, ink)
+    }
+
+    // Video and artwork can put any colour behind the *same* control. The black and white
+    // composites bound all sRGB frames, including any translucent panels between them.
+    internal fun mediaAction(accent: Color, alpha: Float): Action {
+        fun onBlack(face: Color) = (face.compositeOver(Color.Black).luminance() + .05f) / .05f
+        fun onWhite(face: Color) = 1.05f / (face.compositeOver(Color.White).luminance() + .05f)
+        val face = fill(accent, alpha)
+        if (onBlack(face) >= 4.5f) return Action(face, Color.Black)
+        if (onWhite(face) >= 4.5f) return Action(face, Color.White)
+
+        // Only a mid-tone that fails both bounds needs adjustment. Search both directions
+        // to one sRGB step, keeping the profile hue and the original .84 or .94 opacity.
+        val base = accent.copy(alpha = 1f)
+        fun mix(toward: Color, amount: Float) =
+            toward.copy(alpha = amount).compositeOver(base).copy(alpha = alpha)
+        var low = 0f
+        var high = 1f
+        repeat(8) {
+            val amount = (low + high) / 2f
+            if (onBlack(mix(Color.White, amount)) >= 4.5f || onWhite(mix(Color.Black, amount)) >= 4.5f) {
+                high = amount
+            } else low = amount
+        }
+        val lighter = mix(Color.White, high)
+        return if (onBlack(lighter) >= 4.5f) Action(lighter, Color.Black)
+            else Action(mix(Color.Black, high), Color.White)
+    }
+
+    data class Action(val fill: Color, val ink: Color)
 
     fun sidebarAlpha(expanded: Boolean): Float = if (expanded) partyChatFillAlpha else panelFillAlpha
 
@@ -50,6 +97,13 @@ object VortXGlass {
     )
 
     const val barFillAlpha = 0.10f
+    const val navigationFillAlpha = 0.24f
+    const val sourceFillAlpha = 0.24f
+    const val playerControlFillAlpha = 0.22f
+    const val episodeShadeAlpha = 0.64f
+    const val seekBufferedAlpha = 0.78f
+    const val seekRemainingAlpha = 0.52f
+    const val seekSegmentAlpha = 0.90f
     const val pillFillAlpha = 0.10f
     const val cardFillAlpha = 0.10f
     const val rowFocusFillAlpha = 0.10f
@@ -62,8 +116,16 @@ object VortXGlass {
     const val inlineChatFillAlpha = (partyChatFillAlpha - panelFillAlpha) / (1f - panelFillAlpha)
     const val badgeFillAlpha = 0.10f
     const val fieldFillAlpha = 0.10f
-    const val prominentTintAlpha = 0.10f
-    const val chipSelectedAlpha = 0.10f
+    const val primaryFillAlpha = 0.94f
+    const val prominentTintAlpha = primaryFillAlpha
+    const val chipSelectedAlpha = 0.84f
+
+    // Reach full contrast behind the caption itself. The visible centre of the artwork stays clear.
+    val episodeShade = Brush.verticalGradient(
+        0.36f to Color.Transparent,
+        0.77f to scrimColor.copy(alpha = episodeShadeAlpha),
+        1f to scrimColor.copy(alpha = episodeShadeAlpha),
+    )
 
     /// Named rim and sheen values shared with docs/design/glass-tokens.json (the parity test reads both).
     const val sheenTopAlpha = 0f
@@ -90,7 +152,7 @@ object VortXGlass {
         val card = VortXElevationSpec(elevation = 9.dp, color = Color.Black.copy(alpha = 0.28f))
         val panel = VortXElevationSpec(elevation = 26.dp, color = Color.Black.copy(alpha = 0.55f))
         val toast = VortXElevationSpec(elevation = 16.dp, color = Color.Black.copy(alpha = 0.40f))
-        /// Near-zero shadow for surfaces that must NOT float or that get their lift elsewhere (chips).
+        /// Flat surfaces can receive lift from their parent.
         val flat = VortXElevationSpec(elevation = 0.dp, color = Color.Transparent)
     }
 }
@@ -151,7 +213,105 @@ internal fun GlassButton(
     )
 }
 
-/// A selected or primary action changes the rim, without another layer under the label.
+@Composable
+internal fun VortXColors.glassAction(
+    alpha: Float = VortXGlass.primaryFillAlpha,
+    tint: Color = accent,
+    backdrop: Color? = null,
+): VortXGlass.Action {
+    val opaque = rememberGlassOpaque()
+    return remember(opaque, tint, alpha, backdrop) { resolveGlassAction(opaque, alpha, tint, backdrop) }
+}
+
+internal fun VortXColors.resolveGlassAction(
+    opaque: Boolean,
+    alpha: Float,
+    tint: Color = accent,
+    backdrop: Color? = null,
+) = if (opaque || backdrop != null) VortXGlass.action(opaque, tint, alpha, backdrop ?: surface1)
+    else VortXGlass.mediaAction(tint, alpha)
+
+@Composable
+internal fun VortXColors.glassFill(alpha: Float): Color =
+    VortXGlass.control(rememberGlassOpaque(), surface1, accent, alpha)
+
+/** A single accessible glyph with a small downward shadow. No offscreen blur of the video or row. */
+@Composable
+internal fun GlassIcon(
+    imageVector: ImageVector,
+    contentDescription: String?,
+    tint: Color = Color.White,
+    size: Dp = 24.dp,
+) {
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        if (!rememberGlassOpaque()) {
+            Icon(imageVector, contentDescription = null, tint = Color.Black.copy(alpha = 0.75f * tint.alpha),
+                modifier = Modifier.offset(y = 1.dp).requiredSize(size + 2.dp))
+        }
+        Icon(imageVector, contentDescription, tint = tint, modifier = Modifier.size(size))
+    }
+}
+
+/** Keep the IconButton's existing touch area, action and accessibility label. */
+@Composable
+internal fun NavigationBackIcon(contentDescription: String, tint: Color = Color.White) {
+    NavigationIcon(VortXIcons.back, contentDescription, tint, idleAlpha = VortXGlass.navigationFillAlpha)
+}
+
+@Composable
+internal fun NavigationIcon(
+    imageVector: ImageVector,
+    contentDescription: String,
+    tint: Color = VortXTheme.colors.textPrimary,
+    idleAlpha: Float = VortXGlass.pillFillAlpha,
+    active: Boolean = false,
+) {
+    val colors = VortXTheme.colors
+    val selection = if (active) colors.glassAction(VortXGlass.chipSelectedAlpha,
+        backdrop = colors.glassFill(VortXGlass.navigationFillAlpha).compositeOver(colors.canvas)) else null
+    // Leave a margin for the shadow inside Material's circular icon clip.
+    Box(Modifier.size(36.dp).vortxGlass(CircleShape, fill = selection?.fill ?: colors.glassFill(idleAlpha),
+        highlight = .32f, shadow = VortXGlass.Shadow.disc), contentAlignment = Alignment.Center) {
+        if (selection == null) GlassIcon(imageVector, contentDescription, tint)
+        else Icon(imageVector, contentDescription, tint = selection.ink)
+    }
+}
+
+@Composable
+internal fun Modifier.vortxPlayerGlass(shape: Shape, tint: Color): Modifier = vortxGlass(
+    shape, highlight = 0.32f, shadow = VortXGlass.Shadow.disc,
+    fill = VortXGlass.control(rememberGlassOpaque(), VortXTheme.colors.surface1, tint, VortXGlass.playerControlFillAlpha),
+)
+
+/** M3 supplies the one menu shadow. A second glass panel behind it would double the tint and lift. */
+@Composable
+internal fun GlassDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    fillAlpha: Float = VortXGlass.sourceFillAlpha,
+    shape: Shape = VortXShapes.control,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        shape = shape,
+        containerColor = VortXTheme.colors.glassFill(fillAlpha),
+        border = BorderStroke(1.dp, VortXGlass.highlightBrush(.32f)),
+        shadowElevation = VortXGlass.Shadow.disc.elevation,
+        content = content,
+    )
+}
+
+@Composable
+internal fun Modifier.vortxMenuChoice(selection: VortXGlass.Action?): Modifier =
+    if (selection == null) this else vortxGlass(
+        VortXShapes.control, fill = selection.fill, highlight = .32f, shadow = VortXGlass.Shadow.disc,
+    )
+
+/// One fill and one edge per control. Do not stack a second tint under a selected label.
 @Composable
 fun Modifier.vortxGlass(
     shape: Shape,
@@ -159,9 +319,8 @@ fun Modifier.vortxGlass(
     highlight: Float = 0.14f,
     shadow: VortXElevationSpec = VortXGlass.Shadow.bar,
     activeFill: Color? = null,
+    fill: Color = VortXTheme.colors.glassFill(fillAlpha),
 ): Modifier {
-    val colors = VortXTheme.colors
-    val fill = VortXGlass.control(rememberGlassOpaque(), colors.surface1, colors.accent, fillAlpha)
     val base = this.vortxShadow(shadow, shape).clip(shape).background(fill, shape)
     return if (activeFill != null) base.border(2.dp, activeFill, shape)
         else base.border(1.dp, VortXGlass.highlightBrush(highlight), shape)
@@ -173,18 +332,24 @@ fun Modifier.vortxGlassProminent(
     tint: Color = VortXTheme.colors.accent,
     highlight: Float = 0.18f,
 ): Modifier {
-    return vortxGlass(shape, VortXGlass.prominentTintAlpha, highlight, VortXGlass.Shadow.pill, tint)
+    return vortxGlass(
+        shape, highlight = highlight, shadow = VortXGlass.Shadow.pill, activeFill = tint,
+        fill = VortXTheme.colors.glassAction(VortXGlass.prominentTintAlpha, tint).fill,
+    )
 }
 
 @Composable
 fun Modifier.vortxGlassChip(
     selected: Boolean,
     tint: Color = VortXTheme.colors.accent,
+    edge: Color = tint,
+    idleAlpha: Float = VortXGlass.pillFillAlpha,
 ): Modifier = vortxGlass(
     shape = VortXShapes.chip,
-    fillAlpha = if (selected) VortXGlass.chipSelectedAlpha else VortXGlass.pillFillAlpha,
-    shadow = VortXGlass.Shadow.flat,
-    activeFill = if (selected) tint else null,
+    fill = if (selected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, tint).fill
+        else VortXTheme.colors.glassFill(idleAlpha),
+    shadow = VortXGlass.Shadow.disc,
+    activeFill = if (selected) edge else null,
 )
 
 @Composable

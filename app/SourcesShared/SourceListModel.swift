@@ -650,12 +650,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
-        // The engine's answer lands in the release memory, whose change rebuilds this list with the rows marked.
-        // Rows with their own add-on servers are created on those first, so the engine never judges them here.
-        releaseLookups.ask(nzbURLs: UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
-                               group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? []) }
-                           }),
-                           list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
+        let lookupViewer = CredentialScopeRegistry.shared.capture()
+        let lookupProfile = ProfileStore.shared.activeID
         let refusals = signature.refusals
         // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
         let providerPenalty: @Sendable (String) -> Bool = {
@@ -808,6 +804,15 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 
+            // Route only rows without their own add-on servers through the viewer’s
+            // saved providers. Parsing mirrors for every result belongs off the UI thread.
+            let releaseLinks = UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
+                group.streams.compactMap { stream -> (nzbURLs: [String], addonServers: [String])? in
+                    let urls = stream.usenetURLs
+                    return urls.isEmpty ? nil : (urls, stream.servers ?? [])
+                }
+            })
+
             // Freeze the weak actor reference before the nested Sendable hop;
             // MainActor.run never closes over mutable weak-capture storage.
             guard let publicationOwner = owner else { return }
@@ -843,6 +848,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     publicationOwner.pendingSignature = nil
                     publicationOwner.trigger.send()
                     return
+                }
+                // Only an accepted batch may start an engine lookup, under the same viewer
+                // who supplied the immutable raw groups. Empty lists also retire old scopes.
+                if publicationOwner.context == ctx, ProfileStore.shared.activeID == lookupProfile,
+                   CredentialScopeRegistry.shared.isCurrent(lookupViewer) {
+                    publicationOwner.releaseLookups.ask(nzbURLs: releaseLinks,
+                        list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
                 }
                 publicationOwner.pendingSignature = nil
                 publicationOwner.publishedSignature = signature

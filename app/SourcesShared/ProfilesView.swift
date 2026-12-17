@@ -634,7 +634,20 @@ struct ProfilePickerView: View {
         let admission = core.captureNativeProfileActionAdmission()
         // Keep the parent picker alive until the selected profile is usable. In particular,
         // pending-own setup is a child presentation and must not lose its presenting view.
-        profileAction.start(operation: { await store.selectNative(profile, admission: admission, finishPicker: false) },
+        profileAction.start(operation: {
+            // A PIN has already been checked here. Confirming this exact, settled viewer
+            // must not retire the session, clear Home and checkpoint a no-op switch.
+            if !profilesArePreparing, !nativeSync.accountReconnectRequired,
+               nativeSync.nativePreferenceIntentStatus == "idle",
+               store.canConfirmActiveProfile(profile, target: admission.target),
+               core.hasCertifiedNativeSession(capture: admission.credential, profileID: profile.id) {
+                switch core.nativeAccountMode(profileID: profile.id) {
+                case "own", "shared", "local_only": return true
+                default: break
+                }
+            }
+            return await store.selectNative(profile, admission: admission, finishPicker: false)
+        },
                             failureMessage: { store.nativeProfileError ?? "Couldn't open this profile. Tap it to try again." },
                             onSuccess: {
                                 guard CredentialScopeRegistry.shared.isCurrent(admission.credential),

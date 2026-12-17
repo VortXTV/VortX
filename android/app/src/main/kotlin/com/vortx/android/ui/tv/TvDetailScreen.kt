@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -91,8 +90,12 @@ import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
 import com.vortx.android.debrid.TorBoxUsenetWaitBoard
 import com.vortx.android.debrid.TorBoxWaitAction
+import com.vortx.android.ui.theme.GlassDropdownMenu
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxMenuChoice
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.DetailNavigationFence
 import com.vortx.android.ui.viewmodel.Playback
@@ -648,6 +651,7 @@ private fun TvDetailContent(
                     // ranked Watch Now row and filters are one deterministic D-pad step away.
                     TvFilterChip(
                         label = "Sources",
+                        idleAlpha = VortXGlass.sourceFillAlpha,
                         selected = false,
                         onClick = { runCatching { sourcesFocus.requestFocus() } },
                     )
@@ -1059,13 +1063,16 @@ private fun TvDetailPlayerChoiceChip(
     Box {
         TvFilterChip(
             label = "Player · ${current.label}",
+            idleAlpha = VortXGlass.sourceFillAlpha,
             selected = selected != PlayerEngineRouter.Override.AUTO,
             stateDescription = "Selected player: ${current.label}. Applies to this launch only.",
             onClick = { menuOpen = true },
         )
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        GlassDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             choices.forEach { choice ->
+                val active = if (choice.preference == selected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                 DropdownMenuItem(
+                    modifier = Modifier.vortxMenuChoice(active),
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
@@ -1074,11 +1081,11 @@ private fun TvDetailPlayerChoiceChip(
                                 } else {
                                     choice.label
                                 },
-                                style = VortXTheme.type.label,
+                                style = VortXTheme.type.label.copy(color = active?.ink ?: VortXTheme.colors.textPrimary),
                             )
                             Text(
                                 text = choice.detail,
-                                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
+                                style = VortXTheme.type.label.copy(color = active?.ink ?: VortXTheme.colors.textPrimary),
                             )
                         }
                     },

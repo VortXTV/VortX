@@ -28,7 +28,7 @@ test("large bottom scrims are one policy with existing accessibility and reduced
     assert(player.includes("VortXPlayerBackdrop(platform: .touch)"));
     assert(player.includes("VortXPlayerBackdrop(platform: .desktop)"));
     assert(tv.includes(".background(VortXPlayerBackdrop(platform: .television))"));
-    const backdrop = section(glass, "struct VortXPlayerBackdrop:", "/// Desktop's additional rounded bottom container");
+    const backdrop = section(glass, "struct VortXPlayerBackdrop:", "private struct VortXPlayerBottomBackplateModifier:");
     for (const value of ["@Environment(\\.accessibilityReduceTransparency)",
         "@Environment(\\.colorSchemeContrast)", "VisualEffects.glass(stored: glassChoice, reduced: false)",
         ".allowsHitTesting(false)", ".accessibilityHidden(true)"])
@@ -84,7 +84,7 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
         "the ordinary clock has no rectangular backing or dark capsule");
 });
 
-test("desktop changes the actual rounded bottom backplate without moving its content", () => {
+test("desktop keeps the grouped backplate only for contrast and preserves control geometry", () => {
     const layout = section(player, "private struct PlayerBottomBarLayout:", "/// Pinch is a mode change");
     assert(layout.includes(".vortxPlayerBottomBackplate()"));
     for (const geometry of ["VStack(spacing: 10)", "VStack(spacing: 14)",
@@ -93,12 +93,13 @@ test("desktop changes the actual rounded bottom backplate without moving its con
         ".padding(.horizontal, 16).padding(.bottom, 16)"])
         assert(layout.includes(geometry), `retained bottom geometry: ${geometry}`);
     const plate = section(glass, "private struct VortXPlayerBottomBackplateModifier:", "extension View {");
+    assert.match(plate, /if requiresContrast \{\s*content\.modifier\(VortXGlassModifier\([\s\S]*\} else \{\s*content\s*\}/);
     for (const value of ["RoundedRectangle(cornerRadius: 22, style: .continuous)",
         "highlightTop: 0.14, shadow: .bar", "forceOpaque: requiresContrast", "tone: .scrim"])
         assert(plate.includes(value), `backplate contract: ${value}`);
 });
 
-test("the player uses the profile accent only on the active rim", () => {
+test("the player uses a brighter profile fill on selected actions and retains the focus rim", () => {
     assert(manager.includes('accentID = UserDefaults.standard.string(forKey: Self.accentKey) ?? "vortx"'));
     assert(manager.includes('var playerGlassUsesCrimson: Bool { imported == nil && accentID == "crimson" }'));
     const tint = section(manager, "var playerGlassAccent: Color {", "/// Ink that sits ON the accent fill");
@@ -110,7 +111,10 @@ test("the player uses the profile accent only on the active rim", () => {
     assert(read("app/SourcesShared/Theme.swift").includes("static let danger = rgb(0.871, 0.282, 0.337)"));
     const surface = section(player, "private struct PlayerControlSurfaceModifier", "private struct PlayerControlButton:");
     assert(surface.includes("@Environment(\\.hasGlassAncestor)"));
-    assert.match(surface, /if opaque \{\s*shape\.fill\(neutral\)\s*\} else if onGlass \{[^}]*Color\.clear/);
+    assert.match(surface, /if opaque \{\s*shape\.fill\(neutral\)\s*\} else if onGlass \|\| [^{]+\{\s*shape\.fill\(tint\)/);
+    assert(surface.includes("let selected = active && isEnabled && !opaque"));
+    assert(surface.includes("selected ? VortXGlass.selectedFace(Theme.Palette.accent)"));
+    assert(surface.includes("Theme.Palette.accent.opacity(VortXGlass.playerControlTint)"));
     assert(surface.includes("active && isEnabled ? Theme.Palette.playerGlassAccent : Color.white"));
     assert(surface.includes("isEnabled ? .white : .white.opacity"));
     assert.doesNotMatch(surface, /controlTintAlpha|controlVeilAlpha|shape\.fill\(Theme.Palette/);

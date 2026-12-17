@@ -62,6 +62,7 @@ import com.vortx.android.debrid.DebridResolver.CloudStep
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.model.Playable
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -203,7 +204,7 @@ private fun LibraryContent(
                             Modifier
                         },
                     ) {
-                        Icon(VortXIcons.back, contentDescription = stringResource(R.string.debrid_cloud_back))
+                        NavigationBackIcon(contentDescription = stringResource(R.string.debrid_cloud_back))
                     }
                 },
                 actions = {

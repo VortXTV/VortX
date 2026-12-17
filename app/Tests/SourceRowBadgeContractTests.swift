@@ -118,8 +118,11 @@ private func runSourceRowBadgeContracts() throws {
            && glass.contains("Theme.Palette.accent.opacity(min(normalTint, max(0, alpha)))")
            && [neutral, status, quality].allSatisfy { $0.contains(face) && !$0.contains(".background(") },
            "all three pills use a single flat profile glass badge at the standard ten percent tint")
-    expect(neutral.contains("Theme.Palette.textSecondary") && !neutral.contains("strokeBorder"),
-           "add-on, TORRENT, range and audio pills keep the neutral glass pill")
+    expect(neutral.contains("Theme.Palette.textPrimary") && !neutral.contains("strokeBorder"),
+           "add-on, TORRENT, range and audio pills use light ink on the neutral glass pill")
+    expect(badges.contains(".background(SourceBadgeColours.colour(look.plate))")
+           && badges.contains("detail == (palette != nil) ? 0.88 : 1"),
+           "custom badge ink keeps its validated plate and locked details stay readable")
     expect(status.contains("Theme.Palette.textPrimary")
            && !status.contains("strokeBorder"),
            "PLAYED and CACHED read cream on the accent tint, with no edge")

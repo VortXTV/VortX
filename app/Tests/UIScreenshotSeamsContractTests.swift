@@ -72,8 +72,11 @@ enum UIScreenshotSeamsContractTests {
         // scroll or a list update only looks it up; the Compact labels line reads that same parse; and the
         // viewer's audio languages are read only for a row that names languages.
         let ranking = try String(contentsOfFile: "app/SourcesShared/StreamRanking.swift", encoding: .utf8)
-        let rowFacts = ranking.components(separatedBy: "static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {")[1]
-            .components(separatedBy: "\n    }\n")[0]
+        guard let rowStart = ranking.range(of: "static func rowFacts(_ s: CoreStream,"),
+              let rowEnd = ranking[rowStart.upperBound...].range(of: "\n    }\n") else {
+            preconditionFailure("StreamRanking.rowFacts is missing")
+        }
+        let rowFacts = ranking[rowStart.upperBound..<rowEnd.lowerBound]
         let viewerFirst = ranking.components(separatedBy: "private static func viewerFirst(_ codes: [String]) -> [String] {")[1]
             .components(separatedBy: "\n    }\n")[0]
         precondition(sourceLabel.contains("iOSSourceRowBadges(")
@@ -93,7 +96,9 @@ enum UIScreenshotSeamsContractTests {
         precondition(episodeCard.contains(".vortxGlassTintedSurface(")
                      && episodeCard.contains("forceOpaque: reduceTransparency || accessibilityContrast == .increased"),
                      "episode cards use the accessibility-aware contained tinted-glass recipe")
-        precondition(rowStyle.contains(".vortxGlassTintedSurface(")
+        precondition(rowStyle.contains(".vortxSourceGlass(")
+                     && rowStyle.contains(".contentShape(RoundedRectangle(")
+                     && rowStyle.contains(".allowsHitTesting(false)")
                      && rowStyle.contains(".overlay(") && rowStyle.contains(".animation(reduceMotion ? nil"),
                      "source rows retain focus feedback while using the contained tinted-glass recipe")
         precondition(detail.contains(".id(\"cinema-source-list\")")

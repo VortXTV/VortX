@@ -56,6 +56,7 @@ import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.catalogLayoutChangeMessage
 import com.vortx.android.ui.components.catalogLayoutTitle
 import com.vortx.android.ui.components.rememberCatalogLayoutEditorState
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlin.math.roundToInt
@@ -100,7 +101,7 @@ fun CustomizeHomeScreen(
                 title = { Text("Customize Home", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
                 actions = {

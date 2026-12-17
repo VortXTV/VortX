@@ -1711,35 +1711,76 @@ final class VortXSyncManager: ObservableObject {
         }
     }
 
-    private func restoreOfflineNativeCheckpoint(capture: CredentialScopeRegistry.Capture, selectedProfile: UUID?, generation: UUID) async -> Bool {
-        guard let keyBytes = dataKey, keyBytes.count == 32, let selectedProfile,
-              isCurrent(capture), !Task.isCancelled else { return false }
-        do {
-            let directory = try VortxNativeStorage.root()
-                .appendingPathComponent("VortX/native-engine-v1", isDirectory: true)
-            let store = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(data: keyBytes), installationKey: VortxNativeInstallationKey.loadOrCreate())
-            if let typed = try store.ownerHistoryRecovery(account: capture.namespace) {
-                return try await restoreOwnerHistoryCheckpoint(typed, store: store, capture: capture,
-                    selectedProfile: selectedProfile, generation: generation, offline: true)
+    /// Only reads the new store. Keep mutable Foundation objects on this executor
+    /// and leave every session close, install and durable write with the original caller.
+    private actor OfflineCheckpointReader {
+        enum Prepared: Sendable {
+            case ownerHistory(VortxEncryptedCheckpointStore.OwnerHistoryRecovery)
+            case legacy(scope: VortxAccountScope, ownerName: String, switchProfile: Bool, bootstrap: Data)
+        }
+
+        func read(store: VortxEncryptedCheckpointStore, account: String, selectedProfile: UUID) -> Result<Prepared, Error> {
+            Result { try Self.prepare(store: store, account: account, selectedProfile: selectedProfile) }
+        }
+
+        static func prepare(store: VortxEncryptedCheckpointStore, account: String, selectedProfile: UUID) throws -> Prepared {
+            try Task.checkCancellation()
+            if let typed = try store.ownerHistoryRecovery(account: account) {
+                return .ownerHistory(typed)
             }
-            guard let recovery = try store.recovery(account: capture.namespace) else { throw VortxNativeError.invalidSnapshot }
+            try Task.checkCancellation()
+            guard let recovery = try store.recovery(account: account) else { throw VortxNativeError.invalidSnapshot }
             let state = try recovery.scope.validateSnapshot(recovery.state)
             guard let profile = state["roster"]?["profiles"]?[selectedProfile.uuidString], profile["deleted"] != .bool(true),
                   case .string(let ownerName) = state["roster"]?["profiles"]?[recovery.scope.ownerProfileID]?["name"],
                   let archive = try JSONSerialization.jsonObject(with: recovery.bootstrap) as? [String: Any],
                   let material = archive["legacyImportMaterial"] as? [String: Any] else { throw VortxNativeError.invalidSnapshot }
+            try Task.checkCancellation()
             try VortxNativeSession.validateLegacyCompatibility(scope: recovery.scope, ownerName: ownerName,
                 snapshot: recovery.state, nativeSync: nil, material: JSONSerialization.data(withJSONObject: material), abi: VortxCABI())
+            return .legacy(scope: recovery.scope, ownerName: ownerName,
+                switchProfile: state["activeProfileId"] != .string(selectedProfile.uuidString), bootstrap: recovery.bootstrap)
+        }
+    }
+
+    private enum OfflineRestoreResult { case mounted, unavailable, superseded }
+
+    private func restoreOfflineNativeCheckpoint(capture: CredentialScopeRegistry.Capture, selectedProfile: UUID?,
+        generation: UUID, coldSource: ReceivedProviderCloudAuthority? = nil) async -> OfflineRestoreResult {
+        guard let keyBytes = dataKey, keyBytes.count == 32, let selectedProfile,
+              isCurrent(capture), !Task.isCancelled else { return .unavailable }
+        do {
+            let directory = try VortxNativeStorage.root()
+                .appendingPathComponent("VortX/native-engine-v1", isDirectory: true)
+            let store = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(data: keyBytes), installationKey: VortxNativeInstallationKey.loadOrCreate())
+            let prepared: OfflineCheckpointReader.Prepared
+            if let coldSource, let ownerIsCurrent = CoreBridge.shared.captureColdRestoreOwner() {
+                let result = await OfflineCheckpointReader().read(store: store, account: capture.namespace, selectedProfile: selectedProfile)
+                // Discard stale failures too. They must not trigger cloud fallback for a new owner.
+                guard ownerIsCurrent(), coldSource.isCurrent, !accountFileRestoreBusy, isSignedIn, dataKey == keyBytes,
+                      isCurrent(capture), !Task.isCancelled, nativeCheckpointGeneration == generation,
+                      ProfileStore.shared.activeID == selectedProfile else { return .superseded }
+                prepared = try result.get()
+            } else {
+                // A warm transfer must not introduce a suspension before retiring the previous session.
+                prepared = try OfflineCheckpointReader.prepare(store: store, account: capture.namespace, selectedProfile: selectedProfile)
+            }
+            if case .ownerHistory(let typed) = prepared {
+                return try await restoreOwnerHistoryCheckpoint(typed, store: store, capture: capture,
+                    selectedProfile: selectedProfile, generation: generation, offline: true) ? .mounted : .unavailable
+            }
+            guard case .legacy(let scope, let ownerName, let switchProfile, let bootstrap) = prepared,
+                  let archive = try JSONSerialization.jsonObject(with: bootstrap) as? [String: Any] else { throw VortxNativeError.invalidSnapshot }
             let resourceRestore = CoreBridge.shared.captureNativeResourceRestore(capture: capture, profileID: selectedProfile)
             await CoreBridge.shared.closeNativeSession()
             guard isCurrent(capture), !Task.isCancelled, nativeCheckpointGeneration == generation,
                   ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
-            let session = try VortxNativeSession(scope: recovery.scope, ownerName: ownerName, abi: VortxCABI(), store: store,
+            let session = try VortxNativeSession(scope: scope, ownerName: ownerName, abi: VortxCABI(), store: store,
                                                 transport: VortxCResourceTransport(), hostActor: nativeHostActor(capture: capture),
                                                 diagnostics: { DiagnosticsLog.log("native-profiles", $0) },
-                                                ownerHistoryLocalCheckpointPreparation: makeOwnerHistoryLocalCheckpointPreparation(capture: capture, scope: recovery.scope))
+                                                ownerHistoryLocalCheckpointPreparation: makeOwnerHistoryLocalCheckpointPreparation(capture: capture, scope: scope))
             do {
-                if state["activeProfileId"] != .string(selectedProfile.uuidString) {
+                if switchProfile {
                     let action = VortxJSON.object(["type": .string("switch_profile"), "id": .string(selectedProfile.uuidString)])
                     _ = try await session.dispatch([String(decoding: JSONEncoder().encode(action), as: UTF8.self)], now: UInt64(Date().timeIntervalSince1970))
                 }
@@ -1748,7 +1789,7 @@ final class VortXSyncManager: ObservableObject {
                 let websiteOutcome = try await session.websiteEditOutcome()
                 guard isCurrent(capture), !Task.isCancelled, nativeCheckpointGeneration == generation,
                       ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
-                try store.rememberAuthenticatedScope(recovery.scope)
+                try store.rememberAuthenticatedScope(scope)
                 let sourceDocument = archive["hostDocument"] as? [String: Any] ?? [:]
                 let hostProfiles = Self.resolveRoster(from: sourceDocument, fullOnly: true)?.profiles ?? []
                 try await CoreBridge.shared.installNativeSession(session, registry: registry, capture: capture, hostProfiles: hostProfiles)
@@ -1759,11 +1800,11 @@ final class VortXSyncManager: ObservableObject {
                 nativeCheckpointStatus = "mounted_offline"
                 DiagnosticsLog.log("native-profiles", "restore result=mounted mode=offline")
                 CoreBridge.shared.replayNativeResourceRestore(resourceRestore, target: CoreBridge.shared.captureNativePlaybackTarget())
-                return true
+                return .mounted
             } catch { await session.close(); throw error }
         } catch {
             if isCurrent(capture), nativeCheckpointGeneration == generation { nativeCheckpointStatus = "offline_checkpoint_unavailable" }
-            return false
+            return .unavailable
         }
     }
 
@@ -1931,6 +1972,7 @@ final class VortXSyncManager: ObservableObject {
         let cloudRead = suppliedCloudRead ?? (try? captureReceivedProviderCloudAuthority(capture))
         if let pending = nativeCheckpointTask, nativeCheckpointCapture == capture, nativeCheckpointProfile == selectedProfile {
             let joinedGeneration = nativeCheckpointGeneration
+            let joiningOwner = suppliedCloudRead == nil ? nil : CoreBridge.shared.captureColdRestoreOwner()
             DiagnosticsLog.log("native-profiles", "restore result=joined reason=in_flight")
             let result = await pending.value
             guard isCurrent(capture), !Task.isCancelled, suppliedCloudRead?.isCurrent ?? true,
@@ -1940,7 +1982,12 @@ final class VortXSyncManager: ObservableObject {
                 return false
             }
             DiagnosticsLog.log("native-profiles", "restore result=joined_complete outcome=\(result ? "ready" : "unavailable")")
-            return result
+            // A newer received document may have retired the read it just joined.
+            // Let that caller open once under its own authority, without retrying
+            // an ordinary failure or replacing a session installed in the meantime.
+            guard !result, nativeCheckpointStatus == "superseded", nativeCheckpointTask == nil,
+                  joiningOwner?() == true, !accountFileRestoreBusy, isSignedIn,
+                  !accountReconnectRequired(for: capture) else { return result }
         }
         if let failure = nativeRecoveryFailure, failure.capture == capture, failure.profileID == selectedProfile,
            !failure.backoff.permitsAttempt(at: Date(), userInitiated: userInitiated) {
@@ -1961,9 +2008,10 @@ final class VortXSyncManager: ObservableObject {
                 DiagnosticsLog.log("native-profiles", "restore result=not_started reason=owner_released")
                 return false
             }
+            var supersededColdRead = false
             defer {
                 if self.nativeCheckpointGeneration == generation {
-                    if self.isCurrent(capture), ProfileStore.shared.activeID == selectedProfile {
+                    if !supersededColdRead, self.isCurrent(capture), ProfileStore.shared.activeID == selectedProfile {
                         if self.nativeCheckpointStatus == "mounted" {
                             self.nativeRecoveryFailure = nil
                         } else {
@@ -1975,6 +2023,9 @@ final class VortXSyncManager: ObservableObject {
                         }
                     }
                     self.nativeCheckpointTask = nil; self.nativeCheckpointCapture = nil; self.nativeCheckpointProfile = nil
+                    if supersededColdRead, self.nativeCheckpointStatus == "restoring" {
+                        self.nativeCheckpointStatus = "superseded"
+                    }
                 }
             }
             guard self.isCurrent(capture), !Task.isCancelled else {
@@ -1991,8 +2042,9 @@ final class VortXSyncManager: ObservableObject {
             // first open, a checkpoint without its 0.4 copy, or an explicit retry still takes the full online
             // restore below. RemoteConfig `localFirstOpen` switches it off fleet-wide.
             if !userInitiated, RemoteConfig.snapshot.isFeatureOn("localFirstOpen", default: true) {
-                if await self.restoreOfflineNativeCheckpoint(capture: capture, selectedProfile: selectedProfile,
-                                                             generation: generation) {
+                let local = await self.restoreOfflineNativeCheckpoint(capture: capture, selectedProfile: selectedProfile,
+                                                                      generation: generation, coldSource: cloudRead)
+                if local == .mounted {
                     self.nativeCheckpointStatus = "mounted"
                     DiagnosticsLog.log("native-profiles", "restore result=mounted mode=local_first ms=\(Self.elapsedMs(since: restoreStarted))")
                     // Cloud catch-up. A no-op while the syncDown that asked for this session is still committing
@@ -2000,7 +2052,9 @@ final class VortXSyncManager: ObservableObject {
                     Task { @MainActor [weak self] in _ = await self?.syncDown(credentialCapture: capture) }
                     return true
                 }
-                guard self.isCurrent(capture), !Task.isCancelled, self.nativeCheckpointGeneration == generation else {
+                supersededColdRead = local == .superseded
+                guard !supersededColdRead, self.isCurrent(capture), !Task.isCancelled,
+                      self.nativeCheckpointGeneration == generation, ProfileStore.shared.activeID == selectedProfile else {
                     DiagnosticsLog.log("native-profiles", "restore result=aborted stage=local_first reason=superseded_or_cancelled")
                     return false
                 }
@@ -2013,7 +2067,7 @@ final class VortXSyncManager: ObservableObject {
             let pulled = candidate.pulled
             DiagnosticsLog.log("native-profiles", "restore stage=pulled ms=\(Self.elapsedMs(since: restoreStarted))")
             if case .failed(retryable: true) = pulled {
-                let restored = await self.restoreOfflineNativeCheckpoint(capture: capture, selectedProfile: selectedProfile, generation: generation)
+                let restored = await self.restoreOfflineNativeCheckpoint(capture: capture, selectedProfile: selectedProfile, generation: generation) == .mounted
                 if !restored {
                     if !self.isCurrent(capture) || Task.isCancelled || self.nativeCheckpointGeneration != generation
                         || ProfileStore.shared.activeID != selectedProfile {
@@ -8508,7 +8562,7 @@ extension VortXSyncManager {
         if try store.authenticatedCheckpoint(scope: scope) != nil {
             guard selectedProfile != nil,
                   await restoreOfflineNativeCheckpoint(capture: capture, selectedProfile: selectedProfile,
-                    generation: generation) else { throw VortxNativeError.unavailable }
+                    generation: generation) == .mounted else { throw VortxNativeError.unavailable }
             return // The caller performs the one authenticated peer upgrade; no export here.
         }
         guard await settleNativeProviderJournal(capture: capture), isCurrent(capture) else {

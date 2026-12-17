@@ -41,6 +41,10 @@ enum GlassTokensParityTests {
             ("bar", VortXGlass.barFillAlpha), ("pill", VortXGlass.pillFillAlpha), ("card", VortXGlass.cardFillAlpha),
             ("rowFocus", VortXGlass.rowFocusFillAlpha), ("panel", VortXGlass.panelFillAlpha),
             ("badge", VortXGlass.badgeFillAlpha), ("field", VortXGlass.fieldFillAlpha),
+            ("navigation", VortXGlass.navigationTint), ("source", VortXGlass.sourceTint),
+            ("playerControl", VortXGlass.playerControlTint), ("episodeShade", VortXGlass.episodeShade),
+            ("seekRemaining", VortXGlass.seekRemaining), ("seekBuffered", VortXGlass.seekBuffered),
+            ("seekSegment", VortXGlass.seekSegment), ("primary", VortXGlass.prominentTintAlpha),
             ("chipSelected", VortXGlass.chipSelectedAlpha), ("partyChat", VortXGlass.partyChatTint),
             ("partyChatControl", VortXGlass.partyChatControlTint),
         ]

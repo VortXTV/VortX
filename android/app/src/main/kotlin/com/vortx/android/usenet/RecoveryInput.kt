@@ -13,18 +13,14 @@ internal class RecoveryInput(val original: ByteArray, val parity: ByteArray, val
 
     fun allowance(disk: Pair<Long?, Long?>) = allowance(original.size.toLong(), disk)
 
-    class Verified(val bytes: ByteArray, val container: String, val digest: String) : AutoCloseable {
+    class Verified(val bytes: ByteArray, val container: String, val digest: String) : RecoveryCopy {
         override fun close() = bytes.fill(0)
     }
 
     fun verifiedContainer(bytes: ByteArray): String? {
         if (bytes.size != original.size || !validDigest(digest)) return null
         if (hash(bytes) != digest) return null
-        return when {
-            bytes.size >= 12 && bytes.starts("ftyp".toByteArray(), 4) -> "mp4"
-            bytes.size >= 12 && bytes.starts(EBML) -> "mkv"
-            else -> null
-        }
+        return container(bytes)
     }
 
     override fun close() {
@@ -36,13 +32,31 @@ internal class RecoveryInput(val original: ByteArray, val parity: ByteArray, val
         const val LIMIT = 8 * 1024 * 1024
         val requirements = "Use a raw MP4 or MKV at its original length. Archive entries cannot be repaired. " +
             "The source must have a verified start and confirmed missing parts. " +
-            "Choose a matching PAR2 file and supply the original video’s SHA-256. " +
-            "Each local file can be up to ${LIMIT / (1024 * 1024)} MiB."
+            "Choose a matching PAR2 file and supply the original video’s SHA-256."
+
+        fun limits(version: Long?): String {
+            val legacy = LIMIT / (1024 * 1024)
+            if (version == 1L) return "Each local file can be up to $legacy MiB. Keep four times the video size free " +
+                "plus 200 MiB and allow twice the video size in Streaming cache."
+            val files = "Choose whole local files up to ${RecoveryFiles.MAX_VIDEO shr 30} GiB for video and " +
+                "${RecoveryFiles.MAX_PARITY shr 20} MiB for PAR2. Keep twice the video size free plus 200 MiB " +
+                "and allow the video size in Streaming cache. The default is ${RecoveryFiles.DEFAULT_CACHE shr 30} GiB."
+            return if (version == 2L) files else "$files Each local file is limited to $legacy MiB on older engines."
+        }
+
         private const val MAX_WORK_BYTES = 40L * 1024 * 1024
         private val PAR2 = "PAR2\u0000PKT".toByteArray()
         private val EBML = byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte())
         private fun ByteArray.starts(prefix: ByteArray, offset: Int = 0) =
             size >= offset + prefix.size && prefix.indices.all { this[offset + it] == prefix[it] }
+
+        fun container(bytes: ByteArray): String? = when {
+            bytes.size >= 12 && bytes.starts("ftyp".toByteArray(), 4) -> "mp4"
+            bytes.size >= 12 && bytes.starts(EBML) -> "mkv"
+            else -> null
+        }
+
+        fun parityHeader(bytes: ByteArray) = bytes.starts(PAR2)
 
         fun allowance(length: Long, disk: Pair<Long?, Long?>): Pair<Long, Long>? {
             if (length !in 12L..LIMIT.toLong()) return null

@@ -687,7 +687,7 @@ function paintBanner(): void {
         <span class="muted small">${escapeHtml(`${reminder.channelName} at ${time(reminder.start)}`)}</span>
         ${listed ? "" : `<span class="muted small">This channel is not available right now</span>`}
       </div>
-      ${listed ? `<button class="chip selected" type="button" data-action="live-watch" data-id="${id}">${icon("play")}Watch</button>` : ""}
+      ${listed ? `<button class="btn-primary" type="button" data-action="live-watch" data-id="${id}">${icon("play")}Watch</button>` : ""}
       <button class="chip${listed ? "" : " selected"}" type="button" data-action="live-dismiss" data-id="${id}">Dismiss</button>
     </div>`;
 }

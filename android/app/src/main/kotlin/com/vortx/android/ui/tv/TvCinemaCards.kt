@@ -30,8 +30,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,6 +49,7 @@ import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import androidx.compose.ui.platform.LocalContext
@@ -127,10 +126,11 @@ internal fun TvCinemaCard(
             Column {
                 Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
                     TvPosterArt(item, landscape = true)
-                    Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f)))))
                     val status = if (continueWatching) item.resumeLabel?.let { "Resume $it" } else if (item.watched) "Watched" else null
                     status?.let {
-                        Text(it, style = VortXTheme.type.label, modifier = Modifier.align(Alignment.BottomStart).padding(12.dp))
+                        Box(modifier = Modifier.fillMaxSize().background(VortXGlass.episodeShade))
+                        Text(it, style = VortXTheme.type.label.copy(color = colors.textPrimary, shadow = VortXGlass.inkShadow),
+                            modifier = Modifier.align(Alignment.BottomStart).padding(12.dp))
                     }
                     item.progress?.takeIf { it in 0f..1f }?.let { progress ->
                         Box(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(colors.surface3)) {

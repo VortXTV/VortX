@@ -1187,7 +1187,7 @@ function titleBlock(meta: MetaItem, logo: string, episode?: Video): string {
     : logo
       ? `<img class="detail-logo" src="${escapeHtml(logo)}" alt="${escapeHtml(meta.name)}" />`
       : `<h1 class="detail-title t-hero">${escapeHtml(meta.name)}</h1>`;
-  return `<div class="detail-titleblock">${titleHtml}${episode ? episodeMetaRow(episode, meta) : metaRow(meta)}${ratingsRow()}</div>`;
+  return `<div class="detail-titleblock${episode ? " episode-caption" : ""}">${titleHtml}${episode ? episodeMetaRow(episode, meta) : metaRow(meta)}${ratingsRow()}</div>`;
 }
 
 /** Cross-provider ratings line (IMDb / RT / TMDB), shown only once MDBList ratings have loaded. */

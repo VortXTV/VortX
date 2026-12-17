@@ -256,7 +256,7 @@ struct iOSRootView: View {
             Image(systemName: "gamecontroller")
                 .font(.system(size: 18, weight: .semibold))
                 .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+                .vortxNavigationDisc()
         }
         .buttonStyle(.plain)
         .disabled(!controllerMenuAllowed)
@@ -605,9 +605,9 @@ struct iOSRootView: View {
                     .fixedSize()
                 Image(systemName: discover ? "safari" : "house.fill")
             }
-            .font(.system(size: 14, weight: selected ? .semibold : .medium))
-            .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .vortxGlassInk()
+            .font(.system(size: 14, weight: selected ? .bold : .semibold))
+            .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+            .vortxGlassInk(!selected)
             .frame(minWidth: 44, minHeight: 44)
             .vortxGlassActive(selected, in: Capsule())
             .contentShape(Capsule())
@@ -783,7 +783,7 @@ struct iOSRootView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 17, weight: .semibold))
                     .frame(width: 44, height: 44)
-                    .vortxGlassControl(in: Circle())
+                    .vortxNavigationDisc()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Search movies or series")
@@ -808,11 +808,7 @@ struct iOSRootView: View {
             horizontalTabItems.fixedSize(horizontal: true, vertical: true)
             scrollingHorizontalTabBar
         }
-        #if os(macOS)
-        .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
-        #else
-        .vortxGlass(in: Capsule())
-        #endif
+        .vortxNavigationGlass(in: Capsule())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
@@ -874,11 +870,11 @@ struct iOSRootView: View {
                         }
                     }
                 Text(item.title)
-                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    .font(.system(size: 14, weight: selected ? .bold : .semibold))
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .vortxGlassInk()
+            .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+            .vortxGlassInk(!selected)
             .padding(.horizontal, 14)
             .frame(minHeight: 44)
             .vortxGlassActive(selected, in: Capsule())
@@ -980,13 +976,8 @@ struct iOSRootView: View {
         Button { profiles.requestPicker() } label: {
             Image(systemName: "person.crop.circle")
                 .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(Theme.Palette.textPrimary)
                 .frame(width: 44, height: 44)
-                #if os(macOS)
-                .vortxGlassControl(in: Circle())
-                #else
-                .vortxGlassDisc()
-                #endif
+                .vortxNavigationDisc()
         }
         .buttonStyle(.plain)
         .disabled(!profiles.canRequestPicker)
@@ -1170,7 +1161,7 @@ struct CinemaTabBarChrome<Content: View>: View {
             .accessibilityLabel("Tabs")
             .padding(.horizontal, Theme.Space.sm)
             .padding(.vertical, Theme.Space.xs)
-            .vortxGlassControl(in: RoundedRectangle(cornerRadius: 26, style: .continuous), shadow: .bar)
+            .vortxNavigationGlass(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)
     }
@@ -1191,9 +1182,9 @@ struct CinemaCompactTabLabel: View {
                 .frame(height: 22)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3)
+                .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+                .vortxGlassInk(!selected)
                 .vortxGlassActive(selected, in: Capsule())
-                .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .vortxGlassInk()
                 .overlay(alignment: .topTrailing) {
                     if let downloadBadge, downloadBadge > 0 {
                         Text(downloadBadge > 9 ? "9+" : "\(downloadBadge)")
@@ -1207,8 +1198,9 @@ struct CinemaCompactTabLabel: View {
                     }
                 }
             Text(title)
-                .font(.system(size: fontSize, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Theme.Palette.accent : Theme.Palette.textSecondary)
+                .font(.system(size: fontSize, weight: selected ? .bold : .semibold))
+                .foregroundStyle(.white)
+                .vortxGlassInk()
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
@@ -1298,6 +1290,7 @@ private struct iOSCWPresentationSnapshot {
 /// A static Home-only continuation of the hero palette. No blur, material, image work or
 /// animation loop: the theme canvas remains opaque, including OLED's true-black base.
 private struct HomeCinemaAtmosphere: View {
+    let canvas: Color
     let tint: Color
     let reduceTransparency: Bool
     let highContrast: Bool
@@ -1306,7 +1299,7 @@ private struct HomeCinemaAtmosphere: View {
     var body: some View {
         let alpha = HomeAtmospherePolicy.alpha(reduceTransparency: reduceTransparency, highContrast: highContrast)
         return ZStack {
-            Theme.Palette.canvas
+            canvas
             if alpha > 0 {
                 RadialGradient(colors: [tint.opacity(alpha), .clear],
                                center: .topLeading, startRadius: 8, endRadius: reach)
@@ -1338,8 +1331,8 @@ struct iOSHomeView: View {
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
     @State private var showSignIn = false
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
-    @StateObject private var hero = FeaturedHeroModel()
-    @State private var homeHeroTint: FeaturedHeroTintSnapshot<Color>?
+    @StateObject private var heroOwner = HomeHeroOwner()
+    private var hero: FeaturedHeroModel { heroOwner.model }
     @ObservedObject private var homeTaste = HomeTaste.shared
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
@@ -1626,23 +1619,50 @@ struct iOSHomeView: View {
         #endif
     }
 
-    private var homeHeroTintKey: FeaturedHeroTintKey {
-        .init(id: hero.hero?.id, type: hero.hero?.type,
-              artwork: hero.hero?.backdrop ?? hero.hero?.poster)
-    }
-
+    /// Hold one model for the lifetime of Home. Only the banner and its backdrop
+    /// subscribe to changes, so rotating the artwork does not rebuild the rails.
     @MainActor
-    private func acceptHomeHeroTint(_ snapshot: FeaturedHeroTintSnapshot<Color>) {
-        guard snapshot.key == homeHeroTintKey else { return }
-        homeHeroTint = snapshot
+    private final class HomeHeroOwner: ObservableObject {
+        let model = FeaturedHeroModel()
+        let tint = Tint()
+
+        @MainActor final class Tint: ObservableObject {
+            @Published var snapshot: FeaturedHeroTintSnapshot<Color>?
+        }
+
+        static func key(for hero: FeaturedHeroModel) -> FeaturedHeroTintKey {
+            .init(id: hero.hero?.id, type: hero.hero?.type,
+                  artwork: hero.hero?.backdrop ?? hero.hero?.poster)
+        }
+
+        func acceptHomeHeroTint(_ snapshot: FeaturedHeroTintSnapshot<Color>) {
+            guard snapshot.key == Self.key(for: model) else { return }
+            tint.snapshot = snapshot
+        }
     }
 
-    /// Reuse the hero's owned cached sample; cold/nil art falls back to the profile accent.
-    /// The keyed read immediately hides a retired title's tint, even before the next task starts.
+    private struct HomeHeroBackdrop: View {
+        @ObservedObject var model: FeaturedHeroModel
+        @ObservedObject var tint: HomeHeroOwner.Tint
+        let canvas: Color
+        let fallbackAccent: Color
+        let reduceTransparency: Bool
+        let highContrast: Bool
+        let reach: CGFloat
+
+        var body: some View {
+            // Retire the old tint as soon as the artwork changes, even before sampling starts.
+            let key = HomeHeroOwner.key(for: model)
+            HomeCinemaAtmosphere(canvas: canvas, tint: tint.snapshot?.value(for: key) ?? fallbackAccent,
+                                 reduceTransparency: reduceTransparency, highContrast: highContrast, reach: reach)
+        }
+    }
+
     private var homeAmbientCanvas: some View {
-        HomeCinemaAtmosphere(tint: homeHeroTint?.value(for: homeHeroTintKey) ?? Theme.Palette.accent,
-                             reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
-                             reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
+        HomeHeroBackdrop(model: hero, tint: heroOwner.tint,
+                         canvas: theme.canvas, fallbackAccent: theme.accent,
+                         reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
+                         reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
     }
 
     #if os(macOS)
@@ -1659,7 +1679,7 @@ struct iOSHomeView: View {
     @ViewBuilder
     private var homeFeaturedHero: some View {
         FeaturedHeroView(model: hero, onOpen: { path.append($0) }, eyebrow: String(localized: "Featured"),
-                         onTintChange: acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
+                         onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
     }
 
     @ViewBuilder
@@ -1835,9 +1855,8 @@ struct iOSHomeView: View {
                             Label("Discover", systemImage: "safari")
                                 .labelStyle(.iconOnly)
                                 .font(.body.weight(.semibold))
-                                .foregroundStyle(Theme.Palette.textPrimary)
                                 .frame(width: 44, height: 44)
-                                .vortxGlassControl(in: Circle(), shadow: .disc)
+                                .vortxNavigationDisc()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Discover")
@@ -2020,6 +2039,12 @@ struct iOSHomeView: View {
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead; the former `core.changedFields.contains("continue_watching_preview")`
         // check was only a latest-event hint and is intentionally replaced by the durable receipt below.
+        .onReceive(core.homeProfilePublished.receive(on: DispatchQueue.main)) { target in
+            // Deferred past the profile setters. A superseded receipt cannot expose history.
+            // Player dismissal already owes a fresh selection if it was active at delivery.
+            guard !playbackGate.playerActive, target.stillOwnsCurrentContext(core: core) else { return }
+            refreshContinueWatchingAfterHistoryReceipt()
+        }
         .onValueChange(of: core.lastAcceptedHistoryReceipt?.revision) { _ in
             guard !playbackGate.playerActive else { return }
             guard core.lastAcceptedHistoryReceipt != nil else { return }
@@ -7591,11 +7616,13 @@ private struct MacBackAffordance: ViewModifier {
         Button { dismiss() } label: {
             Label("Back", systemImage: "chevron.left")
                 .labelStyle(.titleAndIcon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.Palette.textPrimary)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .vortxGlassInk()
                 .padding(.horizontal, Theme.Space.sm)
                 .padding(.vertical, 6)
-                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
+                .vortxNavigationGlass(in: Capsule(), shadow: .disc)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .padding(.leading, Theme.Space.md)

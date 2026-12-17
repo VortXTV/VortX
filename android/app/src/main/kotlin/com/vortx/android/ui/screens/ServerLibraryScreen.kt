@@ -44,6 +44,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.PlayerScreen
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -148,7 +149,7 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
             TopAppBar(
                 title = { Text(here.title, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(onClick = ::back) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = ::back) { NavigationBackIcon(contentDescription = "Back") }
                 },
                 actions = {
                     IconButton(onClick = { refresh++ }, enabled = failure != null || page != null) {

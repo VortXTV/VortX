@@ -350,7 +350,7 @@ struct SubtitleLinePickerView: View {
     private func lineLabel(_ text: String, focused: Bool) -> some View {
         Text(text)
             .font(Theme.Typography.body)
-            .foregroundStyle(Theme.Palette.textPrimary)
+            .foregroundStyle(focused ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Theme.Space.md)
@@ -492,7 +492,7 @@ private struct SubtitleToolChip: View {
     var body: some View {
         Text(title)
             .font(Theme.Typography.label.weight(.semibold))
-            .foregroundStyle(Theme.Palette.textPrimary)
+            .foregroundStyle(lit ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
             .lineLimit(1)
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)

@@ -329,6 +329,8 @@ internal fun UsenetServersSettingsScreen(
                         Text("Choose Repair from a source menu. Leaving the app cancels an active repair. " +
                             "Permission ends on restart or when you change viewer.")
                         Text(RecoveryInput.requirements)
+                        Text(RecoveryInput.limits(if (enabled) grant?.recoveryVersion else null))
+                        if (enabled && grant?.allowsVolumes == true) Text(RepairOptIn.VOLUME_NOTE)
                         if (!ready) Text("Use only unmetered, encrypted servers to enable repair.")
                     }
                     Switch(checked = enabled, enabled = enabled || (ready && repairCheck == null),
@@ -343,11 +345,12 @@ internal fun UsenetServersSettingsScreen(
                                 repairCheck = scope.launch {
                                     try {
                                         val supported = withContext(Dispatchers.IO) {
-                                            com.vortx.android.usenet.DownloadRecoveryRuntime.local.available(::current)
+                                            com.vortx.android.usenet.DownloadRecoveryRuntime.local.support(::current)
                                         }
                                         if (isActive && current() && isRenderedCurrent()) {
-                                            if (supported) RepairOptIn.local.change(grant,
-                                                RepairOptIn.Grant(renderedOwner, epoch, viewer), revision)
+                                            if (supported != null) RepairOptIn.local.change(grant,
+                                                RepairOptIn.Grant(renderedOwner, epoch, viewer,
+                                                    supported.version, supported.volumeLimit), revision)
                                             else message = "Download repair is unavailable on this device."
                                         }
                                     } finally {

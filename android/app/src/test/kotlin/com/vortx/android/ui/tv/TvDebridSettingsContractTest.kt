@@ -292,7 +292,9 @@ class TvDebridSettingsContractTest {
         val mutations = listOf(
             "color = LocalContentColor.current" to "color = colors.textSecondary",
             "tint = LocalContentColor.current" to "tint = colors.textSecondary",
-            "focusedContainerColor = colors.control" to "focusedContainerColor = colors.accent",
+            "focusedContainerColor = fill" to "focusedContainerColor = colors.accent",
+            "icon == VortXIcons.back" to "icon != VortXIcons.back",
+            "VortXGlass.navigationFillAlpha" to "VortXGlass.primaryFillAlpha",
             "focusedContentColor = colors.textPrimary" to "focusedContentColor = colors.onAccent",
         )
         mutations.forEachIndexed { index, (before, after) ->
@@ -436,12 +438,17 @@ class TvDebridSettingsContractTest {
     private fun focusedActionContentColorContract(source: String): Boolean =
         source.contains("color = LocalContentColor.current") &&
             source.contains("tint = LocalContentColor.current") &&
-            source.contains("focusedContainerColor = colors.control") &&
+            actionFillContract(source) &&
+            source.contains("focusedContainerColor = fill") &&
             source.contains("focusedContentColor = colors.textPrimary")
+
+    private fun actionFillContract(source: String): Boolean =
+        source.contains("val fill = if (icon == VortXIcons.back) colors.glassFill(VortXGlass.navigationFillAlpha) else colors.control")
 
     private fun normalDangerActionContentColorContract(source: String): Boolean =
         source.contains("BorderStroke(1.dp, if (enabled && danger) colors.danger else Color.Transparent)") &&
-            source.contains("containerColor = colors.control") &&
+            actionFillContract(source) &&
+            source.contains("containerColor = fill") &&
             source.contains("danger -> colors.textPrimary")
 
     private fun providerAccessibilityContract(source: String): Boolean =

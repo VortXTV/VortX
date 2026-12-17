@@ -74,8 +74,8 @@ html.tv {
   outline-offset: 2px;
 }
 .tv .tab.active:focus {
-  color: var(--text);
-  box-shadow: var(--glass-active);
+  color: var(--glass-selected-ink);
+  box-shadow: var(--glass-active), var(--glass-lift);
 }
 
 /* Slightly larger rail titles + poster names for couch legibility. */

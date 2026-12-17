@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** One confirmation, one private in-memory operation. Never publish a player session or
+/** One confirmation, one private foreground operation. Never publish a player session or
  * touch the playback server, release history or cache. A refused slot cannot queue or retry. */
 internal class DownloadRecoveryRuntime(
     private val factory: () -> ProtectedNzbCommands = { ProtectedNzbCommands() },
@@ -24,13 +24,20 @@ internal class DownloadRecoveryRuntime(
     private val busy = AtomicBoolean()
     @Volatile private var shutdownUnconfirmed = false
 
+    class Support(val version: Long, val volumeLimit: Int)
+
     /** No source, login or file access. Probe only on an explicit enable action. */
-    suspend fun available(current: () -> Boolean): Boolean {
-        if (shutdownUnconfirmed || !busy.compareAndSet(false, true)) return false
+    suspend fun support(current: () -> Boolean): Support? {
+        if (shutdownUnconfirmed || !busy.compareAndSet(false, true)) return null
         return try {
             val job = currentCoroutineContext()
             val live = { job.isActive && current() }
-            !shutdownUnconfirmed && live() && isolated(live, probe = true) { _, _, _ -> true } && live()
+            var supported: Support? = null
+            val released = !shutdownUnconfirmed && live() && isolated(live, probe = true) { _, owner, _ ->
+                supported = Support(owner.launch.recoveryVersion, owner.launch.volumeLimit)
+                true
+            }
+            if (released && live()) supported else null
         } finally {
             busy.set(false)
         }
@@ -38,7 +45,7 @@ internal class DownloadRecoveryRuntime(
 
     suspend fun repair(
         authority: ProtectedNzbRuntime.Authority, url: String, selection: NativeNzbTransport.Selection,
-        read: RecoveryDocuments, current: () -> Boolean,
+        read: RecoveryDocuments, current: () -> Boolean, files: RecoveryFiles? = null,
         publish: (ByteArray, String, String, () -> Boolean) -> Boolean,
     ): Boolean {
         if (shutdownUnconfirmed || !busy.compareAndSet(false, true)) return false
@@ -56,20 +63,24 @@ internal class DownloadRecoveryRuntime(
                 selection.fileMustInclude.isNullOrBlank() && selection.episode == null) return false
             val link = URI(NativeNzbInputs.mirrors(url, emptyList()).single())
             if (link.scheme != "https" || !NativeNzbInputs.permittedHost(link.host)) return false
-            if (RecoveryInput.allowance(12, authority.disk()) == null) return false
+            if (RecoveryFiles.allowance(12, authority.disk()) == null) return false
             val servers = authority.saved()
             if (servers.isEmpty() || servers.any { !it.startsWith("nntps://") } ||
                 NativeNzbInputs.eligibleServers(servers) != servers || !live()) return false
             val payload = selection.appendTo(JSONObject().put("servers", JSONArray(servers))
                 .put("nzbUrl", url).put("segmentHealth", true)).toString().toByteArray()
-            var copy: RecoveryInput.Verified? = null
+            var copy: RecoveryCopy? = null
             try {
                 val released = isolated(::live) { commands, owner, bind ->
-                    copy = commands.recover(owner, payload, read, authority.disk, bind, ::live)
+                    copy = commands.recover(owner, payload, read, authority.disk, bind, files, ::live)
                     copy != null
                 }
-                val verified = copy ?: return false
-                return released && live() && publish(verified.bytes, verified.container, verified.digest, ::live)
+                if (!released || !live()) return false
+                return when (val held = copy) {
+                    is RecoveryInput.Verified -> publish(held.bytes, held.container, held.digest, ::live)
+                    is RecoveryFiles.Pending -> held.publish(::live)
+                    null -> false
+                }
             } finally {
                 payload.fill(0)
                 copy?.close()

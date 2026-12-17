@@ -61,6 +61,18 @@ import AppKit
         let single = render(GlassEpisodeCard(model: upNext, width: 300, artwork: art(0.55)), "single", into: dir)
         check(single.height > 300 * 9 / 16 + 90, "the panel sits below the 16:9 still: \(single)")
 
+        // The brightest possible poster should leave a dark, readable caption bed.
+        let bright = GlassEpisodeCard(model: upNext, width: 300, artwork: AnyView(Color.white),
+                                      reservesActionSpace: true)
+        let brightSize = render(bright, "bright-card", into: dir)
+        check(brightSize == single, "reserved controls cannot change the frame")
+        guard let bytes = try? Data(contentsOf: dir.appendingPathComponent("bright-card.png")),
+              let bitmap = NSBitmapImageRep(data: bytes),
+              let sample = bitmap.colorAt(x: bitmap.pixelsWide - 36, y: bitmap.pixelsHigh - 108)?
+                .usingColorSpace(.sRGB) else { fatalError("missing bright card") }
+        check(max(sample.redComponent, sample.greenComponent, sample.blueComponent) < 0.50,
+              "caption panel must subdue white artwork, got \(sample)")
+
         let extra = TitleExtraCard(video: .init(key: "abc", name: "Season 2 Official Trailer", kind: "Trailer",
                                                 official: true, language: "en", published: nil),
                                    width: 290, artwork: art(0.6))
@@ -85,7 +97,9 @@ import AppKit
                                        "Popcornmeter", "Letterboxd", "Trakt", "SIMKL"], "spoken names")
         check(tokens.map(\.value) == ["8.7", "93%", "92", "85%", "8.6", "84%", "97%", "4.5", "86%", "8.4"], "values")
         check(RatingsFormat.scaled(88, max: 5) == 4.4 && RatingsFormat.scaled(4.4, max: 5) == 4.4
-              && RatingsFormat.scaled(0, max: 10) == nil, "small-scale scores normalize")
+              && RatingsFormat.scaled(0, max: 10) == 0
+              && RatingsFormat.scaled(-1, max: 10) == nil && RatingsFormat.scaled(101, max: 10) == nil,
+              "valid zero and small-scale scores normalize, values outside the range are rejected")
         check(RatingsFormat.joined(MDBListRatings(imdb: nil, rottenTomatoes: nil, metacritic: nil, tmdb: nil)) == nil,
               "no scores, no row")
         // How many title scores a landscape card carries at common widths (phone tile, Mac tile, Apple TV card).

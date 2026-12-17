@@ -471,13 +471,13 @@ private struct LiveGuideRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     if reminded {
-                        Image(systemName: "bell.fill").font(Theme.Typography.label).foregroundStyle(Theme.Palette.accent)
+                        Image(systemName: "bell.fill").font(Theme.Typography.label).foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.accent)
                     }
                     Text(cell.programme.title).font(Theme.Typography.label.weight(.semibold))
-                        .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                        .foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.textPrimary).lineLimit(1)
                 }
                 Text(timeRange(cell.programme)).font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                    .foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.textSecondary).lineLimit(1)
             }
             .padding(.horizontal, Theme.Space.xs)
             .frame(width: max(cell.width - 4, 0), height: LiveGuideMetrics.rowHeight - 6, alignment: .leading)

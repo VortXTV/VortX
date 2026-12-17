@@ -613,6 +613,27 @@ async function intoIntro(options = {}) {
   return v;
 }
 
+for (const kind of ["intro", "recap", "credits", "preview"]) {
+  for (const delay of [0, 5]) {
+    test("the same prominent Skip action works for " + kind + (delay ? " during countdown" : " manually"), async () => {
+      updateSettings({ autoSkipDelaySeconds: delay });
+      const late = kind === "credits" || kind === "preview";
+      const segment = { kind, start: late ? 1300 : 30, end: late ? 1360 : 90 };
+      const v = await playEpisode("Skip-" + kind, { segments: [segment] });
+      v.paused = false;
+      v.currentTime = segment.start + 10;
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      const skip = $("pl-skipseg");
+      assert.equal(skip.hidden, false);
+      assert.ok(skip.classList.contains("pl-skipseg"));
+      assert.equal(skip.textContent, "Skip " + kind[0].toUpperCase() + kind.slice(1) + (delay ? " in 5s" : ""));
+      assert.equal($("pl-skipseg-cancel").hidden, !delay);
+      skip.click();
+      assert.equal(v.currentTime, segment.end);
+    });
+  }
+}
+
 test("a countdown runs on real playback only, shows its cancel button, then skips to the end of the intro", async () => {
   const v = await intoIntro();
   assert.equal($("pl-skipseg").hidden, false);

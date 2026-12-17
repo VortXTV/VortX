@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -31,7 +30,7 @@ import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -66,7 +65,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.party.WatchPartyClientSession
-import com.vortx.android.ui.theme.vortxGlassProminent
+import com.vortx.android.ui.theme.GlassIcon
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxPlayerGlass
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.max
@@ -360,10 +361,11 @@ internal fun BoxScope.SeekNudgePill(targetMs: Long?, durationMs: Long, emberAcce
         modifier = Modifier
             .align(Alignment.TopCenter)
             .padding(top = 24.dp)
-            .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
+            .vortxPlayerGlass(shape = RoundedCornerShape(10.dp), tint = emberAccent)
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         Text(
+            style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
             text = if (durationMs > 0L) "${formatTime(target)} / ${formatTime(durationMs)}" else formatTime(target),
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
@@ -381,19 +383,20 @@ internal fun BoxScope.UnlockHintPill(emberAccent: Color, onUnlock: () -> Unit) {
         modifier = Modifier
             .align(Alignment.TopCenter)
             .padding(top = 24.dp)
-            .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
+            .vortxPlayerGlass(shape = RoundedCornerShape(10.dp), tint = emberAccent)
             .clickable(onClick = onUnlock)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(
+        GlassIcon(
             imageVector = Icons.Filled.Lock,
             contentDescription = stringResource(R.string.player_gesture_unlock_action),
             tint = Color.White,
-            modifier = Modifier.size(18.dp),
+            size = 18.dp,
         )
         Text(
+            style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
             text = stringResource(R.string.player_gesture_unlock_hint),
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
@@ -414,20 +417,21 @@ internal fun BoxScope.PlayerGestureHudOverlay(
     Column(
         modifier = modifier
             .align(Alignment.Center)
-            .vortxGlassProminent(shape = RoundedCornerShape(12.dp), tint = emberAccent)
+            .vortxPlayerGlass(shape = RoundedCornerShape(12.dp), tint = emberAccent)
             .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         when (current) {
             is PlayerGestureHud.Seek -> {
-                Icon(
+                GlassIcon(
                     imageVector = if (current.deltaMs >= 0L) Icons.Filled.FastForward else Icons.Filled.FastRewind,
                     contentDescription = stringResource(if (current.deltaMs >= 0L) R.string.player_gesture_seeking_forward
                         else R.string.player_gesture_seeking_back),
                     tint = Color.White,
-                    modifier = Modifier.size(28.dp),
+                    size = 28.dp,
                 )
                 Text(
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     text = signedSeconds(current.deltaMs),
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
@@ -435,6 +439,7 @@ internal fun BoxScope.PlayerGestureHudOverlay(
                     modifier = Modifier.padding(top = 4.dp),
                 )
                 Text(
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     text = if (current.durationMs > 0L) {
                         "${formatTime(current.targetMs)} / ${formatTime(current.durationMs)}"
                     } else {
@@ -447,11 +452,11 @@ internal fun BoxScope.PlayerGestureHudOverlay(
             }
             is PlayerGestureHud.Brightness -> LevelHudContent(
                 icon = { tint ->
-                    Icon(
+                    GlassIcon(
                         imageVector = Icons.Filled.BrightnessMedium,
                         contentDescription = stringResource(R.string.player_gesture_brightness),
                         tint = tint,
-                        modifier = Modifier.size(28.dp),
+                        size = 28.dp,
                     )
                 },
                 fraction = current.fraction,
@@ -459,7 +464,7 @@ internal fun BoxScope.PlayerGestureHudOverlay(
             )
             is PlayerGestureHud.Volume -> LevelHudContent(
                 icon = { tint ->
-                    Icon(
+                    GlassIcon(
                         imageVector = if (current.fraction <= 0f) {
                             Icons.AutoMirrored.Filled.VolumeOff
                         } else {
@@ -467,7 +472,7 @@ internal fun BoxScope.PlayerGestureHudOverlay(
                         },
                         contentDescription = stringResource(R.string.player_gesture_volume),
                         tint = tint,
-                        modifier = Modifier.size(28.dp),
+                        size = 28.dp,
                     )
                 },
                 fraction = current.fraction,
@@ -500,6 +505,7 @@ private fun LevelHudContent(
         )
     }
     Text(
+        style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
         text = "${(fraction * 100).roundToInt()}%",
         color = Color.White.copy(alpha = 0.85f),
         fontWeight = FontWeight.Medium,
@@ -812,7 +818,7 @@ internal fun BoxScope.HoldSpeedPill(speed: Double?, emberAccent: Color) {
             .align(Alignment.TopCenter)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(top = 72.dp)
-            .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
+            .vortxPlayerGlass(shape = RoundedCornerShape(10.dp), tint = emberAccent)
             .padding(horizontal = 14.dp, vertical = 8.dp)
             .clearAndSetSemantics {
                 contentDescription = pill.accessibility
@@ -821,13 +827,14 @@ internal fun BoxScope.HoldSpeedPill(speed: Double?, emberAccent: Color) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(
+        GlassIcon(
             imageVector = Icons.Filled.FastForward,
             contentDescription = null,
             tint = Color.White,
-            modifier = Modifier.size(18.dp),
+            size = 18.dp,
         )
-        Text(text = pill.text, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(text = pill.text, style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+            color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
     }
 }
 

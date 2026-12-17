@@ -54,3 +54,44 @@ test("an accent without a brand ink takes whichever neutral ink reads better, da
   assert.equal(ACCENTS.find((a) => a.id === "vortx")?.onAccent, "#0f0d0a");
   assert.equal(ACCENTS.find((a) => a.id === "ember")?.onAccent, "#1b110b");
 });
+
+test("profile changes keep glass accents and legible ink over both extremes of moving footage", async (t) => {
+  const { applyColours } = await import("./settings.ts");
+  const previous = globalThis.document;
+  t.after(() => { globalThis.document = previous; });
+  const colours = new Map();
+  globalThis.document = { documentElement: { style: {
+    setProperty: (k, v) => colours.set(k, v),
+    removeProperty: (k) => colours.delete(k),
+  } } };
+  const rgba = (name) => {
+    const value = colours.get("--accent-" + name);
+    assert.match(value, /^rgba\([\d., ]+\)$/, name);
+    return value.slice(5, -1).split(",").map(Number);
+  };
+  const custom = ["#161933", "#80828b", "#ffffff"].map((base) => ({
+    label: base, base, bright: base, onAccent: base === "#161933" ? "#ffffff" : "#000000",
+  }));
+  for (const accent of [...ACCENTS, ...custom, ACCENTS[0]]) {
+    applyColours(accent);
+    const profile = parseHexColor(accent.base);
+    for (const [role, alpha] of Object.entries({ glass: 0.10, navigation: 0.24, source: 0.24, tint: 0.22 })) {
+      assert.deepEqual(rgba(role), [...profile, alpha], accent.label + " " + role);
+    }
+    for (const [role, alpha] of Object.entries({ primary: 0.94, selected: 0.84, segment: 0.90 })) {
+      const fill = rgba(role);
+      assert.equal(fill.pop(), alpha, role);
+      const ink = parseHexColor(colours.get("--on-" + role));
+      assert.ok(ink, "Adaptive foreground for " + role);
+      for (const backdrop of [0, 255]) {
+        const composite = fill.map((n) => n * alpha + backdrop * (1 - alpha));
+        assert.ok(contrastRatio(ink, composite) >= 4.5, accent.label + " " + role + " over " + backdrop);
+      }
+      // Keep the original hue when changing just the ink is sufficient.
+      if (contrastRatio([0, 0, 0], profile.map((n) => Math.floor(n * alpha))) >= 4.5 ||
+          contrastRatio([255, 255, 255], profile.map((n) => Math.ceil(n * alpha + 255 * (1 - alpha)))) >= 4.5) {
+        assert.deepEqual(fill, profile, accent.label + " " + role);
+      }
+    }
+  }
+});

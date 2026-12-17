@@ -308,9 +308,17 @@ struct VortxMigrationDraftRead: VortxMutationAuthority {
     }
 }
 
+struct VortxSessionCheckpoint: Sendable {
+    let material: Data?
+    let profileEdits: VortxJSON?
+    let hostPreferences: Data?
+    let state: String?
+}
+
 protocol VortxCheckpointStore: Sendable {
     /// nil means absent only. Corruption, inaccessible keys, wrong scope and I/O failures must throw.
     func read(scope: VortxAccountScope) throws -> String?
+    func readForSession(scope: VortxAccountScope) throws -> VortxSessionCheckpoint
     /// Must atomically replace and read back before returning. Never log or write plaintext state.
     func commit(_ snapshot: String, scope: VortxAccountScope) throws
     func readHostPreferences(scope: VortxAccountScope) throws -> Data?
@@ -333,6 +341,10 @@ protocol VortxCheckpointStore: Sendable {
 }
 // VortxMutationAuthority is declared in the shared native host-field transaction contracts.
 extension VortxCheckpointStore {
+    func readForSession(scope: VortxAccountScope) throws -> VortxSessionCheckpoint {
+        try .init(material: readLegacyMaterial(scope: scope), profileEdits: readLegacyProfileEdits(scope: scope),
+                  hostPreferences: readHostPreferences(scope: scope), state: read(scope: scope))
+    }
     func readHostPreferences(scope: VortxAccountScope) throws -> Data? { nil }
     func readLegacyMaterial(scope: VortxAccountScope) throws -> Data? { nil }
     func readLegacyProfileEdits(scope: VortxAccountScope) throws -> VortxJSON? { nil }
@@ -406,6 +418,18 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
     }
     private var installed: [VortxAccountScope: Installed] = [:]
     private let ownerHistoryStoreID = UUID()
+    private var inspectedBootstrap: (scope: Data, digest: SHA256.Digest)?
+
+    // Cold restore opens the same archive for the history probe, host, runtime and locator.
+    // Reuse only its structural inspection under the store lock. Each reader still opens and
+    // authenticates the current file and checks the rest of its envelope independently.
+    private func validateBootstrapLocked(_ bootstrap: Data, scope: VortxAccountScope) throws {
+        let digest = SHA256.hash(data: bootstrap)
+        let identity = scope.authenticatedData
+        if let last = inspectedBootstrap, last.scope == identity, last.digest == digest { return }
+        try VortxNativeBootstrapArchive.validate(bootstrap)
+        inspectedBootstrap = (identity, digest)
+    }
 
     struct OwnerHistoryRead: Sendable {
         let format: String
@@ -446,7 +470,7 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
                   envelope.state.utf8.count <= OwnerHistorySessionRuntime.maximumBytes else {
                 throw VortxNativeError.invalidSnapshot
             }
-            if let bootstrap = envelope.bootstrap { try VortxNativeBootstrapArchive.validate(bootstrap) }
+            if let bootstrap = envelope.bootstrap { try validateBootstrapLocked(bootstrap, scope: scope) }
             if let host = envelope.hostPreferences { try VortxNativeHostPreferences.validateSealed(host, scope: scope) }
             return OwnerHistoryRead(snapshot: Data(envelope.state.utf8), hostPreferences: envelope.hostPreferences,
                 ownerHistoryLocal: envelope.ownerHistoryLocal,
@@ -1040,7 +1064,7 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
                   envelope.websiteRosterAdoption == nil || (envelope.websiteRosterAdoption?.count == SHA256.Digest.byteCount && envelope.bootstrap != nil)
             else { throw VortxNativeError.invalidSnapshot }
             _ = try scope.validateSnapshot(envelope.state)
-            if let bootstrap = envelope.bootstrap { try VortxNativeBootstrapArchive.validate(bootstrap) }
+            if let bootstrap = envelope.bootstrap { try validateBootstrapLocked(bootstrap, scope: scope) }
             if let host = envelope.hostPreferences { try VortxNativeHostPreferences.validateSealed(host, scope: scope) }
             return envelope
         }
@@ -1048,17 +1072,31 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
         _ = try scope.validateSnapshot(snapshot)
         return Envelope(format: "vortx-native-checkpoint-v1", state: snapshot, bootstrap: nil)
     }
-    func read(scope: VortxAccountScope) throws -> String? {
-        lock.lock(); defer { lock.unlock() }
+    private func readEnvelopeLocked(scope: VortxAccountScope) throws -> Envelope? {
         try scope.validate()
-        do {
-            let bytes = try Data(contentsOf: url(scope))
-            let envelope = try open(bytes, scope: scope)
-            if let retained = envelope.bootstrap { bootstraps[scope] = retained }
-            remember(bytes, envelope, scope: scope)
-            return envelope.state
-        }
+        let bytes: Data
+        do { bytes = try Data(contentsOf: url(scope)) }
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
+        let envelope = try open(bytes, scope: scope)
+        if let retained = envelope.bootstrap { bootstraps[scope] = retained }
+        remember(bytes, envelope, scope: scope)
+        return envelope
+    }
+    func read(scope: VortxAccountScope) throws -> String? {
+        try lock.withLock { try readEnvelopeLocked(scope: scope)?.state }
+    }
+    func readForSession(scope: VortxAccountScope) throws -> VortxSessionCheckpoint {
+        try lock.withLock {
+            // Read and authenticate the current file once for all four fields. A staged
+            // bootstrap is for an absent file only. A raw checkpoint has no such fields.
+            let envelope = try readEnvelopeLocked(scope: scope)
+            let bootstrap = envelope == nil ? bootstraps[scope] : envelope?.bootstrap
+            let archive = try bootstrap.map { try JSONDecoder().decode(VortxJSON.self, from: $0) }
+            let material = archive?["legacyImportMaterial"]
+            return try .init(material: material.map { try JSONEncoder().encode($0) },
+                profileEdits: archive?["hostDocument"]?["profileEdits"],
+                hostPreferences: envelope?.hostPreferences, state: envelope?.state)
+        }
     }
     func commit(_ snapshot: String, scope: VortxAccountScope) throws {
         try commitSnapshot(snapshot, scope: scope, hostPreferences: nil)
@@ -1663,13 +1701,14 @@ actor VortxNativeSession {
             }
             return
         }
-        legacyBaseline = try store.readLegacyMaterial(scope: scope)
-        legacyProfileEdits = try store.readLegacyProfileEdits(scope: scope)
-        hostPreferences = try VortxNativeHostPreferences(scope: scope, actor: hostActor, sealed: store.readHostPreferences(scope: scope))
+        writer = try VortxScopeWriter(scope: scope, lease: lease)
+        let checkpoint = try store.readForSession(scope: scope)
+        legacyBaseline = checkpoint.material
+        legacyProfileEdits = checkpoint.profileEdits
+        hostPreferences = try VortxNativeHostPreferences(scope: scope, actor: hostActor, sealed: checkpoint.hostPreferences)
         try hostPreferences.retainAuthenticatedSourceArchive(authenticatedSourceArchive)
         let initialHost = try hostPreferences.encoded()
-        writer = try VortxScopeWriter(scope: scope, lease: lease)
-        if let captured = try store.read(scope: scope) {
+        if let captured = checkpoint.state {
             _ = try scope.validateSnapshot(captured)
             runtime = try VortxNativeRuntime(abi: abi, snapshot: captured)
             // Hydration may migrate projections. Commit that full state before publishing it.

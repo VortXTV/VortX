@@ -35,6 +35,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.semantics
@@ -62,7 +63,11 @@ import com.vortx.android.ui.prefs.TabBarPrefs
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.DebridLibraryScreen
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
@@ -413,7 +418,8 @@ internal fun TvNavRail(
 ) {
     val colors = VortXTheme.colors
     LazyColumn(
-        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth).background(colors.control),
+        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth)
+            .background(colors.glassFill(VortXGlass.navigationFillAlpha)),
         contentPadding = PaddingValues(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
@@ -433,32 +439,29 @@ internal fun TvNavRail(
 private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, description: String? = null, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     var focused by remember { mutableStateOf(false) }
-    // Colors are set explicitly off (focused, selected) rather than leaned on the tv content-color local,
-    // matching the rest of ui/tv/: focus wins, then selection, then
-    // the resting secondary tone.
-    val content = when {
-        focused -> colors.textPrimary
-        selected -> colors.accentBright
-        else -> colors.textSecondary
-    }
+    // Focus can travel away from the selected destination. Keep the active fill and use the rim for focus.
+    val selection = if (selected) colors.glassAction(VortXGlass.chipSelectedAlpha,
+        backdrop = colors.glassFill(VortXGlass.navigationFillAlpha).compositeOver(colors.canvas)) else null
+    val content = selection?.ink ?: if (focused) Color.White else colors.textPrimary
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (selected || focused) Modifier.vortxControlLift(VortXShapes.control) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .semantics { if (description != null) stateDescription = description },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
+            containerColor = selection?.fill ?: Color.Transparent,
             contentColor = content,
-            focusedContainerColor = colors.control,
-            focusedContentColor = colors.textPrimary,
+            focusedContainerColor = selection?.fill ?: colors.control,
+            focusedContentColor = content,
             disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(3.dp, selection?.ink ?: colors.accentBright),
                 shape = VortXShapes.control,
             ),
         ),
@@ -487,7 +490,7 @@ internal fun TvWatchPartyAction(room: WatchPartyRoom) {
     val ink = if (focused) Color.White else VortXTheme.colors.textPrimary
     Surface(
         onClick = room::open,
-        modifier = Modifier.onFocusChanged { focused = it.isFocused }
+        modifier = Modifier.vortxControlLift(VortXShapes.pill).onFocusChanged { focused = it.isFocused }
             .semantics { stateDescription = state.partyActionDescription },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(

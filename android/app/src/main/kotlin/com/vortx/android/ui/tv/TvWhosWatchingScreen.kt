@@ -53,6 +53,7 @@ import com.vortx.android.ui.profilepicker.rememberProfilePickerMovie
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.CancellationException
@@ -99,7 +100,7 @@ internal fun TvWhosWatching(
                 TvProfileButton(control.label, modifier = Modifier.width(320.dp), onClick = control.onClick)
             }
             if (!admittedRoster.needsSelection)
-                TvProfileButton("Back", modifier = Modifier.width(320.dp).focusRequester(backFocus), onClick = onDone)
+                TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, modifier = Modifier.width(320.dp).focusRequester(backFocus), onClick = onDone)
         }
         if (!admittedRoster.needsSelection)
             LaunchedEffect(backFocus) { withFrameNanos { }; runCatching { backFocus.requestFocus() } }

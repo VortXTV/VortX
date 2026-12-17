@@ -290,6 +290,34 @@ check(postInstall.contains("self.isCurrent(capture), !Task.isCancelled")
                 && postInstall.contains("self.nativeCheckpointGeneration == generation")
                 && postInstall.contains("ProfileStore.shared.activeID == installationProfile"),
               "final install await rechecks owner, profile, cancellation and opener generation before status or push")
+let coldOwner = member(bridge, "func captureColdRestoreOwner(")
+check(coldOwner.contains("owner.facade == nil") && coldOwner.contains("nativeMetadataClearOwnerIsCurrent(owner)")
+      && coldOwner.contains("LegacyWatchOwnership.applicationEpochIsCurrent(epoch)"),
+      "cold restore requires the original empty bridge and uninterrupted viewer epoch")
+let offlineRestore = member(syncSource, "private func restoreOfflineNativeCheckpoint(")
+let coldGate = section(offlineRestore, from: "await OfflineCheckpointReader().read(", until: "try result.get()")
+check(["ownerIsCurrent()", "coldSource.isCurrent", "!accountFileRestoreBusy", "isCurrent(capture)",
+       "!Task.isCancelled", "nativeCheckpointGeneration == generation", "ProfileStore.shared.activeID == selectedProfile",
+       "dataKey == keyBytes", "return .superseded"].allSatisfy(coldGate.contains)
+      && appearsBefore("try result.get()", "restoreOwnerHistoryCheckpoint(", in: offlineRestore)
+      && appearsBefore("try result.get()", "captureNativeResourceRestore(", in: offlineRestore)
+      && appearsBefore("try result.get()", "closeNativeSession()", in: offlineRestore),
+      "both checkpoint formats recheck ownership after the cold read and before any session change")
+let coldStart = member(syncSource, "private func restoreNativeCheckpointWithCloudRead(")
+check(coldStart.contains("coldSource: cloudRead") && coldStart.contains("if !supersededColdRead,")
+      && appearsBefore("guard !supersededColdRead,", "self.pullNativeCheckpointCloudSource(", in: coldStart),
+      "a superseded cold read neither falls through to a cloud pull nor applies a failure backoff")
+let abandoned = section(coldStart, from: "if self.nativeCheckpointGeneration == generation {", until: "restore result=not_started reason=superseded_or_cancelled")
+check(appearsBefore("self.nativeCheckpointTask = nil", "if supersededColdRead,", in: abandoned)
+      && abandoned.contains("self.nativeCheckpointStatus == \"restoring\"")
+      && abandoned.contains("self.nativeCheckpointStatus = \"superseded\""),
+      "settle an abandoned cold read only after giving up its own task and only for its generation")
+let joined = section(coldStart, from: "let joinedGeneration", until: "if let failure = nativeRecoveryFailure")
+check(appearsBefore("captureColdRestoreOwner()", "await pending.value", in: joined)
+      && joined.contains("nativeCheckpointGeneration == joinedGeneration")
+      && joined.contains("suppliedCloudRead?.isCurrent ?? true")
+      && joined.contains("nativeCheckpointStatus == \"superseded\"") && joined.contains("joiningOwner?() == true"),
+      "only a current cloud caller with an uninterrupted empty bridge may reopen after joining an abandoned read")
 let detachedSeed = section(syncSource, from: "private func publishDetachedNativeSeed", until: "private func restoreOfflineNativeCheckpoint")
 check(detachedSeed.contains("VortxNativeSession.detachedLegacySync")
       && detachedSeed.contains("pushSyncDocAt(candidate, version: 0")

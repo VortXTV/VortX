@@ -43,6 +43,7 @@ import com.vortx.android.backup.readSettingsDocument
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.sync.NativeSettingsFence
 import com.vortx.android.ui.badges.rememberBadgeSession
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -197,7 +198,7 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             TopAppBar(
                 title = { Text("Backup", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
                 },
             )
         },

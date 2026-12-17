@@ -66,8 +66,12 @@
 .live-fav.on,
 .live-fav-mini.on,
 .live-remind.on {
-  color: var(--accent-bright);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-rim), var(--glass-lift);
 }
+.live-banner .btn-primary .ico, .live-fav.on .ico, .live-fav-mini.on .ico, .live-remind.on .ico { filter: none; }
 .live-fav:active,
 .live-fav-mini:active,
 .live-remind:active {

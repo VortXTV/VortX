@@ -145,7 +145,7 @@ struct DownloadQualityPickerView: View {
         Text("Recommended")
             .font(Theme.Typography.eyebrow)
             .textCase(.uppercase)
-            .foregroundStyle(Theme.Palette.textPrimary)
+            .foregroundStyle(Theme.Palette.onAccent)
             .padding(.horizontal, Theme.Space.xs)
             .padding(.vertical, 2)
             .vortxGlassControl(in: Capsule(style: .continuous), active: true)

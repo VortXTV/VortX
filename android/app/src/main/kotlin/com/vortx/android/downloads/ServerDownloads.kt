@@ -10,6 +10,7 @@ import com.vortx.android.model.ServerOriginalReference
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.usenet.RecoveryFiles
 import java.security.MessageDigest
 import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -53,7 +54,7 @@ internal object ServerDownloads {
     /** A recovered copy uses only the viewer and opaque edition fields of the local index.
      * It can never be used as a server grant, a playback locator or a resumable job. */
     fun recovered(row: DownloadRecord) = row.remoteURL == RECOVERED && row.serverOriginal != null &&
-        row.state == DownloadState.COMPLETED && row.bytesDone == row.bytesTotal && row.bytesTotal in 1L..8_388_608L &&
+        row.state == DownloadState.COMPLETED && row.bytesDone == row.bytesTotal && row.bytesTotal in 1L..RecoveryFiles.MAX_VIDEO &&
         row.headers == null && row.transferGeneration == null && row.debridOwnerIdentity == null &&
         row.debridOwnerGeneration == null && row.representationETag == null && !row.isTorrent &&
         digestPattern.matches(row.serverOriginal.owner) && digestPattern.matches(row.serverOriginal.edition)

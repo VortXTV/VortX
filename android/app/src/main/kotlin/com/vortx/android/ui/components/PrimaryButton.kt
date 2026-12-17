@@ -25,10 +25,11 @@ import androidx.compose.foundation.clickable
 import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlassProminent
 
-/// A primary action uses an accent rim and bright ink. Disabled or loading buttons keep their shape
-/// and tint, with subdued text and no shadow.
+/// Primary actions adapt their label and glyph to the profile accent. Loading and disabled actions
+/// keep the quiet fill and the same touch target.
 @Composable
 fun PrimaryButton(
     text: String,
@@ -49,7 +50,7 @@ fun PrimaryButton(
         label = "primaryButtonScale",
     )
     val fill = colors.control
-    val ink = if (active) colors.textPrimary else colors.textTertiary
+    val ink = if (active) colors.glassAction().ink else colors.textTertiary
 
     Row(
         modifier = modifier

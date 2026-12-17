@@ -4105,7 +4105,8 @@ struct CoreStreamList: View {
                                 requestDownload { Task { await downloadBest(best, owner: owner) } }
                             }
                         } else {
-                            Text("Server download permission could not be verified.").font(Theme.Typography.label)
+                            Text("Server download permission could not be verified.")
+                                .font(Theme.Typography.label).vortxSourceCaption()
                         }
                     }
                     WatchlistChip()
@@ -4122,11 +4123,11 @@ struct CoreStreamList: View {
                 // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
                 if let reason = StreamRanking.pickReason(best) {
                     Text("Picked for \(reason)")
-                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
+                        .font(Theme.Typography.label).vortxSourceCaption()
                 }
                 if loadingAddons && addons.total > 0 {
                     Text("Still finding more · \(addons.loaded)/\(addons.total) add-ons")
-                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
+                        .font(Theme.Typography.label).vortxSourceCaption()
                 }
                 if showAllSources {
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
@@ -4139,14 +4140,14 @@ struct CoreStreamList: View {
                         SourceQuickFilterHelp()
                         if sourceList.quickFilters.search.isActive {
                             Text(verbatim: sourceList.quickFilters.search.explanation)
-                                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                                .font(Theme.Typography.label).vortxSourceCaption()
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         if sourceList.preparingQuickFilters {
-                            ProgressView("Finding sources…")
+                            ProgressView("Finding sources…").vortxSourceCaption()
                         } else if visibleCount == 0 {
                             Text("No sources match these list filters.")
-                                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                .font(Theme.Typography.body).vortxSourceCaption()
                             Button("Reset list filters") {
                                 sourceList.setQuickFilters(.init())
                                 sourceFilter = nil
@@ -4201,7 +4202,7 @@ struct CoreStreamList: View {
                 // explanatory text's surrounding focus scope and returns to the nearest available action row.
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     Text("None of your \(addons.total) add-on\(addons.total == 1 ? "" : "s") returned a playable source for this title.")
-                        .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                        .font(Theme.Typography.body).vortxSourceCaption()
                     if refindEnabled {
                         Button { refindSources() } label: {
                             Label("Re-find sources", systemImage: "arrow.clockwise")
@@ -5399,14 +5400,18 @@ struct CoreStreamList: View {
         if let archive = stream.archive {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
-                Text(verbatim: archive.description).font(.callout).foregroundStyle(.secondary)
+                Text(verbatim: archive.description).font(.callout).foregroundStyle(Theme.Palette.textSecondary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Space.md)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .vortxSourceGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .accessibilityElement(children: .combine)
             .focusable()
         } else if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream), checkedSwarms: torboxSearch.currentSwarmCounts()) }
-                    .buttonStyle(RowFocusStyle())
+                    .buttonStyle(RowFocusStyle(source: true))
                     .accessibilityHint("Press to play. Long-press for player options and source actions.")
                     .contextMenu {
                         sourcePlayerMenu(stream, origin: origin)
@@ -5429,7 +5434,7 @@ struct CoreStreamList: View {
             // first row blocked the whole "All sources" list from scrolling (issue #77). The enabled:false
             // label still dims and shows the lock icon, so it reads as non-playable.
             Button {} label: { streamLabel(addon, stream, enabled: false) }
-                .buttonStyle(RowFocusStyle())
+                .buttonStyle(RowFocusStyle(source: true))
                 .contextMenu { sourceBackToTop }
         }
     }
@@ -5571,13 +5576,13 @@ struct CoreStreamList: View {
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
-                .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
+                .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textPrimary)
                 .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
             VStack(alignment: .leading, spacing: 8) {
                 TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
                                      lastPlayed: lastPlayed, release: release, compact: compactLabels)
                 if let swarm = facts.swarmDescription, compactLabels || facts.seeders == nil {
-                    Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
                 }
                 if compactLabels && stream.mediaServerSelectionID == nil {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
@@ -5586,19 +5591,19 @@ struct CoreStreamList: View {
                     let info = StreamRanking.sourceRowDetail(stream, showsRelease: showsRelease)
                     Text(info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
                         .font(Theme.Typography.cardTitle)
-                        .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+                        .foregroundStyle(Theme.Palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                 } else {
                     if let name = stream.name, !name.isEmpty {
                         Text(name).font(Theme.Typography.cardTitle)
                             .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(name)))
-                            .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
+                            .foregroundStyle(Theme.Palette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                     if let desc = stream.description, !desc.isEmpty {
-                        Text(desc).font(.system(size: 18)).foregroundStyle(Theme.Palette.textSecondary)
+                        Text(desc).font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.Palette.textPrimary)
                             .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(desc)))
                             .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))

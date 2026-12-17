@@ -113,6 +113,9 @@ final class CoreBridge: ObservableObject {
     private var nativeAccountEditRequests: [UUID: (CredentialScopeRegistry.Capture, VortxNativeProfiles.AccountRebindRequest)] = [:]
     private var nativePublishedCredentialSlot: String?
     private var nativePublishedAccountGeneration: UUID?
+    // ProfileStore publishes before the account generation is admitted. The same history can
+    // arrive during that gap and never change again. Wake only Home after publication.
+    @MainActor let homeProfilePublished = PassthroughSubject<PlaybackMutationTarget, Never>()
     private var nativeFacade: VortxNativeCoreFacade? { nativeFacadeLock.withLock { nativeFacadeStorage } }
     #if os(macOS)
     @MainActor
@@ -764,6 +767,7 @@ final class CoreBridge: ObservableObject {
         #if os(tvOS)
         facade.didApplyShelfProjection(shelfProjection)
         #endif
+        homeProfilePublished.send(projection)
     }
     @MainActor
     func saveNativeSourceBadges(_ change: SourceBadgePatch, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
@@ -1579,6 +1583,15 @@ final class CoreBridge: ObservableObject {
                 && nativeFacadeStorage === original.facade && nativeCredentialCapture == original.installedCredential
                 && nativePublishedAccountGeneration == original.publishedAccount
                 && original.facade?.watchlistBinding == original.binding
+        }
+    }
+    /// A cold read must never retire a session installed while it was awaiting disk.
+    /// A trip to another profile and back also invalidates the original request.
+    @MainActor func captureColdRestoreOwner() -> (@MainActor () -> Bool)? {
+        let owner = captureNativeMetadataClearOwner()
+        guard owner.facade == nil, let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return nil }
+        return { [weak self] in
+            LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && self?.nativeMetadataClearOwnerIsCurrent(owner) == true
         }
     }
     /// Call before ANY old.close/cancel/first publisher. A caller that already

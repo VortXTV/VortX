@@ -66,7 +66,7 @@ require_grep "signed candidate APK and AAB both verify complete engine ABIs" \
     'verify-native-android-artifacts\.sh .*--native-only|--native-only --staged-dir android/app/src/main/jniLibs' \
     <(printf '%s\n' "$candidate_signing_step")
 native_pin="$(awk '/^      NORMAL_NATIVE_REVISION:/{print $2}' "$APPLE_RELEASE_WF")"
-[[ "$native_pin" = 7cc2401c9c7921ae89fb19cef4d61c20abfca594 ]] || fail "Apple normal native pin differs from the reviewed revision"
+[[ "$native_pin" = fcd724faaa237604e6309a83b09c471b0d847dc8 ]] || fail "Apple normal native pin differs from the reviewed revision"
 apple_native_ref="$(awk '/repository: VortXTV\/vortx-core/{active=1; next}
     active && /^[[:space:]]+ref:/{sub(/^[[:space:]]+ref: /, ""); print; exit}' "$APPLE_RELEASE_WF")"
 [[ "$apple_native_ref" = '${{ steps.native_source.outputs.revision }}' ]] || fail "Apple checkout must consume the authenticated source selection"
@@ -231,7 +231,7 @@ native_abi_step="$(awk '/name: Verify complete native engine ABI/{active=1; next
     active && /^[[:space:]]+- name:/{exit} active{print}' "$APPLE_RELEASE_WF")"
 for native_abi_literal in \
     'EXPECTED_NATIVE_REVISION: ${{ steps.native_source.outputs.revision }}' \
-    '7cc2401c9c7921ae89fb19cef4d61c20abfca594)' \
+    'fcd724faaa237604e6309a83b09c471b0d847dc8)' \
     './scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-recovery ;;' \
     '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac)' \
     '2ea2e0f27dd2e53b7b28228435ca35a70f92831f)' \
@@ -272,7 +272,7 @@ done
 require_grep "native-only Android verifier invokes its source-selected extended ABI" \
     'verify-native-engine-abi\.sh.*android.*\$abi_mode' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 for native_abi_literal in \
-    '7cc2401c9c7921ae89fb19cef4d61c20abfca594) abi_mode=protected-recovery ;;' \
+    'fcd724faaa237604e6309a83b09c471b0d847dc8) abi_mode=protected-recovery ;;' \
     '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;' \
     '2ea2e0f27dd2e53b7b28228435ca35a70f92831f) abi_mode=owner-history ;;' \
     'd2ca37b89556c732da6edc1e5ca1f5908cf5d508) abi_mode=owner-history ;;' \

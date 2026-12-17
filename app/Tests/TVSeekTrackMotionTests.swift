@@ -36,8 +36,8 @@ enum TVSeekTrackMotionTests {
                 check(track.style == style, "caller preserves fixture-selected style")
                 check(track.progress == (fixture.scrubbing ? 0.75 : 0.25), "caller preserves played/scrub fraction")
                 check(track.buffered == 0.5, "caller preserves buffered fraction")
-                check(track.accent == Theme.Palette.accent && track.track == Theme.Palette.textPrimary.opacity(0.22),
-                      "caller preserves colour arguments")
+                check(track.accent == Theme.Palette.accentBright && track.track == Theme.Palette.textPrimary.opacity(0.52),
+                      "caller uses the brighter profile shade and readable remaining rail")
                 cases += 1
             }
         }

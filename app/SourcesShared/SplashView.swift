@@ -156,6 +156,22 @@ struct SplashView: View {
     }
 
     private func run() {
+        #if os(tvOS)
+        // The TV shell cannot present the profile picker until this callback. Give the
+        // mark a short draw-in without holding the remote behind the full launch sequence.
+        glowIn = true
+        markIn = true
+        ringOut = true
+        taglineIn = true
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.48)) {
+            ribbonTrim = 1
+            dotIn = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.2 : 0.64)) {
+            withAnimation(.easeIn(duration: 0.16)) { fadingOut = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { onFinished() }
+        }
+        #else
         if reduceMotion {
             glowIn = true; ribbonTrim = 1; dotIn = true; ringOut = true; markIn = true; taglineIn = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { finish() }
@@ -170,6 +186,7 @@ struct SplashView: View {
         withAnimation(.easeOut(duration: 0.85).delay(0.9)) { ringOut = true } // single shockwave bloom
         withAnimation(.easeOut(duration: 0.55).delay(1.3)) { taglineIn = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { finish() }
+        #endif
     }
 
     private func finish() {

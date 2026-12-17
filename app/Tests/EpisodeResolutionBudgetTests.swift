@@ -53,6 +53,28 @@ import Foundation
         let ios = try! String(contentsOfFile: "app/Sources/PlayerScreen.swift", encoding: .utf8)
         let tv = try! String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
         let detail = try! String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
+        // EOF can claim the preload before Play Now arrives, while pendingAdvance is still nil.
+        // A duplicate at 99 ms must join before either the preparation or the deadline is replaced.
+        let advance = ios.components(separatedBy: "private func goToEpisode(_ videoId: String,").last!
+        let beforeTake = advance.components(separatedBy: "let retainedPreparedEpisode = takePreparedEpisode(").first!
+        let join = beforeTake.components(separatedBy: "if origin != .retry, origin != .languageRecovery,").last!
+        precondition(join != beforeTake && join.contains("owner.videoID == videoId")
+                     && join.contains("episodeResolveGeneration == owner.episodeGeneration")
+                     && join.contains("episodeResolutionTask?.isCancelled == false")
+                     && join.contains("episodeResolutionSourceIsCurrent?() == true")
+                     && advance.contains("episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }")
+                     && advance.contains("if episodeResolutionOwner == resolutionOwner {\n                    episodeResolutionSourceIsCurrent = nil")
+                     && join.contains("EpisodeResolutionBudget.protectsPendingResolution(")
+                     && join.contains("deadlineScheduled: episodeResolutionDeadlineTask?.isCancelled == false")
+                     && join.contains("currentOwner: currentEpisodeResolutionOwner")
+                     && join.contains("admitted: episodeResolutionAdmitted, exited: playbackExited")
+                     && join.contains("return true"), "a second Next must keep the first unissued resolution")
+        let tvAdvance = tv.components(separatedBy: "private func play(episode v:").last!
+        precondition(tvAdvance.contains("pending.meta.videoId == v.id,")
+                     && tvAdvance.contains("!pending.terminal")
+                     && tvAdvance.components(separatedBy: "suspendNextEpisodePreparationForAdmission(")
+                         .first!.contains("pending resolution retained"),
+                     "Apple TV holds the pending identity before scheduling resolution")
         for surface in [ios, tv] {
             precondition(surface.contains("episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration"))
             precondition(surface.contains("budget.deadline - ProcessInfo.processInfo.systemUptime"))

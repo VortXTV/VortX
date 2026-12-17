@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
@@ -19,7 +18,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.ErrorState
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeCatalogBrowseViewModel
 import com.vortx.android.ui.viewmodel.HomeViewModel
@@ -40,7 +39,7 @@ fun HomeCatalogSnapshotBrowseScreen(
     Column(modifier.fillMaxSize().navigationBarsPadding()) {
         TopAppBar(
             title = { Text(target.title, style = VortXTheme.type.screenTitle) },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(VortXIcons.back, "Back") } },
+            navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
         when (val current = state) {
             is UiState.Loading -> ShimmerGrid()
@@ -81,7 +80,7 @@ fun HomeCatalogBrowseScreen(
             title = { Text(title, style = VortXTheme.type.screenTitle) },
             navigationIcon = {
                 IconButton(onClick = onBack) {
-                    Icon(VortXIcons.back, contentDescription = "Back")
+                    NavigationBackIcon(contentDescription = "Back")
                 }
             },
         )

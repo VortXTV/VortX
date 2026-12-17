@@ -100,13 +100,14 @@ class ProfileThemeTest {
             assertTrue(notes.contains(ThemeFileNote("contrastLightened", "accentBright")))
             if (accent == "#8A8A8A") assertTrue(notes.contains(ThemeFileNote("contrastLightened", "accent")))
             for (panel in listOf(c.canvas, c.surface1, c.surface2, c.surface3)) {
-                val button = VortXGlass.fill(c.accent, VortXGlass.prominentTintAlpha).compositeOver(panel)
-                val selected = VortXGlass.fill(c.accent, VortXGlass.chipSelectedAlpha).compositeOver(panel)
-                for (background in listOf(panel, c.accentSoft.compositeOver(panel), button, selected)) {
+                for (background in listOf(panel, c.accentSoft.compositeOver(panel), c.control.compositeOver(panel))) {
                     assertTrue(ratio(c.accent, background) >= 4.5)
                     assertTrue(ratio(c.accentBright, background) >= 4.5)
                 }
-                assertTrue(ratio(c.textPrimary, button) >= 4.5)
+                for (alpha in listOf(VortXGlass.prominentTintAlpha, VortXGlass.chipSelectedAlpha)) {
+                    val action = VortXGlass.action(false, c.accent, alpha, panel)
+                    assertTrue(ratio(action.ink, action.fill.compositeOver(panel)) >= 4.5)
+                }
                 assertTrue(ratio(c.onAccent, c.accent) >= 4.5)
             }
             val restored = ThemeFile.validate(palette.encoded) as ThemeFileResult.Accepted

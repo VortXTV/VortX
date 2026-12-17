@@ -10,6 +10,7 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.RecoveryFiles
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -371,7 +372,8 @@ object DownloadManager {
 
     /** One foreground recovery occupies a real transfer slot. No WorkManager replay or retry. */
     internal suspend fun recoverCopy(
-        offer: RecoveryOffer, readInput: com.vortx.android.usenet.RecoveryDocuments,
+        offer: RecoveryOffer, digest: String, original: () -> RecoveryFiles.Handle,
+        parity: List<() -> RecoveryFiles.Handle>, readInput: com.vortx.android.usenet.RecoveryDocuments,
     ): Boolean {
         val id = UUID.randomUUID().toString()
         val generation = newTransferGeneration()
@@ -381,13 +383,36 @@ object DownloadManager {
             activeGenerations[id] = generation
         }
         return try {
+            fun active() = synchronized(lock) { activeGenerations[id] == generation } && offer.current()
+            val files = RecoveryFiles(digest, android.os.Process.myUid(), original, parity,
+                allocate = { length, current ->
+                    // Check headroom before opening the output. Other jobs need only reserve
+                    // the one actual file, or a growing scratch would charge its bytes twice.
+                    val row = offer.row(id, "mp4", length, digest)
+                    synchronized(lock) {
+                        val demand = RecoveryFiles.budget(length) ?: return@synchronized null
+                        if (!current() || !offer.selection.admit { ServerDownloads.visible(row) } ||
+                            storageShortfall(row.copy(bytesDone = 0, bytesTotal = demand.admission), requireFreeBytes = true))
+                            return@synchronized null
+                        recoveryBytes[generation] = demand.outstanding
+                        DownloadStore.beginRecovery(row, current)
+                    }
+                },
+                save = { extension, length, current ->
+                    val row = offer.row(id, extension, length, digest)
+                    synchronized(lock) {
+                        offer.selection.admit {
+                            recoveryBytes[generation] == length && current() && ServerDownloads.visible(row) &&
+                                DownloadStore.commitRecovery(row, current)
+                        }
+                    }
+                },
+            )
             com.vortx.android.usenet.DownloadRecoveryRuntime.local.repair(
-                offer.authority, offer.url, offer.file, readInput, offer.current,
-            ) { bytes, extension, digest, live ->
-                val row = offer.row(id, extension, bytes.size.toLong(), digest)
-                publishRecovery(row, bytes, offer.selection.admit) {
-                    live() && synchronized(lock) { activeGenerations[id] == generation }
-                }
+                offer.authority, offer.url, offer.file, readInput, ::active, files,
+            ) { bytes, extension, hash, live ->
+                val row = offer.row(id, extension, bytes.size.toLong(), hash)
+                publishRecovery(row, bytes, offer.selection.admit, live)
             }
         } finally {
             synchronized(lock) {
@@ -881,12 +906,13 @@ object DownloadManager {
      * room for at least one progress interval before reading the body and at each subsequent check. */
     private fun storageShortfall(
         record: DownloadRecord, checkingBody: Boolean = false, releasing: Long = 0,
+        requireFreeBytes: Boolean = false,
     ): Boolean {
         if (record.bytesTotal <= 0 && !checkingBody) return false
         if (record.bytesTotal > 0 && record.bytesDone >= record.bytesTotal) return false
         val free = runCatching {
             StatFs(DownloadStore.downloadsDirectory().absolutePath).availableBytes.coerceAtLeast(0L)
-        }.getOrNull() ?: return false
+        }.getOrNull() ?: return requireFreeBytes
         return DownloadQueuePolicy.hasStorageShortfall(
             candidate = record, records = DownloadStore.records.value,
             generations = activeGenerations, restoring = legacyStartupReservations, recoveryBytes = recoveryBytes,

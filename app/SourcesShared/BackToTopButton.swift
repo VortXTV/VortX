@@ -63,7 +63,7 @@ private struct BackToTopButton: ViewModifier {
                     Button { TabScrollToTop.shared.bump(key) } label: {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 17, weight: .heavy))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Theme.Palette.onAccent)
                             .frame(width: 46, height: 46)
                             .vortxGlassControl(in: Circle(), active: true)
                     }
