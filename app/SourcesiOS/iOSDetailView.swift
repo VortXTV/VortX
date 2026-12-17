@@ -3061,7 +3061,7 @@ struct iOSDetailView: View {
         iOSSourceList(
             groups: suspended ? [] : rankedMovie().groups,
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
-            progress: core.streamLoadProgress(),
+            progressStreamID: nil,
             libraryModel: sourceList,
             playbackMeta: moviePlaybackMeta,
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
@@ -4518,7 +4518,7 @@ struct iOSDetailView: View {
         iOSSourceList(
             groups: suspended ? [] : rankedLive(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups.filter { requiredBase == nil || $0.group.id == requiredBase },
-            progress: core.streamLoadProgress(),
+            progressStreamID: nil,
             playbackMeta: livePlaybackMeta,
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
             sourcesSettled: sourceList.isSettled,
@@ -6605,7 +6605,7 @@ struct iOSEpisodeStreams: View {
         iOSSourceList(
             groups: suspended ? [] : rankedEpisode(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
-            progress: core.streamLoadProgress(forStreamId: shownVideo.id),
+            progressStreamID: shownVideo.id,
             libraryModel: sourceList,
             playbackMeta: PlaybackMeta(
                 libraryId: meta.id, videoId: shownVideo.id, type: "series", name: meta.name,
@@ -8020,6 +8020,40 @@ private struct iOSSourceRowFocusContent: View {
     }
 }
 
+/// Keep live counts in small, visibility-gated views. A progress tick can change the
+/// label without rebuilding the sorted window or replacing a row under the pointer.
+private struct SourceLoadingLabel: View {
+    enum Kind { case empty, more, best }
+    let kind: Kind
+    let streamID: String?
+    @VisibleCore private var core
+
+    var body: some View {
+        let progress = streamID.map { core.streamLoadProgress(forStreamId: $0) } ?? core.streamLoadProgress()
+        switch kind {
+        case .empty:
+            iOSLoadingRow(text: progress.total > 0
+                          ? String(localized: "Finding sources…  \(progress.loaded)/\(progress.total)")
+                          : String(localized: "Finding sources…"))
+        case .more:
+            if progress.total > 0 {
+                Text("Still finding more · \(progress.loaded)/\(progress.total) add-ons")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
+            }
+        case .best:
+            Text(progress.total > 0 ? String(localized: "Finding best…  \(progress.loaded)/\(progress.total)") :
+                 String(localized: "Finding best…"))
+        }
+    }
+}
+
+/// Give the lazy stack one predictable child per stable source ID. Expensive URL,
+/// availability and pin checks belong to a realised row, never the whole window.
+private struct SourceRowContent<Content: View>: View {
+    let content: () -> Content
+    var body: some View { content() }
+}
+
 struct iOSSourceList: View {
     @Environment(\.cinemaSourceJump) private var jumpToSource
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -8027,7 +8061,7 @@ struct iOSSourceList: View {
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
     let groups: [CoreStreamSourceGroup]
     let sourceRows: [SourceQuickFilterPolicy.Group]
-    let progress: (loaded: Int, total: Int)
+    let progressStreamID: String?
     var libraryModel: SourceListModel? = nil
     /// The resolved movie, episode, or live identity used for library scope and Infuse filename metadata.
     var playbackMeta: PlaybackMeta? = nil
@@ -8432,9 +8466,7 @@ struct iOSSourceList: View {
 
             if groups.isEmpty {
                 if loading {
-                    iOSLoadingRow(text: progress.total > 0
-                                  ? String(localized: "Finding sources…  \(progress.loaded)/\(progress.total)")
-                                  : String(localized: "Finding sources…"))
+                    SourceLoadingLabel(kind: .empty, streamID: progressStreamID)
                 } else {
                     emptyState
                     if let refind {
@@ -8448,10 +8480,7 @@ struct iOSSourceList: View {
                 // any add-on, sortable with the user's sort (owner decision; the old pinned duplicate
                 // section above the list was removed on both platforms).
                 if showsPrimaryControls { controlBar }
-                if loading && progress.total > 0 {
-                    Text("Still finding more · \(progress.loaded)/\(progress.total) add-ons")
-                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
-                }
+                if loading { SourceLoadingLabel(kind: .more, streamID: progressStreamID) }
                 // Reveal the grouped list on demand (All-sources toggle) OR always when the control bar is
                 // hidden; otherwise the movie rail would be empty, since the toggle lives in that bar.
                 if showAllSources || !showsPrimaryControls {
@@ -8557,8 +8586,7 @@ struct iOSSourceList: View {
                                     #if os(macOS)
                                     .controlSize(.small)
                                     #endif
-                                Text(progress.total > 0 ? String(localized: "Finding best…  \(progress.loaded)/\(progress.total)") :
-                                     String(localized: "Finding best…"))
+                                SourceLoadingLabel(kind: .best, streamID: progressStreamID)
                             }
                         } else {
                             // Restored 0.3.13 copy: the button names the quality of the source it plays, so
@@ -8839,7 +8867,11 @@ struct iOSSourceList: View {
                 sectionHeader(wg.group)
                     .id("cinema-source-\(wg.group.id)")
                 if !collapsed.contains(wg.group.id) {
-                    ForEach(wg.rows) { row in streamRow(SourceOrigin(id: row.groupID, addon: row.addon), row.stream) }
+                    ForEach(wg.rows) { row in
+                        SourceRowContent {
+                            streamRow(SourceOrigin(id: row.groupID, addon: row.addon), row.stream)
+                        }
+                    }
                     if wg.rows.count < wg.group.streams.count {
                         showMoreButton(wg)
                     }
@@ -9150,7 +9182,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.showsPrimaryPlayButton == rhs.showsPrimaryPlayButton
             && lhs.retryServerSelection == rhs.retryServerSelection
             && lhs.allowsExternalHandoff == rhs.allowsExternalHandoff
-            && lhs.progress == rhs.progress
+            && lhs.progressStreamID == rhs.progressStreamID
             && lhs.continuity == rhs.continuity
             && lhs.pinContext == rhs.pinContext
             && lhs.cachedHashes == rhs.cachedHashes

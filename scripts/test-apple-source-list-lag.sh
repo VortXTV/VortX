@@ -46,6 +46,14 @@ for (const [label, source] of [['Baseline', baseline], ['Current', current]]) {
   if (label === 'Current') {
     const button = block(source, 'private func showMoreButton(');
     const list = block(source, 'private var groupedList:');
+    const label = block(source, 'private struct SourceLoadingLabel:');
+    const inputs = block(source, 'extension iOSSourceList: @MainActor Equatable');
+    if (!label.includes('@VisibleCore private var core') || !label.includes('core.streamLoadProgress(forStreamId: $0)')
+        || !label.includes('?? core.streamLoadProgress()') || !list.includes('SourceRowContent {')
+        || !inputs.includes('lhs.progressStreamID == rhs.progressStreamID') || inputs.includes('lhs.progress ==')
+        || !inputs.includes('lhs.groups == rhs.groups') || !inputs.includes('lhs.sourceRows == rhs.sourceRows')
+        || !inputs.includes('lhs.sourcesSettled == rhs.sourcesSettled'))
+      throw new Error('Progress must redraw only its label and retain exact source updates');
     if (!source.includes('private typealias SourceRow = SourceQuickFilterPolicy.Row') ||
         !source.includes('private static let sourceWindowInitial = 100\n') ||
         !source.includes('private static let sourceWindowStep = 100\n') ||
@@ -58,6 +66,8 @@ for (const [label, source] of [['Baseline', baseline], ['Current', current]]) {
     const body = block(source, marker);
     const match = body.match(/states:\s*([^\n]+),\s*\n\s*sourcesSettled:/);
     if (!match || !body.includes('sourcesSettled: sourceList.isSettled')) throw new Error(`Missing ${name} production states/settlement wiring`);
+    if (label === 'Current' && !body.includes('progressStreamID: ' + (name === 'episode' ? 'shownVideo.id' : 'nil')))
+      throw new Error('Wrong loading scope for ' + name);
     if (!body.includes('.equatable()')) throw new Error(`Missing ${name} Equatable publication gate`);
     return `func ${name}States(_ suspended: Bool) -> [CoreBridge.StreamAddonState] { return ${match[1]} }`;
   });
