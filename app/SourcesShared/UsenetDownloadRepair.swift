@@ -98,6 +98,14 @@ actor UsenetDownloadRepair {
         return file.fileIdx != nil || file.fileMustInclude != nil || file.episode != nil
     }
 
+    // Add-ons may put the same target in both fields. Unlike playback, repair
+    // must account for every raw entry, including the bytes of signed queries.
+    static func singleRepairLink(singular: String?, plural: [String]?) -> String? {
+        guard let link = singular ?? plural?.first, validLink(link),
+              (plural ?? []).allSatisfy({ $0.utf8.elementsEqual(link.utf8) }) else { return nil }
+        return link
+    }
+
     static func validLink(_ raw: String) -> Bool {
         guard let url = URLComponents(string: raw), url.scheme?.lowercased() == "https",
               let host = url.host, url.user == nil, url.password == nil, url.fragment == nil,

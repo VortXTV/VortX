@@ -831,12 +831,35 @@ enum AppleDownloadRepairTests {
         print("PASS descriptor repair preserves legacy admission, stable inputs, independent verification, owner and one-shot export")
     }
 
+    private static func repairLinkChecks() {
+        let link = "https://index.invalid/movie.nzb?part=1&sig=one"
+        func selected(_ single: String?, _ multiple: [String]?) -> String? {
+            UsenetDownloadRepair.singleRepairLink(singular: single, plural: multiple)
+        }
+        precondition(selected(link, nil) == link && selected(nil, [link]) == link)
+        precondition(selected(link, [link]) == link && selected(nil, [link, link]) == link)
+        precondition(selected(link, [link, link]) == link && selected(nil, []) == nil)
+        for other in ["", "broken", "https://index.invalid/movie.nzb?part=1&sig=two",
+                      "https://second.invalid/movie.nzb", "https://user@index.invalid/movie.nzb",
+                      "http://index.invalid/movie.nzb", link + "#fragment", link + " "] {
+            precondition(selected(link, [link, other]) == nil && selected(other, [link]) == nil)
+            precondition(selected(nil, [link, other, link]) == nil)
+        }
+        precondition(selected("http://index.invalid/a", ["http://index.invalid/a"]) == nil)
+        // Swift String equality treats these two different request paths as equivalent.
+        let composed = "https://index.invalid/\u{e9}.nzb"
+        let decomposed = "https://index.invalid/e\u{301}.nzb"
+        precondition(composed == decomposed && selected(composed, [decomposed]) == nil)
+        print("PASS repair accepts one exact HTTPS target even when repeated and refuses mixed mirrors")
+    }
+
     static func run() async throws {
         await sessionChecks()
         if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
             print("PASS server disable prevents any local repair probe")
             return
         }
+        repairLinkChecks()
         await selectionChecks()
         #if os(macOS)
         try await admissionChecks()

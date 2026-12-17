@@ -8172,8 +8172,7 @@ struct iOSSourceList: View {
               !ProfileStore.shared.isAddonDisabledForActive(base: base),
               let meta = playbackMeta, !meta.libraryId.isEmpty, !meta.videoId.isEmpty,
               allowsSourceDownload?(stream) == true else { return nil }
-        let links = [stream.nzbUrl].compactMap { $0 } + (stream.nzbUrls ?? [])
-        guard links.count == 1, let link = links.first, UsenetDownloadRepair.validLink(link) else { return nil }
+        guard let link = UsenetDownloadRepair.singleRepairLink(singular: stream.nzbUrl, plural: stream.nzbUrls) else { return nil }
         var file = UsenetNodeClient.Selection(fileIdx: stream.fileIdx, fileMustInclude: stream.fileMustInclude)
         if isEpisode {
             guard meta.type == "series", let season = meta.season, let episode = meta.episode else { return nil }
