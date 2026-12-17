@@ -1027,7 +1027,7 @@ class DetailViewModel(
                         authority.account == account && authority.valid() && authority.confirmed() &&
                         viewer == permission.viewer && selection.current()
                     if (!current()) return@withContext null
-                    RecoveryOffer(detail.name, id, episode?.id ?: id, viewer, url, file, authority, selection, ::current)
+                    RecoveryOffer(detail.name, id, episode?.id ?: id, viewer, url, file, authority, selection, permission, ::current)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -1041,7 +1041,7 @@ class DetailViewModel(
     }
 
     internal suspend fun confirmRecovery(
-        prompt: RecoveryOffer, original: android.net.Uri, parity: android.net.Uri, digest: String,
+        prompt: RecoveryOffer, original: android.net.Uri, parity: List<android.net.Uri>, digest: String,
     ) {
         if (_recovery.value !== prompt) return
         val saved = try {

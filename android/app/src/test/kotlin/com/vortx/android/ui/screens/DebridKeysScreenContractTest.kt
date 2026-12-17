@@ -61,12 +61,30 @@ class DebridKeysScreenContractTest {
         val picker = readSource("RecoveryDialog.kt")
         assertTrue(picker.contains("key(offer) { RecoveryForm("))
         assertTrue(picker.substringBefore("choose(true)").contains("Text(RecoveryInput.requirements)"))
-        val choose = picker.substringAfter("fun choose(original: Boolean)").substringBefore("chooseRaw.launch(")
+        val choose = picker.substringAfter("fun choose(original: Boolean, multiple: Boolean = false)").substringBefore("chooseRaw.launch(")
         assertTrue(choose.contains("offer.current") && choose.contains("Lifecycle.State.RESUMED"))
         val dispatch = choose.substringAfter("withContext(Dispatchers.IO)").substringAfter("getOrDefault(false) }")
         assertTrue(dispatch.contains("RepairOptIn.local.current(permission)") &&
             dispatch.contains("permission.epoch !== offer.authority.epoch") &&
             dispatch.contains("permission.account != offer.authority.account"))
+    }
+
+    @Test
+    fun multiPartRepairNeedsItsOwnLocalPickerAndTheCurrentGrantOnPhoneAndTv() {
+        val screen = readSource("RecoveryDialog.kt")
+        assertTrue(screen.contains("putExtra(Intent.EXTRA_LOCAL_ONLY, true)"))
+        assertTrue(screen.contains("putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)"))
+        assertTrue(screen.contains("if (permission?.allowsVolumes == true)") &&
+            screen.contains("Text(RepairOptIn.VOLUME_NOTE)") && screen.contains("chooseSet.launch("))
+        assertTrue(screen.contains("RepairOptIn.picked(") && screen.contains("clip?.itemCount"))
+        for (surface in listOf("DetailScreen.kt", "../tv/TvDetailScreen.kt")) {
+            val source = readSource(surface)
+            assertTrue(source.contains("RecoveryDialog(prompt,") &&
+                source.contains("viewModel.confirmRecovery(prompt, original, parity, digest)"))
+        }
+        val offer = readSource("../../downloads/RecoveryOffer.kt")
+        assertTrue(offer.contains("permission.allowsVolumes") && offer.contains("parts.all(::local)") &&
+            offer.contains("parts.single()"))
     }
 
     @Test

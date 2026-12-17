@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,25 +42,33 @@ private fun recoveryDocument() = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
     type = "*/*"
 }
 
+private fun ActivityResult.documents(multiple: Boolean = false): List<Uri>? {
+    if (resultCode != Activity.RESULT_OK) return null
+    return runCatching {
+        val clip = data?.clipData
+        RepairOptIn.picked(multiple, data?.data, clip?.itemCount) { clip?.getItemAt(it)?.uri }
+    }.getOrNull()
+}
+
 internal fun localRecoveryPicker(context: Context): Boolean =
     runCatching { recoveryDocument().resolveActivity(context.packageManager) != null }.getOrDefault(false)
 
 /** Deliberately not saveable. A new screen cannot inherit document access or confirmation. */
 @Composable
 internal fun RecoveryDialog(
-    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
+    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, List<Uri>, String) -> Unit,
 ) {
     key(offer) { RecoveryForm(offer, dismiss, confirm) }
 }
 
 @Composable
 private fun RecoveryForm(
-    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
+    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, List<Uri>, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val permission = remember(offer) { RepairOptIn.local.state.value }
     var raw by remember { mutableStateOf<Uri?>(null) }
-    var parity by remember { mutableStateOf<Uri?>(null) }
+    var parity by remember { mutableStateOf<List<Uri>?>(null) }
     var hash by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -78,26 +87,39 @@ private fun RecoveryForm(
     var error by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
     val chooseRaw = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK && !busy) raw = it.data?.data
+        if (!busy) raw = it.documents()?.singleOrNull()
     }
     val chooseParity = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK && !busy) parity = it.data?.data
+        if (!busy) parity = it.documents()
     }
-    fun choose(original: Boolean) {
+    val chooseSet = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (!busy) {
+            parity = it.documents(multiple = true)
+            if (it.resultCode == Activity.RESULT_OK && parity == null) {
+                error = "Select 2 to 32 different PAR2 files together."
+            }
+        }
+    }
+    fun choose(original: Boolean, multiple: Boolean = false) {
         if (checking || busy) return
         checking = true
         error = null
         scope.launch {
             try {
                 val current = withContext(Dispatchers.IO) { runCatching(offer.current).getOrDefault(false) }
-                if (!current || permission == null || permission.epoch !== offer.authority.epoch ||
+                if (!current || permission == null || permission !== offer.permission ||
+                    permission.epoch !== offer.authority.epoch ||
                     permission.account != offer.authority.account || !RepairOptIn.local.current(permission)) {
                     return@launch dismiss()
                 }
                 if (busy || lifecycle.currentState != Lifecycle.State.RESUMED) return@launch
                 val request = recoveryDocument()
                 try {
-                    if (original) chooseRaw.launch(request) else chooseParity.launch(request)
+                    when {
+                        original -> chooseRaw.launch(request)
+                        !multiple -> chooseParity.launch(request)
+                        permission.allowsVolumes -> chooseSet.launch(request.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true))
+                    }
                 } catch (_: Exception) {
                     error = "The local file picker is unavailable."
                 }
@@ -123,7 +145,14 @@ private fun RecoveryForm(
                     Text(if (raw == null) "Choose damaged video" else "Video selected · Change")
                 }
                 TextButton(enabled = !busy && !checking, onClick = { choose(false) }) {
-                    Text(if (parity == null) "Choose PAR2 file" else "PAR2 selected · Change")
+                    Text(if (parity?.size == 1) "PAR2 file selected · Change" else "Choose one PAR2 file")
+                }
+                if (permission?.allowsVolumes == true) {
+                    Text(RepairOptIn.VOLUME_NOTE)
+                    TextButton(enabled = !busy && !checking, onClick = { choose(false, multiple = true) }) {
+                        val count = parity?.size ?: 0
+                        Text(if (count > 1) "$count PAR2 files selected · Change" else "Choose a PAR2 set")
+                    }
                 }
                 OutlinedTextField(
                     value = hash,
@@ -135,13 +164,13 @@ private fun RecoveryForm(
                 )
                 Text("Repair contacts the selected NZB source and your saved unmetered servers to check the file. " +
                     "Your files and checksum stay on this device. Only a verified copy is saved for this viewer. The originals stay unchanged.")
-                if (raw != null && raw == parity) Text("Choose two different files.")
+                if (parity?.contains(raw) == true) Text("Choose a video separate from the PAR2 files.")
                 error?.let { Text(it) }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = !busy && !checking && raw != null && parity != null && raw != parity && RecoveryInput.validDigest(hash),
+                enabled = !busy && !checking && raw != null && parity?.contains(raw) == false && RecoveryInput.validDigest(hash),
                 onClick = {
                     val video = raw ?: return@TextButton
                     val packets = parity ?: return@TextButton

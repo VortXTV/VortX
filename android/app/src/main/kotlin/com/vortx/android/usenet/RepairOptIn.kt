@@ -20,8 +20,23 @@ internal object RepairOptIn {
         "Reopen the app without saved server limits to use repair with unmetered servers."
     class Grant(
         val account: DebridOwnerToken, val epoch: PlaybackOwnerToken, val viewer: String,
-        val recoveryVersion: Long = 1L,
-    )
+        val recoveryVersion: Long = 1L, val volumeLimit: Int = 1,
+    ) {
+        val allowsVolumes get() = recoveryVersion == 2L && volumeLimit == RecoveryFiles.MAX_VOLUMES
+    }
+
+    const val VOLUME_NOTE = "For a split set, select the .par2 index and its .vol files together " +
+        "(2 to 32 files, 512 MiB in total)."
+
+    // A provider may supply the first item twice, once as data and again in ClipData.
+    // Accept the full explicit selection only. Never drop a duplicate, missing or excess item.
+    fun <T : Any> picked(multiple: Boolean, data: T?, count: Int?, item: (Int) -> T?): List<T>? {
+        if (count == null) return if (multiple || data == null) null else listOf(data)
+        if (multiple && count !in 2..RecoveryFiles.MAX_VOLUMES || !multiple && count != 1) return null
+        val selected = List(count) { item(it) ?: return null }
+        if (data != null && data !in selected || selected.toSet().size != count) return null
+        return selected
+    }
 
     val local = Session { eligible(it.account, it.epoch, it.viewer) }
 

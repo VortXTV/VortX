@@ -127,6 +127,10 @@ object VortxServer {
     external fun nativeDescriptorRecoveryAvailableV2(): Boolean
     external fun nativeRecoverDescriptorsV2(control: ByteArray, original: Int, parity: Int, output: Int): Boolean
 
+    /** Optional on descriptor-capable engines. The list is borrowed for this call only. */
+    external fun nativeRecoveryVolumeLimitV2(): Int
+    external fun nativeRecoverVolumesV2(control: ByteArray, original: Int, parity: IntArray, output: Int): Boolean
+
     // ---- Process-scoped lifecycle manager ----
 
     // This probe never starts a server. The runtime must confirm the exact versions again.

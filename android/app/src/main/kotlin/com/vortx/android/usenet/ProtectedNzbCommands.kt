@@ -37,13 +37,17 @@ internal class ProtectedNzbCommands(
     private val nativeRecoverFiles: (ByteArray, Int, Int, Int) -> Boolean = { control, original, parity, output ->
         VortxServer.nativeRecoverDescriptorsV2(control, original, parity, output)
     },
+    private val volumeLimit: () -> Int = { VortxServer.nativeRecoveryVolumeLimitV2() },
+    private val nativeRecoverVolumes: (ByteArray, Int, IntArray, Int) -> Boolean = { control, original, parity, output ->
+        VortxServer.nativeRecoverVolumesV2(control, original, parity, output)
+    },
 ) {
     enum class Route(internal val wire: String) { SAVED("saved"), ADDON("addon") }
 
     class Launch(
         val runtime: String, val port: Int, private val savedEligibility: Boolean,
         private val savedBackup: Boolean, val selectedGapBytes: Boolean, val preparationBudgetMs: Boolean,
-        val recoveryVersion: Long = 0,
+        val recoveryVersion: Long = 0, val volumeLimit: Int = 1,
     ) {
         val downloadRecovery get() = recoveryVersion == 1L || recoveryVersion == 2L
         fun permits(policy: NativeNzbInputs.RestrictedSaved): Boolean = savedEligibility &&
@@ -154,7 +158,9 @@ internal class ProtectedNzbCommands(
             val caps = receipt.obj("capabilities")
             require(caps.keys == setOf("downloadRecovery", "selectedGapBytes") &&
                 caps.integer("downloadRecovery") == version && caps.integer("selectedGapBytes") == 1L)
-            Launch(runtime, 0, false, false, true, false, version)
+            val limit = if (version == 2L && attempt(volumeLimit) == RecoveryFiles.MAX_VOLUMES)
+                RecoveryFiles.MAX_VOLUMES else 1
+            Launch(runtime, 0, false, false, true, false, version, limit)
         } catch (failure: Throwable) {
             stopLocked(runtime, null)
             throw failure
@@ -390,6 +396,8 @@ internal class ProtectedNzbCommands(
         fun allowed() = owner.port == 0 && owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
             current(owner) && permitted()
         if (!allowed()) return null
+        // An explicit set cannot be retried as a single volume or as a legacy buffered repair.
+        if (files != null && files.volumeCount !in 1..owner.launch.volumeLimit) return null
         val selected = if (owner.launch.recoveryVersion == 2L) files ?: return null else null
         fun grant(length: Long) = if (selected != null) RecoveryFiles.allowance(length, disk())
             else RecoveryInput.allowance(length, disk())
@@ -420,8 +428,13 @@ internal class ProtectedNzbCommands(
                         val control = proof(2, selected.digest, requested, free)
                         try {
                             // As with the bounded ABI, retirement must work during a native call.
-                            control.size <= MAX_CONTROL && allowed() &&
-                                nativeRecoverFiles(control, original, parity, output) && allowed()
+                            if (control.size > MAX_CONTROL || !allowed()) return@solve false
+                            val solved = if (parity.size == 1) {
+                                nativeRecoverFiles(control, original, parity.single(), output)
+                            } else {
+                                nativeRecoverVolumes(control, original, parity, output)
+                            }
+                            solved && allowed()
                         } finally {
                             control.fill(0)
                         }

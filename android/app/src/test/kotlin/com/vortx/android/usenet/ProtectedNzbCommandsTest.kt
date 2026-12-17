@@ -75,6 +75,8 @@ class ProtectedNzbCommandsTest {
         var repair: (ByteArray, ByteArray, ByteArray) -> ByteArray? = { _, _, _ -> error("Unexpected repair") }
         var support: () -> Boolean = { throw UnsatisfiedLinkError() }
         var solve: (ByteArray, Int, Int, Int) -> Boolean = { _, _, _, _ -> throw AssertionError("Unexpected file repair") }
+        var limit: () -> Int = { throw UnsatisfiedLinkError() }
+        var solveSet: (ByteArray, Int, IntArray, Int) -> Boolean = { _, _, _, _ -> throw AssertionError("Unexpected set") }
         var instant = 0L
         val caller = Thread.currentThread()
         fun adapter(pause: suspend () -> Unit = {}) = ProtectedNzbCommands({ control, body ->
@@ -119,7 +121,8 @@ class ProtectedNzbCommandsTest {
                 else -> command(op)
             }
         }, { instant }, pause, nativeRecover = { control, original, parity -> repair(control, original, parity) },
-            descriptorSupport = { support() }, nativeRecoverFiles = { c, original, parity, result -> solve(c, original, parity, result) })
+            descriptorSupport = { support() }, nativeRecoverFiles = { c, original, parity, result -> solve(c, original, parity, result) },
+            volumeLimit = { limit() }, nativeRecoverVolumes = { c, original, parts, result -> solveSet(c, original, parts, result) })
     }
 
     private suspend fun ProtectedNzbCommands.open(current: () -> Boolean = { true }) =
@@ -273,12 +276,12 @@ class ProtectedNzbCommandsTest {
             if (mode == "incomplete") fake.launch = { it.replace("downloadRecovery", "other") }
             if (mode == "refusedStop") fake.stopped = { null }
             val runtime = DownloadRecoveryRuntime { fake.adapter() }
-            assertEquals(mode, mode == "ready", runtime.supportedVersion { mode != "disabled" } != null)
+            assertEquals(mode, mode == "ready", runtime.support { mode != "disabled" } != null)
             assertTrue(fake.ops.none { it in setOf("start", "submit", "lookup") })
             if (mode == "ready") assertEquals(listOf("startRecovery", "attach", "retire", "stop"), fake.ops)
             if (mode == "disabled") assertTrue(fake.ops.isEmpty())
             if (mode == "refusedStop") {
-                assertNull(runtime.supportedVersion { true })
+                assertNull(runtime.support { true })
                 assertEquals(1, fake.ops.count { it == "startRecovery" })
             }
         }
@@ -309,7 +312,7 @@ class ProtectedNzbCommandsTest {
             val fake = Fake()
             if (mode != "absent") fake.support = { mode != "disabled" }
             if (mode == "unconfirmed") fake.stopped = { null }
-            val version = DownloadRecoveryRuntime { fake.adapter() }.supportedVersion { true }
+            val version = DownloadRecoveryRuntime { fake.adapter() }.support { true }?.version
             assertEquals(mode, when (mode) {
                 "absent" -> 1L
                 "enabled" -> 2L
@@ -326,7 +329,7 @@ class ProtectedNzbCommandsTest {
             var calls = 0
             fake.support = { calls++; true }
             fake.launch = { it.replace("\"downloadRecovery\":2", "\"downloadRecovery\":" + receipt) }
-            assertEquals(receipt, receipt == "2", DownloadRecoveryRuntime { fake.adapter() }.supportedVersion { true } != null)
+            assertEquals(receipt, receipt == "2", DownloadRecoveryRuntime { fake.adapter() }.support { true } != null)
             assertEquals(1, calls)
             assertEquals(2L, OHJson.integer(fake.controls.first().raw("downloadRecovery")))
             assertEquals(receipt == "2", "attach" in fake.ops)
@@ -334,8 +337,90 @@ class ProtectedNzbCommandsTest {
             assertEquals("stop", fake.ops.last())
         }
         val refused = Fake().apply { support = { false } }
-        assertNull(DownloadRecoveryRuntime { refused.adapter() }.supportedVersion { true })
+        assertNull(DownloadRecoveryRuntime { refused.adapter() }.support { true })
         assertTrue(refused.ops.isEmpty())
+    }
+
+    @Test fun onlyTheExactVolumeCapabilityEnablesThePickerAndAConfirmedSetNeverFallsBack() = runBlocking {
+        val post = "b".repeat(64)
+        val unsupported = setOf("legacy", "missing", "less", "more", "failed")
+        for (mode in unsupported + listOf("success", "healthy", "wrong", "refused", "disappeared", "revoke", "stale")) {
+            val trial = Trial()
+            val fake = Fake()
+            val files = RecoveryFileFixture()
+            val extra = files.extra()
+            val retired = CountDownLatch(1)
+            fake.retired = { retired.countDown() }
+            if (mode != "legacy") fake.support = { true }
+            fake.limit = {
+                when (mode) {
+                    "legacy" -> throw AssertionError("Legacy engine must not need volume support")
+                    "missing" -> throw UnsatisfiedLinkError()
+                    "less" -> 31
+                    "more" -> 33
+                    "failed" -> throw IllegalStateException()
+                    else -> 32
+                }
+            }
+            val probe = Fake().apply { support = fake.support; limit = fake.limit }
+            val support = checkNotNull(DownloadRecoveryRuntime { probe.adapter() }.support { true })
+            assertEquals(mode, if (mode in unsupported) 1 else 32, support.volumeLimit)
+            assertEquals(listOf("startRecovery", "attach", "retire", "stop"), probe.ops)
+            val gap = if (mode == "healthy") 0 else 1
+            fake.command = {
+                """{"kind":"reply","status":200,"body":{"key":"$key","postHash":"$post","segmentHealth":{"missingParts":$gap},"selectedGapBytes":$gap}}"""
+            }
+            var runs = 0
+            var receipt: ByteArray? = null
+            fake.solveSet = { control, original, parity, output ->
+                runs++
+                receipt = control
+                assertEquals(31, original)
+                assertEquals(33, output)
+                assertArrayEquals(intArrayOf(32, 34), parity)
+                val proof = OHJson.Obj(control)
+                assertEquals(2L, OHJson.integer(proof.raw("version")))
+                assertEquals(files.expected, proof.text("sha256"))
+                assertEquals(OHJson.Obj(fake.payloads[fake.ops.indexOf("submit")]).text("operationId"),
+                    proof.text("operationId"))
+                assertEquals(files.length, OHJson.integer(proof.raw("requestedBytes")))
+                files.solved()
+                when (mode) {
+                    "disappeared" -> throw UnsatisfiedLinkError()
+                    "wrong" -> files.output.prefix[9] = 0
+                    "stale" -> trial.revision++
+                    "revoke" -> {
+                        trial.confirmed = false
+                        assertTrue(retired.await(4, TimeUnit.SECONDS))
+                        assertEquals(0, files.original.closed + files.parity.closed + extra.closed + files.output.closed)
+                    }
+                }
+                mode != "refused"
+            }
+            files.afterPrepare = { assertEquals("stop", fake.ops.last()) }
+            try {
+                val runtime = DownloadRecoveryRuntime { fake.adapter() }
+                val saved = runtime.repair(checkNotNull(trial.capture()), trial.urls.single(), NativeNzbTransport.Selection(1),
+                    { throw AssertionError("unexpected legacy read") }, { true }, files.inputs(listOf(files.parity, extra))) {
+                        _, _, _, _ -> throw AssertionError("legacy publish")
+                    }
+                assertEquals(mode, mode == "success", saved)
+                assertEquals(mode, if (saved) 1 else 0, files.publications)
+                assertEquals(mode, if (mode in unsupported) 0 else 1, fake.ops.count { it == "submit" })
+                assertEquals("stop", fake.ops.last())
+                if (mode in unsupported || mode == "healthy") {
+                    assertEquals(0, runs)
+                    assertEquals(0, files.original.closed + files.parity.closed + extra.closed + files.allocations)
+                } else {
+                    assertEquals(mode, 1, runs)
+                    assertEquals(1, extra.closed)
+                    files.closed()
+                    assertTrue(checkNotNull(receipt).all { it == 0.toByte() })
+                }
+            } finally {
+                trial.scope.cancel()
+            }
+        }
     }
 
     @Test fun descriptorRepairOwnsOneOperationAndNeverDowngradesAfterAnExplicitRefusal() = runBlocking {

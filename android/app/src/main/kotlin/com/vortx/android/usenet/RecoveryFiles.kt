@@ -4,16 +4,19 @@ import java.security.MessageDigest
 
 internal sealed interface RecoveryCopy : AutoCloseable
 
-/** Borrow the two picker documents and the reserved destination for exactly one operation.
+/** Borrow the selected picker documents and the reserved destination for exactly one operation.
  * The caller owns the pending copy until both the engine and the final index write finish. */
 internal class RecoveryFiles(
     val digest: String,
     private val appUid: Int,
     private val original: () -> Handle,
-    private val parity: () -> Handle,
+    parity: List<() -> Handle>,
     private val allocate: (Long, () -> Boolean) -> Output?,
     private val save: (String, Long, () -> Boolean) -> Boolean,
 ) {
+    private val volumes = parity.toList()
+    val volumeCount get() = volumes.size
+
     interface Handle : AutoCloseable {
         val number: Int
         fun stamp(): Stamp
@@ -37,15 +40,21 @@ internal class RecoveryFiles(
         fun scratch(appUid: Int) = valid() && uid == appUid && access == 2 && permissions == 0x180 // O_RDWR, 0600
     }
 
-    inner class Pending(
-        private val video: Handle, private val raw: Stamp, private val packets: Handle,
-        private val parityStamp: Stamp, private val output: Output, private val written: Stamp,
-    ) : RecoveryCopy {
-        private fun unchanged() = video.stamp() == raw && packets.stamp() == parityStamp
+    class Input(val file: Handle) {
+        val number = file.number
+        val stamp = file.stamp()
+        fun unchanged() = file.number == number && file.stamp() == stamp
+    }
 
-        /** The native lease has been removed and its isolated runtime stopped. Keep all
-         * three files open until an independent, bounded readback and the final rename. */
+    inner class Pending(
+        private val inputs: List<Input>, private val output: Output, private val outputNumber: Int,
+        private val written: Stamp,
+    ) : RecoveryCopy {
+        private fun unchanged() = output.number == outputNumber && inputs.all { it.unchanged() }
+
+        /** The isolated runtime has stopped. Keep every file open through readback and rename. */
         fun publish(current: () -> Boolean): Boolean {
+            val raw = inputs.first().stamp
             if (!current() || !unchanged() || output.stamp() != written) return false
             output.sync()
             val header = ByteArray(12)
@@ -55,7 +64,7 @@ internal class RecoveryFiles(
             } finally {
                 header.fill(0)
             }
-            if (!current() || output.stamp() != written || !output.prepare(extension)) return false
+            if (!current() || !unchanged() || output.stamp() != written || !output.prepare(extension)) return false
             // Selecting the correct reclaim name can change ctime, but never mtime or identity.
             val ready = output.stamp()
             if (written.copy(changed = ready.changed, changeNanos = ready.changeNanos) != ready) return false
@@ -64,44 +73,64 @@ internal class RecoveryFiles(
             return save(extension, raw.size, ::live)
         }
 
-        override fun close() = release(output, packets, video)
+        override fun close() = release(output, inputs.map { it.file })
     }
 
     fun recover(
-        accepts: (Long) -> Boolean, solve: (Long, Int, Int, Int) -> Boolean,
+        accepts: (Long) -> Boolean, solve: (Long, Int, IntArray, Int) -> Boolean,
     ): Pending? {
-        if (!RecoveryInput.validDigest(digest)) return null
-        val video = original()
-        var packets: Handle? = null
+        if (!RecoveryInput.validDigest(digest) || volumeCount !in 1..MAX_VOLUMES) return null
+        val borrowed = mutableListOf<Handle>()
+        val inputs = mutableListOf<Input>()
+        fun take(file: Handle): Input? {
+            if (borrowed.any { it === file }) return null
+            borrowed.add(file) // Release on failure even when inspecting the handle throws.
+            val held = Input(file)
+            if (held.number < 0 || !held.stamp.input() ||
+                inputs.any { it.number == held.number || it.stamp.sameFile(held.stamp) }) return null
+            inputs.add(held)
+            return held
+        }
         var output: Output? = null
         var handedOff = false
         try {
-            val raw = video.stamp()
-            if (!raw.input() || raw.size !in 12..MAX_VIDEO || !accepts(raw.size)) return null
-            packets = parity()
-            val proof = packets.stamp()
-            if (!proof.input() || proof.size !in 64..MAX_PARITY || raw.sameFile(proof) ||
-                video.number == packets.number || !accepts(raw.size)) return null
+            val video = take(original()) ?: return null
+            val size = video.stamp.size
+            if (size !in 12..MAX_VIDEO || !accepts(size)) return null
+            var remaining = MAX_PARITY
+            for (open in volumes) {
+                val part = take(open()) ?: return null
+                if (part.stamp.size !in 64L..remaining || !accepts(size)) return null
+                remaining -= part.stamp.size
+            }
+            // Admit the full set before reading even a header. No joining or staging of packets.
             val magic = ByteArray(8)
             try {
-                if (!packets.readFully(0, magic, magic.size) || !RecoveryInput.parityHeader(magic)) return null
+                for (index in 1..volumeCount) {
+                    val part = inputs[index]
+                    if (!part.unchanged() || !part.file.readFully(0, magic, magic.size) ||
+                        !RecoveryInput.parityHeader(magic)) return null
+                }
             } finally {
                 magic.fill(0)
             }
-            if (!accepts(raw.size)) return null
-            output = allocate(raw.size) { accepts(raw.size) } ?: return null
+            if (!accepts(size)) return null
+            val scratch = allocate(size) { accepts(size) } ?: return null
+            if (borrowed.any { it === scratch }) return null
+            output = scratch
+            val target = output.number
             val empty = output.stamp()
-            if (!empty.scratch(appUid) || empty.size != 0L || empty.sameFile(raw) || empty.sameFile(proof) ||
-                minOf(video.number, packets.number, output.number) < 0 ||
-                output.number == video.number || output.number == packets.number ||
-                video.stamp() != raw || packets.stamp() != proof || !accepts(raw.size)) return null
-            if (!solve(raw.size, video.number, packets.number, output.number)) return null
+            if (target < 0 || !empty.scratch(appUid) || empty.size != 0L ||
+                inputs.any { it.number == target || it.stamp.sameFile(empty) || !it.unchanged() } ||
+                output.number != target || !accepts(size)) return null
+            val descriptors = IntArray(volumeCount) { inputs[it + 1].number }
+            if (!solve(size, video.number, descriptors, target)) return null
             val written = output.stamp()
-            if (!written.scratch(appUid) || !written.sameFile(empty) || written.size != raw.size ||
-                video.stamp() != raw || packets.stamp() != proof) return null
-            return Pending(video, raw, packets, proof, output, written).also { handedOff = true }
+            if (output.number != target || !written.scratch(appUid) || !written.sameFile(empty) ||
+                written.size != size || !inputs.all { it.unchanged() }) return null
+            return Pending(inputs, output, target, written).also { handedOff = true }
         } finally {
-            if (!handedOff) release(output, packets, video)
+            if (!handedOff) release(output, borrowed)
         }
     }
 
@@ -136,14 +165,15 @@ internal class RecoveryFiles(
         }
     }
 
-    private fun release(vararg handles: Handle?) {
-        for (handle in handles) {
-            try { handle?.close() } catch (_: Exception) { /* Always release the remaining grants. */ }
+    private fun release(output: Output?, handles: List<Handle>) {
+        for (handle in listOfNotNull(output) + handles.asReversed()) {
+            try { handle.close() } catch (_: Exception) { /* Always release the remaining grants. */ }
         }
     }
 
     companion object {
         const val MAX_VIDEO = 16L shl 30
+        const val MAX_VOLUMES = 32
         const val MAX_PARITY = 512L shl 20
         // An untouched cache preference leaves the engine's 2 GiB default in force.
         const val DEFAULT_CACHE = 2L shl 30

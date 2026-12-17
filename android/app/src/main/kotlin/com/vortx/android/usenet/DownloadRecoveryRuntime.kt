@@ -24,18 +24,20 @@ internal class DownloadRecoveryRuntime(
     private val busy = AtomicBoolean()
     @Volatile private var shutdownUnconfirmed = false
 
+    class Support(val version: Long, val volumeLimit: Int)
+
     /** No source, login or file access. Probe only on an explicit enable action. */
-    suspend fun supportedVersion(current: () -> Boolean): Long? {
+    suspend fun support(current: () -> Boolean): Support? {
         if (shutdownUnconfirmed || !busy.compareAndSet(false, true)) return null
         return try {
             val job = currentCoroutineContext()
             val live = { job.isActive && current() }
-            var version: Long? = null
+            var supported: Support? = null
             val released = !shutdownUnconfirmed && live() && isolated(live, probe = true) { _, owner, _ ->
-                version = owner.launch.recoveryVersion
+                supported = Support(owner.launch.recoveryVersion, owner.launch.volumeLimit)
                 true
             }
-            if (released && live()) version else null
+            if (released && live()) supported else null
         } finally {
             busy.set(false)
         }

@@ -24,7 +24,7 @@ internal class RecoveryFileFixture(val length: Long = 128, parityBytes: Long = 6
     var expected = hash(output.prefix)
 
     inner class File(
-        override val number: Int, size: Long, var prefix: ByteArray = byteArrayOf(),
+        override var number: Int, size: Long, var prefix: ByteArray = byteArrayOf(),
     ) : RecoveryFiles.Output {
         val destination = number == 33
         var info = RecoveryFiles.Stamp(7, number.toLong(), size, 8, 9, 3, 4,
@@ -77,7 +77,9 @@ internal class RecoveryFileFixture(val length: Long = 128, parityBytes: Long = 6
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun inputs() = RecoveryFiles(expected, 17, { original }, { parity }, { size, allowed ->
+    fun extra(number: Int = 34, size: Long = 64L) = File(number, size, parity.prefix.copyOf())
+    fun inputs(parts: List<File> = listOf(parity), opening: (File) -> Unit = {}) =
+        RecoveryFiles(expected, 17, { original }, parts.map { part -> { opening(part); part } }, { size, allowed ->
         assertTrue(allowed())
         assertEquals(length, size)
         allocations++
@@ -101,8 +103,121 @@ internal class RecoveryFileFixture(val length: Long = 128, parityBytes: Long = 6
 }
 
 class RecoveryDescriptorTest {
+    @Test fun optionalVolumeBridgeKeepsTheSingleDescriptorContract() {
+        val api = com.vortx.android.engine.VortxServer::class.java
+        assertEquals(Boolean::class.javaPrimitiveType, api.getDeclaredMethod("nativeRecoverDescriptorsV2",
+            ByteArray::class.java, Int::class.java, Int::class.java, Int::class.java).returnType)
+        assertEquals(Int::class.javaPrimitiveType, api.getDeclaredMethod("nativeRecoveryVolumeLimitV2").returnType)
+        assertEquals(Boolean::class.javaPrimitiveType, api.getDeclaredMethod("nativeRecoverVolumesV2",
+            ByteArray::class.java, Int::class.java, IntArray::class.java, Int::class.java).returnType)
+    }
+
+    @Test fun changedBorrowedDescriptorNumberCannotAuthorisePublication() {
+        val f = RecoveryFileFixture()
+        f.inputs().recover({ true }) { _, _, _, _ ->
+            f.solved()
+            f.parity.number = 51
+            true
+        }?.use { assertFalse(it.publish { true }) }
+        assertEquals(0, f.publications)
+        f.closed()
+    }
+
     private val limit = 16L shl 30
     private val parityLimit = 512L shl 20
+
+    @Test fun onlyACompleteUnambiguousSetIsAcceptedFromThePicker() {
+        fun pick(multiple: Boolean, data: String?, vararg items: String?) =
+            RepairOptIn.picked(multiple, data, items.size.takeIf { it > 0 }) { items[it] }
+        assertEquals(listOf("a"), pick(false, "a"))
+        assertEquals(listOf("a"), pick(false, "a", "a"))
+        assertNull(pick(false, "a", "a", "b"))
+        assertNull(pick(true, "a"))
+        assertNull(pick(true, "a", "a"))
+        assertNull(pick(true, "a", "a", "a"))
+        assertNull(pick(true, "a", "a", null))
+        assertNull(pick(true, "foreign", "a", "b"))
+        assertEquals(listOf("b", "a"), pick(true, "a", "b", "a"))
+        assertEquals(listOf("b", "a"), pick(true, null, "b", "a"))
+        assertNull(RepairOptIn.picked(true, "a", 33) { throw AssertionError("oversize") })
+        assertEquals(32, RepairOptIn.picked(true, null, 32) { it.toString() }?.size)
+    }
+
+    @Test fun orderedSetUsesOneScratchAndExactlyTheAggregateLimit() {
+        for (count in listOf(2, 32)) {
+            val f = RecoveryFileFixture(parityBytes = parityLimit - (count - 1) * 64L)
+            val parts = listOf(f.parity) + List(count - 1) { f.extra(34 + it) }
+            val copy = checkNotNull(f.inputs(parts).recover({ true }) { size, original, parity, output ->
+                assertEquals(f.length, size)
+                assertEquals(31, original)
+                assertEquals(33, output)
+                assertArrayEquals(parts.map { it.number }.toIntArray(), parity)
+                assertTrue(parts.all { it.closed == 0 })
+                f.solved()
+                true
+            })
+            assertTrue(copy.use { it.publish { true } })
+            assertTrue(parts.all { it.closed == 1 })
+            assertEquals(1, f.allocations)
+            assertEquals(1, f.publications)
+            f.closed()
+        }
+    }
+
+    @Test fun invalidOrReplacedVolumesCannotPassASecondCheck() {
+        for (mode in listOf("empty", "tooMany", "over", "short", "huge", "wrong", "alias", "number",
+            "slice", "write", "outputAlias", "revoked", "openFailure", "rebound", "after", "commit")) {
+            val f = RecoveryFileFixture()
+            val last = f.extra()
+            val parts = when (mode) {
+                "empty" -> emptyList()
+                "tooMany" -> List(33) { f.extra(34 + it) }
+                else -> listOf(f.parity, last)
+            }
+            last.info = with(last.info) {
+                when (mode) {
+                    "over" -> copy(size = parityLimit - 63)
+                    "short" -> copy(size = 63)
+                    "huge" -> copy(size = Long.MAX_VALUE)
+                    "alias" -> copy(inode = f.parity.info.inode)
+                    "slice" -> copy(whole = false)
+                    "write" -> copy(access = 2)
+                    "outputAlias" -> copy(inode = f.output.info.inode)
+                    else -> this
+                }
+            }
+            if (mode == "number") last.number = f.parity.number
+            if (mode == "wrong") last.prefix = "not PAR2".toByteArray()
+            if (mode == "commit") f.beforePublish = { last.info = last.info.copy(modifiedNanos = 99) }
+            val input = f.inputs(parts) {
+                if (it === last && mode == "revoked") f.live = false
+                if (it === last && mode == "openFailure") throw java.io.IOException()
+            }
+            val copy = try {
+                input.recover({ f.live }) { _, _, _, _ ->
+                    assertTrue(mode, mode in setOf("rebound", "after", "commit"))
+                    if (mode == "rebound") last.number++
+                    f.solved()
+                    true
+                }
+            } catch (_: java.io.IOException) {
+                assertEquals("openFailure", mode)
+                null
+            }
+            if (mode == "after") last.info = last.info.copy(inode = 99)
+            assertFalse(mode, copy?.use { it.publish { true } } == true)
+            assertEquals(mode, 0, f.publications)
+            if (mode in setOf("empty", "tooMany")) {
+                assertEquals(0, f.original.closed)
+                assertTrue(parts.all { it.closed == 0 })
+            } else {
+                assertEquals(1, f.original.closed)
+                assertEquals(1, f.parity.closed)
+                assertEquals(mode, if (mode == "openFailure") 0 else 1, last.closed)
+                assertEquals(mode, f.allocations, f.output.closed)
+            }
+        }
+    }
 
     @Test fun exactLimitsUseLongsAndNeverExtendAConfiguredDiskGrant() {
         for (size in listOf(12L, RecoveryInput.LIMIT + 1L, 2L shl 30, (2L shl 30) + 1, (3L shl 30) + 1, limit)) {
@@ -178,7 +293,7 @@ class RecoveryDescriptorTest {
         var calls = 0
         assertNull(f.inputs().recover({ true }) { length, video, parity, output ->
             assertEquals(limit, length)
-            assertEquals(listOf(31, 32, 33), listOf(video, parity, output))
+            assertEquals(listOf(31, 32, 33), listOf(video, parity.single(), output))
             calls++
             false
         })
