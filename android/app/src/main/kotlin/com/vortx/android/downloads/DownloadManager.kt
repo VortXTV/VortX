@@ -853,16 +853,18 @@ object DownloadManager {
 
     /** Caller holds the manager lock. An unknown source may start its request, then it must have
      * room for at least one progress interval before reading the body and at each subsequent check. */
-    private fun storageShortfall(record: DownloadRecord, checkingBody: Boolean = false): Boolean {
+    private fun storageShortfall(
+        record: DownloadRecord, checkingBody: Boolean = false, releasing: Long = 0,
+    ): Boolean {
         if (record.bytesTotal <= 0 && !checkingBody) return false
         if (record.bytesTotal > 0 && record.bytesDone >= record.bytesTotal) return false
         val free = runCatching {
-            StatFs(DownloadStore.downloadsDirectory().absolutePath).availableBytes
+            StatFs(DownloadStore.downloadsDirectory().absolutePath).availableBytes.coerceAtLeast(0L)
         }.getOrNull() ?: return false
         return DownloadQueuePolicy.hasStorageShortfall(
             candidate = record, records = DownloadStore.records.value,
             generations = activeGenerations, restoring = legacyStartupReservations, recoveryBytes = recoveryBytes,
-            freeBytes = free, marginBytes = STORAGE_MARGIN_BYTES,
+            freeBytes = free + releasing.coerceIn(0, Long.MAX_VALUE - free), marginBytes = STORAGE_MARGIN_BYTES,
         )
     }
 
@@ -1121,6 +1123,22 @@ object DownloadManager {
         admission
     }
 
+    internal fun detachProgressivePrefix(
+        id: String, generation: String, existing: Long, replacementTotal: Long, truncate: () -> Unit,
+    ): DownloadTransferAdmission = performTransferFileMutation(id, generation) {
+        val row = checkNotNull(DownloadStore.record(id))
+        val replacement = row.copy(bytesDone = 0L, bytesTotal = replacementTotal)
+        if (storageShortfall(replacement, checkingBody = true, releasing = existing)) {
+            throw DownloadOutOfSpaceException("Not enough storage to save this download. Free up space and try again.")
+        }
+        // Neither the new validator nor the new total may describe the old bytes, even across
+        // process death. Commit a neutral row before truncating, then admit the response normally.
+        DownloadStore.updateIf(id, predicate = { it === row }, verifyResponse = true) {
+            it.copy(bytesDone = 0L, bytesTotal = 0L, representationETag = null)
+        } ?: throw DownloadWriteException("Could not prepare the partial download", null)
+        truncate()
+    }
+
     /**
      * Publish transfer progress only while both the record and active slot still belong to this generation. The
      * mutation cannot change lifecycle ownership fields.
@@ -1140,6 +1158,9 @@ object DownloadManager {
             return DownloadStore.updateIf(
                 id = id,
                 persistIndex = persistIndex,
+                // Only direct response headers bind a new on-disk representation. Peer prefixes
+                // use fresh approval and a byte digest, and UI progress ticks must stay cheap.
+                verifyResponse = checkStorage && record.remoteURL != PeerDownload.MARKER,
                 predicate = {
                     it.state == DownloadState.DOWNLOADING &&
                         it.transferGeneration == generation

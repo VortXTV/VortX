@@ -1,18 +1,229 @@
 package com.vortx.android.downloads
 
+import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import java.io.ByteArrayInputStream
 import java.io.EOFException
+import java.net.HttpURLConnection
 import java.net.ProtocolException
+import java.net.URL
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadTransferPolicyTest {
+    private class Reply(private val code: Int, vararg fields: Pair<String, String>) :
+        HttpURLConnection(URL("https://video.invalid/movie")) {
+        private val response = fields.groupBy({ it.first }, { it.second })
+        var closed = false
+        var bytes = ByteArray(64) { it.toByte() }
+        var streamClosed = false
+        override fun getInputStream(): ByteArrayInputStream = object : ByteArrayInputStream(bytes) {
+            override fun close() {
+                streamClosed = true
+                super.close()
+            }
+        }
+        override fun connect() = error("Test unexpectedly connected")
+        override fun disconnect() { closed = true }
+        override fun usingProxy() = false
+        override fun getResponseCode() = code
+        override fun getResponseMessage() = "test"
+        override fun getHeaderFields() = response
+    }
+
+    private val saved = "\"movie\""
+    private fun open(vararg replies: Reply, total: Long = 0, access: () -> Unit = {}): ProgressiveDownloadHttp.Accepted {
+        val requests = replies.iterator()
+        return ProgressiveDownloadHttp.open(
+            mapOf("Referer" to "view", "accept-encoding" to "gzip", "RANGE" to "bytes=1-", "If-Range" to "other"),
+            6L, total, saved, access,
+        ) { requests.next() }
+    }
+
+    @Test fun savedPrefixNeedsAnExactUnencodedSuffix() {
+        val suffix = Reply(206, "ETag" to saved, "Content-Range" to "bytes 6-9/10",
+            "content-encoding" to "Identity", "Content-Length" to "4")
+        val accepted = open(suffix)
+        assertEquals(DownloadTransferPolicy.ReconciledProgress(10, 6), accepted.progress)
+        assertEquals(DownloadTransferPolicy.ContentRange(6, 9, 10), accepted.range)
+        assertEquals("bytes=6-", suffix.getRequestProperty("Range"))
+        assertEquals(saved, suffix.getRequestProperty("If-Range"))
+        assertEquals("identity", suffix.getRequestProperty("Accept-Encoding"))
+        assertEquals("view", suffix.getRequestProperty("Referer"))
+        assertFalse(suffix.closed)
+    }
+
+    @Test fun unknownLengthExhaustionCanRestartOnceWithoutStaleHeadersOrProgress() {
+        val spent = Reply(416, "Content-Range" to "bytes */6")
+        val fresh = Reply(200, "Content-Length" to "9", "ETag" to "\"different\"")
+        val result = open(spent, fresh)
+        assertTrue(spent.closed)
+        assertFalse(fresh.closed)
+        assertNull(fresh.getRequestProperty("Range"))
+        assertNull(fresh.getRequestProperty("If-Range"))
+        assertEquals("identity", fresh.getRequestProperty("Accept-Encoding"))
+        assertEquals("view", fresh.getRequestProperty("Referer"))
+        assertEquals(DownloadTransferPolicy.ReconciledProgress(9, 0), result.progress)
+        assertNull(result.range)
+        assertEquals("\"different\"", result.eTag)
+        val second = Reply(416)
+        assertEquals(416, assertThrows(DownloadHttpStatusException::class.java) {
+            open(Reply(416), second)
+        }.statusCode)
+        assertTrue(second.closed)
+        assertThrows(DownloadHttpStatusException::class.java) { open(Reply(416), total = 10) }
+        assertThrows(DownloadHttpStatusException::class.java) { open(Reply(403)) }
+    }
+
+    @Test fun ignoringRangeOrChangingTheFileAlwaysStartsFresh() {
+        val ignored = Reply(200, "Content-Length" to "11")
+        val full = open(ignored, total = 10)
+        assertEquals(DownloadTransferPolicy.ReconciledProgress(11, 0), full.progress)
+        assertNull(full.eTag)
+        val old = Reply(206, "ETag" to "\"changed\"", "Content-Range" to "bytes 6-9/10")
+        val first = Reply(206, "ETag" to "\"changed\"", "Content-Range" to "bytes 0-7/8")
+        val result = open(old, first, total = 10)
+        assertTrue(old.closed)
+        assertNull(first.getRequestProperty("Range"))
+        assertEquals(DownloadTransferPolicy.ReconciledProgress(8, 0), result.progress)
+        assertEquals("\"changed\"", result.eTag)
+        val noProof = Reply(200)
+        val unproven = ProgressiveDownloadHttp.open(null, 10, 0, "W/\"video\"", {}) { noProof }
+        assertNull(noProof.getRequestProperty("If-Range"))
+        assertNull(noProof.getRequestProperty("Range"))
+        assertEquals(DownloadTransferPolicy.ReconciledProgress(0, 0), unproven.progress)
+    }
+
+    @Test fun lateAccessLossClosesEvenAnOtherwiseValidFile() {
+        val fresh = Reply(200, "Content-Length" to "12")
+        var admitted = false
+        assertThrows(IllegalStateException::class.java) {
+            open(fresh) {
+                check(!admitted)
+                admitted = true
+            }
+        }
+        assertTrue(fresh.closed)
+    }
+
+    @Test fun failedOrRevokedReplacementCannotBeUsedAsAResponse() {
+        val changed = Reply(206, "ETag" to "\"changed\"", "Content-Range" to "bytes 6-9/10")
+        val encoded = Reply(200, "Content-Encoding" to "gzip")
+        assertThrows(ProtocolException::class.java) { open(changed, encoded) }
+        assertTrue(changed.closed && encoded.closed)
+        val expired = Reply(416)
+        assertThrows(IllegalStateException::class.java) { open(expired) { check(!expired.closed) } }
+        assertTrue(expired.closed)
+    }
+
+    @Test fun aReplacementWithGenericTypeChecksItsFirstBytesAndReplaysThemExactlyOnce() {
+        for (document in listOf("<html>Sign in</html>", "\uFEFF #EXTM3U\n", "<?xml version=\"1.0\"?>")) {
+            val response = Reply(200).also { it.bytes = document.toByteArray() }
+            assertThrows(ProtocolException::class.java) { open(Reply(416), response) }
+            assertTrue(response.closed && response.streamClosed)
+        }
+        val empty = Reply(200).also { it.bytes = byteArrayOf() }
+        assertThrows(EOFException::class.java) { open(Reply(416), empty) }
+        val short = Reply(200, "Content-Length" to "300").also { it.bytes = ByteArray(3) }
+        assertThrows(EOFException::class.java) { open(short) }
+        val binary = Reply(200, "Content-Type" to "application/octet-stream").also {
+            it.bytes = ByteArray(10037) { n -> (n % 256).toByte() }
+        }
+        val file = open(Reply(416), binary)
+        file.body().use { assertTrue(binary.bytes.contentEquals(it.readBytes())) }
+    }
+
+    @Test fun replacementMustNotAcceptAnErrorPageOrManifest() {
+        for (type in listOf("text/HTML; charset=UTF-8", "multipart/byteranges; boundary=test",
+            "application/json", "application/vnd.apple.mpegurl", "application/dash+xml")) {
+            val body = Reply(200, "Content-Length" to "40", "Content-Type" to type)
+            assertThrows(ProtocolException::class.java) { open(Reply(416), body) }
+            assertTrue(body.closed)
+        }
+    }
+
+    @Test fun theCheckedStreamIsClosedOnAccessLossAndAnAbandonedResponse() {
+        val revoked = Reply(200)
+        var attempts = 0
+        assertThrows(IllegalStateException::class.java) { open(revoked) { check(++attempts < 3) } }
+        assertTrue(revoked.closed && revoked.streamClosed)
+        val abandoned = Reply(200)
+        open(abandoned).close()
+        assertTrue(abandoned.closed && abandoned.streamClosed)
+    }
+
+    @Test fun failedIndexCannotPublishTheNewRepresentationOrStartItsBody() {
+        val row = DownloadRecord(id = "direct", contentId = "tt12345", videoId = "tt12345", type = "movie",
+            name = "Film", remoteURL = "https://video.invalid/movie", localFilename = "direct.mp4",
+            state = DownloadState.DOWNLOADING, transferGeneration = "matching", bytesDone = 6, bytesTotal = 10,
+            representationETag = saved)
+        @Suppress("UNCHECKED_CAST")
+        val active = DownloadManager::class.java.getDeclaredField("activeGenerations").run {
+            isAccessible = true
+            get(DownloadManager) as MutableMap<String, String>
+        }
+        // The isolated index has no mounted directory, so a real disk commit is impossible.
+        withPeerIndexRow(row) {
+            check(row.id !in active)
+            active[row.id] = "matching"
+            try {
+                var discarded = false
+                assertEquals(DownloadTransferAdmission.REJECTED,
+                    DownloadManager.detachProgressivePrefix(row.id, "retired", 6, 20) { discarded = true })
+                assertThrows(DownloadWriteException::class.java) {
+                    DownloadManager.detachProgressivePrefix(row.id, "matching", 6, 20) { discarded = true }
+                }
+                assertFalse(discarded)
+                assertEquals(row, DownloadStore.record(row.id))
+                assertNull(DownloadManager.handleTransferProgress(row.id, "stale", checkStorage = true) {
+                    error("The retired worker cannot touch the record")
+                })
+                assertThrows(DownloadWriteException::class.java) {
+                    DownloadManager.handleTransferProgress(row.id, "matching", checkStorage = true) {
+                        it.copy(bytesDone = 0, bytesTotal = 20, representationETag = "\"different\"")
+                    }
+                }
+                assertEquals(row, DownloadStore.record(row.id))
+                assertEquals(7L, DownloadManager.handleTransferProgress(row.id, "matching", persistIndex = false) {
+                    it.copy(bytesDone = 7)
+                }?.bytesDone)
+            } finally {
+                active.remove(row.id)
+            }
+        }
+    }
+
+    @Test fun contradictoryLengthRangeOrRepresentationFailsBeforeWriting() {
+        for (reply in listOf(
+            Reply(206, "ETag" to saved, "Content-Range" to "bytes 5-9/10"),
+            Reply(206, "ETag" to saved, "Content-Range" to "bytes 6-9/12"),
+            Reply(206, "ETag" to saved, "Content-Range" to "bytes 6-9/10", "Content-Length" to "3"),
+            Reply(206, "ETag" to saved, "Content-Range" to "bytes 6-9/10", "Content-Encoding" to "br"),
+            Reply(200, "Content-Encoding" to "identity", "content-encoding" to "gzip"),
+            Reply(200, "Content-Length" to "-1"),
+            Reply(200, "Content-Range" to "bytes 0-9/10"),
+        )) {
+            assertThrows(ProtocolException::class.java) { open(reply, total = 10) }
+            assertTrue(reply.closed)
+        }
+    }
+
+    @Test fun malformedOrMultipleTagsCannotProveTheSavedPrefix() {
+        for (tag in listOf("\"old\", \"new\"", "\"bad tag\"", "\"newline\nbody\"", "\"bad\u007f\"")) {
+            assertNull(DownloadTransferPolicy.strongETag(tag))
+            assertEquals(0L, DownloadTransferPolicy.resumeOffset(18, tag))
+        }
+        assertEquals("\"a,b\"", DownloadTransferPolicy.strongETag(" \"a,b\" "))
+        assertEquals("\"\"", DownloadTransferPolicy.strongETag("\"\""))
+    }
+
     @Test fun `an unknown range total cannot overrun the reserved representation`() {
         val known = 100L * 1_048_576
         val start = 40L * 1_048_576

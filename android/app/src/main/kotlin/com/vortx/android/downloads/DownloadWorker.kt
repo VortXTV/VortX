@@ -288,7 +288,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             throw DownloadWriteException("Could not create the Downloads folder", error)
         }
 
-        var existing = if (partFile.isFile) partFile.length() else 0L
+        val existing = if (partFile.isFile) partFile.length() else 0L
         if (DownloadTransferPolicy.shouldFinalizeLocalPartial(record.bytesTotal, existing)) {
             if (!isStopped) {
                 ensureTransferAccess(record.id, generation)
@@ -297,105 +297,30 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             return PreparedDownload(partFile, destination, existing)
         }
 
-        var knownTotal = if (existing > 0) record.bytesTotal else 0L
-        var requestETag = DownloadTransferPolicy.strongETag(record.representationETag)
-        var requestedOffset = DownloadTransferPolicy.resumeOffset(existing, requestETag)
-        if (existing > 0 && requestedOffset == 0L) {
-            Log.w(TAG, "partial has no strong validator for ${record.id}; restarting from 0")
-            resetPartialForFullRestart(record.id, generation, partFile)
-            existing = 0L
-            knownTotal = 0L
-            requestETag = null
-        }
-
-        var connection: HttpURLConnection? = null
-        while (connection == null) {
-            ensureTransferAccess(record.id, generation)
+        val response = ProgressiveDownloadHttp.open(
+            record.headers, existing, record.bytesTotal, record.representationETag,
+            checkAccess = { ensureTransferAccess(record.id, generation) },
+        ) {
             activity?.connecting()
-            val candidate = openConnection(
-                record = record,
-                offset = requestedOffset,
-                ifRangeETag = requestETag?.takeIf { requestedOffset > 0 },
-            )
-            val status = try {
-                candidate.responseCode.also { ensureTransferAccess(record.id, generation) }
-            } catch (error: Throwable) {
-                runCatching { candidate.disconnect() }
-                throw error
+            (URL(record.remoteURL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = true
             }
-            if (status !in 200..299) {
-                val failure = DownloadHttpStatusException(status, candidate.responseMessage.orEmpty())
-                runCatching { candidate.disconnect() }
-                throw failure
-            }
-            if (
-                status == HttpURLConnection.HTTP_PARTIAL &&
-                requestedOffset > 0 &&
-                !DownloadTransferPolicy.canAppendRange(
-                    requestedOffset = requestedOffset,
-                    persistedETag = requestETag,
-                    responseETag = candidate.getHeaderField("ETag"),
-                )
-            ) {
-                Log.w(TAG, "resume validator mismatch for ${record.id}; restarting from 0")
-                runCatching { candidate.disconnect() }
-                resetPartialForFullRestart(record.id, generation, partFile)
-                existing = 0L
-                knownTotal = 0L
-                requestedOffset = 0L
-                requestETag = null
-                continue
-            }
-            connection = candidate
         }
-
-        val activeConnection = requireNotNull(connection)
-        var declaredTotal = 0L
+        val progress = response.progress
+        val declaredTotal = progress.bytesTotal
         try {
-            val status = activeConnection.responseCode
-
-            val responseRange = if (status == HttpURLConnection.HTTP_PARTIAL) {
-                val rawRange = activeConnection.getHeaderField("Content-Range")
-                DownloadTransferPolicy.contentRangeForResume(rawRange, requestedOffset, knownTotal)
-                    ?: throw ProtocolException(
-                        "Resume response did not start at the requested byte $requestedOffset",
-                    )
-            } else {
-                null
+            if (existing > 0 && progress.bytesDone == 0L) {
+                DownloadManager.detachProgressivePrefix(record.id, generation, existing, declaredTotal) {
+                    try {
+                        RandomAccessFile(partFile, "rw").use { it.setLength(0L) }
+                    } catch (error: Throwable) {
+                        throw DownloadWriteException("Could not reset the partial download", error)
+                    }
+                }.requireAccess()
             }
-
-            // A server that ignores Range answers 200 with the WHOLE body. Appending that onto our partial would
-            // silently corrupt the file (the classic resume bug), so restart from zero instead.
-            val resuming = status == HttpURLConnection.HTTP_PARTIAL && requestedOffset > 0
-            val restartingFromZero = !resuming && existing > 0
-            if (restartingFromZero) {
-                Log.w(TAG, "server ignored Range for ${record.id} (HTTP $status); restarting from 0")
-                resetPartialForFullRestart(record.id, generation, partFile)
-                existing = 0L
-                knownTotal = 0L
-            }
-            val startAt = if (resuming) requestedOffset else 0L
-
-            val responseTotal = DownloadTransferPolicy.representationTotal(
-                contentRange = responseRange,
-                contentLength = activeConnection.getHeaderFieldLong("Content-Length", -1L),
-            )
-            val progress = DownloadTransferPolicy.reconcileProgress(
-                responseTotal = responseTotal,
-                knownTotal = knownTotal,
-                isPartialResponse = status == HttpURLConnection.HTTP_PARTIAL,
-                startAt = startAt,
-            ) ?: throw ProtocolException(
-                "Partial response total $responseTotal did not safely reconcile with known total " +
-                    "$knownTotal at byte $startAt",
-            )
-            declaredTotal = progress.bytesTotal
-            val responseETag = if (resuming) {
-                requestETag
-            } else {
-                DownloadTransferPolicy.strongETag(activeConnection.getHeaderField("ETag"))
-            }
-            // Persist the identity contract before reading the body. Even an unknown-length response needs its ETag
+            // Persist the identity contract before writing the body. Even an unknown-length response needs its ETag
             // recorded now so a process-death retry can prove whether the saved prefix is appendable.
             DownloadManager.handleTransferProgress(
                 id = record.id,
@@ -405,21 +330,21 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 it.copy(
                     bytesTotal = declaredTotal,
                     bytesDone = progress.bytesDone,
-                    representationETag = responseETag,
+                    representationETag = response.eTag,
                 )
             } ?: throw StaleTransferGenerationException()
             activity?.waiting(android.os.SystemClock.elapsedRealtime())
             writeBody(
-                openBody = { activeConnection.inputStream },
+                openBody = response::body,
                 record = record,
                 partFile = partFile,
-                startAt = startAt,
+                startAt = progress.bytesDone,
                 declaredTotal = declaredTotal,
-                responseRange = responseRange,
+                responseRange = response.range,
                 generation = generation,
             )
         } finally {
-            runCatching { activeConnection.disconnect() }
+            response.close()
         }
 
         if (isStopped) return PreparedDownload(partFile, destination, partFile.length())
@@ -434,34 +359,6 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
         validateCompletedPartial(record.id, generation, partFile)
         return PreparedDownload(partFile, destination, actualBytes)
-    }
-
-    /**
-     * Discard a partial representation and its durable identity before a full restart. The file truncation and state
-     * reset are generation-guarded so a superseded worker cannot erase a replacement transfer.
-     */
-    private fun resetPartialForFullRestart(
-        recordId: String,
-        generation: String,
-        partFile: File,
-    ) {
-        DownloadManager.performTransferFileMutation(recordId, generation) {
-            try {
-                RandomAccessFile(partFile, "rw").use { it.setLength(0L) }
-            } catch (error: Throwable) {
-                throw DownloadWriteException("Could not reset the partial download", error)
-            }
-        }.requireAccess()
-        DownloadManager.handleTransferProgress(
-            id = recordId,
-            generation = generation,
-        ) {
-            it.copy(
-                bytesDone = 0L,
-                bytesTotal = 0L,
-                representationETag = null,
-            )
-        } ?: throw StaleTransferGenerationException()
     }
 
     /**
@@ -536,26 +433,6 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 monitor.cancel()
             }
         }
-
-    private fun openConnection(
-        record: DownloadRecord,
-        offset: Long,
-        ifRangeETag: String?,
-    ): HttpURLConnection {
-        val connection = URL(record.remoteURL).openConnection() as HttpURLConnection
-        connection.connectTimeout = CONNECT_TIMEOUT_MS
-        connection.readTimeout = READ_TIMEOUT_MS
-        connection.instanceFollowRedirects = true
-        // The add-on's declared request headers (behaviorHints.proxyHeaders): a CDN behind a header-gated add-on
-        // rejects a request without the right Referer / User-Agent. The player applies the same headers.
-        record.headers?.forEach { (name, value) -> connection.setRequestProperty(name, value) }
-        if (offset > 0) {
-            connection.setRequestProperty("Range", "bytes=$offset-")
-            requireNotNull(ifRangeETag) { "A Range request requires a strong If-Range validator" }
-            connection.setRequestProperty("If-Range", ifRangeETag)
-        }
-        return connection
-    }
 
     /**
      * Stream the body onto the partial file, reporting throttled progress. Uses [RandomAccessFile] positioned at
@@ -726,10 +603,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             }
         }.getOrElse { return false }
         if (head.isEmpty()) return true
-        val text = runCatching { String(head, Charsets.UTF_8).trim().lowercase() }.getOrNull() ?: return false
-        return text.startsWith("#extm3u") || text.startsWith("#ext-x-") ||
-            text.startsWith("<!doctype") || text.startsWith("<html") ||
-            text.startsWith("<?xml") || text.startsWith("<head")
+        return ProgressiveDownloadHttp.isDocument(head, head.size)
     }
 }
 

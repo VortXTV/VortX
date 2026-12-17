@@ -119,9 +119,14 @@ object DownloadTransferPolicy {
      * prefix. Weak validators and malformed unquoted values are deliberately rejected.
      */
     fun strongETag(value: String?): String? {
-        val normalized = value?.trim()?.takeIf { it.length >= 2 } ?: return null
-        if (normalized.startsWith("W/", ignoreCase = true)) return null
-        return normalized.takeIf { it.first() == '"' && it.last() == '"' }
+        val normalized = value?.trim(' ', '\t')?.takeIf { it.length >= 2 } ?: return null
+        if (normalized.first() != '"' || normalized.last() != '"') return null
+        // An opaque tag permits commas, but not embedded quotes (including a combined list of ETags).
+        for (i in 1 until normalized.lastIndex) {
+            val c = normalized[i].code
+            if (c != 0x21 && c !in 0x23..0x7e && c !in 0x80..0xff) return null
+        }
+        return normalized
     }
 
     /** A partial without a durable strong validator must restart from zero instead of risking mixed media bytes. */

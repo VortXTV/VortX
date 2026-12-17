@@ -379,12 +379,15 @@ object DownloadStore {
      * Atomically mutate only when the current row still satisfies [predicate]. Returns the published row, or null
      * when the id disappeared or its ownership changed before this callback arrived.
      * With [requireDurable], a failed disk commit leaves the published row untouched and returns null.
+     * With [verifyResponse], read the committed index back before admitting body bytes. Report a
+     * storage failure to the worker separately from a retired generation.
      */
     internal fun updateIf(
         id: String,
         persistIndex: Boolean = true,
         predicate: (DownloadRecord) -> Boolean,
         requireDurable: Boolean = false,
+        verifyResponse: Boolean = false,
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? = hydrationGate.withLock {
         val current = _records.value
@@ -392,9 +395,13 @@ object DownloadStore {
         if (index < 0 || !predicate(current[index])) return@withLock null
         val updated = mutate(current[index])
         val updatedRecords = current.toMutableList().also { it[index] = updated }
-        if (requireDurable && !persistLocked(updatedRecords)) return@withLock null
+        if (verifyResponse) {
+            if (!persistLocked(updatedRecords) { _records.value === current }) {
+                throw DownloadWriteException("Could not save the download details", null)
+            }
+        } else if (requireDurable && !persistLocked(updatedRecords)) return@withLock null
         _records.value = updatedRecords
-        if (persistIndex && !requireDurable) persistLocked()
+        if (persistIndex && !requireDurable && !verifyResponse) persistLocked()
         updated
     }
 
