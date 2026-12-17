@@ -248,6 +248,257 @@ class PeerDownloadTest {
         bytesDone = 2, bytesTotal = 5)
     private val next get() = row.copy(transferGeneration = "next", bytesDone = 2, bytesTotal = 5)
 
+    @Test fun stoppedPeerEvidenceSurvivesTheLocalIndexWithoutBecomingAResumeGrant() {
+        val id = "cc56fc3a-c155-4ad2-b272-98d786e0a628"
+        val target = stopped.copy(id = id, localFilename = "$id.mp4")
+        val key = "peerCheckpoint"
+        val expected = "c".repeat(64) + "." + "d".repeat(64)
+        fun roundTrip(record: DownloadRecord, evidence: Any): DownloadRecord {
+            val wire = DownloadStore.recordToJson(record).put(key, evidence)
+            return DownloadStore.decodeIndexRecords("[$wire]").single()
+        }
+        val retained = roundTrip(target, expected)
+        assertTrue(PeerReselection.supports(retained))
+        assertFalse(DownloadManager.supportsRowRetry(retained))
+        assertNull(retained.transferGeneration)
+        assertEquals(expected, DownloadStore.recordToJson(retained).optString(key))
+        for (bad in listOf("x", " $expected", expected + "0", expected.uppercase(), false)) {
+            assertFalse(DownloadStore.recordToJson(roundTrip(target, bad)).has(key))
+        }
+        for (other in listOf(target.copy(remoteURL = "https://example.invalid/movie"),
+            target.copy(state = DownloadState.COMPLETED), target.copy(transferGeneration = "old"),
+            target.copy(bytesDone = 0), target.copy(bytesDone = 5), target.copy(headers = mapOf("One" to "two")))) {
+            assertFalse(DownloadStore.recordToJson(roundTrip(other, expected)).has(key))
+        }
+    }
+
+
+    private val localId = "cc56fc3a-c155-4ad2-b272-98d786e0a628"
+    private val localActive get() = row.copy(id = localId, localFilename = "$localId.mp4")
+    private val localViewer = ServerDownloads.owner("account", "profile")
+
+    private fun scope(file: PeerDownloadFile, viewer: String = localViewer, key: Int = 1) =
+        PeerCheckpoint.bind(javax.crypto.spec.SecretKeySpec(ByteArray(32) { key.toByte() }, "HmacSHA256"), viewer, file)
+
+    private fun persistentStop(): DownloadRecord {
+        val saved = stopped.copy(id = localId, localFilename = "$localId.mp4")
+        val file = confirmed()
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("me".toByteArray())
+        val tag = checkNotNull(scope(file).seal(saved, file, 2, 5, PeerCheckpoint.prefix(localId, digest)))
+        val encoded = DownloadStore.recordToJson(saved.copy(peerCheckpoint = tag))
+        assertFalse(encoded.toString().contains(hash) || encoded.toString().contains(localViewer))
+        val restored = DownloadStore.decodeIndexRecords("[$encoded]").single()
+        assertFalse(PeerDownload.requiresReselection(restored))
+        return restored
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    @Test fun aFailedEnqueueReturnsThePrefixOnlyToTheCurrentSelection() {
+        // Drive the same manager callback for both immediate and deferred WorkManager rejections.
+        // The JVM has no storage context, so this also exercises an unavailable durable write.
+        fun field(target: Any, name: String) = target.javaClass.getDeclaredField(name).run {
+            isAccessible = true
+            get(target)
+        }
+        val index = field(DownloadStore, "_records") as kotlinx.coroutines.flow.MutableStateFlow<List<DownloadRecord>>
+        val gate = field(DownloadStore, "hydrationGate") as OneTimeHydrationGate
+        val hydrated = gate.javaClass.getDeclaredField("hydrated").apply { isAccessible = true }
+        val wasReady = hydrated.getBoolean(gate)
+        val pending = field(DownloadManager, "pendingEnqueueGenerations") as MutableMap<String, String>
+        val active = field(DownloadManager, "activeGenerations") as MutableMap<String, String>
+        val transfers = field(DownloadManager, "peerTransfers") as MutableMap<String, PeerDownload>
+        val proofs = field(DownloadManager, "peerPartials") as PeerPartials
+        val original = index.value
+        val token = "queue-stop"
+        val rejected = DownloadManager::class.java.getDeclaredMethod("failEnqueue",
+            DownloadRecord::class.java, String::class.java, Throwable::class.java).apply { isAccessible = true }
+        check(localId !in pending && localId !in active && token !in transfers)
+        val file = confirmed()
+        val stopped = persistentStop()
+        val proof = checkNotNull(PeerPartial.restore(stopped, file, scope(file)))
+        val starting = localActive.copy(bytesDone = 2, bytesTotal = 5, transferGeneration = token)
+        val peer = checkNotNull(PeerDownload.bind(starting, file, proof, scope(file)) { now })
+        try {
+            gate.hydrate {}
+            index.value = listOf(starting)
+            transfers[token] = peer
+            pending[localId] = token
+            active[localId] = token
+            fun fail(id: String) = rejected.invoke(DownloadManager, starting, id, java.io.IOException("Offline"))
+            assertEquals(DownloadTransferStartResult.NOT_STARTED, fail("stale"))
+            assertSame(starting, index.value.single())
+            assertTrue(peer.live())
+            assertEquals(DownloadTransferStartResult.ENQUEUE_FAILED, fail(token))
+            val saved = index.value.single()
+            assertEquals(DownloadState.FAILED, saved.state)
+            assertNull(saved.transferGeneration)
+            assertNull(saved.peerCheckpoint)
+            assertTrue(proofs.has(saved))
+            assertSame(proof, proofs.match(saved, row, confirmed()))
+            assertFalse(peer.live())
+            assertTrue(localId !in active && localId !in pending && token !in transfers)
+            assertEquals(DownloadTransferStartResult.NOT_STARTED, fail(token))
+            assertSame(saved, index.value.single())
+        } finally {
+            index.value = original
+            hydrated.setBoolean(gate, wasReady)
+            pending.remove(localId)
+            active.remove(localId)
+            transfers.remove(token)?.retire()
+            proofs.remember(starting, null)
+        }
+    }
+
+    @Test fun addingAProofCannotPublishAnIndexLargerThanTheReaderWillOpen() {
+        val stopped = persistentStop()
+        val plain = stopped.copy(peerCheckpoint = null, name = "")
+        val limit = DownloadIndexHydration.MAX_INDEX_BYTES
+        fun bytes(item: DownloadRecord) = DownloadStore.indexBytes(listOf(item))
+        val base = checkNotNull(bytes(plain)).size
+        val full = plain.copy(name = "ü" + "x".repeat(limit - base - 2))
+        assertEquals(limit, checkNotNull(bytes(full)).size)
+        assertNull(bytes(full.copy(peerCheckpoint = stopped.peerCheckpoint)))
+        assertNull(bytes(full.copy(name = full.name + "x")))
+        val restored = DownloadStore.decodeIndexRecords(checkNotNull(bytes(stopped)).decodeToString()).single()
+        assertEquals(stopped.peerCheckpoint, restored.peerCheckpoint)
+    }
+
+    @Test fun onlyTheSameConfirmedFileCanReuseAcceptedBytesAfterHydration() = runBlocking {
+        val restored = persistentStop()
+        val process = PeerPartials()
+        val viewer = PlaybackOwnerToken()
+        val file = confirmed(viewer)
+        val witness = scope(file)
+        assertNull(process.match(restored, row, file, witness))
+        process.rememberStoppedAtLaunch(restored)
+        val proof = checkNotNull(process.match(restored, row, file, witness))
+        val resumed = localActive.copy(bytesDone = 2, bytesTotal = 5, transferGeneration = "resumed")
+        val nextPeer = checkNotNull(PeerDownload.bind(resumed, file, proof, witness) { now })
+        assertTrue(nextPeer.claim(resumed, viewer))
+        val part = cache.newFile("$localId.mp4.part").also { it.writeText("me") }
+        val calls = mutableListOf<String?>()
+        nextPeer.transfer(cache.root, { true }, Runtime(), { suffix(it) { header -> calls.add(header) } }, part) {
+            val suffix = it.body.bytes()
+            nextPeer.append(suffix, suffix.size) { part.appendBytes(suffix) }
+        }
+        assertEquals("media", part.readText())
+        assertEquals(listOf("bytes=2-"), calls)
+        nextPeer.retire()
+        assertNull(nextPeer.checkpoint())
+    }
+
+    @Test fun aRestoredProofCannotMoveBetweenViewersInstallationsFilesOrRows() {
+        val saved = persistentStop()
+        val file = confirmed()
+        fun rejects(value: DownloadRecord, selected: PeerDownloadFile = file, witness: PeerCheckpoint? = scope(selected)) {
+            val process = PeerPartials()
+            process.rememberStoppedAtLaunch(value)
+            assertNull(process.match(value, row, selected, witness))
+        }
+        rejects(saved, witness = null)
+        rejects(saved, witness = scope(file, key = 2))
+        rejects(saved, witness = scope(file, ServerDownloads.owner("account", "other")))
+        rejects(saved, witness = scope(file, ServerDownloads.owner("other", "profile")))
+        rejects(saved, witness = scope(confirmed()))
+        rejects(saved, confirmed(index = 1))
+        rejects(saved, confirmed(info = "b".repeat(40)))
+        val changed = "90f9a761-62a2-4e5a-b889-1116f82572ff"
+        val seal = checkNotNull(saved.peerCheckpoint)
+        for (candidate in listOf(saved.copy(id = changed, localFilename = "$changed.mp4"),
+            saved.copy(episode = 1), saved.copy(videoId = "other"), saved.copy(bytesDone = 3),
+            saved.copy(bytesTotal = 6), saved.copy(peerCheckpoint = seal.reversed()),
+            saved.copy(peerCheckpoint = seal.takeLast(64) + "." + seal.take(64)),
+            saved.copy(transferGeneration = "another"), saved.copy(state = DownloadState.DOWNLOADING))) {
+            rejects(candidate)
+        }
+        val process = PeerPartials()
+        process.rememberStoppedAtLaunch(saved)
+        assertNull(process.match(saved.copy(), row, file, scope(file)))
+        assertNull(process.match(saved, row.copy(season = 1), file, scope(file)))
+        assertTrue(process.has(saved))
+        process.remember(saved, null)
+        assertFalse(process.has(saved))
+        assertNull(process.match(saved, row, file, scope(file)))
+        val interrupted = PeerDownload.interrupted(saved.copy(state = DownloadState.DOWNLOADING))
+        assertNull(interrupted.peerCheckpoint)
+        rejects(interrupted)
+        owner.retire()
+        rejects(saved)
+    }
+
+    @Test fun aRestoredPrefixIsRehashedBeforeContactAndExpiryDoesNotConsumeTheBytes() = runBlocking {
+        val saved = persistentStop()
+        val part = cache.newFile("$localId.mp4.part")
+        for (failure in listOf("expiry", "size", "content")) {
+            val process = PeerPartials()
+            process.rememberStoppedAtLaunch(saved)
+            val file = confirmed()
+            val witness = scope(file)
+            val proof = checkNotNull(process.match(saved, row, file, witness))
+            val resumed = localActive.copy(bytesDone = 2, bytesTotal = 5, transferGeneration = "resume")
+            val peer = checkNotNull(PeerDownload.bind(resumed, file, proof, witness) { now })
+            assertTrue(peer.claim(resumed, owner))
+            part.writeText(when (failure) { "size" -> "x"; "content" -> "xx"; else -> "me" })
+            if (failure == "expiry") now += 60_000
+            val runtime = Runtime()
+            assertTrue(runCatching {
+                peer.transfer(cache.root, { true }, runtime, { error("no media request") }, part) {}
+            }.isFailure)
+            assertTrue(runtime.starts.isEmpty())
+            peer.retire()
+            assertEquals(if (failure == "expiry") saved.peerCheckpoint else null, peer.checkpoint()?.checkpoint)
+        }
+    }
+
+    @Test fun twoCleanStopsUseOnlyTheNewlyConfirmedSuffixAcrossRestarts() = runBlocking {
+        val part = cache.newFile("$localId.mp4.part")
+        val first = confirmed()
+        val initial = localActive
+        val peer = checkNotNull(PeerDownload.bind(initial, first, witness = scope(first)) { now })
+        assertTrue(peer.claim(initial, owner))
+        peer.transfer(cache.root, { true }, Runtime(), { client(it) {} }) {
+            val buffer = it.body.bytes()
+            peer.append(buffer, 2) { part.writeBytes(buffer.copyOf(2)) }
+        }
+        peer.retire()
+        var saved = checkNotNull(peer.checkpoint())
+        assertNotNull(saved.checkpoint)
+        for (step in listOf(0, 1, 2)) {
+            val stopped = PeerDownload.interrupted(initial).copy(bytesDone = saved.done, bytesTotal = saved.total,
+                peerCheckpoint = saved.checkpoint)
+            val restored = DownloadStore.decodeIndexRecords("[${DownloadStore.recordToJson(stopped)}]").single()
+            val process = PeerPartials()
+            process.rememberStoppedAtLaunch(restored)
+            val epoch = PlaybackOwnerToken()
+            val file = confirmed(epoch)
+            val witness = scope(file)
+            val proof = checkNotNull(process.match(restored, row, file, witness))
+            val active = initial.copy(transferGeneration = "worker$step", bytesDone = saved.done, bytesTotal = 5)
+            val nextPeer = checkNotNull(PeerDownload.bind(active, file, proof, witness) { now })
+            assertTrue(nextPeer.claim(active, epoch))
+            if (step != 0) {
+                val offset = saved.done
+                nextPeer.transfer(cache.root, { true }, Runtime(), { guard ->
+                    suffix(guard, range = "bytes $offset-4/5", payload = "media".drop(offset.toInt())) {
+                        assertEquals("bytes=$offset-", it)
+                    }
+                }, part) {
+                    val chunk = it.body.bytes()
+                    nextPeer.append(chunk, step) { part.appendBytes(chunk.copyOf(step)) }
+                }
+            }
+            nextPeer.retire()
+            if (step == 2) assertNull(nextPeer.checkpoint()) else {
+                val previous = saved
+                saved = checkNotNull(nextPeer.checkpoint())
+                assertEquals(2L + step, saved.done)
+                assertEquals(step == 0, previous.checkpoint == saved.checkpoint)
+            }
+            epoch.retire()
+        }
+        assertEquals("media", part.readText())
+    }
+
     private fun suffix(guard: Interceptor, status: Int = 206, range: String = "bytes 2-4/5",
                        extra: Pair<String, String>? = null, payload: String = "dia", request: (String?) -> Unit = {}) =
         OkHttpClient.Builder().followRedirects(false).addInterceptor(guard).addInterceptor { chain ->

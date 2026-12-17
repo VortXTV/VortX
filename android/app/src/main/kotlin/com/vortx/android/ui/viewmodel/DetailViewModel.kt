@@ -931,6 +931,7 @@ class DetailViewModel(
 
     internal class PeerDownloadPrompt(
         val offer: PeerDownloadOffer,
+        val resumeId: String?,
         val row: DownloadRecord,
         val owner: com.vortx.android.player.PlaybackOwnerToken,
         val current: () -> Boolean,
@@ -944,11 +945,18 @@ class DetailViewModel(
         _peerDownload.value = null
     }
 
-    internal fun confirmPeerDownload(prompt: PeerDownloadPrompt) {
+    internal fun confirmPeerDownload(prompt: PeerDownloadPrompt, startOver: Boolean = false) {
+        if (choosingDownloadSource && !startOver && prompt.resumeId == null) return
         if (!_peerDownload.compareAndSet(prompt, null) || !prompt.current()) return
         val file = prompt.offer.confirm(prompt.owner, prompt.current) ?: return
-        _downloadNotice.value = DownloadManager.startPeer(prompt.row, file, prompt.current,
-            continueWatchingAdmission?.peerTarget?.stoppedId)
+        viewModelScope.launch {
+            val witness = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.vortx.android.downloads.PeerCheckpoint.forConfirmedFile(file)
+            }
+            if (!prompt.current()) return@launch
+            _downloadNotice.value = DownloadManager.startPeer(prompt.row, file, prompt.current,
+                if (startOver) null else prompt.resumeId, witness)
+        }
     }
 
     internal class ServerDownloadPrompt(
@@ -3450,7 +3458,8 @@ class DetailViewModel(
                             season = episode?.season, episode = episode?.episode, poster = detail.poster,
                             sourceName = "Peer download", qualityText = StreamRanking.qualityLabel(source),
                             isTorrent = true, remoteURL = PeerDownload.MARKER, localFilename = "$unique.mp4")
-                        _peerDownload.value = PeerDownloadPrompt(failure, row, boundaryOwner, ::admitted)
+                        val resumeId = continueWatchingAdmission?.peerTarget?.stoppedId?.takeIf(DownloadManager::hasPeerProgress)
+                        _peerDownload.value = PeerDownloadPrompt(failure, resumeId, row, boundaryOwner, ::admitted)
                     } else if (current()) _downloadNotice.value = failure.message ?: "Couldn't start this download."
                 },
             )

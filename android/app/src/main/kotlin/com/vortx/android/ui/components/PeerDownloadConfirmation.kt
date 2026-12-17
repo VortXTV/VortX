@@ -13,7 +13,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import kotlinx.coroutines.delay
 
@@ -37,8 +39,11 @@ internal fun PeerDownloadConfirmation(viewModel: DetailViewModel) {
             Text("${prompt.row.displayTitle} · Torrent file index ${prompt.offer.index}\n\n" +
                 "This device will connect directly to other peers. They can see your IP address. " +
                 "The transfer may upload data and use mobile data. Only download content you’re authorised to share.\n\n" +
-                "If interrupted, choose the same file from Downloads and confirm again. " +
-                "VortX can reuse verified progress while the app stays open. Otherwise it starts from the beginning.",
+                stringResource(when {
+                    prompt.resumeId != null -> R.string.download_peer_recheck
+                    viewModel.choosingDownloadSource -> R.string.download_peer_start_again
+                    else -> R.string.download_peer_progress
+                }),
                 modifier = Modifier.verticalScroll(rememberScrollState()))
         },
         dismissButton = {
@@ -48,7 +53,16 @@ internal fun PeerDownloadConfirmation(viewModel: DetailViewModel) {
             LaunchedEffect(prompt) { cancel.requestFocus() }
         },
         confirmButton = {
-            TextButton(onClick = { viewModel.confirmPeerDownload(prompt) }) { Text("Download using peers") }
+            if (viewModel.choosingDownloadSource) {
+                TextButton(onClick = { viewModel.confirmPeerDownload(prompt, startOver = true) }) {
+                    Text(stringResource(R.string.download_peer_restart))
+                }
+            }
+            if (prompt.resumeId != null || !viewModel.choosingDownloadSource) {
+                TextButton(onClick = { viewModel.confirmPeerDownload(prompt) }) {
+                    Text(if (prompt.resumeId == null) "Download using peers" else stringResource(R.string.download_peer_resume))
+                }
+            }
         },
     )
 }

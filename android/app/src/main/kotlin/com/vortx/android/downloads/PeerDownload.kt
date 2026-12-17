@@ -26,6 +26,7 @@ internal class PeerDownload private constructor(
     private val initial: DownloadRecord,
     private val file: PeerDownloadFile,
     private val prefix: PeerPartial?,
+    private val witness: PeerCheckpoint?,
     private val clock: () -> Long,
 ) {
     private val digest = MessageDigest.getInstance("SHA-256")
@@ -71,7 +72,7 @@ internal class PeerDownload private constructor(
         check(retired.get())
         if (damaged || !file.owner.isActive || done !in 1 until total) return null
         if (done == initial.bytesDone) return prefix
-        return PeerPartial(initial, file, done, total, digest.digest())
+        return PeerPartial(initial, file, done, total, digest.digest(), witness)
     }
 
     private val grantedAt = clock()
@@ -188,20 +189,21 @@ internal class PeerDownload private constructor(
         }
 
         fun requiresReselection(row: DownloadRecord) = row.remoteURL == MARKER &&
-            row.state != DownloadState.COMPLETED && row.state != DownloadState.FAILED
+            row.state != DownloadState.COMPLETED && row.state != DownloadState.FAILED &&
+            !(row.state == DownloadState.PAUSED && PeerReselection.supports(row))
 
         fun interrupted(row: DownloadRecord) =
-            row.copy(state = DownloadState.FAILED, transferGeneration = null, errorText = RESELECT)
+            row.copy(state = DownloadState.FAILED, transferGeneration = null, peerCheckpoint = null, errorText = RESELECT)
 
         fun bind(row: DownloadRecord, file: PeerDownloadFile,
-                 prefix: PeerPartial? = null,
+                 prefix: PeerPartial? = null, witness: PeerCheckpoint? = null,
                  clock: () -> Long = android.os.SystemClock::elapsedRealtime): PeerDownload? {
             if (prefix == null) {
                 if (row.bytesDone != 0L || row.bytesTotal != 0L) return null
             } else if (!prefix.matches(row, file)) return null
             if (row.transferGeneration.isNullOrBlank() ||
                 row.representationETag != null || row.localFilename != "${row.id}.mp4") return null
-            return PeerDownload(row, file, prefix, clock).takeIf { it.matches(row) && file.claim() }
+            return PeerDownload(row, file, prefix, witness, clock).takeIf { it.matches(row) && file.claim() }
         }
     }
 }

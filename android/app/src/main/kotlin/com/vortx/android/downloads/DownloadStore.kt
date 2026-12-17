@@ -201,13 +201,16 @@ object DownloadStore {
      * bytes are flushed (`fd.sync`) and finalized, so a process death cannot turn a media tombstone into a claimed
      * committed deletion merely because a direct index overwrite was torn.
      */
-    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean {
+    internal fun indexBytes(records: List<DownloadRecord>): ByteArray? {
         val array = JSONArray()
         records.forEach { array.put(recordToJson(it)) }
+        return array.toString().toByteArray(Charsets.UTF_8).takeIf { it.size <= DownloadIndexHydration.MAX_INDEX_BYTES }
+    }
+
+    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean {
         return runCatching {
             ensureDownloadsDirectoryExists()
-            val bytes = array.toString().toByteArray(Charsets.UTF_8)
-            if (replacementCurrent != null && bytes.size > DownloadIndexHydration.MAX_INDEX_BYTES) return@runCatching false
+            val bytes = indexBytes(records) ?: return@runCatching false
             val atomic = AtomicFile(indexFile())
             val output = atomic.startWrite()
             fun writeAndSync() {
@@ -669,6 +672,8 @@ object DownloadStore {
         record.retryNote?.let { put("retryNote", it) }
         record.taskIdentifier?.let { put("taskIdentifier", it) }
         record.seasonBoundary?.let { put("seasonBoundary", it.toJson()) }
+        record.peerCheckpoint?.takeIf { hasManagedCanonicalIdentity(record) && PeerCheckpoint.eligible(record, it) }
+            ?.let { put("peerCheckpoint", it) }
     }
 
     internal fun recordFromJson(json: JSONObject): DownloadRecord? {
@@ -717,7 +722,10 @@ object DownloadStore {
             taskIdentifier = if (json.has("taskIdentifier")) json.optInt("taskIdentifier") else null,
             seasonBoundary = DownloadedSeasonBoundary.read(json.optJSONObject("seasonBoundary")),
         )
-        return ServerDownloads.sanitize(row, declared = json.has("serverOriginal"))
+        val safe = ServerDownloads.sanitize(row, declared = json.has("serverOriginal"))
+        val tag = json.opt("peerCheckpoint") as? String ?: return safe
+        return if (hasManagedCanonicalIdentity(safe) && PeerCheckpoint.eligible(safe, tag))
+            safe.copy(peerCheckpoint = tag) else safe
     }
 
     /**

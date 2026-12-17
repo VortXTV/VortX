@@ -604,4 +604,10 @@
     <string name="xperience_stale">The original account, profile, or saved data changed. Open again before editing.</string>
     <string name="xperience_missing">The original saved import is unavailable. Open again to refresh the list.</string>
     <string name="xperience_unavailable">Imported collections are unavailable for this opening. Open again to retry.</string>
+    <string name="download_peer_progress">If interrupted, choose the same file from Downloads and confirm again. The main account’s owner and shared adult profiles can also check saved progress after reopening the app on this device.</string>
+    <string name="download_peer_recheck">Check and resume verifies the saved bytes for this profile and file before connecting. Start over downloads a new copy and leaves the old one in Downloads.</string>
+    <string name="download_peer_start_again">There is no verified progress for this download. Start over downloads a new copy and leaves the old one in Downloads.</string>
+    <string name="download_peer_restart">Start over</string>
+    <string name="download_peer_resume">Check and resume</string>
+    <string name="download_peer_no_match">Couldn’t match saved progress to this profile and file. Select the original file or choose Start over.</string>
 </resources>

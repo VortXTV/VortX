@@ -11,14 +11,28 @@ import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import okhttp3.Response
 
-/** Evidence about bytes already accepted, never a grant to contact peers. Nothing here goes in the index. */
-internal class PeerPartial(
+/** Holding the live file selection here would keep an expired viewer and transfer grant alive. */
+internal class PeerPartial private constructor(
     record: DownloadRecord,
     selected: PeerDownloadFile,
     val done: Long,
     val total: Long,
-    private val digest: ByteArray,
+    private val prefix: String,
+    witness: PeerCheckpoint?,
 ) {
+    constructor(record: DownloadRecord, selected: PeerDownloadFile, done: Long, total: Long,
+                digest: ByteArray, witness: PeerCheckpoint? = null) :
+        this(record, selected, done, total, PeerCheckpoint.prefix(record.id, digest), witness)
+
+    val checkpoint = witness?.seal(record, selected, done, total, prefix)
+
+    companion object {
+        fun restore(row: DownloadRecord, file: PeerDownloadFile, witness: PeerCheckpoint): PeerPartial? {
+            val accepted = witness.reopen(row, file) ?: return null
+            return PeerPartial(row, file, row.bytesDone, row.bytesTotal, accepted, witness)
+        }
+    }
+
     private val id = record.id
     private val target = listOf(record.contentId, record.videoId, record.type, record.season, record.episode)
     private val owner = WeakReference(selected.owner)
@@ -63,7 +77,7 @@ internal class PeerPartial(
                 running.update(block, 0, n)
                 remaining -= n
             }
-            check(input.read() == -1 && original.digest().contentEquals(digest))
+            check(input.read() == -1 && PeerCheckpoint.prefix(id, original.digest()) == prefix)
         }
         check(verified.matches())
         requireCurrent()
@@ -82,22 +96,39 @@ internal class PeerPartial(
     }
 }
 
-/** Manager lock only. A restored or replaced row, even an equal copy, has no corresponding live selection. */
+/** Manager lock only. Only the original object can match either store. Loading an index never grants consent. */
 internal class PeerPartials {
     private val recent = LinkedHashMap<String, Pair<WeakReference<DownloadRecord>, PeerPartial>>()
 
+    private val restored = mutableMapOf<String, WeakReference<DownloadRecord>>()
+
+    fun rememberStoppedAtLaunch(row: DownloadRecord) {
+        if (row.peerCheckpoint?.let { PeerCheckpoint.eligible(row, it) } == true) {
+            restored[row.id] = WeakReference(row)
+        }
+    }
+
     fun remember(row: DownloadRecord, proof: PeerPartial?) {
+        restored.remove(row.id)
         recent.remove(row.id)
         if (proof == null || !PeerReselection.supports(row)) return
         if (recent.size == 8) recent.remove(recent.keys.first())
         recent[row.id] = WeakReference(row) to proof
     }
 
-    fun match(stopped: DownloadRecord, selected: DownloadRecord, file: PeerDownloadFile): PeerPartial? {
-        val (original, proof) = recent[stopped.id] ?: return null
-        if (original.get() !== stopped || stopped.contentId != selected.contentId || stopped.videoId != selected.videoId ||
+    fun has(row: DownloadRecord): Boolean =
+        recent[row.id]?.first?.get() === row || restored[row.id]?.get() === row
+
+    fun match(stopped: DownloadRecord, selected: DownloadRecord, file: PeerDownloadFile,
+              witness: PeerCheckpoint? = null): PeerPartial? {
+        if (stopped.contentId != selected.contentId || stopped.videoId != selected.videoId ||
             stopped.type != selected.type || stopped.season != selected.season || stopped.episode != selected.episode ||
-            !proof.matches(stopped, file)) return null
-        return proof
+            !file.live()) return null
+        val live = recent[stopped.id]
+        if (live != null) {
+            return live.second.takeIf { live.first.get() === stopped && it.matches(stopped, file) }
+        }
+        if (witness == null || restored[stopped.id]?.get() !== stopped) return null
+        return PeerPartial.restore(stopped, file, witness)
     }
 }
