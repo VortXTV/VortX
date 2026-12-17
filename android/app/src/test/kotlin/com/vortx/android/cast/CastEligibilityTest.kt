@@ -10,6 +10,12 @@ import org.junit.Test
 /// direct / HLS / debrid HTTP(S) stream a remote receiver can reach is castable; torrents (loopback
 /// streaming-server URLs), trailers (UA-locked googlevideo), and non-HTTP URLs never are.
 class CastEligibilityTest {
+    @Test fun onlyKnownAudioOnlyReceiversRefuseVideoBeforeConnecting() {
+        assertFalse(CastEligibility.canSendVideo(audioOut = true, videoOut = false))
+        assertTrue(CastEligibility.canSendVideo(audioOut = true, videoOut = true))
+        assertTrue(CastEligibility.canSendVideo(audioOut = false, videoOut = true))
+        assertTrue(CastEligibility.canSendVideo(audioOut = false, videoOut = false))
+    }
 
     private fun playable(
         url: String,

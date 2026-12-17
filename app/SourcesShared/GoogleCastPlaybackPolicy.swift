@@ -223,6 +223,9 @@ enum GoogleCastCaptionPolicy {
 }
 
 enum GoogleCastFormatPolicy {
+    // A receiver with no flags still has to acknowledge our load. A speaker cannot show the video.
+    static func canSendVideo(audioOut: Bool, videoOut: Bool) -> Bool { videoOut || !audioOut }
+
     static func contentType(responseType: String?, url: URL) -> String? {
         let type = responseType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         if let type, ["video/mp4", "video/webm", "application/x-mpegurl", "application/vnd.apple.mpegurl", "application/dash+xml"].contains(type) { return type }

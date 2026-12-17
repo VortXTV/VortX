@@ -12,7 +12,7 @@ data class CastConfirmedProgress(val owner: String, val positionMs: Long, val du
 internal class CastHandback(val owner: String, val positionMs: Long, val wantsPlay: Boolean, val localIntentAtLoad: Any?)
 internal data class CastTimelineUpdate(val point: CastConfirmedProgress?, val remoteActive: Boolean, val resumePositionMs: Long?)
 
-internal enum class CastFailure { CONNECTION, MEDIA, TIMEOUT, DISCONNECTED, CAPTION }
+internal enum class CastFailure { CONNECTION, MEDIA, TIMEOUT, DISCONNECTED, CAPTION, AUDIO_ONLY }
 
 /** Short-lived consent for one selected track. The key is opaque and never sent to the receiver. */
 internal class CastCaptionApproval(private val key: String, private val stillSelected: () -> Boolean) {
@@ -108,6 +108,13 @@ internal class CastSessionCoordinator(
         grant = Grant(requestOwner, route, now + LOAD_TIMEOUT_MS, caption)
         return true
     }
+    // A later selection supersedes an unissued request, even if the new route cannot play video.
+    fun refuseChoice(requestOwner: String, failure: CastFailure) {
+        if (leaving || owner != requestOwner) return
+        grant = null
+        ticket = null
+        report(failure)
+    }
     fun routeFailed(requestOwner: String, route: String) {
         if (owner != requestOwner || grant?.route != route) return
         grant = null
@@ -132,6 +139,12 @@ internal class CastSessionCoordinator(
     }
     fun preparing(request: LoadTicket): Boolean =
         !leaving && ticket === request && owner == request.owner && request.binding.same(binding)
+
+    fun checkOutput(request: LoadTicket, canSendVideo: Boolean): Boolean {
+        if (!preparing(request)) return false
+        if (!canSendVideo) reject(request, CastFailure.AUDIO_ONLY)
+        return canSendVideo
+    }
 
     fun reject(request: LoadTicket, reason: CastFailure) {
         if (!preparing(request)) return

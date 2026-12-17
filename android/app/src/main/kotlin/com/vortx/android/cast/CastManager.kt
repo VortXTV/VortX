@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import com.google.android.gms.cast.CastDevice
 import com.google.android.gms.cast.MediaSeekOptions
 import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.framework.CastContext
@@ -73,6 +74,7 @@ class CastManager(appContext: Context) {
         val message = when (failure) {
             CastFailure.CONNECTION -> R.string.cast_connection_failed
             CastFailure.MEDIA -> R.string.cast_media_failed
+            CastFailure.AUDIO_ONLY -> R.string.cast_audio_only_receiver
             CastFailure.TIMEOUT -> R.string.cast_receiver_timeout
             CastFailure.DISCONNECTED -> R.string.cast_session_lost
             CastFailure.CAPTION -> R.string.cast_caption_changed
@@ -193,15 +195,26 @@ class CastManager(appContext: Context) {
         timelineListener = { timeline(it.point, it.remoteActive, it.resumePositionMs) }
         syncCallback(); publish()
     }
-    /** The device ID comes from the selected route's CastDevice extras, not from ambient connectivity. */
-    internal fun requestCast(owner: String, deviceId: String?, alreadySelected: Boolean,
+    private fun CastDevice.canSendVideo() = CastEligibility.canSendVideo(
+        audioOut = hasCapability(CastDevice.CAPABILITY_AUDIO_OUT),
+        videoOut = hasCapability(CastDevice.CAPABILITY_VIDEO_OUT),
+    )
+
+    /** The device comes from the selected route's extras, not from ambient connectivity. */
+    internal fun requestCast(owner: String, device: CastDevice?, alreadySelected: Boolean,
         caption: CastCaptionApproval?, selectRoute: () -> Unit) {
         val playable = nowPlaying ?: return
         if (selectionOwner != owner || !attached || preservingExit || !selectionIsCurrent() ||
             !CastEligibility.isCastable(playable)) return
-        if (deviceId.isNullOrBlank()) return explain(owner, CastFailure.CONNECTION)
+        fun refuse(reason: CastFailure) {
+            coordinator.refuseChoice(owner, reason)
+            publish() // Cancels preparation of the superseded ticket, preserving confirmed media.
+        }
+        val deviceId = device?.deviceId
+        if (device == null || deviceId.isNullOrBlank()) return refuse(CastFailure.CONNECTION)
+        if (!device.canSendVideo()) return refuse(CastFailure.AUDIO_ONLY)
         if (caption != null && CastEligibility.permittedCaption(playable, caption.currentKey()) == null) {
-            return explain(owner, CastFailure.CAPTION)
+            return refuse(CastFailure.CAPTION)
         }
         val session = castContext?.sessionManager?.currentCastSession
         if (alreadySelected && session?.castDevice?.deviceId == deviceId && ownsCurrentMedia()) return
@@ -297,12 +310,14 @@ class CastManager(appContext: Context) {
         val playable = nowPlaying ?: return
         val client = ticket.binding.client as? RemoteMediaClient ?: return
         fun admitted(): Boolean {
-            val session = castContext?.sessionManager?.currentCastSession
-            return coordinator.preparing(ticket) && now() < ticket.deadline &&
+            val session = castContext?.sessionManager?.currentCastSession ?: return false
+            val device = session.castDevice ?: return false
+            return now() < ticket.deadline &&
                 attached && !preservingExit && ticket.owner == selectionOwner && nowPlaying === playable &&
-                session != null && session === ticket.binding.session && session.isConnected &&
-                session.remoteMediaClient === client && session.castDevice?.deviceId == ticket.binding.route &&
-                selectionIsCurrent() && transferReady() && playable.providerIsCurrent() && CastEligibility.isCastable(playable)
+                session === ticket.binding.session && session.isConnected &&
+                session.remoteMediaClient === client && device.deviceId == ticket.binding.route &&
+                selectionIsCurrent() && coordinator.checkOutput(ticket, device.canSendVideo()) &&
+                transferReady() && playable.providerIsCurrent() && CastEligibility.isCastable(playable)
         }
         preparation?.second?.cancel()
         val job = preparationScope.launch(start = CoroutineStart.LAZY) {

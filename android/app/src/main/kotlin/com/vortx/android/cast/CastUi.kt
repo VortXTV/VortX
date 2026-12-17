@@ -200,8 +200,8 @@ internal fun CastRouteChooserSheet(
                                 .clickable {
                                     if (mounted()) {
                                         val approval = caption?.takeIf { shareCaption }
-                                        val deviceId = runCatching { CastDevice.getFromBundle(route.extras)?.deviceId }.getOrNull()
-                                        manager.requestCast(owner, deviceId, route.isSelected, approval) {
+                                        val device = runCatching { CastDevice.getFromBundle(route.extras) }.getOrNull()
+                                        manager.requestCast(owner, device, route.isSelected, approval) {
                                             requireNotNull(router).selectRoute(route)
                                         }
                                     }

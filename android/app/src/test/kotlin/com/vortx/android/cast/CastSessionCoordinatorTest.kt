@@ -8,6 +8,56 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CastSessionCoordinatorTest {
+    @Test fun refusingANewSelectionWithdrawsUnsentChoicesButKeepsAcceptedVideo() {
+        for (started in listOf(false, true)) {
+            val f = Fixture()
+            val sender = f.coordinator
+            assertTrue(sender.chooseRoute("owner", "A", 0L))
+            sender.starting(f.a, "A", 1L)
+            val old = if (started) sender.started(f.a, f.ca, "A", 2L, f.a)!! else null
+            sender.refuseChoice("other", CastFailure.AUDIO_ONLY)
+            if (old != null) assertTrue(sender.preparing(old))
+            sender.refuseChoice("owner", CastFailure.AUDIO_ONLY)
+            if (old == null) {
+                assertNull(sender.started(f.a, f.ca, "A", 3L, f.a))
+            } else {
+                assertFalse(sender.preparing(old))
+                assertFalse(sender.begin(old, "old", 3L, "https://media.invalid/a.mp4"))
+            }
+            sender.tick(true, 60_000L)
+            assertEquals(listOf("owner" to CastFailure.AUDIO_ONLY), f.failures)
+            assertTrue(f.events.isEmpty())
+        }
+        val playing = Fixture().active()
+        val sender = playing.coordinator
+        val accepted = sender.point
+        sender.refuseChoice("owner", CastFailure.AUDIO_ONLY)
+        assertTrue(sender.canControl)
+        assertEquals(accepted, sender.point)
+    }
+
+    @Test fun aSpeakerDetectedDuringPreparationCannotReceiveTheVideoOrRetireANewerSelection() {
+        val f = Fixture()
+        val failures = mutableListOf<CastFailure>()
+        val sender = f.coordinator
+        sender.onFailure = { _, reason -> failures += reason }
+        fun choose(): CastSessionCoordinator.LoadTicket {
+            assertTrue(sender.chooseRoute("owner", "A", 0L))
+            sender.starting(f.a, "A", 1L)
+            return checkNotNull(sender.started(f.a, f.ca, "A", 2L, f.a))
+        }
+        val old = choose()
+        assertTrue(sender.checkOutput(old, canSendVideo = true))
+        assertFalse(sender.checkOutput(old, canSendVideo = false))
+        assertFalse(sender.begin(old, "load", 3L, "https://media.invalid/a.mp4"))
+        assertEquals(listOf(CastFailure.AUDIO_ONLY), failures)
+        val next = choose()
+        assertFalse(sender.checkOutput(old, canSendVideo = false))
+        assertTrue(sender.checkOutput(next, canSendVideo = true))
+        assertTrue(sender.begin(next, "current", 3L, "https://media.invalid/b.mp4"))
+        assertEquals(listOf(CastFailure.AUDIO_ONLY), failures)
+    }
+
     @Test fun `a replaced binding forgets the old ticket and its delayed failure`() {
         val f = Fixture()
         val messages = mutableListOf<CastFailure>()

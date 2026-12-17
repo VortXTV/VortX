@@ -197,10 +197,21 @@ import UIKit
         boundSession = session
         state.device = session.device.friendlyName ?? "Google Cast"
     }
+    private func canSendVideo(to session: GCKCastSession) -> Bool {
+        let device = session.device
+        return GoogleCastFormatPolicy.canSendVideo(audioOut: device.hasCapabilities(.audioOut),
+                                                   videoOut: device.hasCapabilities(.videoOut))
+    }
+
     private func offerLoad() {
         guard !loadIssued, let item, item.isCurrent(), preparedURL != nil, preparedType != nil,
               let session = boundSession, let client, session.remoteMediaClient === client,
               session === GCKCastContext.sharedInstance().sessionManager.currentCastSession else { return }
+        guard canSendVideo(to: session) else {
+            finish(resumeLocal: false, stopReceiver: false,
+                   message: "This device only supports audio. Choose a TV or another video receiver.")
+            return
+        }
         let preview = item.preview.flatMap { choice -> UUID? in
             guard allowsCaptions, choice.proof.allowsCast, choice.proof.usable(at: Date().timeIntervalSinceReferenceDate),
                   item.caption == .shared(choice.id), item.currentCaption() == item.caption else { return nil }
@@ -215,7 +226,7 @@ import UIKit
         else { return false }
         let selected: UUID?
         if case let .shared(id) = item.currentCaption() { selected = id } else { selected = nil }
-        return approval.permits(owner: item.owner, binding: bindingGeneration,
+        return canSendVideo(to: session) && approval.permits(owner: item.owner, binding: bindingGeneration,
             currentSession: session === GCKCastContext.sharedInstance().sessionManager.currentCastSession,
             currentClient: session.remoteMediaClient === client, selected: selected, sharing: sharing)
     }

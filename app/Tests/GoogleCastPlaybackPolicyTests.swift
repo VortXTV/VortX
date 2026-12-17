@@ -62,6 +62,10 @@ import Foundation
                   url: url, isTorrent: false, isUsenet: false, requestHeaders: nil))
         }
         check("credentials cannot leave as URL userinfo", !ReceiverURLPolicy.permits(URL(string:"https://user:secret@cdn.example/a.mp4")!))
+        for (audio, video, allowed) in [(true, false, false), (true, true, true), (false, true, true), (false, false, true)] {
+            check("receiver offering audio \(audio) and video \(video)",
+                  GoogleCastFormatPolicy.canSendVideo(audioOut: audio, videoOut: video) == allowed)
+        }
         check("Matroska MIME beats misleading extension", GoogleCastFormatPolicy.contentType(responseType:"video/x-matroska", url:URL(string:"https://cdn.example/movie.mp4")!) == nil)
         check("HLS MIME accepted", GoogleCastFormatPolicy.contentType(responseType:"application/vnd.apple.mpegurl", url:URL(string:"https://cdn.example/stream")!) != nil)
         var state = GoogleCastPlaybackPolicy()

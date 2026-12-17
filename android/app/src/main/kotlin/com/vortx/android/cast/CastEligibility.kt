@@ -13,6 +13,8 @@ import java.net.URI
 /// leave the phone on Apple (the in-process streaming server's loopback torrent URL) can never be cast
 /// here either.
 object CastEligibility {
+    // Legacy receivers may declare neither output. They still have to acknowledge this specific load.
+    internal fun canSendVideo(audioOut: Boolean, videoOut: Boolean) = videoOut || !audioOut
 
     /// The receiver refetches the final resolved URL. Torrent identity is not a transport veto: a
     /// chosen remote streaming server may serve it. Ordinary self-hosted LAN/Tailscale URLs retain
