@@ -1290,6 +1290,7 @@ private struct iOSCWPresentationSnapshot {
 /// A static Home-only continuation of the hero palette. No blur, material, image work or
 /// animation loop: the theme canvas remains opaque, including OLED's true-black base.
 private struct HomeCinemaAtmosphere: View {
+    let canvas: Color
     let tint: Color
     let reduceTransparency: Bool
     let highContrast: Bool
@@ -1298,7 +1299,7 @@ private struct HomeCinemaAtmosphere: View {
     var body: some View {
         let alpha = HomeAtmospherePolicy.alpha(reduceTransparency: reduceTransparency, highContrast: highContrast)
         return ZStack {
-            Theme.Palette.canvas
+            canvas
             if alpha > 0 {
                 RadialGradient(colors: [tint.opacity(alpha), .clear],
                                center: .topLeading, startRadius: 8, endRadius: reach)
@@ -1330,8 +1331,8 @@ struct iOSHomeView: View {
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
     @State private var showSignIn = false
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
-    @StateObject private var hero = FeaturedHeroModel()
-    @State private var homeHeroTint: FeaturedHeroTintSnapshot<Color>?
+    @StateObject private var heroOwner = HomeHeroOwner()
+    private var hero: FeaturedHeroModel { heroOwner.model }
     @ObservedObject private var homeTaste = HomeTaste.shared
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
@@ -1618,23 +1619,50 @@ struct iOSHomeView: View {
         #endif
     }
 
-    private var homeHeroTintKey: FeaturedHeroTintKey {
-        .init(id: hero.hero?.id, type: hero.hero?.type,
-              artwork: hero.hero?.backdrop ?? hero.hero?.poster)
-    }
-
+    /// Hold one model for the lifetime of Home. Only the banner and its backdrop
+    /// subscribe to changes, so rotating the artwork does not rebuild the rails.
     @MainActor
-    private func acceptHomeHeroTint(_ snapshot: FeaturedHeroTintSnapshot<Color>) {
-        guard snapshot.key == homeHeroTintKey else { return }
-        homeHeroTint = snapshot
+    private final class HomeHeroOwner: ObservableObject {
+        let model = FeaturedHeroModel()
+        let tint = Tint()
+
+        @MainActor final class Tint: ObservableObject {
+            @Published var snapshot: FeaturedHeroTintSnapshot<Color>?
+        }
+
+        static func key(for hero: FeaturedHeroModel) -> FeaturedHeroTintKey {
+            .init(id: hero.hero?.id, type: hero.hero?.type,
+                  artwork: hero.hero?.backdrop ?? hero.hero?.poster)
+        }
+
+        func acceptHomeHeroTint(_ snapshot: FeaturedHeroTintSnapshot<Color>) {
+            guard snapshot.key == Self.key(for: model) else { return }
+            tint.snapshot = snapshot
+        }
     }
 
-    /// Reuse the hero's owned cached sample; cold/nil art falls back to the profile accent.
-    /// The keyed read immediately hides a retired title's tint, even before the next task starts.
+    private struct HomeHeroBackdrop: View {
+        @ObservedObject var model: FeaturedHeroModel
+        @ObservedObject var tint: HomeHeroOwner.Tint
+        let canvas: Color
+        let fallbackAccent: Color
+        let reduceTransparency: Bool
+        let highContrast: Bool
+        let reach: CGFloat
+
+        var body: some View {
+            // Retire the old tint as soon as the artwork changes, even before sampling starts.
+            let key = HomeHeroOwner.key(for: model)
+            HomeCinemaAtmosphere(canvas: canvas, tint: tint.snapshot?.value(for: key) ?? fallbackAccent,
+                                 reduceTransparency: reduceTransparency, highContrast: highContrast, reach: reach)
+        }
+    }
+
     private var homeAmbientCanvas: some View {
-        HomeCinemaAtmosphere(tint: homeHeroTint?.value(for: homeHeroTintKey) ?? Theme.Palette.accent,
-                             reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
-                             reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
+        HomeHeroBackdrop(model: hero, tint: heroOwner.tint,
+                         canvas: theme.canvas, fallbackAccent: theme.accent,
+                         reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
+                         reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
     }
 
     #if os(macOS)
@@ -1651,7 +1679,7 @@ struct iOSHomeView: View {
     @ViewBuilder
     private var homeFeaturedHero: some View {
         FeaturedHeroView(model: hero, onOpen: { path.append($0) }, eyebrow: String(localized: "Featured"),
-                         onTintChange: acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
+                         onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
     }
 
     @ViewBuilder
