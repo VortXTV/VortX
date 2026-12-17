@@ -1098,8 +1098,10 @@ private enum PlayerSkipChromePolicy {
         sharesChrome || !controlsVisible
     }
 
-    static func bottomPadding(controlsVisible: Bool, sharesChrome: Bool, chromeHeight: Double) -> Double {
-        guard sharesChrome, controlsVisible, chromeHeight.isFinite else { return 40 }
+    // Moving the Mac pointer reveals the bar. Reserve its measured height even
+    // while it is faded so that Skip stays under the pointer through the click.
+    static func bottomPadding(sharesChrome: Bool, chromeHeight: Double) -> Double {
+        guard sharesChrome, chromeHeight.isFinite else { return 40 }
         return max(40, chromeHeight + 12)
     }
 }
@@ -12946,11 +12948,9 @@ struct PlayerScreen: View {
                 }
                 .padding(.trailing, 28)
                 .padding(.bottom, CGFloat(PlayerSkipChromePolicy.bottomPadding(
-                    controlsVisible: controlsVisible, sharesChrome: skipSharesChrome,
-                    chromeHeight: Double(bottomChromeHeight))))
+                    sharesChrome: skipSharesChrome, chromeHeight: Double(bottomChromeHeight))))
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: controlsVisible)
         .animation(.easeInOut(duration: 0.2), value: bottomChromeHeight)
         .transition(.opacity)
     }
