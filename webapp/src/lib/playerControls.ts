@@ -267,8 +267,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-touch-seek" id="pl-touch-seek" aria-hidden="true" hidden></div>
       <div class="pl-touch-volume" id="pl-touch-volume" aria-hidden="true" hidden></div>
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
-      <div class="pl-toptint" aria-hidden="true"></div>
-      <div class="pl-bottomtint" aria-hidden="true"></div>
 
       <div class="pl-top">
         <button class="pl-icon pl-back" data-action="close-player" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>

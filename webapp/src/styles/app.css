@@ -29,11 +29,33 @@
   --font: "SF Pro Display", "SF Pro Text", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --serif: "New York", "Iowan Old Style", Georgia, "Times New Roman", serif;
 
-  /* One glass fill using the profile accent. Selection and focus change the edge, never the fill.
-     Keep the underlay local to letterforms and icons so the picture stays visible. */
+  /* Profile tones and their foregrounds update together in applyColours.
+     Use role aliases so the system can request solid surfaces independently. */
   --accent-glass: rgba(217, 119, 6, 0.1);
+  --accent-navigation: rgba(217, 119, 6, 0.24);
+  --accent-source: rgba(217, 119, 6, 0.24);
+  --accent-selected: rgba(217, 119, 6, 0.84);
+  --on-selected: #000000;
+  --accent-primary: rgba(217, 119, 6, 0.94);
+  --on-primary: #0f0d0a;
   --glass-fill: var(--accent-glass);
+  --glass-navigation: var(--accent-navigation);
+  --glass-source: var(--accent-source);
+  --glass-player: var(--accent-tint);
+  --glass-selected: var(--accent-selected);
+  --glass-selected-ink: var(--on-selected);
+  --glass-primary: var(--accent-primary);
+  --glass-primary-ink: var(--on-primary);
+  --glass-episode-shade: rgba(0, 0, 0, 0.64);
+  --seek-remaining: rgba(255, 255, 255, 0.52);
+  --seek-buffered: rgba(255, 255, 255, 0.78);
+  --accent-segment: rgba(217, 119, 6, 0.9);
+  --on-segment: #0f0d0a;
+  --seek-segment: var(--accent-segment);
+  --seek-segment-ink: var(--on-segment);
+  --glass-lift: 0 3px 6px -1px rgba(0, 0, 0, 0.26);
   --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  --glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 5px 10px rgba(255, 255, 255, 0.06);
   --glass-active: inset 0 0 0 2px var(--accent-bright);
   --glass-ink: -1px 0 0 #000, 1px 0 0 #000, 0 -1px 0 #000, 0 1px 0 #000, 0 1px 4px #000;
   --glass-glyph: drop-shadow(0 0 1px #000) drop-shadow(0 1px 1px #000);
@@ -74,6 +96,7 @@
 /* Keep long lists off the per-row blur path. Reduced motion
    continues to control animation independently of the system contrast settings. */
 :root[data-perf="reduced"] {
+  --glass-lift: 0 2px 0 0 rgba(0, 0, 0, 0.26);
   --glass-blur: none;
   --glass-nav: none;
   --glass-menu: none;
@@ -82,16 +105,32 @@
   :root {
     --glass-fill: var(--bg);
     --glass-scrim: var(--bg);
+    --glass-navigation: var(--bg);
+    --glass-source: var(--bg);
+    --glass-player: var(--bg);
+    --glass-episode-shade: var(--bg);
+    --seek-remaining: var(--muted-2);
+    --seek-buffered: var(--text);
+    --seek-segment: var(--accent);
+    --seek-segment-ink: var(--on-accent);
+    --glass-selected: var(--accent);
+    --glass-selected-ink: var(--on-accent);
+    --glass-primary: var(--accent);
+    --glass-primary-ink: var(--on-accent);
     --glass-blur: none;
     --glass-nav: none;
     --glass-menu: none;
     --glass-rim: inset 0 0 0 1px var(--muted);
+    --glass-sheen: inset 0 0 0 1px var(--muted);
   }
 }
 
 @media (forced-colors: active) {
   .tab.active, .chip.selected, .btn-chip.selected, .seg.selected, .profile-chip.selected,
-  .btn-primary, .pl-still-go, .pl-earbar-btn[aria-pressed="true"] { text-decoration: underline; }
+  .btn-primary, .pl-still-go, .pl-skipseg, .pl-menu-item.is-active, .chip[aria-expanded="true"],
+  .pl-earbar-btn[aria-pressed="true"] { text-decoration: underline; }
+  :root .pl-seek-track { outline: 1px solid CanvasText; }
+  :root .pl-seek-handle, :root .pl-seek-played { background: Highlight; outline: 1px solid Canvas; }
   :root .switch { box-shadow: none; border: 1px solid ButtonText; }
   :root .switch-knob { border: 2px solid ButtonText; }
 }
@@ -144,7 +183,13 @@ button {
   cursor: pointer;
   border: none;
   background: none;
+  box-shadow: var(--glass-lift);
 }
+
+/* Inline text and the full-stage sound gesture have no button plate. Menus
+   share one shadow until a row is highlighted. */
+button:disabled, .pl-time-label, .pl-unmute, .auth-linkbtn, .ctx-item, .suggest-row,
+.pl-menu-item, .pl-line-search-clear { box-shadow: none; }
 
 /* Visible focus for keyboard users on every interactive element. */
 a:focus-visible,
@@ -172,7 +217,8 @@ input:focus-visible {
 
 /* Bounded overlays only. Let the web view fall back to the same tint without blur. */
 .brandbar, .search-suggest, .source-return, .back, .player-close, .player-speed,
-.action-row .btn-primary, .action-row .chip, .featured .btn-primary, .pl-center .pl-icon,
+.action-row .btn-primary, .action-row .chip, .featured .btn-primary, .hero-actions .btn-primary, .hero-actions .chip,
+.pl-icon, .quality-eyebrow, .episodes-eyebrow,
 .pl-menu, .pl-earbar, .pl-flash, .pl-timing-notice, .pl-rate-pill, .pl-source-note,
 .pl-stay, .pl-skipseg, .pl-next, .pl-skipseg-cancel, .pl-still-card, .pl-notice,
 .native-transport button, #source-badge-chooser, .discover-preview-panel {
@@ -180,15 +226,24 @@ input:focus-visible {
   backdrop-filter: var(--glass-blur);
 }
 .tabbar, .brand, .back, .player-close, .player-title, .player-speed, .card-remove, .poster-saved,
-.btn-primary, .btn-chip, .chip, .search-suggest, .source-return, .ctx-menu,
+.btn-chip, .chip, .search-suggest, .source-return, .ctx-menu, .quality-variant,
+.quality-eyebrow, .episodes-eyebrow, .episode-text, .stream-facts, .stream-desc,
 .pl-stage, .pl-stage button, .pl-notice, .pl-flash, .ctx-item, .native-transport button,
 #source-badge-chooser, .discover-preview-panel {
   text-shadow: var(--glass-ink);
 }
 .tab .ico, .back .ico, .card-remove .ico, .poster-saved .ico,
-.btn-primary .ico, .btn-chip .ico, .chip .ico, .ctx-menu .ico, .player-close .ico,
+.btn-chip .ico, .chip .ico, .stream-icon .ico, .ctx-menu .ico, .player-close .ico,
 .pl-stage .ico, .native-transport .ico, .search-suggest .ico {
   filter: var(--glass-glyph);
+}
+
+/* Strong fills already have contrasting ink. A black outline would swallow a dark icon. */
+.tab.active .ico, .btn-chip.selected .ico, .chip.selected .ico,
+.chip[aria-pressed="true"] .ico, .chip[aria-expanded="true"] .ico,
+.pl-skipseg .ico, .pl-next .ico, .pl-still-go .ico, .pl-menu-item.is-active .ico, .pl-earbar-btn[aria-pressed="true"] .ico,
+.board-unhide[aria-pressed="true"] .ico, .seg.selected .ico, .profile-chip.selected .ico {
+  filter: none;
 }
 
 /* ---- Brand bar (the VortX wordmark, top-left) ---- */
@@ -202,7 +257,7 @@ input:focus-visible {
   display: flex;
   align-items: center;
   padding: 0 var(--space-page);
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
   pointer-events: none; /* the translucent area never blocks clicks; the wordmark re-enables itself */
 }
 .brand {
@@ -242,22 +297,27 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 2px;
+  width: max-content;
   max-width: calc(100% - 2 * var(--space-md));
   padding: 6px;
   border-radius: var(--radius-pill);
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
   -webkit-backdrop-filter: var(--glass-nav);
   backdrop-filter: var(--glass-nav);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 .tab {
   display: flex;
-  flex-direction: row;
+  /* At large text sizes keep every destination on the pill by allowing the
+     icon to move above the label only when the pair cannot fit side by side. */
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.55rem 0.95rem;
+  gap: 3px 0.45rem;
+  padding: 0.55rem min(1.3vw, 0.95rem);
   border-radius: var(--radius-pill);
-  color: var(--muted);
+  min-height: 44px;
+  color: var(--text);
   font-size: 0.92rem;
   font-weight: 600;
   white-space: nowrap;
@@ -269,11 +329,13 @@ input:focus-visible {
 }
 .tab:hover {
   color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .tab.active {
-  color: var(--text);
-  box-shadow: var(--glass-active), var(--glow-accent);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-active), var(--glass-lift);
 }
 /* Phones: a clean full-width bottom bar, icon over label, sharing the width evenly. */
 @media (max-width: 760px) {
@@ -282,6 +344,7 @@ input:focus-visible {
     right: 0;
     bottom: 0;
     transform: none;
+    width: auto;
     max-width: none;
     gap: 0;
     padding: 0.4rem 4px calc(0.4rem + env(safe-area-inset-bottom, 0px));
@@ -292,7 +355,7 @@ input:focus-visible {
   .tab {
     flex: 1 1 0;
     min-width: 0;
-    flex-direction: column;
+    flex-flow: column nowrap;
     gap: 3px;
     padding: 0.3rem 0.1rem;
     font-size: 0.6rem;
@@ -308,13 +371,8 @@ input:focus-visible {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .tab:hover {
-    background: transparent;
-  }
   .tab.active {
-    color: var(--text);
-    background: transparent;
-    box-shadow: var(--glass-active);
+    box-shadow: var(--glass-active), var(--glass-lift);
   }
 }
 .page-title {
@@ -526,7 +584,7 @@ input:focus-visible {
   left: 0;
   right: 0;
   z-index: 30;
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
   border: 1px solid var(--surface-3);
   border-radius: var(--radius-card);
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
@@ -550,7 +608,7 @@ input:focus-visible {
 }
 .suggest-row:hover,
 .suggest-row:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .suggest-thumb {
   width: 30px;
@@ -668,13 +726,15 @@ input:focus-visible {
   gap: 0.35rem;
   padding: 0.5rem 0.9rem;
   border-radius: var(--radius-pill);
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
+  min-height: 44px;
+  box-shadow: var(--glass-rim), var(--glass-lift);
   color: var(--text);
   font-size: 0.95rem;
   transition: background var(--dur-state) var(--ease);
 }
 .back:hover {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 /* Title block (logo or serif title + the meta row), the first item of the overlaid content block. */
 .detail-titleblock {
@@ -684,6 +744,26 @@ input:focus-visible {
 }
 .detail-eyebrow {
   color: var(--accent-bright);
+}
+/* Feather just the episode heading and metadata into the artwork. */
+.episode-caption {
+  position: relative;
+  isolation: isolate;
+  max-width: 100%;
+}
+.episode-caption::before {
+  content: "";
+  position: absolute;
+  inset: -0.5rem -0.75rem;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: var(--radius-card);
+  background: var(--glass-episode-shade);
+  box-shadow: 0 0 1.5rem 0.45rem var(--glass-episode-shade);
+}
+.episode-caption .detail-eyebrow, .episode-caption .meta-row {
+  color: var(--text);
+  text-shadow: var(--glass-ink);
 }
 .detail-logo {
   max-width: min(360px, 80%);
@@ -779,7 +859,28 @@ input:focus-visible {
 .hero-actions .btn-primary {
   font-size: 1.1rem;
 }
-/* The elevated panel that holds the quality picker + the all-sources list (only when toggled open). */
+/* Source actions carry their own tint. The surrounding frame stays clear. */
+.surface-card.stream-panel {
+  background: var(--glass-scrim);
+}
+.hero-actions .chip, .stream-panel .chip, .season-selector .chip {
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
+}
+.hero-actions .chip, .stream-panel .chip, .season-selector .chip, .stream-panel .segmented,
+.stream-panel .source-query, .stream-panel .settings-select {
+  background: var(--glass-source);
+}
+.stream-panel .chip, .season-selector .chip, .quality-variant {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.source-filter, .source-addon-page, .source-search .source-count,
+.source-tools > .muted, .source-addon-page > .muted {
+  color: var(--text);
+  text-shadow: var(--glass-ink);
+}
 .stream-panel {
   padding: var(--space-md);
   display: flex;
@@ -819,7 +920,14 @@ input:focus-visible {
 .quality-eyebrow {
   display: block;
   font-size: 0.8rem;
-  color: var(--muted-2);
+  color: var(--text);
+  width: fit-content;
+  max-width: 100%;
+  font-weight: 700;
+  padding: 0.45rem 0.8rem;
+  border-radius: var(--radius-chip);
+  background: var(--glass-source);
+  box-shadow: var(--glass-rim), var(--glass-sheen);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   margin-bottom: 0.55rem;
@@ -833,13 +941,13 @@ input:focus-visible {
 .quality-variant {
   padding: 0.5rem 0.9rem;
   border-radius: var(--radius-chip);
-  background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  background: var(--glass-source);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
   color: var(--text);
   font-size: 0.85rem;
 }
 .quality-variant:hover {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 
 .source-filter {
@@ -861,15 +969,15 @@ input:focus-visible {
   text-align: left;
   padding: 0.75rem 0.9rem;
   border-radius: var(--radius-card);
-  background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  background: var(--glass-source);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
   transition: background var(--duration-fast) var(--ease);
 }
 .stream:hover {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .stream-icon {
-  color: var(--accent);
+  color: var(--text);
   margin-top: 0.15rem;
 }
 .stream-icon .ico {
@@ -906,18 +1014,21 @@ input:focus-visible {
   color: var(--accent-bright);
 }
 .stream-name {
-  font-size: 0.9rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text);
+  text-shadow: var(--glass-ink);
 }
 .stream-desc {
   font-size: 0.8rem;
-  color: var(--muted);
+  color: var(--text);
   white-space: pre-wrap;
 }
 /* The quiet facts line under a source row's pills: class, codec, size, seeders, languages. */
 .stream-facts {
   font-size: 0.78rem;
   font-weight: 600;
-  color: var(--muted-2);
+  color: var(--text);
   font-variant-numeric: tabular-nums;
 }
 .source-addon-page {
@@ -943,12 +1054,12 @@ input:focus-visible {
   justify-content: space-between;
   gap: var(--space-sm);
   padding-block: .5rem;
-  background: var(--glass-fill);
-  border-bottom: 1px solid var(--surface-3);
+  background: var(--glass-source);
+  padding-inline: 0.75rem;
+  border-radius: var(--radius-chip);
+  box-shadow: var(--glass-rim), var(--elev-rest);
   font-variant-numeric: tabular-nums;
 }
-/* The sticky strip keeps its blur while the stream panel supplies its tint. */
-.stream-panel .source-return { background: var(--glass-scrim); }
 .chip.source-back-top {
   flex-shrink: 0;
   min-height: 44px;
@@ -1040,7 +1151,9 @@ input:focus-visible {
 .episodes-eyebrow {
   display: block;
   font-size: 0.8rem;
-  color: var(--muted-2);
+  color: var(--text);
+  font-weight: 700;
+  width: fit-content;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   margin-bottom: 0.75rem;
@@ -1058,11 +1171,11 @@ input:focus-visible {
   padding: 0.6rem;
   border-radius: var(--radius-card);
   background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), var(--glass-lift);
   transition: background var(--duration-fast) var(--ease);
 }
 .episode:hover {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .episode-thumb {
   flex: 0 0 auto;
@@ -1089,10 +1202,11 @@ input:focus-visible {
 }
 .episode-meta {
   font-size: 0.78rem;
-  color: var(--muted-2);
+  color: var(--text);
 }
 .episode-title {
-  font-weight: 600;
+  font-weight: 700;
+  color: var(--text);
 }
 .episode-overview {
   font-size: 0.82rem;
@@ -1153,7 +1267,9 @@ input:focus-visible {
   z-index: 3;
   padding: 0.55rem 1rem;
   border-radius: var(--radius-chip);
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
+  min-height: 44px;
+  box-shadow: var(--glass-rim), var(--glass-lift);
   color: var(--text);
 }
 .player-title {
@@ -1501,7 +1617,7 @@ input:focus-visible {
   transition: transform 100ms cubic-bezier(0.4, 0, 1, 1);
 }
 .watch:active {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .poster:focus-visible {
   outline: 2px solid var(--accent-bright);
@@ -1514,7 +1630,7 @@ input:focus-visible {
 .card-remove:focus-visible {
   outline: 2px solid var(--accent-bright);
   outline-offset: 2px;
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .card-remove:active {
   transform: scale(0.95);
@@ -1573,7 +1689,7 @@ input:focus-visible {
 .t-label { font-weight: 500; font-size: 0.95rem; }
 .t-eyebrow { font-weight: 700; font-size: 0.74rem; letter-spacing: 1.5px; text-transform: uppercase; color: var(--accent); }
 
-/* Primary CTA keeps an accent rim on the same glass as the other actions. */
+/* Watch, Play and other primary actions keep their foreground on hover. */
 .btn-primary {
   display: inline-flex;
   align-items: center;
@@ -1581,17 +1697,18 @@ input:focus-visible {
   gap: var(--space-sm);
   padding: 15px var(--space-lg);
   border-radius: var(--radius-control);
-  background: var(--glass-fill);
-  color: var(--text);
+  background: var(--glass-primary);
+  color: var(--glass-primary-ink);
+  text-shadow: none;
   font-weight: 700;
   font-size: 1.05rem;
-  box-shadow: var(--glass-active), var(--elev-rest);
+  box-shadow: var(--glass-active), var(--glass-lift);
   transition: transform var(--dur-state) var(--ease-spring), background var(--dur-state) var(--ease),
     box-shadow var(--dur-state) var(--ease);
 }
-.btn-primary:hover { color: var(--text); transform: translateY(-1px); box-shadow: var(--glass-active), var(--elev-focus), var(--glow-accent); }
+.btn-primary:hover { transform: translateY(-1px); box-shadow: var(--glass-active), var(--elev-focus); }
 .btn-primary:active { transform: scale(0.97); }
-.btn-primary.is-disabled, .btn-primary:disabled { background: var(--glass-fill); color: var(--muted); box-shadow: none; cursor: default; transform: none; }
+.btn-primary.is-disabled, .btn-primary:disabled, .btn-primary[aria-disabled="true"] { background: var(--glass-fill); text-shadow: var(--glass-ink); color: var(--muted); box-shadow: none; cursor: default; transform: none; }
 
 /* Chip: every secondary control (Quality, Sources, Trailer, Save, Share, season, filters, type-switch). */
 .btn-chip, .chip {
@@ -1601,18 +1718,23 @@ input:focus-visible {
   padding: 0.62rem 1rem;
   border-radius: var(--radius-chip);
   background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), var(--glass-lift);
   color: var(--text);
   font-size: 0.95rem;
   font-weight: 500;
   transition: transform var(--dur-state) var(--ease-spring), background var(--dur-state) var(--ease),
     color var(--dur-state) var(--ease);
 }
-.btn-chip:hover, .chip:hover { box-shadow: inset 0 0 0 1px var(--accent-bright); }
+.btn-chip:hover, .chip:hover { box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift); }
 .btn-chip:active, .chip:active { transform: scale(0.97); }
-.btn-chip.selected, .chip.selected { background: var(--glass-fill); color: var(--accent-bright); box-shadow: inset 0 0 0 1px var(--accent); }
+.btn-chip.selected, .chip.selected, .chip[aria-pressed="true"], .chip[aria-expanded="true"] {
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-active), var(--glass-lift);
+}
 /* Disabled chips must not retain the selected/hover/pressed affordance. */
-.btn-chip:disabled, .chip:disabled { background: var(--glass-fill); color: var(--muted); box-shadow: none; cursor: default; transform: none; }
+.btn-chip:disabled, .chip:disabled { background: var(--glass-fill); color: var(--muted); text-shadow: var(--glass-ink); box-shadow: none; cursor: default; transform: none; }
 
 /* The glass rim stays inside the existing control bounds. */
 .surface-card {
@@ -1885,14 +2007,14 @@ input:focus-visible {
   height: 28px;
   border-radius: 50%;
   background: var(--sw);
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.3);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.3), var(--glass-lift);
   transition: transform var(--dur-state) var(--ease-spring);
 }
 .swatch:hover {
   transform: scale(1.12);
 }
 .swatch.selected {
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text), var(--glass-lift);
 }
 /* Segmented control */
 .segmented {
@@ -1917,8 +2039,10 @@ input:focus-visible {
   color: var(--text);
 }
 .seg.selected {
-  box-shadow: var(--glass-active);
-  color: var(--text);
+  box-shadow: var(--glass-active), var(--glass-lift);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
 }
 /* Stepper */
 .stepper {
@@ -1939,7 +2063,7 @@ input:focus-visible {
   transition: background var(--dur-state) var(--ease);
 }
 .stepper-btn:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .stepper-btn:disabled {
   opacity: 0.35;
@@ -1956,12 +2080,13 @@ input:focus-visible {
   height: 28px;
   border-radius: var(--radius-pill);
   background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), var(--glass-lift);
   position: relative;
   transition: background var(--dur-state) var(--ease);
 }
 .switch.on {
-  box-shadow: var(--glass-active);
+  background: var(--glass-selected);
+  box-shadow: var(--glass-active), var(--glass-lift);
 }
 /* A switch the account decides (its row says so): its state still reads, dimmed and not pressable. */
 .switch:disabled {
@@ -1979,7 +2104,7 @@ input:focus-visible {
   transition: transform var(--dur-state) var(--ease-spring);
 }
 .switch.on .switch-knob {
-  background: var(--accent-bright);
+  background: var(--glass-selected-ink);
   transform: translateX(18px);
 }
 /* Native select (language pickers) */
@@ -2207,7 +2332,7 @@ video::cue {
   display: flex;
   flex-direction: column;
   gap: 0.125rem;
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
   backdrop-filter: var(--glass-menu);
   -webkit-backdrop-filter: var(--glass-menu);
   border: 1px solid var(--hairline);
@@ -2238,7 +2363,7 @@ video::cue {
 }
 .ctx-item:hover,
 .ctx-item:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
   color: var(--accent-bright);
 }
 .ctx-item .ico {
@@ -2255,7 +2380,9 @@ video::cue {
   z-index: 3;
   min-width: 3.1rem;
   padding: 0.4rem 0.75rem;
-  background: var(--glass-fill);
+  min-height: 44px;
+  background: var(--glass-player);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
   border: 1px solid var(--hairline);
   border-radius: 999px;
   color: var(--text);
@@ -2267,7 +2394,7 @@ video::cue {
 }
 .player-speed:hover,
 .player-speed:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
   color: var(--accent-bright);
 }
 
@@ -2360,7 +2487,7 @@ video::cue {
 .rail-hide:hover,
 .rail-hide:focus-visible {
   opacity: 1;
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
   color: var(--accent-bright);
 }
 .board-tools {
@@ -2380,7 +2507,7 @@ video::cue {
 }
 .board-unhide:hover,
 .board-unhide:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
   color: var(--accent-bright);
 }
 
@@ -2475,16 +2602,18 @@ video::cue {
   padding: 0.45rem 0.85rem 0.45rem 0.45rem;
   border-radius: var(--radius-pill);
   background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), var(--glass-lift);
   color: var(--text);
   transition: background var(--dur-state) var(--ease), box-shadow var(--dur-state) var(--ease);
 }
 .profile-chip:hover {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .profile-chip.selected {
-  color: var(--text);
-  box-shadow: var(--glass-active), var(--glow-accent);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-active), var(--glass-lift);
 }
 .profile-avatar {
   display: inline-flex;
@@ -2520,7 +2649,7 @@ video::cue {
   height: 2.1rem;
   border-radius: 50%;
   background: var(--glass-fill);
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), var(--glass-lift);
   font-size: 1.05rem;
   line-height: 1;
   transition: transform var(--dur-state) var(--ease), box-shadow var(--dur-state) var(--ease);
@@ -2529,7 +2658,7 @@ video::cue {
   transform: scale(1.08);
 }
 .avatar-swatch.selected {
-  box-shadow: 0 0 0 2px var(--accent-bright);
+  box-shadow: 0 0 0 2px var(--accent-bright), var(--glass-lift);
 }
 .chip-danger {
   color: var(--danger);
@@ -2572,6 +2701,11 @@ video::cue {
 .pl-stage {
   position: absolute;
   inset: 0;
+  /* Skip/Next sits above the actual seek and button rows, including a horizontal
+     scrollbar or a large text setting. No guessed bottom offset. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   z-index: 2;
   color: #fff;
   user-select: none;
@@ -2583,29 +2717,18 @@ video::cue {
 .pl-touch-volume { position: absolute; inset: 0 0 0 50%; z-index: -1; touch-action: pan-x pinch-zoom; }
 /* Two contacts on an admitted picture zoom the video, including across the volume surface. */
 .pl-touch-seek:not([hidden]) + .pl-touch-volume { touch-action: none; }
-.pl-toptint, .pl-bottomtint {
-  position: absolute;
-  left: 0;
-  right: 0;
-  pointer-events: none;
-  transition: opacity var(--duration-normal, 300ms) ease;
-}
-.pl-toptint { top: 0; height: 120px; background: linear-gradient(to bottom, var(--glass-scrim), transparent); }
-.pl-bottomtint { bottom: 0; height: 200px; background: linear-gradient(to top, var(--glass-scrim), transparent); }
 .pl-top, .pl-center, .pl-bottom {
-  position: absolute;
+  position: relative;
   transition: opacity var(--duration-normal, 300ms) ease;
 }
 /* Auto-hide: fade the chrome but keep the backdrop interactive (so motion + click still register). */
 .pl-stage.pl-hidden { cursor: none; }
 .pl-stage.pl-hidden .pl-top,
 .pl-stage.pl-hidden .pl-center,
-.pl-stage.pl-hidden .pl-bottom,
-.pl-stage.pl-hidden .pl-toptint,
-.pl-stage.pl-hidden .pl-bottomtint { opacity: 0; pointer-events: none; }
+.pl-stage.pl-hidden .pl-bottom { opacity: 0; pointer-events: none; }
 
 .pl-top {
-  top: 0; left: 0; right: 0;
+  grid-row: 1;
   display: flex;
   align-items: center;
   gap: 0.75rem;
@@ -2614,26 +2737,35 @@ video::cue {
 .pl-title {
   font-weight: 600;
   margin-inline-end: auto;
-  text-shadow: var(--glass-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .pl-center {
+  position: absolute;
   top: 50%; left: 50%;
   transform: translate(-50%, -50%);
   display: flex;
   align-items: center;
-  gap: clamp(1.5rem, 6vw, 3.5rem);
+  gap: clamp(1.5rem, 8vw, 7rem);
 }
-.pl-bigplay { width: 4.2rem; height: 4.2rem; }
-.pl-bigplay .ico { width: 2.4rem; height: 2.4rem; }
 .pl-skip { position: relative; flex-direction: column; }
-.pl-skip .ico { width: 2rem; height: 2rem; }
 .pl-skip small { position: absolute; font-size: 0.6rem; font-weight: 700; top: 52%; left: 50%; transform: translate(-50%, -50%); }
 
-.pl-bottom { bottom: 0; left: 0; right: 0; padding: 0.4rem clamp(0.75rem, 3vw, 2rem) 0.9rem; }
+.pl-bottom { grid-row: 4; padding: 0.4rem clamp(0.75rem, 3vw, 2rem) 0.9rem; }
+/* A wrapped Skip/Next row can occupy several lines on short portrait screens.
+   Centre transport within the free row there, keeping it clickable at large text sizes. */
+@media (max-height: 32rem), (max-width: 48rem) and (max-height: 50rem) {
+  .pl-center {
+    position: relative;
+    grid-row: 2;
+    place-self: center;
+    top: auto;
+    left: auto;
+    transform: none;
+  }
+}
 
 /* Buttons */
 .pl-icon {
@@ -2644,14 +2776,21 @@ video::cue {
   width: 2.6rem;
   height: 2.6rem;
   border: none;
-  background: var(--glass-fill);
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  background: var(--glass-player);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
   color: #fff;
   border-radius: 999px;
   cursor: pointer;
   transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
 }
 .pl-icon .ico { width: 1.5rem; height: 1.5rem; }
-.pl-icon:hover { box-shadow: inset 0 0 0 1px var(--accent-bright); }
+.pl-bigplay { width: 4.2rem; height: 4.2rem; }
+.pl-bigplay .ico { width: 2.4rem; height: 2.4rem; }
+.pl-skip .ico { width: 2rem; height: 2rem; }
+.pl-icon:hover { box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift); }
 .pl-icon:active { transform: scale(0.92); }
 .pl-icon:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
 .pl-channel { flex: none; width: 3rem; font-weight: 600; }
@@ -2669,13 +2808,31 @@ video::cue {
   white-space: nowrap;
   pointer-events: none;
 }
-.pl-back { width: auto; padding: 0 0.9rem; font-weight: 600; }
+.pl-back { width: auto; padding: 0 0.9rem; font-weight: 600; background: var(--glass-navigation); }
 
-/* Seek bar */
+/* The 1px dark rail edge and buffer end stay readable on white footage.
+   Only the track and its thumb cast shadows, keeping the picture clear. */
 .pl-seek { position: relative; padding: 0.75rem 0; cursor: pointer; touch-action: none; }
-.pl-seek-track { position: relative; height: 4px; border-radius: 4px; background: rgba(255,255,255,0.28); box-shadow: 0 0 0 1px #000; overflow: visible; }
-.pl-seek-buffered { position: absolute; inset: 0 auto 0 0; height: 100%; width: 0; background: rgba(255,255,255,0.4); border-radius: 4px; }
-.pl-seek-played { position: absolute; inset: 0 auto 0 0; height: 100%; width: 0; background: var(--accent, #f59e0b); border-radius: 4px; }
+.pl-seek-track {
+  position: relative;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--seek-remaining);
+  box-shadow: 0 0 0 1px #000, var(--glass-lift);
+  overflow: visible;
+}
+.pl-seek-buffered, .pl-seek-played {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 100%;
+  width: 0;
+  border-radius: 4px;
+}
+.pl-seek-buffered {
+  background: var(--seek-buffered);
+  box-shadow: inset -2px 0 #000;
+}
+.pl-seek-played { background: var(--accent-bright); }
 .pl-seek-handle {
   position: absolute;
   top: 50%;
@@ -2684,13 +2841,16 @@ video::cue {
   height: 13px;
   margin-left: -6.5px;
   border-radius: 50%;
-  background: var(--accent-bright, #f59e0b);
-  transform: translateY(-50%) scale(0);
+  background: #fff;
+  border: 2px solid var(--accent-bright);
+  pointer-events: none;
+  transform: translateY(-50%) scale(0.84);
   transition: transform var(--duration-fast, 150ms) ease;
-  box-shadow: 0 1px 4px rgba(0,0,0,0.5);
+  box-shadow: 0 0 0 1.5px #000, var(--glass-lift);
 }
+.pl-seek[aria-valuemax="0"] .pl-seek-handle { visibility: hidden; }
 .pl-seek:hover .pl-seek-handle, .pl-seek:focus-visible .pl-seek-handle { transform: translateY(-50%) scale(1); }
-.pl-seek:focus-visible { outline: none; }
+.pl-seek:focus-visible .pl-seek-track { outline: 2px solid var(--accent-bright); outline-offset: 3px; }
 .pl-seek:hover .pl-seek-track { height: 6px; }
 .pl-seek-tip {
   position: absolute;
@@ -2699,7 +2859,10 @@ video::cue {
   transform: translateX(-50%);
   padding: 0.15rem 0.45rem;
   border-radius: 6px;
-  background: var(--glass-fill);
+  background: var(--seek-segment);
+  color: var(--seek-segment-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-rim), var(--glass-lift);
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   opacity: 0;
@@ -2716,8 +2879,10 @@ video::cue {
 .pl-seek:hover .pl-seek-tip { opacity: 1; }
 
 /* Keep the local time, title and channel legible without dimming the whole video. */
-.pl-title, .pl-time, .pl-clock, .pl-rate-pill, .pl-source-note {
-  background: var(--glass-fill);
+.pl-rate-pill { background: var(--glass-fill); border-radius: var(--radius-chip); }
+.pl-title, .pl-time, .pl-clock, .pl-source-note {
+  background: var(--glass-scrim);
+  text-shadow: var(--glass-ink);
   border-radius: var(--radius-chip);
 }
 .pl-title:not(:empty) { padding: 0.2em 0.45em; }
@@ -2727,14 +2892,27 @@ video::cue {
   bottom: 7rem;
   left: 0;
   right: 0;
+  width: fit-content;
+  max-width: calc(100% - 2rem);
+  margin-inline: auto;
   text-align: center;
   pointer-events: none;
   color: var(--text);
-  text-shadow: var(--glass-ink);
 }
 
 /* Bottom control row */
-.pl-bar { display: flex; align-items: center; gap: 0.2rem; }
+.pl-bar {
+  display: flex;
+  scrollbar-width: thin;
+  align-items: center;
+  gap: clamp(0.4rem, 1vw, 1rem);
+  overflow-x: auto;
+  /* Leave room for the keyboard/TV focus ring inside the scrollport. */
+  padding: 7px;
+  margin: 0 -7px;
+  scroll-padding-inline: 7px;
+}
+.pl-vol, .pl-time { flex-shrink: 0; }
 .pl-time { font-variant-numeric: tabular-nums; font-size: 0.85rem; padding: 0 0.5rem; white-space: nowrap; }
 .pl-time-sep { opacity: 0.5; margin: 0 0.15rem; }
 .pl-spacer { flex: 1; }
@@ -2760,11 +2938,11 @@ video::cue {
   overflow-y: auto;
   padding: 0.4rem;
   border-radius: 14px;
-  background: var(--glass-fill);
+  background: var(--glass-navigation);
   border: 1px solid rgba(255,255,255,0.12);
   box-shadow: 0 12px 40px rgba(0,0,0,0.5);
 }
-.pl-menu-h { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 0.5rem 0.7rem 0.3rem; }
+.pl-menu-h { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text); padding: 0.5rem 0.7rem 0.3rem; }
 .pl-menu-h:not(:first-child) { border-top: 1px solid rgba(255,255,255,0.08); margin-top: 0.3rem; }
 .pl-menu-item {
   display: flex;
@@ -2780,8 +2958,18 @@ video::cue {
   cursor: pointer;
   font-size: 0.9rem;
 }
-.pl-menu-item:hover { box-shadow: inset 0 0 0 1px var(--accent-bright); }
-.pl-menu-item.is-active { color: var(--accent-bright, #f59e0b); font-weight: 600; }
+.pl-menu-item:hover { box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift); }
+.pl-menu-item[aria-checked="true"],
+.pl-menu-item.is-active {
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  font-weight: 600;
+  box-shadow: var(--glass-lift);
+}
+.pl-menu-item[aria-checked="true"] .pl-menu-detail,
+.pl-menu-item.is-active .pl-menu-detail, .pl-menu-item.is-active .pl-line-time { color: inherit; }
+.pl-menu-item:disabled { cursor: default; opacity: 0.65; }
 .pl-menu-item.is-active::after { content: "✓"; }
 .pl-menu-empty { padding: 0.5rem 0.7rem; color: var(--muted); font-size: 0.85rem; }
 .pl-menu-item:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: -2px; }
@@ -2811,7 +2999,7 @@ video::cue {
 .pl-line-search-input, .pl-line-search-input::placeholder { text-shadow: var(--glass-ink); }
 .pl-line-search-input::-webkit-search-cancel-button { display: none; }
 .pl-line-search-clear { flex: none; width: 1.9rem; height: 1.9rem; border: none; border-radius: 50%; background: transparent; color: var(--muted); font-size: 1.1rem; line-height: 1; cursor: pointer; }
-.pl-line-search-clear:hover { box-shadow: inset 0 0 0 1px var(--accent-bright); color: #fff; }
+.pl-line-search-clear:hover { box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift); color: #fff; }
 .pl-line-search-clear:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: -2px; }
 .pl-line-search-status:empty { padding: 0; }
 
@@ -2849,10 +3037,16 @@ video::cue {
   cursor: pointer;
   transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
 }
-.pl-earbar-btn:hover { box-shadow: inset 0 0 0 1px var(--accent-bright); }
+.pl-earbar-btn:hover { box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift); }
 .pl-earbar-btn:active { transform: scale(0.96); }
 .pl-earbar-btn:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
-.pl-earbar-btn[aria-pressed="true"] { box-shadow: var(--glass-active); border-color: var(--accent-bright); color: #fff; }
+.pl-earbar-btn[aria-pressed="true"] {
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-active), var(--glass-lift);
+  border-color: var(--accent-bright);
+}
 
 /* Subtitle timing notice (design 5.10): one quiet slot at the top of the picture, clear of the subtitle area,
    so the viewer sees the line it talks about. A newer notice replaces the text in place. It drops below the
@@ -2896,7 +3090,7 @@ video::cue {
 
 @media (prefers-reduced-motion: reduce) {
   .pl-spinner { animation-duration: 1.6s; }
-  .pl-top, .pl-center, .pl-bottom, .pl-toptint, .pl-bottomtint, .pl-earbar-btn { transition: none; }
+  .pl-top, .pl-center, .pl-bottom, .pl-earbar-btn { transition: none; }
 }
 
 /* Player frame-grab toast */
@@ -2917,9 +3111,9 @@ video::cue {
 
 /* Skip Intro/Outro + Next Episode corner cluster (bottom-right, above the control bar) */
 .pl-corner {
-  position: absolute;
-  right: clamp(0.75rem, 3vw, 2rem);
-  bottom: 5.2rem;
+  grid-row: 3;
+  justify-self: end;
+  margin-inline-end: clamp(0.75rem, 3vw, 2rem);
   z-index: 3;
   display: flex;
   flex-wrap: wrap;
@@ -2936,14 +3130,25 @@ video::cue {
   padding: 0.55rem 1.1rem;
   border: 1px solid rgba(255,255,255,0.28);
   border-radius: 999px;
-  background: var(--glass-fill);
-  color: #fff;
+  min-height: 44px;
+  box-shadow: var(--glass-rim), var(--glass-lift);
   font-size: 0.9rem;
   font-weight: 600;
   cursor: pointer;
   transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
 }
-.pl-stay:hover, .pl-skipseg:hover, .pl-next:hover { box-shadow: var(--glass-active); color: #fff; border-color: var(--accent-bright); }
+.pl-stage .pl-stay {
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+}
+.pl-stage .pl-skipseg, .pl-stage .pl-next {
+  background: var(--glass-primary);
+  color: var(--glass-primary-ink);
+  text-shadow: none;
+  font-weight: 700;
+}
+.pl-stay:hover, .pl-skipseg:hover, .pl-next:hover { box-shadow: var(--glass-active), var(--elev-focus); border-color: var(--accent-bright); }
 .pl-stay:active, .pl-skipseg:active, .pl-next:active { transform: scale(0.96); }
 .pl-stay[hidden], .pl-skipseg[hidden], .pl-next[hidden] { display: none; }
 /* The cancel beside a running automatic skip countdown: a round companion to the Skip pill, same glass. */
@@ -2956,12 +3161,16 @@ video::cue {
   padding: 0;
   border: 1px solid rgba(255,255,255,0.28);
   border-radius: 999px;
-  background: var(--glass-fill);
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  background: var(--glass-player);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
   color: #fff;
   cursor: pointer;
   transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
 }
-.pl-skipseg-cancel:hover { box-shadow: inset 0 0 0 1px var(--accent-bright); }
+.pl-skipseg-cancel:hover { box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift); }
 .pl-skipseg-cancel:active { transform: scale(0.94); }
 .pl-skipseg-cancel:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
 .pl-skipseg-cancel[hidden] { display: none; }
@@ -2971,6 +3180,19 @@ video::cue {
 .pl-stage.pl-hidden .pl-corner.up-next,
 .pl-stage.pl-hidden .pl-corner.counting { opacity: 1; pointer-events: auto; }
 .pl-next .ico { width: 1.2rem; height: 1.2rem; }
+
+/* On a phone in landscape, trim padding before a large text setting pushes
+   Stay or Next over the playback targets. Leave the labels at the chosen size. */
+@media (max-height: 32rem) {
+  .pl-top { padding-block: 4px; }
+  .pl-bottom { padding-block: 4px 14px; }
+  .pl-corner { gap: 6px; }
+  .pl-stay, .pl-skipseg, .pl-next { padding: 0.2rem min(10px, 1.3vw); }
+  .pl-skipseg-cancel { width: 44px; height: 44px; }
+  .pl-icon { max-height: 48px; }
+  .pl-bigplay { max-width: 60px; max-height: 60px; }
+  .pl-bigplay .ico { max-width: 36px; max-height: 36px; }
+}
 
 /* "Still watching?": a centred glass card, above every other player layer. */
 .pl-still {
@@ -3011,9 +3233,14 @@ video::cue {
   cursor: pointer;
   transition: transform var(--duration-fast, 150ms) ease, filter var(--duration-fast, 150ms) ease;
 }
-.pl-still-stop { box-shadow: var(--glass-rim); color: #fff; }
-.pl-still-go { box-shadow: var(--glass-active); color: #fff; }
-.pl-still-stop:hover, .pl-still-go:hover { filter: brightness(1.12); }
+.pl-still-stop { box-shadow: var(--glass-rim), var(--glass-lift); color: #fff; }
+.pl-stage .pl-still-go {
+  background: var(--glass-primary);
+  color: var(--glass-primary-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-active), var(--glass-lift);
+}
+.pl-still-stop:hover, .pl-still-go:hover { box-shadow: var(--glass-active), var(--elev-focus); }
 .pl-still-stop:active, .pl-still-go:active { transform: scale(0.97); }
 .pl-still-stop:focus-visible, .pl-still-go:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
 .pl-still-go .ico { width: 1rem; height: 1rem; }
@@ -3090,7 +3317,9 @@ video::cue {
 .native-transport button {
   padding: 0.55rem 1rem;
   border-radius: var(--radius-chip);
-  background: var(--glass-fill);
+  min-height: 44px;
+  background: var(--glass-player);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
   color: var(--text);
 }
 
@@ -3264,12 +3493,12 @@ video::cue {
 .discover-preview-meta strong { color: var(--accent-bright); margin-right: 0.45rem; white-space: nowrap; }
 #discover-preview-title { margin-block: 0.45rem 0.8rem; font: 700 clamp(1.65rem, 4vw, 2.3rem)/1.12 var(--serif); }
 .discover-preview-actions { display: flex; flex-wrap: wrap; gap: 0.8rem; margin-top: 1.5rem; }
-/* An elevated panel owns the tint. Keep nested controls' rims and focus states,
-   including selected / disabled rules that also read --glass-fill. */
+/* Ordinary nested controls borrow their panel's tint. Primary, selected and source
+   controls use dedicated role fills and keep their state inside the panel. */
 :is(.surface-card, .addon-card, .discover-preview-panel, #source-badge-chooser,
     .source-return, .pl-menu, .pl-still-card, .pl-earbar, .live-banner, .live-cell-wide)
 :is(.btn-primary, .btn-chip, .chip, .field, .settings-select, .segmented, .stepper,
-    .switch, .auth-reccode, .quality-variant, .stream, .chip-static, .pl-icon,
+    .switch, .auth-reccode, .chip-static,
     .live-fav-mini, .live-remind) {
   --glass-fill: transparent;
   --glass-blur: none;
@@ -3290,9 +3519,11 @@ video::cue {
   font-size: 0.82rem;
 }
 .board-unhide[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1px var(--accent-bright);
+  box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
   border-color: var(--accent);
-  color: var(--accent-bright);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
 }
 .board-unhide:disabled {
   opacity: 0.5;
