@@ -5,6 +5,8 @@ import com.vortx.android.integrations.PlaybackScrobbler
 import com.vortx.android.integrations.TrackerPosition
 import com.vortx.android.model.Playable
 import com.vortx.android.model.cwItemIsFinished
+import com.vortx.android.skip.SkipSegment
+import com.vortx.android.skip.SkipTimeline
 
 /** Ephemeral mounted timeline identity. This is not a persisted account/schema field. */
 data class PlayerProgressSnapshot(
@@ -39,7 +41,7 @@ internal class PlaybackProgressCache(
 internal fun PlayerState.hasPlaybackReceipt() = !isBuffering && hasPresentedSource()
 
 private fun PlayerState.hasPresentedSource(): Boolean {
-    if (hasError || hasEnded || engineFallbackReason != null) return false
+    if (seekPending || hasError || hasEnded || engineFallbackReason != null) return false
     return when (startupEvidence) {
         PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT,
         PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY -> true
@@ -89,7 +91,15 @@ internal class PlayerProgressTimeline(
     private var resumeGeneration = 0L
     internal class LocalResumeTicket internal constructor(
         val owner: String, val engine: Any, val generation: Long, val baseline: Any, val targetMs: Long,
-    )
+    ) {
+        var issuedRevision: Long? = null
+            private set
+
+        fun issued(state: PlayerState) {
+            if (baseline is PlayerState && state.seekLoad == baseline.seekLoad && state.seekRevision > baseline.seekRevision)
+                issuedRevision = state.seekRevision
+        }
+    }
     var localResumeTicket: LocalResumeTicket? = null
         private set
 
@@ -149,12 +159,29 @@ internal class PlayerProgressTimeline(
         if (closed || remoteActive || !remoteProtected || localResumeTicket !== ticket ||
             ticket.generation != resumeGeneration || ticket.owner != owner || mountedOwner != owner ||
             ticket.engine !== engine || sample === ticket.baseline || buffering || !admitted() ||
-            !valid(positionMs, durationMs) || kotlin.math.abs(positionMs - ticket.targetMs) > 2_000L) return false
+            !valid(positionMs, durationMs)) return false
+        var target = ticket.targetMs
         if (mountedState != null) {
             val live = mountedState() ?: return false
+            if (ticket.baseline is PlayerState && ticket.baseline.seekLoad != live.seekLoad) return false
+            if (sample is PlayerState) {
+                if (sample.seekPending || sample.seekLoad != live.seekLoad || sample.seekRevision != live.seekRevision) return false
+                // A second accepted seek can replace the receiver target before the first one presents.
+                // Clock drift alone cannot, even after a BUFFERING or playback-intent change.
+                val issued = ticket.issuedRevision
+                if (issued != null) {
+                    // Media3 can establish a requested target by a pair of moving polls at high speed.
+                    // MPV does not confirm an exact destination, so require its measured landing.
+                    val landed = live.seekLandingMs?.let {
+                        live.seekTargetMs == ticket.targetMs || kotlin.math.abs(it - ticket.targetMs) <= 2_000L
+                    } == true
+                    if (sample.seekRevision > issued || (sample.seekRevision == issued && landed)) target = live.positionMs
+                }
+            }
             if (!live.hasPlaybackReceipt() || live.durationMs != durationMs ||
-                kotlin.math.abs(live.positionMs - ticket.targetMs) > 2_000L) return false
+                kotlin.math.abs(live.positionMs - target) > 2_000L) return false
         }
+        if (kotlin.math.abs(positionMs - target) > 2_000L) return false
         remoteProtected = false
         awaitingLocalResume = null
         localResumeTicket = null
@@ -166,18 +193,52 @@ internal class PlayerProgressTimeline(
     fun local(positionMs: Long, durationMs: Long, buffering: Boolean = false) {
         // Periodic samples cannot acknowledge a seek: the real engine/generation receipt above does.
         if (closed || remoteActive || remoteProtected || buffering) return
+        if (mountedState != null && mountedState()?.seekPending != false) return
         // A cut can arrive after a legitimate tick has already crossed the watched threshold.
         val resumeOnly = durationMs > 0L && cwItemIsFinished("series", positionMs.toFloat() / durationMs, 0, 0)
         publish(PlayerProgressSnapshot(owner, positionMs, durationMs, resumeOnly))
     }
+    private var creditsSeek: Pair<Long, SkipSegment>? = null
+
+    fun issuedSkip(before: PlayerState, after: PlayerState, segment: SkipSegment) {
+        creditsSeek = if (segment.kind == SkipSegment.Kind.CREDITS && before.seekLoad == after.seekLoad &&
+            !before.hasEnded && after.seekRevision > before.seekRevision && after.seekPending &&
+            after.durationMs > 0 && after.seekTargetMs == after.durationMs &&
+            before.positionMs / 1000.0 >= segment.start && before.positionMs / 1000.0 < segment.end)
+            after.seekRevision to segment else null
+    }
+
+    /** MPV can report EOF without a final time-pos. This command can navigate, never grant progress. */
+    fun completedCreditsSkip(state: PlayerState, markers: SkipTimeline, pending: Boolean): Boolean {
+        val (revision, segment) = creditsSeek ?: return false
+        return !pending && state.seekPending && state.seekRevision == revision && state.seekTargetMs == state.durationMs &&
+            segment in markers.segments && !markers.holdsAdvance(state.positionMs) && admitsEnd(state)
+    }
+
+    fun admitsEnd(state: PlayerState): Boolean {
+        if (!state.hasEnded) return false
+        val live = if (mountedState != null) mountedState() ?: return false else state
+        if (!live.hasEnded || live.seekLoad != state.seekLoad || live.seekRevision != state.seekRevision) return false
+        // Skip Credits can seek straight to EOF without a READY frame. A current terminal still
+        // drives sleep and Next. It cannot certify the masked progress in finish() below.
+        return !live.seekPending || (live.durationMs > 0 && (live.seekTargetMs ?: -1) >= live.durationMs)
+    }
     fun finish(positionMs: Long, durationMs: Long) {
-        if (remoteProtected) flushRemote() else publish(PlayerProgressSnapshot(owner, positionMs, durationMs), confirmed = true)
+        if (remoteProtected) return flushRemote()
+        if (mountedState != null && mountedState()?.seekPending != false) return
+        publish(PlayerProgressSnapshot(owner, positionMs, durationMs), confirmed = true)
     }
     fun exit(state: PlayerState, playable: Playable, viewerExit: Boolean = false) {
+        // Back can beat collection of the latest settled handback sample.
+        localResumeTicket?.let { ticket ->
+            val live = mountedState?.invoke()
+            if (live != null && !live.isRejectedPlayerEnd(playable))
+                acknowledgeLocalResume(ticket, ticket.engine, owner, live, live.positionMs, live.durationMs, live.isBuffering)
+        }
         if (remoteProtected) return flushRemote()
         if (confirmedLocal != null || state.isRejectedPlayerEnd(playable)) return
-        val current = if (viewerExit && mountedState != null) mountedState() ?: return else state
-        if (current.isRejectedPlayerEnd(playable)) return
+        val current = if (mountedState != null) mountedState() ?: return else state
+        if (current.seekPending || current.isRejectedPlayerEnd(playable)) return
         if (viewerExit && !wouldFinishStory(current.positionMs, current.durationMs) &&
             (current.hasPlaybackReceipt() || sameRebuffer(current)))
             finish(current.positionMs, current.durationMs)
@@ -188,7 +249,7 @@ internal class PlayerProgressTimeline(
     private fun sameRebuffer(state: PlayerState): Boolean {
         val prior = presented ?: return false
         return state.isBuffering && state.hasPresentedSource() && state.startupEvidence == prior.startupEvidence &&
-            state.positionMs == prior.positionMs && state.durationMs == prior.durationMs
+            state.seekRevision == prior.seekRevision && state.positionMs == prior.positionMs && state.durationMs == prior.durationMs
     }
 
     fun observePresentation(state: PlayerState, rejected: Boolean) {

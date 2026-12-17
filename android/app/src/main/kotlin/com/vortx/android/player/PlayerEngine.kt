@@ -444,6 +444,14 @@ data class PlayerState(
     val sessionAudioPreset: SessionAudioPresetState = SessionAudioPresetState(),
     /** Load-owned evidence; UNAVAILABLE is fail-open for unsupported/fake engines, never a first frame. */
     val startupEvidence: PlaybackStartupEvidence = PlaybackStartupEvidence.UNAVAILABLE,
+    /** A seek can expose the old clock or its requested destination before presenting either. */
+    val seekLoad: Long = 0L,
+    val seekRevision: Long = 0L,
+    val seekPending: Boolean = false,
+    /** Absolute request while pending. After settlement only a command-matched Media3 proof retains it. */
+    val seekTargetMs: Long? = null,
+    /** First clock of the confirmed seek. The collector can wake after the next several ticks. */
+    val seekLandingMs: Long? = null,
 )
 
 enum class EngineFallbackReason {

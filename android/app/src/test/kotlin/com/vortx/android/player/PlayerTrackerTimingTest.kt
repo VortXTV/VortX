@@ -7,6 +7,8 @@ import com.vortx.android.integrations.TrackerCall
 import com.vortx.android.integrations.TrackerRoute
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.Playable
+import com.vortx.android.skip.SkipSegment
+import com.vortx.android.skip.SkipTimeline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -28,6 +30,41 @@ class PlayerTrackerTimingTest {
                 timeline.close()
                 assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
             }
+    }
+
+    @Test fun backAndDisposalCannotCreditAPendingSeekOrReuseAnEarlierRebuffer() {
+        for (engine in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY))
+            for (buffering in listOf(false, true)) for (viewer in listOf(false, true)) {
+                val before = resume.copy(positionMs = 960_000L, startupEvidence = engine)
+                var live = before
+                val history = mutableListOf<PlayerProgressSnapshot>()
+                val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                    { history.add(it) }, mountedState = { live })
+                timeline.observePresentation(before, rejected = false)
+                live = before.copy(seekRevision = 1, seekPending = true, isBuffering = buffering)
+                timeline.local(before.positionMs, before.durationMs)
+                timeline.exit(before, movie, viewerExit = viewer)
+                assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+                assertTrue(history.isEmpty())
+                assertFalse(live.hasPlaybackReceipt())
+
+                live = live.copy(seekPending = false, isBuffering = true)
+                timeline.exit(before, movie, viewerExit = true)
+                assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+                live = live.copy(positionMs = 300_000L, isBuffering = false)
+                timeline.exit(before, movie, viewerExit = true)
+                assertEquals(30.0, timeline.scrobbleStopProgress(false)!!, 0.001)
+            }
+    }
+
+    @Test fun seekingIntoCreditsDoesNotCertifyTheOptimisticClock() {
+        val live = resume.copy(positionMs = 960_000L, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            seekRevision = 2, seekPending = true)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { live })
+        timeline.exit(live, movie, viewerExit = true)
+        assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
     }
 
     private inner class Session(scope: CoroutineScope) {
@@ -230,6 +267,101 @@ class PlayerTrackerTimingTest {
             expected += TrackerCall.STOP to 85
             assertEquals("paused=$paused ack=$acknowledge", expected, s.progress)
             assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+        }
+    }
+
+    @Test fun confirmedCreditsCommandCanNavigateWithoutUsingItsOldMpvClockAsAWatch() {
+        val credits = SkipSegment(SkipSegment.Kind.CREDITS, 890.0, 1000.0)
+        val before = resume.copy(positionMs = 900_000L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        var live = before.copy(hasEnded = true, seekPending = true, seekTargetMs = before.durationMs, seekRevision = 1)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { live })
+        assertTrue(timeline.admitsEnd(live))
+        val markers = SkipTimeline(listOf(credits), 0.0)
+        assertTrue(isJunkPlayerEof(live.positionMs, live.durationMs, movie))
+        assertFalse(timeline.completedCreditsSkip(live, markers, false))
+        timeline.issuedSkip(before, live, credits)
+        assertTrue(timeline.completedCreditsSkip(live, markers, false))
+        assertFalse(timeline.completedCreditsSkip(live, markers, true))
+        assertFalse(timeline.completedCreditsSkip(live, markers.copy(protectedUntil = 970.0), false))
+        assertFalse(timeline.completedCreditsSkip(live, markers.copy(segments = emptyList()), false))
+        live = live.copy(seekRevision = 2)
+        assertFalse(timeline.completedCreditsSkip(live, markers, false))
+        timeline.finish(live.positionMs, live.durationMs)
+        assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    @Test fun seekingStraightToEndDoesNotCertifyTheRequestedTime() {
+        var live = resume.copy(positionMs = 1_000_000L, hasEnded = true, seekRevision = 1, seekPending = true,
+            startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { live })
+        assertFalse(timeline.admitsEnd(live))
+        live = live.copy(seekTargetMs = 300_000L)
+        assertFalse(timeline.admitsEnd(live))
+        live = live.copy(seekTargetMs = live.durationMs)
+        assertTrue(timeline.admitsEnd(live))
+        timeline.finish(live.positionMs, live.durationMs)
+        assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+        val ended = live.copy(seekPending = false)
+        live = ended.copy(hasEnded = false, seekRevision = 2, positionMs = 300_000L)
+        assertFalse(timeline.admitsEnd(ended))
+        live = ended.copy(seekRevision = 2)
+        assertFalse(timeline.admitsEnd(ended))
+        assertTrue(timeline.admitsEnd(live))
+        timeline.finish(live.positionMs, live.durationMs)
+        assertEquals(100.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    @Test fun aViewerSeekSupersedesTheCastReturnOnlyAfterTheLocalClockSettles() {
+        val s = runBlocking {
+            Session(this).apply {
+                current = resume.copy(positionMs = 100_000L, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+                connect()
+                status(30)
+                cast.ended(receiver)
+                val engine = Any()
+                val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                current = current.copy(positionMs = 300_000L, seekRevision = 1, seekPending = true)
+                fun accept(sample: PlayerState) = timeline.acknowledgeLocalResume(ticket, engine, "mount", sample,
+                    sample.positionMs, sample.durationMs, sample.isBuffering)
+                ticket.issued(current)
+                val first = current.copy(seekPending = false)
+                assertFalse(accept(current))
+                current = first.copy(positionMs = 600_000L)
+                assertFalse(accept(current))
+                current = current.copy(seekLoad = 2, seekRevision = 3)
+                assertFalse(accept(current))
+                current = first.copy(seekPending = true)
+                current = current.copy(positionMs = 600_000L, seekRevision = 2)
+                assertFalse(accept(current))
+                current = current.copy(seekPending = false)
+                assertFalse(accept(first))
+                assertTrue(accept(current))
+                timeline.local(current.positionMs, current.durationMs)
+                back()
+            }
+        }
+        assertEquals(60.0, s.timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    @Test fun aHandbackStillUsesItsConfirmedLandingWhenPlaybackOutrunsTheCollector() {
+        for (immediateExit in listOf(true, false)) runBlocking {
+            Session(this).apply {
+                current = resume.copy(positionMs = 100_000L, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+                connect()
+                status(30)
+                cast.ended(receiver)
+                val engine = Any()
+                val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                current = current.copy(positionMs = 300_000L, seekRevision = 1, seekPending = true, seekTargetMs = 300_000L)
+                ticket.issued(current)
+                current = current.copy(positionMs = 304_000L, seekPending = false, seekLandingMs = 302_100L)
+                if (!immediateExit) assertTrue(timeline.acknowledgeLocalResume(ticket, engine, "mount", current,
+                    current.positionMs, current.durationMs, current.isBuffering))
+                back()
+                assertEquals(30.4, timeline.scrobbleStopProgress(false)!!, 0.001)
+            }
         }
     }
 

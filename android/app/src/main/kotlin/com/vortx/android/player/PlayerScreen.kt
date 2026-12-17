@@ -1585,8 +1585,9 @@ fun PlayerScreen(
         } else {
             val handback = castManager.takeHandback(castOwner)
             if (handback != null && withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent()) {
-                progressTimeline.beginLocalResume(engine, engine.state.value)
+                val ticket = progressTimeline.beginLocalResume(engine, engine.state.value)
                 seekLocalTo(handback.positionMs)
+                ticket?.issued(engine.state.value)
                 playbackIntent.finishCast(engine, handback.localIntentAtLoad, handback.wantsPlay)
             } else {
                 playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
@@ -2960,7 +2961,9 @@ fun PlayerScreen(
         AutoSkipCountdownPolicy.invalidatePending(next, latestState.positionMs)
         invalidateDownloadedEnd()
         skipSeekRevision++
+        val before = engine.state.value
         engine.seekTo(target)
+        progressTimeline.issuedSkip(before, engine.state.value, segment)
         subtitleTimingSeeks.tryEmit(target)
         partyPublisher.get()?.invoke("seek", target)
         autoSkipCountdown = next
@@ -3073,6 +3076,7 @@ fun PlayerScreen(
             if (stillCurrent) {
                 skipSeekRevision++
                 expectedEngine.seekTo(decision.targetPositionMs)
+                progressTimeline.issuedSkip(currentEngineState, expectedEngine.state.value, activeSegment)
                 val committedCountdown = autoSkipCountdown.detachedCopy()
                 if (
                     AutoSkipCountdownPolicy.completeIfCurrent(
@@ -3170,7 +3174,7 @@ fun PlayerScreen(
     var downloadedCompletionAttempted by remember(playbackSessionKey, engine) { mutableStateOf(false) }
     LaunchedEffect(
         playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
-        downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality,
+        downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality, playerState.seekRevision, playerState.seekPending,
         isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
         isLocalSession && sleepAtEpisodeEnd,
         isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
@@ -3186,13 +3190,16 @@ fun PlayerScreen(
                 ) ||
                 playerExitRequested
         ) return@LaunchedEffect
-        if (currentPlayable.serverAccessEnded()) return@LaunchedEffect
+        if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
         if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
             skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
-            // Let an explicitly chosen file play out, then return to details without auto-advancing.
-            engine.disarmNextEpisodePrefetch("junk")
-            if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
-            return@LaunchedEffect
+            if (isJunkDuration(s.durationMs, currentPlayable) ||
+                !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers)) {
+                // Let an explicitly chosen file play out, then return to details without auto-advancing.
+                engine.disarmNextEpisodePrefetch("junk")
+                if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
+                return@LaunchedEffect
+            }
         }
         // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
         progressTimeline.finish(s.positionMs, s.durationMs)
@@ -3261,7 +3268,7 @@ fun PlayerScreen(
             val s = engine.state.value
             if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
-                if (currentPlayable.serverAccessEnded()) continue
+                if (s.seekPending || currentPlayable.serverAccessEnded()) continue
                 progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                 // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
@@ -5256,6 +5263,7 @@ private fun PlaybackScrobbleEffect(
     }
     SideEffect { progressTimeline.observePresentation(playerState, rejected) }
     LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.hasPlaybackReceipt(),
+        playerState.seekRevision, playerState.seekPending,
         playerState.durationMs > 0L && !isJunkDuration(playerState.durationMs, currentPlayable)) {
         if (!rejected) progressTimeline.updateTracker()
     }

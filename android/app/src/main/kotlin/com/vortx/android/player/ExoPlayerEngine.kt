@@ -169,6 +169,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         return builder.build()
     }
 
+    private val seekReceipt = PlaybackSeekReceipt()
     private val _state = MutableStateFlow(PlayerState())
     private val metadataInputs = ExoMetadataInputs()
     private val sidecarIdentities = SubtitleSidecarIdentity()
@@ -300,6 +301,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (serverInterrupted || !validServerTimeline(playbackState == Player.STATE_ENDED)) return
             if (playbackState == Player.STATE_ENDED) compatibleVideo?.close()
+            if (playbackState == Player.STATE_BUFFERING) seekReceipt.moving(_state.value)
+            if (playbackState == Player.STATE_READY) settleSeek()
             _state.value = _state.value.withPlaybackStatus(
                 buffering = playbackState == Player.STATE_BUFFERING,
                 ended = playbackState == Player.STATE_ENDED,
@@ -449,7 +452,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             // Profile access can expire without a catalogue change, even on a paused, buffered file.
             val server = lastPlayable?.playbackLease as? MediaServerPlayback
             if (server != null && !server.active()) interruptServerPlayback(server)
-            else if (player.isPlaying) publish()
+            else if (player.isPlaying) {
+                settleSeek(poll = true)
+                publish()
+            }
             mainHandler.postDelayed(this, POSITION_POLL_MS)
         }
     }
@@ -778,8 +784,17 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         return metadataInputs.acceptsPresentation(exoMetadataEventContext(time), playing, tag, period.uid)
     }
 
+    private fun settleSeek(rendered: Boolean = false, poll: Boolean = false) {
+        val state = _state.value
+        if (!state.seekPending || player.playbackState != Player.STATE_READY || player.isPlayingAd) return
+        val position = player.currentPosition
+        if (seekReceipt.media3Ready(state, position, rendered, poll))
+            _state.value = state.copy(positionMs = position, seekPending = false, seekLandingMs = seekReceipt.landingMs)
+    }
+
     private fun acceptStartupEvidence(evidence: PlaybackStartupEvidence) {
         if (metadataInputs.isReleased) return
+        settleSeek(rendered = true)
         _state.value = _state.value.copy(startupEvidence = settledStartupEvidence(_state.value.startupEvidence, evidence))
     }
 
@@ -863,7 +878,9 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         val presentation = if (remountPositionMs != null && priorPresentation != PlaybackStartupEvidence.AWAITING &&
             priorPresentation != PlaybackStartupEvidence.UNAVAILABLE) PlaybackStartupEvidence.SAME_MEDIA_REMOUNT
             else PlaybackStartupEvidence.AWAITING
-        _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation)
+        val revision = seekReceipt.reset()
+        _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation,
+            seekLoad = revision, seekRevision = revision)
         lastPlayable = playable
         liveMount = if (playable.isLive && playable.liveProgramme != null) ArchiveReplayPolicy.Mount() else null
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
@@ -1115,14 +1132,22 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     override fun play() { if (canControlPlayback()) player.play() }
     override fun pause() { if (originalPlaybackOwner?.isActive == true) player.pause() }
     override fun togglePause() { if (canControlPlayback()) { if (player.isPlaying) player.pause() else player.play() } }
-    override fun seekTo(positionMs: Long) { if (canControlPlayback()) player.seekTo(positionMs.coerceAtLeast(0L)) }
+    override fun seekTo(positionMs: Long) {
+        if (!canControlPlayback() || player.isPlayingAd ||
+            !player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) return
+        val target = positionMs.coerceIn(0L, player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        // Media3 can send callbacks synchronously and already expose the requested position.
+        _state.value = _state.value.copy(seekRevision = seekReceipt.begin(target), seekPending = true,
+            seekTargetMs = target, seekLandingMs = null)
+        player.seekTo(target)
+    }
 
     override fun seekBy(deltaMs: Long) {
         if (!canControlPlayback()) return
         // Native relative seek off the player's OWN currentPosition (the sampled state can lag a poll
         // tick), clamped to the known duration when there is one.
         val upper = player.duration.let { if (it == C.TIME_UNSET) Long.MAX_VALUE else it }
-        player.seekTo((player.currentPosition + deltaMs).coerceIn(0L, upper))
+        seekTo((player.currentPosition + deltaMs).coerceIn(0L, upper))
     }
     override fun setPlaybackSpeed(speed: Float) { player.setPlaybackSpeed(speed.coerceIn(MIN_SPEED, MAX_SPEED)) }
 

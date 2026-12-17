@@ -49,6 +49,7 @@ import com.vortx.android.player.PlayerEngine
 import com.vortx.android.player.DownloadCaptionRenderer
 import com.vortx.android.player.StreamSubtitleRenderer
 import com.vortx.android.player.PlayerState
+import com.vortx.android.player.PlaybackSeekReceipt
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.MpvStartupSample
@@ -155,6 +156,7 @@ class MpvPlayer private constructor(
 ) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer {
 
     private val sessionAudioPreset = SessionAudioPresetSession()
+    private val seekReceipt = PlaybackSeekReceipt()
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
     override val state: StateFlow<PlayerState> = _state.asStateFlow()
     override val subtitleDelayAvailable: Boolean = true
@@ -468,12 +470,30 @@ class MpvPlayer private constructor(
     private fun issueSeek(milliseconds: Long, relative: Boolean) {
         withPlaybackClock {
             synchronized(prefetchLock) {
+                val target = if (relative) {
+                    mpv.getPropertyDouble(PROP_TIME_POS)?.takeIf { it.isFinite() && it >= 0.0 }
+                        ?.let { (it * 1000).toLong() + milliseconds }
+                } else milliseconds
                 if (mpv.seek(milliseconds, relative)) {
                     startupSample = null
                     keptOpenPosition.commandAccepted()
+                    val revision = seekReceipt.begin()
+                    _state.update { it.copy(seekRevision = revision, seekPending = true,
+                        seekTargetMs = target, seekLandingMs = null) }
                 }
             }
         }
+    }
+
+    // Called under withPlaybackClock. The event payload can predate the seek or cache refill.
+    private fun settleSeek(): Boolean {
+        if (!seekReceipt.needsMpvClock(_state.value) || !transportSettled() ||
+            mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) != false) return false
+        val clock = mpv.getPropertyDouble(PROP_TIME_POS) ?: return false
+        if (!deliversKeptOpenPosition(clock)) return false
+        val position = (clock * 1000).toLong()
+        _state.update { it.copy(positionMs = position, seekPending = false, seekTargetMs = null, seekLandingMs = position) }
+        return true
     }
 
     private fun transportSettled(): Boolean =
@@ -587,12 +607,13 @@ class MpvPlayer private constructor(
                 PROP_TIME_POS -> {
                     val accepted = withPlaybackClock {
                         if (!deliversKeptOpenPosition(value)) return
+                        val settled = settleSeek()
                         if (value > 0.0) {
                             playbackStarted = true
                             // RESUME WATCHDOG: an admitted position can substitute for a missed restart.
                             consumePendingResumeSeek()
                         }
-                        _state.update { it.copy(positionMs = (value * 1000).toLong()) }
+                        if (!settled) _state.update { it.copy(positionMs = (value * 1000).toLong()) }
                     }
                     if (!accepted) return
                     sampleStartupPresentation() // Read fresh native facts; never trust this unowned event value.
@@ -629,6 +650,7 @@ class MpvPlayer private constructor(
                     // any video yet, so pre-playback only a TRUE (cache actually filling) passes through;
                     // once real playback started every value is authoritative again. The connecting state
                     // itself is cleared by PLAYBACK_RESTART (first frame) or a terminal callback.
+                    if (!value && _state.value.seekPending) withPlaybackClock { settleSeek() }
                     if (value || playbackStarted) _state.update { it.copy(isBuffering = value) }
                 }
                 PROP_SUB_VISIBILITY -> refreshTracks(rearmHealth = false)
@@ -707,6 +729,7 @@ class MpvPlayer private constructor(
                 }
                 MPVLib.Event.SEEK -> withPlaybackClock {
                     startupSample = null
+                    seekReceipt.moving(_state.value)
                     synchronized(prefetchLock) { keptOpenPosition.observeSeek() }
                 }
                 MPVLib.Event.PLAYBACK_RESTART -> {
@@ -714,6 +737,8 @@ class MpvPlayer private constructor(
                         synchronized(prefetchLock) {
                             if (keptOpenPosition.awaitingRestart) keptOpenPosition.observeRestart(transportSettled())
                         }
+                        seekReceipt.mpvRestart(_state.value)
+                        settleSeek()
                         // The pipeline is warm enough for the deferred resume seek.
                         playbackStarted = true
                         consumePendingResumeSeek()
@@ -863,9 +888,11 @@ class MpvPlayer private constructor(
             // new engine would: no position, duration, tracks or end left from the previous file.
             val newFile = lastLoadedUrl != null && lastLoadedUrl != playable.url
             lastLoadedUrl = playable.url
+            val revision = seekReceipt.reset()
             _state.update {
                 (if (newFile) freshPlayerStateForLoad().copy(isPaused = it.isPaused) else it).copy(
-                    positionMs = 0L, durationMs = 0L,
+                    positionMs = 0L, durationMs = 0L, seekLoad = revision, seekRevision = revision,
+                    seekPending = false, seekTargetMs = null, seekLandingMs = null,
                     metadata = com.vortx.android.player.PlaybackMetadata(),
                     sessionAudioPreset = sessionAudioPreset.state, startupEvidence = PlaybackStartupEvidence.AWAITING)
             }
