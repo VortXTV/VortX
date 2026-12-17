@@ -1725,7 +1725,7 @@ internal class NativeCatalogRepository(
         var editionPrepared = false
         var indexerStarted = false
         var indexerFinished = indexerScope == null
-        fun publish(update: NativeProviderUpdate, ticket: java.util.UUID, terminal: Boolean,
+        suspend fun publish(update: NativeProviderUpdate, ticket: java.util.UUID, terminal: Boolean,
                     serverUpdate: Boolean = false): StreamLoadUpdate? = session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
             coroutine.ensureActive()
             check(sessionProvider() === session) { "Native account changed" }

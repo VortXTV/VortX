@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -26,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
@@ -1068,8 +1070,21 @@ class NativeNzbSourcesTest {
             val (older, ticket) = receipts.first(); val latest = receipts.last().first
             assertNull(session.publishIfLatestReceipt("streams", owner, older.pages, ticket) { "outdated" })
             assertEquals("latest", session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "latest" })
+            // A first-result collector can finish before the coordinator checks the final receipt.
+            session.retireResourceSlot("streams", ticket)
+            var cancelled: Throwable? = null
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                cancel()
+                cancelled = runCatching {
+                    session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "retired" }
+                }.exceptionOrNull()
+            }.join()
+            assertTrue("Expected collector cancellation, got $cancelled", cancelled is CancellationException)
             session.loadProviders("streams", owner, emptyList()) { _, _ -> }
-            assertTrue(runCatching { session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "replaced" } }.isFailure)
+            val replaced = runCatching {
+                session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "replaced" }
+            }.exceptionOrNull()
+            assertTrue(replaced is IllegalStateException && replaced !is CancellationException)
         }
     }
 

@@ -20,6 +20,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -2041,11 +2043,16 @@ internal class VortxNativeSession private constructor(
 
     /** An auxiliary result may race the next provider receipt. Defer only that receipt mismatch;
      * a replaced slot/owner is still an error and must retire the entire request, never be swallowed. */
-    @Synchronized fun <T : Any> publishIfLatestReceipt(name: String, owner: VortxNativeOwner,
-        pages: List<VortxResourceSnapshot>, ticket: UUID, action: () -> T): T? = owned(owner) {
-        val slot = slots[name]
-        check(slot != null && slot.ticket == ticket) { "Native request superseded" }
-        if (slot.completed != pages.map { it.requestId to it.generation }) null else action()
+    suspend fun <T : Any> publishIfLatestReceipt(name: String, owner: VortxNativeOwner,
+        pages: List<VortxResourceSnapshot>, ticket: UUID, action: () -> T): T? {
+        val consumer = currentCoroutineContext()
+        return owned(owner) {
+            // first() may cancel the provider and retire its slot while we wait for the session lock.
+            consumer.ensureActive()
+            val slot = slots[name]
+            check(slot != null && slot.ticket == ticket) { "Native request superseded" }
+            if (slot.completed != pages.map { it.requestId to it.generation }) null else action()
+        }
     }
 
     /** A new request replaces only its own consumer slot. Close/profile/account changes fence all slots. */
