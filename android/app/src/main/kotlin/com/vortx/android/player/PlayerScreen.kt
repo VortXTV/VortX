@@ -3268,7 +3268,8 @@ fun PlayerScreen(
             val s = engine.state.value
             if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
-                if (s.seekPending || currentPlayable.serverAccessEnded()) continue
+                if (currentPlayable.serverAccessEnded()) continue
+                if (s.seekPending) continue
                 progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                 // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
