@@ -406,6 +406,18 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
     }
     private var installed: [VortxAccountScope: Installed] = [:]
     private let ownerHistoryStoreID = UUID()
+    private var inspectedBootstrap: (scope: Data, digest: SHA256.Digest)?
+
+    // Cold restore opens the same archive for the history probe, host, runtime and locator.
+    // Reuse only its structural inspection under the store lock. Each reader still opens and
+    // authenticates the current file and checks the rest of its envelope independently.
+    private func validateBootstrapLocked(_ bootstrap: Data, scope: VortxAccountScope) throws {
+        let digest = SHA256.hash(data: bootstrap)
+        let identity = scope.authenticatedData
+        if let last = inspectedBootstrap, last.scope == identity, last.digest == digest { return }
+        try VortxNativeBootstrapArchive.validate(bootstrap)
+        inspectedBootstrap = (identity, digest)
+    }
 
     struct OwnerHistoryRead: Sendable {
         let format: String
@@ -446,7 +458,7 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
                   envelope.state.utf8.count <= OwnerHistorySessionRuntime.maximumBytes else {
                 throw VortxNativeError.invalidSnapshot
             }
-            if let bootstrap = envelope.bootstrap { try VortxNativeBootstrapArchive.validate(bootstrap) }
+            if let bootstrap = envelope.bootstrap { try validateBootstrapLocked(bootstrap, scope: scope) }
             if let host = envelope.hostPreferences { try VortxNativeHostPreferences.validateSealed(host, scope: scope) }
             return OwnerHistoryRead(snapshot: Data(envelope.state.utf8), hostPreferences: envelope.hostPreferences,
                 ownerHistoryLocal: envelope.ownerHistoryLocal,
@@ -1040,7 +1052,7 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
                   envelope.websiteRosterAdoption == nil || (envelope.websiteRosterAdoption?.count == SHA256.Digest.byteCount && envelope.bootstrap != nil)
             else { throw VortxNativeError.invalidSnapshot }
             _ = try scope.validateSnapshot(envelope.state)
-            if let bootstrap = envelope.bootstrap { try VortxNativeBootstrapArchive.validate(bootstrap) }
+            if let bootstrap = envelope.bootstrap { try validateBootstrapLocked(bootstrap, scope: scope) }
             if let host = envelope.hostPreferences { try VortxNativeHostPreferences.validateSealed(host, scope: scope) }
             return envelope
         }

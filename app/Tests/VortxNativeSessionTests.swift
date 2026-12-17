@@ -2062,6 +2062,39 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         try coldStore.rememberAuthenticatedScope(scope)
         let offlineRecovery = try coldStore.recovery(account: scope.account)
         check(offlineRecovery?.scope == scope && offlineRecovery?.state == before && offlineRecovery?.bootstrap == archive)
+        // A successful inspection is reusable only for the exact archive. Even a same-length
+        // replacement sealed under the original key must be inspected by both readers.
+        do {
+            let file = stateFiles[0]
+            let original = try Data(contentsOf: file)
+            let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: original), using: key, authenticating: scope.authenticatedData)
+            var fields = try JSONSerialization.jsonObject(with: plain) as! [String: Any]
+            func replace() throws {
+                let data = try JSONSerialization.data(withJSONObject: fields)
+                try AES.GCM.seal(data, using: key, authenticating: scope.authenticatedData).combined!.write(to: file, options: .atomic)
+            }
+            var invalid = archive
+            invalid[invalid.startIndex] = 0x5b // "[" in place of the opening "{"
+            fields["bootstrap"] = invalid.base64EncodedString()
+            try replace()
+            for _ in 0..<2 {
+                do { _ = try coldStore.readOwnerHistory(scope: scope); fatalError("unchecked replacement archive") } catch {}
+                do { _ = try coldStore.read(scope: scope); fatalError("invalid archive considered inspected") } catch {}
+            }
+            fields["bootstrap"] = archive.base64EncodedString()
+            fields["state"] = "{}"
+            try replace()
+            do { _ = try coldStore.read(scope: scope); fatalError("inspected archive admitted invalid state") } catch {}
+            fields["state"] = before
+            fields["hostPreferences"] = Data("invalid".utf8).base64EncodedString()
+            try replace()
+            do { _ = try coldStore.read(scope: scope); fatalError("inspected archive admitted invalid host") } catch {}
+            do { _ = try coldStore.readOwnerHistory(scope: scope); fatalError("typed read admitted invalid host") } catch {}
+            try original.write(to: file, options: .atomic)
+            check(try coldStore.read(scope: scope) == before)
+            check(try coldStore.readOwnerHistory(scope: scope)?.snapshot == Data(before.utf8))
+            print("Cold checkpoint: changed archive, repeated refusal, separate state and host checks passed")
+        }
         check(try coldStore.recovery(account: "other-account") == nil)
         do { _ = try coldStore.authenticatedCheckpoint(scope: changedOwner); fatalError("authenticated locator owner replaced") } catch {}
         try coldStore.commit(before, scope: scope)
