@@ -50,6 +50,8 @@ import com.vortx.android.player.DownloadCaptionRenderer
 import com.vortx.android.player.StreamSubtitleRenderer
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.PlaybackSeekReceipt
+import com.vortx.android.player.boundedSeekBy
+import com.vortx.android.player.followUpSeekMs
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.MpvStartupSample
@@ -470,11 +472,16 @@ class MpvPlayer private constructor(
     private fun issueSeek(milliseconds: Long, relative: Boolean) {
         withPlaybackClock {
             synchronized(prefetchLock) {
-                val target = if (relative) {
+                val state = _state.value
+                // A second relative command can run against the clock from before the first seek.
+                // Replace only that in-flight command with the accumulated absolute destination.
+                val followUp = if (relative) state.followUpSeekMs(milliseconds) else null
+                val nativeRelative = relative && followUp == null
+                val target = if (nativeRelative) {
                     mpv.getPropertyDouble(PROP_TIME_POS)?.takeIf { it.isFinite() && it >= 0.0 }
-                        ?.let { (it * 1000).toLong() + milliseconds }
-                } else milliseconds
-                if (mpv.seek(milliseconds, relative)) {
+                        ?.let { boundedSeekBy((it * 1000).toLong(), milliseconds, state.durationMs) }
+                } else followUp ?: milliseconds
+                if (mpv.seek(followUp ?: milliseconds, nativeRelative)) {
                     startupSample = null
                     keptOpenPosition.commandAccepted()
                     val revision = seekReceipt.begin()
@@ -1151,9 +1158,9 @@ class MpvPlayer private constructor(
     }
 
     override fun seekBy(deltaMs: Long) {
-        seekLeavesPrefetchCache(_state.value.positionMs / 1000.0 + deltaMs / 1000.0)
-        // mpv's own relative seek: exact against mpv's true position (the observed time-pos can lag up
-        // to a second behind) and natively clamped to [0, duration], so no state math here.
+        val state = _state.value
+        val destination = state.followUpSeekMs(deltaMs) ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)
+        seekLeavesPrefetchCache(destination / 1000.0)
         issueSeek(deltaMs, relative = true)
     }
 

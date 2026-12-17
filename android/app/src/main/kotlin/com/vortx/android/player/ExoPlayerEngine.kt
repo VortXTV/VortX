@@ -1144,10 +1144,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
 
     override fun seekBy(deltaMs: Long) {
         if (!canControlPlayback()) return
-        // Native relative seek off the player's OWN currentPosition (the sampled state can lag a poll
-        // tick), clamped to the known duration when there is one.
-        val upper = player.duration.let { if (it == C.TIME_UNSET) Long.MAX_VALUE else it }
-        seekTo((player.currentPosition + deltaMs).coerceIn(0L, upper))
+        val origin = _state.value
+        seekTo(origin.followUpSeekMs(deltaMs) ?: boundedSeekBy(player.currentPosition, deltaMs, player.duration))
     }
     override fun setPlaybackSpeed(speed: Float) { player.setPlaybackSpeed(speed.coerceIn(MIN_SPEED, MAX_SPEED)) }
 

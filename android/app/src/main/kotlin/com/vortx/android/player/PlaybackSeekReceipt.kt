@@ -60,3 +60,13 @@ internal class PlaybackSeekReceipt {
         return true
     }
 }
+
+/** Use the latest accepted command as an input cursor only. Playback history still needs a real landing. */
+internal fun PlayerState.followUpSeekMs(deltaMs: Long): Long? =
+    if (seekPending && seekTargetMs != null) boundedSeekBy(seekTargetMs, deltaMs, durationMs) else null
+
+internal fun boundedSeekBy(positionMs: Long, deltaMs: Long, durationMs: Long): Long {
+    val end = if (durationMs > 0) durationMs else Long.MAX_VALUE
+    val start = positionMs.coerceIn(0L, end)
+    return start + deltaMs.coerceIn(-start, end - start)
+}

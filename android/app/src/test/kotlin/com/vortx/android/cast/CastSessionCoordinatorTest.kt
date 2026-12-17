@@ -326,6 +326,24 @@ class CastSessionCoordinatorTest {
         assertNull(source.coordinator.confirmed("other-episode"))
     }
 
+    @Test fun repeatedReceiverPressesUseThePendingTargetButOnlyPublishTheConfirmedPoint() {
+        val f = Fixture().active()
+        val session = f.coordinator
+        fun press(delta: Long, now: Long): Long? = session.relativeTarget(delta)?.let { session.seek(it, now) }
+        assertEquals(310_000L, press(10_000L, 10L))
+        assertEquals(320_000L, press(10_000L, 20L))
+        f.status(session.binding!!, "load-A", 310_000L, now = 30L)
+        assertEquals(300_000L, session.point!!.positionMs)
+        assertEquals(330_000L, press(10_000L, 40L))
+        f.status(session.binding!!, "load-A", 330_100L, now = 50L)
+        assertEquals(320_100L, press(-10_000L, 60L))
+        assertEquals(2_000_000L, press(Long.MAX_VALUE, 70L))
+        assertEquals(0L, press(Long.MIN_VALUE, 80L))
+        session.retire(false)
+        assertNull(session.relativeTarget(10_000))
+        assertEquals(330_100L, session.takeResume("owner")!!.positionMs)
+    }
+
     @Test fun `unconfirmed near-end seek is never the final history or local resume point`() {
         val f = Fixture().active()
         assertEquals(1_999_000L, f.coordinator.seek(1_999_000L, 100L))

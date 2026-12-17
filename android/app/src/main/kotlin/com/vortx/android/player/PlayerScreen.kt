@@ -1196,12 +1196,13 @@ fun PlayerScreen(
     fun userSeekLocalBy(deltaMs: Long) {
         invalidateDownloadedEnd()
         val state = engine.state.value
-        val boundedDelta = deltaMs.coerceIn(-86_400_000L, 86_400_000L)
-        val predicted = (state.positionMs.coerceIn(0, 86_400_000) + boundedDelta)
-            .coerceIn(0, state.durationMs.takeIf { it > 0L }?.coerceAtMost(86_400_000) ?: 86_400_000)
         invalidateAutoSkipPending(state.positionMs)
         skipSeekRevision++
         engine.seekBy(deltaMs)
+        val after = engine.state.value
+        if (after.seekRevision == state.seekRevision) return
+        val predicted = (after.seekTargetMs ?: after.seekLandingMs
+            ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)).coerceIn(0L, 86_400_000L)
         subtitleTimingSeeks.tryEmit(predicted)
         partyPublisher.get()?.invoke("seek", predicted)
     }

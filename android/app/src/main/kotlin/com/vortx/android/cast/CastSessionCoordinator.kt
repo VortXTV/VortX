@@ -1,5 +1,6 @@
 package com.vortx.android.cast
 
+import com.vortx.android.player.boundedSeekBy
 import java.security.MessageDigest
 
 private fun castContentDigest(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
@@ -285,6 +286,12 @@ internal class CastSessionCoordinator(
         // Always forward the last CONFIRMED point. A pause/exit between periodic ticks must save it;
         // neither an approximate clock nor an unconfirmed seek target can promote watched state.
         timeline(CastTimelineUpdate(active.point, remoteActive = true, resumePositionMs = null))
+    }
+    fun relativeTarget(deltaMs: Long): Long? {
+        val active = load ?: return null
+        val point = active.point ?: return null
+        if (!canControl) return null
+        return boundedSeekBy(active.seekTarget ?: point.positionMs, deltaMs, point.durationMs)
     }
     fun seek(target: Long, now: Long): Long? {
         val active = load ?: return null

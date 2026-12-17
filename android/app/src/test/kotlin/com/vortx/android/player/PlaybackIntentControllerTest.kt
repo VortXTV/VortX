@@ -457,6 +457,23 @@ class PlaybackIntentControllerTest {
         assertEquals("play", engine.actions.last())
     }
 
+    @Test fun repeatedRemotePressesUseTheOutstandingTargetUntilTheClockSettles() {
+        val engine = RecordingEngine()
+        val pending = PlayerState(positionMs = 40_000, durationMs = 120_000, seekPending = true, seekTargetMs = 50_000)
+        engine.state.value = pending
+        engine.seekBy(10_000)
+        assertEquals(60_000L, engine.requested)
+        engine.seekBy(-10_000)
+        assertEquals(40_000L, engine.requested)
+        engine.state.value = pending.copy(positionMs = 53_000, seekPending = false)
+        engine.seekBy(10_000)
+        assertEquals(63_000L, engine.requested)
+        engine.seekBy(Long.MAX_VALUE)
+        assertEquals(120_000L, engine.requested)
+        engine.seekBy(Long.MIN_VALUE)
+        assertEquals(0L, engine.requested)
+    }
+
     private class RecordingEngine : PlayerEngine {
         override val state = MutableStateFlow(PlayerState())
         val actions = mutableListOf<String>()
@@ -464,7 +481,8 @@ class PlaybackIntentControllerTest {
         override fun play() { actions += "play" }
         override fun pause() { actions += "pause" }
         override fun togglePause() = Unit
-        override fun seekTo(positionMs: Long) = Unit
+        var requested: Long? = null
+        override fun seekTo(positionMs: Long) { requested = positionMs }
         override fun setPlaybackSpeed(speed: Float) = Unit
         override fun selectAudioTrack(id: Int) = Unit
         override fun selectSubtitleTrack(id: Int?) = Unit

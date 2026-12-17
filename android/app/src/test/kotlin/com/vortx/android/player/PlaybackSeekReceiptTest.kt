@@ -1,11 +1,26 @@
 package com.vortx.android.player
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackSeekReceiptTest {
     private val receipt = PlaybackSeekReceipt()
+
+    @Test fun relativeBurstsStopAtTheEdgesAndReleaseTheCursorWhenPlaybackLands() {
+        val first = PlayerState(positionMs = 170_000, durationMs = 200_000)
+        assertNull(first.followUpSeekMs(10_000))
+        val inFlight = first.copy(seekPending = true, seekTargetMs = 180_000)
+        assertEquals(190_000L, inFlight.followUpSeekMs(10_000))
+        assertEquals(200_000L, inFlight.followUpSeekMs(Long.MAX_VALUE))
+        assertEquals(0L, inFlight.followUpSeekMs(Long.MIN_VALUE))
+        assertEquals(170_000L, inFlight.followUpSeekMs(-10_000))
+        assertNull(inFlight.copy(seekPending = false).followUpSeekMs(10_000))
+        assertNull(inFlight.copy(seekTargetMs = null).followUpSeekMs(-10_000))
+        assertEquals(Long.MAX_VALUE, boundedSeekBy(Long.MAX_VALUE - 1, 10_000, 0))
+    }
     private fun command(target: Long? = null) = PlayerState(seekRevision = receipt.begin(target), seekPending = true)
 
     @Test fun media3RequiresRenderOrReadyAfterMotionAndTheCurrentDestination() {

@@ -245,8 +245,7 @@ class CastManager(appContext: Context) {
         publish(); requestStatus()
     }
     fun seekBy(deltaMs: Long) {
-        val point = coordinator.point ?: return
-        seekTo((point.positionMs + deltaMs).coerceIn(0L, point.durationMs))
+        coordinator.relativeTarget(deltaMs)?.let(::seekTo)
     }
     fun stopCasting() {
         val owned = ownsCurrentMedia()
