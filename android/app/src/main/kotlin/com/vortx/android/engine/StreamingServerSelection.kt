@@ -99,6 +99,10 @@ class StreamingServerRoute private constructor(
     }
 }
 
+// Keep the suspend reference outside the default argument for Kotlin 2.4.x JVM lowering.
+private val prepareStreamingServerFile: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile =
+    StreamingServerTransport::prepare
+
 /** Common producer used by the actual native resolver; tests inject only the HTTP preparation effect. */
 internal suspend fun resolveSelectedStreamingServerTorrent(
     selection: ChosenStreamingServer,
@@ -107,7 +111,7 @@ internal suspend fun resolveSelectedStreamingServerTorrent(
     title: String,
     isCurrent: () -> Boolean,
     playbackIsCurrent: () -> Boolean,
-    prepare: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile = StreamingServerTransport::prepare,
+    prepare: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile = prepareStreamingServerFile,
 ): Playable {
     fun requireCurrent() {
         if (!selection.isCurrent() || !isCurrent() || !playbackIsCurrent())
