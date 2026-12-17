@@ -66,7 +66,7 @@ struct GoogleCastPlaybackOverlay: View {
                     Text("Reconnecting to receiver…").font(.body)
                 } else {
                     HStack(spacing: 32) {
-                        Button { manager.seek(to: max(0, manager.state.position - 10)) } label: {
+                        Button { manager.seek(by: -10) } label: {
                             Image(systemName: "gobackward.10").font(.largeTitle).frame(width: 60, height: 60)
                                 .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip back 10 seconds")
@@ -75,7 +75,7 @@ struct GoogleCastPlaybackOverlay: View {
                                 .font(.largeTitle).frame(width: 60, height: 60)
                                 .vortxGlassControl(in: Circle())
                         }.accessibilityLabel(manager.state.paused ? "Play" : "Pause")
-                        Button { manager.seek(to: manager.state.position + 10) } label: {
+                        Button { manager.seek(by: 10) } label: {
                             Image(systemName: "goforward.10").font(.largeTitle).frame(width: 60, height: 60)
                                 .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip forward 10 seconds")

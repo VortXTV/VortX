@@ -12097,7 +12097,7 @@ struct PlayerScreen: View {
 
     private func seekBy(_ delta: Double) {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { googleCast.seek(to: max(0, currentTime + delta)); return }
+        if googleCast.state.owned { googleCast.seek(by: delta); return }
         #endif
         if handleDeferredResumeUserSeek(.relative(delta)) { scheduleHide(); return }
         let target = min(max(currentTime + delta, 0), max(duration - 1, 0))

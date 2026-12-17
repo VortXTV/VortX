@@ -81,6 +81,12 @@ struct GoogleCastPlaybackPolicy {
         guard freshAfterAcknowledgement, acknowledgedPauseGeneration == pauseGeneration else { return }
         if pendingPaused == paused { pendingPaused = nil }
     }
+    /// Repeated presses follow the last requested jump. Only a receiver sample may advance history.
+    func relativeTarget(by seconds: Double) -> Double? {
+        guard owner != nil, seconds.isFinite else { return nil }
+        let limit = duration > 0 ? duration : 604800
+        return min(limit, max(0, resumePosition + seconds))
+    }
     mutating func seek(_ target: Double) -> Bool {
         guard owner != nil, target.isFinite, target >= 0, target <= 604800 else { return false }
         pendingSeek = duration > 0 ? min(target, duration) : target

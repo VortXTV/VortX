@@ -299,6 +299,10 @@ import UIKit
         transportRequestBinding = requestBinding
         transportRequest?.delegate = self
     }
+    func seek(by seconds: Double) {
+        guard let target = policy.relativeTarget(by: seconds) else { return }
+        seek(to: target)
+    }
     func seek(to position: Double) {
         guard let client = currentCommandClient(), policy.seek(position) else { return }
         let options = GCKMediaSeekOptions(); options.interval = policy.resumePosition
