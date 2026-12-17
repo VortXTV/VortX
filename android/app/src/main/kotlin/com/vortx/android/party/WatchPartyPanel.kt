@@ -98,6 +98,7 @@ import com.vortx.android.party.WatchPartyClientSession.UiState.Phase
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.LocalVortXColors
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.theme.rememberGlassOpaque
@@ -128,9 +129,10 @@ internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifi
         else if (compact) " · ${state.members}" else " · ${state.members} joined"
     Button(
         onClick = open,
+        elevation = ButtonDefaults.elevatedButtonElevation(),
         colors = ButtonDefaults.buttonColors(
-            containerColor = VortXTheme.colors.control,
-            disabledContainerColor = VortXTheme.colors.control,
+            containerColor = VortXTheme.colors.artworkFill(),
+            disabledContainerColor = VortXTheme.colors.artworkFill(),
             contentColor = Color.White,
         ),
         border = if (focused) BorderStroke(3.dp, Color.White) else BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),

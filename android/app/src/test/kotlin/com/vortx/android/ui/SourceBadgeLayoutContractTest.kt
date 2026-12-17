@@ -30,7 +30,8 @@ class SourceBadgeLayoutContractTest {
         assertTrue("Badges keep the spec order", order.map(cluster::indexOf).zipWithNext().all { (a, b) -> a < b })
         val facts = source.substringAfter("text = facts.joinToString").substringBefore("} else {")
         assertTrue("Active facts are bright and disabled metadata stays muted",
-            facts.contains("color = if (enabled) colors.textPrimary else colors.textTertiary"))
+            facts.contains("color = if (enabled) colors.textPrimary else colors.artworkDetail") &&
+                read(ui + "theme/VortXGlass.kt").contains("artworkDetail: Color get() = textPrimary.copy(alpha = .86f)"))
     }
 
     @Test

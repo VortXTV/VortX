@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.artworkDetail
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlassChip
 
@@ -63,7 +64,7 @@ fun Chip(
         label = "chipScale",
     )
     val textColor = when {
-        !enabled -> colors.textTertiary
+        !enabled -> colors.artworkDetail
         selected -> colors.glassAction(VortXGlass.chipSelectedAlpha, accent).ink
         else -> colors.textPrimary
     }

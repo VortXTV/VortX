@@ -186,6 +186,8 @@ import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.artworkFill
+import com.vortx.android.ui.theme.sourceNotice
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.vortxGlassChip
@@ -1218,7 +1220,7 @@ private fun mergeSimilar(
 private fun TrailerHeroButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
-            .vortxGlass(shape = VortXShapes.control, fillAlpha = VortXGlass.pillFillAlpha, shadow = VortXGlass.Shadow.pill)
+            .vortxGlass(shape = VortXShapes.control, fill = VortXTheme.colors.artworkFill(), shadow = VortXGlass.Shadow.pill)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 24.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1259,7 +1261,7 @@ private fun BackChip(onBack: () -> Unit, modifier: Modifier = Modifier) {
             // The chip is chrome, distinct from the backdrop art below it, which stays clean.
             .vortxGlass(
                 shape = VortXShapes.chip,
-                fillAlpha = VortXGlass.navigationFillAlpha,
+                fill = VortXTheme.colors.artworkFill(VortXGlass.navigationFillAlpha),
                 highlight = 0.35f,
                 shadow = VortXGlass.Shadow.pill,
             ),
@@ -1708,7 +1710,7 @@ private fun DetailOverflowChip(onShare: () -> Unit, modifier: Modifier = Modifie
             .padding(VortXTheme.spacing.md)
             .vortxGlass(
                 shape = VortXShapes.chip,
-                fillAlpha = VortXGlass.navigationFillAlpha,
+                fill = VortXTheme.colors.artworkFill(VortXGlass.navigationFillAlpha),
                 highlight = 0.35f,
                 shadow = VortXGlass.Shadow.pill,
             ),
@@ -2693,12 +2695,13 @@ private fun SourcesSection(
                 }
                 library?.let { it.filter.Control(tv = false, visible = listed != null, onManual = onLibraryCheck) }
                 failure?.let {
-                    Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.danger))
+                    Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textPrimary),
+                        modifier = Modifier.sourceNotice(VortXTheme.colors.danger))
                 }
-                // The offline-download status line (long-press a source -> Download): a transient confirmation
-                // or the resolver's honest failure, in the accent tone so it reads as info, not error.
+                // Keep the accent on the edge so light profiles can read the download notice.
                 downloadNotice?.let {
-                    Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.accent))
+                    Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textPrimary),
+                        modifier = Modifier.sourceNotice(VortXTheme.colors.accent))
                 }
                 if (result != null && serverOnly && facetCount == 0) {
                     Text("No matching server copies. Choose Show all matches to return.", style = VortXTheme.type.body)
@@ -2750,7 +2753,10 @@ private fun SourcesSection(
                         sorted.take(take).forEach row@ { source ->
                             val notice = source.archiveNotice
                             if (notice != null) {
-                                Text(notice, modifier = Modifier.fillMaxWidth().padding(12.dp))
+                                Text(notice, color = VortXTheme.colors.textPrimary, modifier = Modifier.fillMaxWidth()
+                                    .vortxGlass(VortXShapes.control, fill = VortXTheme.colors.artworkFill(VortXGlass.sourceFillAlpha),
+                                        shadow = VortXGlass.Shadow.card)
+                                    .padding(12.dp))
                                 return@row
                             }
                             val facts = remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
@@ -2819,7 +2825,7 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onToggle)
-            .vortxGlass(VortXShapes.chip, fillAlpha = VortXGlass.sourceFillAlpha,
+            .vortxGlass(VortXShapes.chip, fill = VortXTheme.colors.artworkFill(VortXGlass.sourceFillAlpha),
                 highlight = 0.28f, shadow = VortXGlass.Shadow.disc)
             .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),

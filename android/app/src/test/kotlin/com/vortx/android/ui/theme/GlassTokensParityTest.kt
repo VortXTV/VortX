@@ -56,6 +56,35 @@ class GlassTokensParityTest {
     }
 
     @Test
+    fun idleArtworkLabelsAndNestedSourceBadgesKeepTheirContrastAcrossFrames() {
+        val palette = vortxColors(VortXAccents.default, oled = true)
+        val backdrops = listOf(Color.Yellow, Color.White, Color.Black, Color.Blue, Color(0xFFFFDB00))
+        val accents = VortXAccents.curated.map { it.base } + listOf(Color.White, Color.Yellow, Color.Black)
+        for (alpha in listOf(VortXGlass.pillFillAlpha, VortXGlass.sourceFillAlpha)) {
+            var worst = Float.MAX_VALUE
+            for (accent in accents) {
+                val idle = VortXGlass.artworkControl(false, palette.surface1, accent, alpha)
+                assertTrue(idle.alpha > 0f && idle.alpha < 1f)
+                assertEquals(palette.surface1, VortXGlass.artworkControl(true, palette.surface1, accent, alpha))
+                for (backdrop in backdrops) {
+                    val row = idle.compositeOver(backdrop)
+                    val badge = VortXGlass.fill(accent, VortXGlass.badgeFillAlpha).compositeOver(row)
+                    for (background in listOf(row, badge)) {
+                        val ink = palette.textPrimary
+                        val ratio = contrast(VortXGlass.Action(background, ink), backdrop)
+                        worst = minOf(worst, ratio)
+                    }
+                    val detail = palette.artworkDetail
+                    val quiet = detail.compositeOver(row)
+                    worst = minOf(worst, contrast(VortXGlass.Action(row, quiet), backdrop))
+                }
+            }
+            println("idle profile tint $alpha worst label contrast $worst")
+            assertTrue("idle profile tint $alpha worst label contrast $worst", worst >= 4.5f)
+        }
+    }
+
+    @Test
     fun theSameSelectedAndPrimaryInkWorksOnDarkAndBrightVideoWithoutSamplingFrames() {
         val profiles = listOf(VortXAccents.royal, VortXAccents.crimson) + VortXAccents.curated
         for (profile in profiles.distinct()) for (oled in listOf(true, false)) {

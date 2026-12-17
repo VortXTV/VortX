@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -43,6 +44,12 @@ object VortXGlass {
     fun opaque(highContrast: Boolean, glassEnabled: Boolean): Boolean = highContrast || !glassEnabled
     fun control(opaque: Boolean, fallback: Color, accent: Color, alpha: Float = pillFillAlpha): Color =
         if (opaque) fallback.copy(alpha = 1f) else fill(accent, alpha)
+
+    // Compose the dark glass and profile tint once, without sampling the underlying artwork.
+    // Even a white frame and white tint stay below 36% sRGB behind the light labels.
+    internal fun artworkControl(opaque: Boolean, fallback: Color, accent: Color, alpha: Float): Color =
+        if (opaque) fallback.copy(alpha = 1f)
+        else scrimColor.copy(alpha = .65f).compositeOver(fill(accent, alpha))
 
     // Only selected and primary actions use the full accent when transparency is disabled.
     fun action(opaque: Boolean, accent: Color, alpha: Float, backdrop: Color): Action {
@@ -235,6 +242,17 @@ internal fun VortXColors.resolveGlassAction(
 internal fun VortXColors.glassFill(alpha: Float): Color =
     VortXGlass.control(rememberGlassOpaque(), surface1, accent, alpha)
 
+@Composable
+internal fun VortXColors.artworkFill(alpha: Float = VortXGlass.pillFillAlpha): Color =
+    VortXGlass.artworkControl(rememberGlassOpaque(), surface1, accent, alpha)
+
+internal val VortXColors.artworkDetail: Color get() = textPrimary.copy(alpha = .86f)
+
+@Composable
+internal fun Modifier.sourceNotice(edge: Color): Modifier =
+    vortxGlass(VortXShapes.control, fill = VortXTheme.colors.artworkFill(VortXGlass.sourceFillAlpha),
+        activeFill = edge, shadow = VortXGlass.Shadow.disc).padding(horizontal = 10.dp, vertical = 6.dp)
+
 /** A single accessible glyph with a small downward shadow. No offscreen blur of the video or row. */
 @Composable
 internal fun GlassIcon(
@@ -298,7 +316,7 @@ internal fun GlassDropdownMenu(
         onDismissRequest = onDismissRequest,
         modifier = modifier,
         shape = shape,
-        containerColor = VortXTheme.colors.glassFill(fillAlpha),
+        containerColor = VortXTheme.colors.artworkFill(fillAlpha),
         border = BorderStroke(1.dp, VortXGlass.highlightBrush(.32f)),
         shadowElevation = VortXGlass.Shadow.disc.elevation,
         content = content,
@@ -347,7 +365,7 @@ fun Modifier.vortxGlassChip(
 ): Modifier = vortxGlass(
     shape = VortXShapes.chip,
     fill = if (selected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, tint).fill
-        else VortXTheme.colors.glassFill(idleAlpha),
+        else VortXTheme.colors.artworkFill(idleAlpha),
     shadow = VortXGlass.Shadow.disc,
     activeFill = if (selected) edge else null,
 )

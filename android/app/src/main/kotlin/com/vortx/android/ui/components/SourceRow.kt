@@ -33,6 +33,8 @@ import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlass
 
@@ -93,7 +95,7 @@ fun SourceRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .vortxGlass(VortXShapes.card, fillAlpha = VortXGlass.sourceFillAlpha,
+            .vortxGlass(VortXShapes.card, fill = colors.artworkFill(VortXGlass.sourceFillAlpha),
                 highlight = 0.28f, shadow = VortXGlass.Shadow.card)
             .semantics {
                 contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)
@@ -112,7 +114,7 @@ fun SourceRow(
         Icon(
             imageVector = if (isTorrent) VortXIcons.arrowDownCircle else VortXIcons.playCircle,
             contentDescription = null,
-            tint = if (enabled) colors.textPrimary else colors.textTertiary,
+            tint = if (enabled) colors.textPrimary else colors.artworkDetail,
         )
         Column(
             modifier = Modifier.weight(1f),
@@ -141,7 +143,7 @@ fun SourceRow(
                 if (art == null) {
                     Text(
                         text = facts.joinToString(" · "),
-                        style = VortXTheme.type.label.copy(color = if (enabled) colors.textPrimary else colors.textTertiary),
+                        style = VortXTheme.type.label.copy(color = if (enabled) colors.textPrimary else colors.artworkDetail),
                     )
                 } else {
                     FlowRow(
@@ -156,7 +158,7 @@ fun SourceRow(
                 Text(
                     text = sourceAuthoredText(title, description),
                     modifier = Modifier.clearAndSetSemantics {},
-                    style = VortXTheme.type.cardTitle.copy(color = if (enabled) colors.textPrimary else colors.textTertiary),
+                    style = VortXTheme.type.cardTitle.copy(color = if (enabled) colors.textPrimary else colors.artworkDetail),
                 )
             }
         }

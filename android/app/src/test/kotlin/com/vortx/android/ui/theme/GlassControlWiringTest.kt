@@ -111,6 +111,35 @@ class GlassControlWiringTest {
         assertTrue("selected = cancelActionSelected" in skip && "onCancel(active)" in skip)
     }
 
+    @Test fun artworkControlsKeepTheirLiftAndDoNotSampleThePicture() {
+        val glass = source("ui/theme/VortXGlass")
+        val chip = glass.substringAfter("fun Modifier.vortxGlassChip(").substringBefore("fun Modifier.vortxGlassRow(")
+        assertTrue("glassAction(" in chip && "artworkFill(" in chip && "Shadow.disc" in chip)
+        assertTrue("artworkFill(" in glass.substringAfter("fun GlassDropdownMenu(").substringBefore("\n}"))
+        val tv = source("ui/tv/TvComponents").substringAfter("fun TvFilterChip(").substringBefore("\n}")
+        assertTrue("selection?.fill ?: colors.artworkFill(" in tv && "focusedContainerColor = fill" in tv &&
+            "selection?.ink" in tv && "vortxControlLift(" in tv && "this.selected = selected" in tv)
+        for (path in listOf("ui/components/SourceRow", "ui/tv/TvSourceList", "ui/screens/DetailScreen",
+            "party/WatchPartyPanel", "ui/tv/TvShell")) {
+            val host = source(path)
+            assertTrue(path, "artworkFill(" in host)
+            assertFalse(path, ".blur(" in host.substringAfter("fun TvSourceDepthRow(").substringBefore("\n}"))
+        }
+    }
+
+    @Test fun searchAndWaitTextShareTheSourceSurface() {
+        for (name in listOf("SourceSearchField", "TorBoxWaitStrip")) {
+            val host = source("ui/components/$name")
+            assertTrue(name, "artworkFill(" in host && "artworkDetail" in host)
+        }
+        val filter = source("ui/components/SourceQuickFilterControls")
+        assertTrue("GlassDropdownMenu(" in filter && "vortxMenuChoice(" in filter && "choice?.ink" in filter)
+        for (name in listOf("ui/tv/TvSourceList", "ui/screens/DetailScreen")) {
+            val notice = source(name).substringAfter("downloadNotice?.let {").substringBefore("\n            }")
+            assertTrue(name, "sourceNotice(" in notice)
+        }
+    }
+
     @Test fun sourceAndEpisodeSurfacesUseDedicatedContrastOnBothLayouts() {
         for (path in listOf("ui/components/SourceRow", "ui/screens/DetailScreen", "ui/tv/TvSourceList")) {
             assertTrue(path, "VortXGlass.sourceFillAlpha" in source(path))

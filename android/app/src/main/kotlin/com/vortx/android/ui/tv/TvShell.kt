@@ -67,6 +67,7 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
@@ -488,17 +489,18 @@ internal fun TvWatchPartyAction(room: WatchPartyRoom) {
     val state by room.session.state.collectAsStateWithLifecycle()
     var focused by remember(room) { mutableStateOf(false) }
     val ink = if (focused) Color.White else VortXTheme.colors.textPrimary
+    val fill = VortXTheme.colors.artworkFill()
     Surface(
         onClick = room::open,
         modifier = Modifier.vortxControlLift(VortXShapes.pill).onFocusChanged { focused = it.isFocused }
             .semantics { stateDescription = state.partyActionDescription },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = VortXTheme.colors.control,
+            containerColor = fill,
             contentColor = Color.White,
-            focusedContainerColor = VortXTheme.colors.control,
+            focusedContainerColor = fill,
             focusedContentColor = Color.White,
-            disabledContainerColor = VortXTheme.colors.control,
+            disabledContainerColor = fill,
         ),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)), shape = VortXShapes.pill),

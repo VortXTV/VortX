@@ -115,7 +115,9 @@ import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
-import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.artworkFill
+import com.vortx.android.ui.theme.sourceNotice
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -608,14 +610,13 @@ private fun TvSourceResultsList(
 
         failure?.let {
             item(key = "sources-failure") {
-                Text(text = it, style = VortXTheme.type.label.copy(color = colors.danger))
+                Text(text = it, style = VortXTheme.type.label, modifier = Modifier.sourceNotice(colors.danger))
             }
         }
-        // The offline-download status line (long-press a source -> Download): a transient confirmation or the
-        // resolver's honest failure, in the accent tone so it reads as info, not error.
+        // Keep the accent on the edge so light profiles can read the download notice.
         downloadNotice?.let {
             item(key = "sources-download-notice") {
-                Text(text = it, style = VortXTheme.type.label.copy(color = colors.accent))
+                Text(text = it, style = VortXTheme.type.label, modifier = Modifier.sourceNotice(colors.accent))
             }
         }
 
@@ -770,7 +771,8 @@ private fun TvTorBoxWaitStrip(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.control, VortXShapes.control)
+            .vortxControlLift(VortXShapes.control)
+            .background(colors.artworkFill(VortXGlass.sourceFillAlpha), VortXShapes.control)
             .border(1.dp, tint.copy(alpha = 0.5f), VortXShapes.control)
             .padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -782,7 +784,7 @@ private fun TvTorBoxWaitStrip(
             Icon(torBoxWaitIcon(row.tone), contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
             Column {
                 Text(text = row.headline, style = VortXTheme.type.label.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold))
-                row.detail?.let { Text(text = it, style = VortXTheme.type.label.copy(color = colors.textSecondary)) }
+                row.detail?.let { Text(text = it, style = VortXTheme.type.label.copy(color = colors.artworkDetail)) }
             }
         }
         row.fraction?.let { fraction ->
@@ -820,7 +822,7 @@ private fun TvTorBoxWaitStrip(
 private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -> Unit, onFocused: () -> Unit) {
     val colors = VortXTheme.colors
     val action = colors.glassAction()
-    val ink = if (enabled) action.ink else colors.textTertiary
+    val ink = if (enabled) action.ink else colors.artworkDetail
     // The viewer's own media server is instant because it is theirs, not a cache: no Instant tag.
     val cached = StreamRanking.isCachedSource(source) && !source.isMediaServer
     Surface(
@@ -834,7 +836,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
             contentColor = ink,
             focusedContainerColor = action.fill,
             focusedContentColor = ink,
-            disabledContainerColor = colors.control,
+            disabledContainerColor = colors.artworkFill(VortXGlass.sourceFillAlpha),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(
@@ -872,7 +874,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                 val art = LocalBadgeArt.current
                 if (art == null) TvSourceBadge(text = "Instant", tint = Color.Transparent, onTint = ink)
                 else SourceBadge(art, "cached", "showsCached on Android TV",
-                    (if (enabled) action.fill else colors.control).compositeOver(colors.surface1))
+                    (if (enabled) action.fill else colors.artworkFill(VortXGlass.sourceFillAlpha)).compositeOver(colors.surface1))
             }
         }
     }
@@ -1022,7 +1024,7 @@ private fun TvSourceControlsRow(
 @Composable
 private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onToggle: () -> Unit, modifier: Modifier = Modifier) {
     val colors = VortXTheme.colors
-    val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
+    val fill = colors.artworkFill(VortXGlass.sourceFillAlpha)
     Surface(
         onClick = onToggle,
         modifier = modifier.fillMaxWidth().vortxControlLift(VortXShapes.chip),
@@ -1032,13 +1034,13 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
             contentColor = colors.textPrimary,
             focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
-            disabledContainerColor = colors.control,
+            disabledContainerColor = fill,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(0.28f)), shape = VortXShapes.chip),
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(2.dp, colors.textPrimary),
                 shape = VortXShapes.chip,
             ),
         ),
@@ -1096,11 +1098,13 @@ private fun TvSourceDepthRow(
     val notice = source.archiveNotice
     if (notice != null) {
         var focused by remember { mutableStateOf(false) }
-        Text(notice, color = if (focused) colors.accentBright else colors.textSecondary,
-            modifier = Modifier.fillMaxWidth().onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onFocused()
-            }.focusable().padding(12.dp))
+        Text(notice, color = if (focused) colors.textPrimary else colors.artworkDetail,
+            modifier = Modifier.fillMaxWidth().vortxControlLift(VortXShapes.control)
+                .background(colors.artworkFill(VortXGlass.sourceFillAlpha), VortXShapes.control)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused()
+                }.focusable().padding(12.dp))
     } else {
         val art = LocalBadgeArt.current
         // One reading per row, recomputed only when the source or the installed preference reading changes.
@@ -1123,7 +1127,7 @@ private fun TvSourceDepthRow(
             release?.let(::sourceRowSpokenRelease),
         ).joinToString(", ")
         var focused by remember { mutableStateOf(false) }
-        val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
+        val fill = colors.artworkFill(VortXGlass.sourceFillAlpha)
         Box {
             Surface(
                 onClick = { onPlay(source) },
@@ -1146,20 +1150,20 @@ private fun TvSourceDepthRow(
                     contentColor = colors.textPrimary,
                     focusedContainerColor = fill,
                     focusedContentColor = colors.textPrimary,
-                    disabledContainerColor = colors.control,
+                    disabledContainerColor = fill,
                 ),
                 scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
                 border = ClickableSurfaceDefaults.border(
                     border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(0.28f)), shape = VortXShapes.control),
                     focusedBorder = Border(
-                        border = BorderStroke(2.dp, colors.accentBright),
+                        border = BorderStroke(2.dp, colors.textPrimary),
                         shape = VortXShapes.control,
                     ),
                 ),
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
                     tvSourceReleaseText(source, compact)?.let { releaseText ->
-                        Text(text = releaseText, style = VortXTheme.type.body, modifier = Modifier.clearAndSetSemantics {})
+                        Text(text = releaseText, style = VortXTheme.type.body.copy(color = colors.textPrimary), modifier = Modifier.clearAndSetSemantics {})
                     }
                     // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
                     // in the facts tail below, never here).
@@ -1196,7 +1200,7 @@ private fun TvSourceDepthRow(
                             }
                             Text(
                                 text = metaLine,
-                                style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                                style = VortXTheme.type.label.copy(color = colors.artworkDetail),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
@@ -1228,12 +1232,12 @@ private fun TvSourceDepthRow(
                                 TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.textPrimary)
                             }
                             if (pinned) {
-                                TvSourceBadge(text = "Pinned", tint = colors.control, onTint = colors.accentBright)
+                                TvSourceBadge(text = "Pinned", tint = colors.control, onTint = colors.textPrimary, edge = colors.accentBright)
                             }
                             if (art != null) {
                                 facts.pills.forEach { pill ->
                                     SourceBadge(art, "pill", pill, spokenByRow = true) {
-                                        TvSourceBadge(pill, colors.control, colors.textSecondary)
+                                        TvSourceBadge(pill, colors.control, colors.textPrimary)
                                     }
                                 }
                                 facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
@@ -1241,13 +1245,13 @@ private fun TvSourceDepthRow(
                                 TvSourceBadge(
                                     text = pill,
                                     tint = colors.control,
-                                    onTint = colors.textSecondary,
+                                    onTint = colors.textPrimary,
                                 )
                             }
                             if (art == null && facts.tvTail.isNotEmpty()) {
                                 Text(
                                     text = facts.tvTailLine,
-                                    style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                                    style = VortXTheme.type.label.copy(color = colors.artworkDetail),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.align(Alignment.CenterVertically),
