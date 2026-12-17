@@ -296,7 +296,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             // Diagnose an empty server table: log WHY we never key (the remaining culprits are a non-tt,
             // non-tmdb libraryId, e.g. kitsu:/paste-a-link, or a zero duration).
             if enabled, communityKey == nil {
-                VXProbe.log("tp", "community NOT keyed (need a tt-imdb id + duration>0): imdb=\(VXProbeRedaction.identityToken(imdbId)) dur=\(Int(duration))")
+                VXProbe.log("tp", "community NOT keyed (need a tt-imdb id + duration>0): imdb=\(VXProbeRedaction.identityToken(imdbId)) dur=\(duration)")
             }
             return
         }
@@ -508,6 +508,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// MAIN THREAD during scrubbing; that read+decode is now hopped off the main actor and the resolved frame
     /// is assigned back on the MainActor, gated by `showToken` so a stale late result can't overwrite a newer one.
     func show(time: Double) {
+        guard time.isFinite, time >= 0 else { clear(); return }
         // Retire queued I/O even when the newest preview resolves from community or memory.
         cancelPendingLocalRead()
         activeScrubTime = time; showToken &+= 1; pendingLocalReadToken = nil; image = nil
@@ -584,6 +585,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// JPEG was decoded on the UI thread, contributing to jank. Returns the decoded image, or nil when the JPEG
     /// failed to decode or the frame is near-black (unrendered) and should be dropped. Fail-soft: logs the drop.
     nonisolated static func decodeCapturedFrame(_ data: Data, at time: Double) -> ScrubImage? {
+        guard TrickplayTimeline.milliseconds(time) != nil else { return nil }
         guard let decoded = ScrubImage(data: data) else {
             VXProbe.log("tp", "dropping frame at \(Int(time))s: JPEG decode failed")
             return nil
@@ -646,7 +648,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// `decodeCapturedFrame` so only this small tail touches @MainActor state.
     func recordDecodedFrame(_ decoded: ScrubImage, data: Data, at time: Double,
                             captureSource: TrickplayCaptureSource? = nil) {
-        guard let key = localCacheKey, !key.isEmpty else { return }
+        guard let key = localCacheKey, !key.isEmpty, LocalTrickplayFramePolicy.bucketFor(time) != nil else { return }
         let capture = durableCaptureWrite(source: captureSource)
         Self.localFrameCache.store(image: decoded, data: data, for: key, time: time, capture: capture)
         // Keep a bounded sample spanning the whole observed timeline. Once the current validated fleet maximum
@@ -1021,7 +1023,10 @@ private enum LocalTrickplayFramePolicy {
     static let ttl: TimeInterval = 48 * 3600
     static let maxDiskBytes: Int64 = 256 * 1024 * 1024
 
-    static func bucketFor(_ time: Double) -> Int { Int(max(0, floor(time / bucketSeconds))) }
+    static func bucketFor(_ time: Double) -> Int? {
+        guard TrickplayTimeline.milliseconds(time) != nil else { return nil }
+        return Int(time / bucketSeconds)
+    }
 }
 
 /// Immutable scalar provenance crosses the existing serial I/O queue. Hashing and JSON/file work
@@ -1316,7 +1321,7 @@ private final class LocalTrickplayFrameCache {
 
     func store(image: ScrubImage, data: Data, for key: String, time: Double,
                capture: LocalTrickplayCaptureWrite? = nil) {
-        let bucket = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let bucket = LocalTrickplayFramePolicy.bucketFor(time) else { return }
         operations.append(.store(image: image, data: data, key: key, bucket: bucket,
                                  time: time, capture: capture))
         startNextOperation()
@@ -1333,12 +1338,13 @@ private final class LocalTrickplayFrameCache {
     }
 
     func exactMemoryImage(for key: String, time: Double) -> ScrubImage? {
-        memory.object(forKey: memKey(key, LocalTrickplayFramePolicy.bucketFor(time)))?.image
+        guard let bucket = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
+        return memory.object(forKey: memKey(key, bucket))?.image
     }
 
     /// Approximate in-memory placeholder. The disk lookup still checks for a closer at-or-before frame.
     func memoryImage(for key: String, time: Double) -> ScrubImage? {
-        let target = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
         let minBucket = max(0, target - LocalTrickplayFramePolicy.maxLookbackBuckets)
         for bucket in stride(from: target, through: minBucket, by: -1) {
             if let cached = memory.object(forKey: memKey(key, bucket)) { return cached.image }
@@ -1350,7 +1356,7 @@ private final class LocalTrickplayFrameCache {
     func nearestResidentImage(for key: String, time: Double, maxRadius: Int,
                               cancellation: TrickplayLocalReadLease? = nil) -> ScrubImage? {
         if cancellation?.isCancelled == true { return nil }
-        let target = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
         if let hit = memory.object(forKey: memKey(key, target)) { return hit.image }
         var radius = 1
         while radius <= maxRadius {
@@ -1431,7 +1437,7 @@ private final class LocalTrickplayFrameCache {
     /// actor-owned. The final hop occurs exactly once, not once for each primary or nearest-search bucket.
     func imageAsync(for key: String, time: Double, lease: TrickplayLocalReadLease,
                     completion: @escaping @MainActor (ScrubImage?) -> Void) {
-        let target = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { completion(nil); return }
         operations.append(.read(key: key, target: target, lease: lease, completion: completion))
         startNextOperation()
     }
