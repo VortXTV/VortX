@@ -339,14 +339,20 @@ object StreamRanking {
         fun retaining(previous: EpisodeFile?) = copy(grade = grade ?: previous?.grade, team = team ?: previous?.team)
     }
 
-    /** Restrict to explicit technical file tags. Never parse the playback link or a bare episode number. */
     internal fun episodeFile(stream: StreamSource): EpisodeFile {
         val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+        val file = mediaFileTags(base)
+        return if (file.grade != null) file else file.copy(grade = sourceGrade(technicalTags(signature(stream))))
+    }
+
+    /** Only explicit technical tags in a filename. A bare episode number is not a resolution. */
+    internal fun mediaFileTags(base: String, direct: Boolean = false): EpisodeFile {
         val name = stripTemplateBlobs(base.lowercase())
         val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])""")
         val height = sizes.findAll(name).minOfOrNull { it.groupValues[1].toInt() }
             ?: if (boundedMatch(name, "4k|uhd")) 2160 else null
-        val grade = sourceGrade(name) ?: sourceGrade(technicalTags(signature(stream)))
+        // Direct leaves always have a recognised container. A trailing WEB tag ends just before it.
+        val grade = sourceGrade(if (direct) name.substringBeforeLast('.') else name)
         return EpisodeFile(height, grade, fileTeam(name))
     }
 
