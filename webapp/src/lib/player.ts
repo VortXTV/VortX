@@ -46,6 +46,7 @@ import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
 import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
+import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
 
 /** The slim title context the player needs to record Continue Watching progress. */
@@ -102,6 +103,9 @@ export interface PlayOptions {
   /** Find the next episode's sources and pick ahead of time (never opening a link). Asked once at forty percent
    *  of the play and once more near the credits (see nextEpisodeTiming); a fallback source is the same play. */
   onPrepareNextEpisode?: () => void;
+  /** Separate from a listing lookup. Only admitted, playing episodes can request media. */
+  onPreloadNextEpisode?: () => Promise<EpisodeVideoOffer | null>;
+  preloadedRow?: object;
   /** What is known about each url of `fallbacks` (its label and whether it is a P2P torrent). With it, a source
    *  that stops loading hands over, once per play, to a later source at or above the picture playing that is
    *  not P2P (see sourceStall). Without it a stall never moves the play. */
@@ -174,6 +178,7 @@ let playToken = 0;
 // session that has already been closed.
 let subAbort: AbortController | null = null;
 let releaseKeys: (() => void) | null = null;
+let episodeVideo: PreparedEpisodeVideo | undefined;
 
 /** Whether a url looks like an HLS playlist. */
 function isHls(url: string): boolean {
@@ -185,6 +190,8 @@ function isHls(url: string): boolean {
  *  <video> itself. Shared by play() (so re-opening or switching source never leaks the previous session)
  *  and close(). Does NOT change the overlay's visibility; the caller owns that. */
 function teardownMedia(host: HTMLElement | null): void {
+  episodeVideo?.cancel();
+  episodeVideo = undefined;
   receiveTiming = null;
   releaseKeys?.();
   releaseKeys = null;
@@ -282,6 +289,10 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // Start a new session: this invalidates any previous play() still awaiting its hls.js import, and tears
   // the old session down so switching source (or re-opening) never leaks the prior hls worker, listeners,
   // or a still-decoding <video>.
+  const prepared = opts.preloadedRow && opts.item?.type === "series" && opts.item.resumeId &&
+    opts.startSeconds === undefined && !opts.live && !opts.protection && !isHls(url) &&
+    opts.continuity?.requiredStart === undefined && sessionProgressAdmission()
+    ? episodeVideo?.take(opts.preloadedRow, opts.item.resumeId, url) : undefined;
   const myToken = ++playToken;
   teardownMedia(host);
   beginSessionMemory(opts.item);
@@ -311,15 +322,15 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionCreditsAsked = false;
 
   initialSkipSource = sourceGen + 1;
-  await mountAndLoad(beginSource(host, myToken, opts.continuity), url, title, opts);
+  await mountAndLoad(beginSource(host, myToken, opts.continuity, prepared), url, title, opts);
 }
 
 /** Bind the new video and all of its callbacks to one source, including callbacks registered before load. */
-function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["continuity"]) {
-  const v = document.createElement("video");
+function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["continuity"], prepared?: HTMLVideoElement) {
+  const v = prepared ?? document.createElement("video");
   v.className = "player-video";
   v.id = "player-video";
-  v.autoplay = true;
+  v.autoplay = !prepared;
   v.playsInline = true;
   // iOS Safari also reads the lowercase attribute; set both so inline playback (not the native fullscreen
   // takeover) is honored on every mobile engine - a prerequisite for our own chrome to be visible at all.
@@ -337,7 +348,7 @@ function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["con
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
     el(PLAYER_HOST_ID) === host && host.querySelector("video") === v;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
-  return { host, vid: v, isCurrentSource, ownsPlay };
+  return { host, vid: v, isCurrentSource, ownsPlay, prepared: !!prepared };
 }
 
 /** Attach source + chrome + all listeners for one source. Called by play() and by advanceSource(). */
@@ -635,7 +646,10 @@ async function mountAndLoad(
     autoAdvance: opts.item && nextEpisode ? {
       status: () => ownsPlay() && vid.currentTime >= protectedUntil ? episodeAdvance : null,
       stay: () => {
-        if (ownsPlay() && episodeAdvance === "ready") episodeAdvance = "stay";
+        if (ownsPlay() && episodeAdvance === "ready") {
+          episodeAdvance = "stay";
+          episodeVideo?.cancel();
+        }
       },
     } : undefined,
     onTryNextSource: !protectedPlay && (hasNext || guard) ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
@@ -760,12 +774,23 @@ async function mountAndLoad(
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
-      });
+      }, source.prepared);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
   wireNextEpisodePreparation(vid, opts, () => credited() && ownsPlay());
+  const readNext = opts.onPreloadNextEpisode;
+  if (readNext && opts.onNextEpisode && opts.item?.type === "series" && !opts.live && !protectedPlay) {
+    const pending = new PreparedEpisodeVideo();
+    episodeVideo = pending;
+    let presented = false;
+    vid.addEventListener("playing", () => { presented = true; }, { once: true });
+    const allowed = () => episodeVideo === pending && episodeAdvance === "ready" && credited() && ownsPlay();
+    vid.addEventListener("timeupdate", () => {
+      if (presented && episodeVideo === pending && episodeAdvance === "ready") void pending.tick(vid, allowed, readNext);
+    });
+  }
   if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
@@ -986,7 +1011,16 @@ async function mountAndLoad(
   // Direct sources (mp4 / mkv / debrid links): hand the url straight to the element.
   if (protectedPlay || !isHls(url)) {
     controller.setHls(null);
-    vid.src = url;
+    if (!source.prepared) vid.src = url;
+    else if (vid.readyState >= 1) {
+      // A detached element may have passed loadedmetadata. Restore the normal metadata work
+      // without dispatching fake events or assigning src a second time (which drops its buffer).
+      audio.select();
+      refreshEmbedded();
+      const segments = refreshTiming?.(true);
+      if (segments) controller?.setSkipSegments(segments);
+      queueMicrotask(() => { if (ownsPlay()) acceptPicture(false); });
+    }
     startPlayback(vid, ownsPlay);
     return;
   }
@@ -1439,20 +1473,18 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
  *  Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
-  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false): () => void {
+  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false, prepared = false): () => void {
   const token = playToken;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
-  video.addEventListener(
-    "loadedmetadata",
-    () => {
-      if (!admitted() || requiredResume || startAtLinkTime(video, token)) return;
-      // A fallback may already have resumed at this play's actual position, ahead of any saved place.
-      if (video.currentTime > 1) return;
-      const pos = cwPosition(item.resumeId ?? item.id);
-      if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
-    },
-    { once: true },
-  );
+  const resume = () => {
+    if (!admitted() || requiredResume || startAtLinkTime(video, token)) return;
+    // A fallback may already have resumed at this play's actual position, ahead of any saved place.
+    if (video.currentTime > 1) return;
+    const pos = cwPosition(item.resumeId ?? item.id);
+    if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
+  };
+  if (prepared && video.readyState >= 1) resume();
+  else video.addEventListener("loadedmetadata", resume, { once: true });
   let last = 0;
   let offered = false;
   let completed = false;

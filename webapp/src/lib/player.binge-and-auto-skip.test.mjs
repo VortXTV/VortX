@@ -65,8 +65,15 @@ dom.document.documentElement.style = { setProperty() {}, removeProperty() {} };
 
 /** A <video> as the player and its controls read it: a real fake element (so querySelector finds it) with the
  *  media fields and methods they use. */
+const createdVideos = [];
 function videoElement() {
   const video = new dom.FakeElement("video");
+  createdVideos.push(video);
+  video.srcAssignments = 0;
+  Object.defineProperty(video, "src", {
+    get() { return this.getAttribute("src") ?? undefined; },
+    set(value) { this.srcAssignments++; this.setAttribute("src", value); },
+  });
   Object.assign(video, {
     currentTime: 0, duration: 1500, paused: true, ended: false, seeking: false, readyState: 4, muted: false, volume: 1,
     playbackRate: 1, textTracks: [], error: null, plays: 0,
@@ -1575,4 +1582,121 @@ test("a button press and an early EOF both ask for the current chapter boundary"
   end(v);
   assert.equal(next, 1);
   assert.deepEqual(state.progress, [["Late manual", 1400], ["Late manual", 1500]]);
+});
+
+const warmURL = "https://media.test/second.mp4";
+const secondItem = { id: "tt0001", type: "series", name: "Show", resumeId: "two" };
+const warmed = () => createdVideos.find(v => v.src === warmURL);
+const waitOffer = () => new Promise(resolve => setImmediate(resolve));
+async function warmPlay(offer) {
+  createdVideos.length = 0;
+  await player.play("https://media.test/one.mp4", "First", {
+    item: { ...secondItem, resumeId: "one" }, onNextEpisode: () => {}, onPreloadNextEpisode: offer,
+  });
+  const first = video();
+  first.videoHeight = 1080;
+  first.videoWidth = 1920;
+  first.buffered = { length: 1, start: () => 0, end: () => 1480 };
+  first.dispatchEvent(new FakeEvent("playing"));
+  return first;
+}
+function clockTick(v, position) {
+  v.currentTime = position;
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+}
+
+test("the player opens one silent detached video and adopts that element without another src assignment", async () => {
+  const row = {};
+  let asks = 0;
+  const v = await warmPlay(async () => {
+    asks++;
+    return { url: warmURL, episodeId: "two", row, retained: () => true, current: () => true };
+  });
+  clockTick(v, 1139);
+  assert.equal(asks, 0);
+  v.seeking = true;
+  clockTick(v, 1140);
+  v.seeking = false;
+  v.paused = true;
+  clockTick(v, 1140);
+  v.paused = false;
+  v.buffered.end = () => 1141;
+  clockTick(v, 1140);
+  assert.equal(asks, 0, "foreground playback has priority");
+  v.buffered.end = () => 1480;
+  clockTick(v, 1140);
+  clockTick(v, 1141);
+  await waitOffer();
+  const warm = warmed();
+  assert.ok(warm);
+  assert.equal(asks, 1);
+  assert.equal(video(), v);
+  assert.equal(warm.preload, "auto");
+  assert.equal(warm.plays, 0);
+  assert.ok(!warm.isConnected && !warm.autoplay);
+  assert.equal(warm.paused, true);
+  assert.equal(warm.srcAssignments, 1);
+  warm.dispatchEvent(new FakeEvent("loadedmetadata"));
+  warm.dispatchEvent(new FakeEvent("timeupdate"));
+  clockTick(v, 1410);
+  assert.equal(asks, 1);
+  assert.ok(state.progress.every(([id]) => id === "one"));
+  await player.play(warmURL, "Second", { item: secondItem, preloadedRow: row });
+  assert.equal(video(), warm);
+  assert.equal(warm.srcAssignments, 1);
+  assert.equal(warm.plays, 1);
+  assert.equal(warm.muted, false);
+});
+
+test("a retired or mismatched media request is torn down even if the URL is identical", async () => {
+  for (const reason of ["account", "row", "episode", "revoked", "error", "encrypted", "rewind", "closed", "late"]) {
+    const row = {};
+    let valid = true;
+    let resolve;
+    const request = new Promise(done => { resolve = done; });
+    const v = await warmPlay(() => request);
+    clockTick(v, 1140);
+    if (reason === "late") player.close();
+    resolve({ url: warmURL, episodeId: "two", row, retained: () => valid, current: () => valid });
+    await waitOffer();
+    if (reason === "late") {
+      assert.equal(warmed(), undefined);
+      continue;
+    }
+    const warm = warmed();
+    assert.ok(warm, reason);
+    if (reason === "account") state.viewer += "x";
+    if (reason === "revoked") valid = false;
+    if (reason === "error" || reason === "encrypted") warm.dispatchEvent(new FakeEvent(reason));
+    if (reason === "rewind") clockTick(v, 500);
+    if (reason === "closed") player.close();
+    await player.play(warmURL, "Second", {
+      item: { ...secondItem, resumeId: reason === "episode" ? "other" : "two" },
+      preloadedRow: reason === "row" ? {} : row,
+    });
+    assert.notEqual(video(), warm, reason);
+    assert.equal(warm.plays, 0);
+    assert.equal(warm.src, undefined, reason);
+  }
+});
+
+test("retiring a prepared source unloads the paused element before any further play", async () => {
+  for (const event of ["vortx:addons-changed", "vortx:profile-changed", "vortx:account-sync-changed", "storage", "tick"]) {
+    let valid = true;
+    const v = await warmPlay(async () => ({
+      url: warmURL, episodeId: "two", row: {}, current: () => valid, retained: () => valid,
+    }));
+    clockTick(v, 1140);
+    await waitOffer();
+    const warm = warmed();
+    assert.ok(warm);
+    v.pause();
+    valid = false;
+    if (event === "tick") clockTick(v, 1141);
+    else window.dispatchEvent(new Event(event));
+    assert.equal(warm.src, undefined, event);
+    assert.equal(warm.plays, 0);
+    assert.equal(video(), v);
+    player.close();
+  }
 });

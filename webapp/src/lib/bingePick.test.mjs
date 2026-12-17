@@ -201,3 +201,12 @@ test("matching English and ENG declarations remain eligible", () => {
   const candidate = row("1080p English + ENG", { description: "" });
   assert.equal(pick([group("a", candidate)]), candidate.name);
 });
+
+test("open video only inside the last six minutes of a playing episode with a known end", () => {
+  assert.equal(timing.preloadDue(1139.99, 1500), false);
+  assert.equal(timing.preloadDue(1140, 1500), true);
+  assert.equal(timing.preloadDue(1200, 1500), true);
+  assert.equal(timing.preloadDue(10, 300), true);
+  for (const pair of [[0, 300], [1500, 1500], [1501, 1500], [-1, 12], [NaN, 200], [600, Infinity], [901, NaN], [4, 0]])
+    assert.equal(timing.preloadDue(...pair), false);
+});

@@ -933,3 +933,56 @@ test("partial episode coordinates cannot borrow a film or a neighbouring episode
   assert.deepEqual(f.skipRequests, []);
   closeDetail();
 });
+
+test("the six-minute request returns the very same trusted next source that play adopts", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  await watchEpisode(newHost(), 1);
+  const start = f.played[0].options;
+  assert.equal(await start.onPreloadNextEpisode(), null, "a listing or tap alone cannot start a load");
+  firstFrame(f, 0, 1920, 1080);
+  start.onPrepareNextEpisode();
+  const candidate = await start.onPreloadNextEpisode();
+  assert.ok(candidate);
+  assert.equal(candidate.episodeId, "tt7:1:2");
+  assert.equal(candidate.current(), true);
+  assert.equal(f.calls("tt7:1:2"), 1);
+  assert.equal(f.played.length, 1);
+  start.onNextEpisode();
+  assert.equal(f.played[1].url, candidate.url);
+  assert.equal(f.played[1].options.preloadedRow, candidate.row);
+  assert.equal(candidate.current(), false, "the old play no longer owns a lookup");
+});
+
+test("a different installation, release, language, lower picture or protected row cannot open a video early", async () => {
+  for (const candidate of [
+    addon("b", row("two", "A 1080p WEB-DL")),
+    addon("a", row("two", "A 720p WEB-DL")),
+    addon("a", row("two", "A 1080p WEB-DL", { behaviorHints: { bingeGroup: "other" } })),
+    addon("a", row("two", "A 1080p WEB-DL", { description: "French" })),
+    addon("a", row("two", "A 1080p WEB-DL", { drm: "widevine" })),
+    addon("a", row("two", "A 1080p WEB-DL", { behaviorHints: { bingeGroup: "edition", notWebReady: true } })),
+    addon("a", row("two", "A 1080p WEB-DL", { externalUrl: "https://site.invalid/" })),
+  ]) {
+    const f = fixture(id => id.endsWith(":1") ? [addon("a", row(id, "A 1080p WEB-DL"))] : [candidate]);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    assert.equal(await f.played[0].options.onPreloadNextEpisode(), null, JSON.stringify(candidate));
+    assert.equal(f.played.length, 1);
+    closeDetail();
+  }
+});
+
+test("a waiting video cannot outlive the account, original choice or a late change in the decoded picture", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  await watchEpisode(newHost(), 1);
+  const start = f.played[0].options;
+  firstFrame(f, 0, 1920, 1080);
+  const candidate = await start.onPreloadNextEpisode();
+  assert.ok(candidate?.current());
+  start.continuity.measured(3840, 2160);
+  assert.equal(candidate.retained(), false);
+  assert.equal(candidate.current(), false);
+  assert.equal(await start.onPreloadNextEpisode(), null);
+  f.account = "different";
+  assert.equal(candidate.current(), false);
+});

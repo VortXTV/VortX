@@ -483,8 +483,9 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot): Stream | u
 }
 
 /** Keep rows separate until the automatic admission rule has checked every installation. */
-function continuityGroups(): RankedGroup[] {
-  return automaticGroups(filteredGroups().map(({ transportUrl, addonName, streams }) =>
+function continuityGroups(groups = state?.groups ?? []): RankedGroup[] {
+  const filtered = applyStreamFilters(groups, getSettings(), sourcePreferences());
+  return automaticGroups(filtered.map(({ transportUrl, addonName, streams }) =>
     ({ base: transportUrl, addon: addonName, streams })));
 }
 
@@ -2345,6 +2346,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     ((meta.type === "movie" && !episode) ||
       (meta.type === "series" && !!episode && episode.season !== undefined && episode.episode !== undefined));
   const playing = play(stream.url, title, {
+    preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
     skipTimingPending: readTiming,
     liveProgramme: provider && station?.programme
       ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
@@ -2470,6 +2472,33 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     onPrepareNextEpisode: owner && next && next !== "choose" ? () => {
       if (current() && automatic() && token === currentPlayToken()) prepareNextEpisode(owner, next,
         () => token === currentPlayToken() && ownsProfile(), () => automatic() ? watched : null);
+    } : undefined,
+    onPreloadNextEpisode: owner && episode && next && next !== "choose" && !liveProgramme ? async () => {
+      const active = () => state === owner && token === currentPlayToken() && ownsProfile() && automatic() &&
+        !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && owner.meta === meta &&
+        !owner.liveEpisodes.has(next) && nextEpisode(episode) === next;
+      if (!current() || !active() || !watched?.height) return null;
+      prepareNextEpisode(owner, next, () => token === currentPlayToken() && ownsProfile(), () => automatic() ? watched : null);
+      const lookup = owner.preparing;
+      if (lookup?.episodeId === next.id) await lookup.promise;
+      const ready = owner.prepared;
+      if (!ready || ready.episodeId !== next.id || !current() || !active()) return null;
+      const eligible = () => ready.request.current() && preparedFresh(ready.at, Date.now()) &&
+        (!ready.request.more || ready.request.more.sufficient());
+      if (!eligible()) return null;
+      const row = nextStream(ready.groups, watched);
+      if (!row?.url || row.externalUrl || row.ytId || row.infoHash || row.behaviorHints?.notWebReady ||
+          isTorrent(row) || hasArchive(row) || declaresProtection(row)) return null;
+      const url = row.url;
+      // Use the same row object before and after Detail transfers the prepared listing. A new
+      // listing (even one with the same URL), profile, episode, audio or picture invalidates it.
+      const { height, floor } = watched;
+      const retained = () => state === owner && token === currentPlayToken() && !audioChanged &&
+        owner.sourcesCurrent !== undefined && watched?.height === height && watched.floor === floor && allowAutomaticPlayback();
+      return { row, url, episodeId: next.id, retained, current: () =>
+        active() && eligible() && row.url === url && nextStream(ready.groups, watched) === row &&
+        ((owner.openEpisode === episode && owner.prepared === ready) ||
+         (owner.openEpisode === next && owner.groups === ready.groups)) };
     } : undefined,
     onSourceOutcome: (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
@@ -2650,14 +2679,18 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   return true;
 }
 
+function nextStream(groups: StreamGroup[], watched: WatchedSource | null): Stream | undefined {
+  if (!watched || !allowAutomaticPlayback()) return undefined;
+  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+  return bingePick(continuityGroups(groups), watched, preferredQuality, sourceOrder, releases(), preferKeywords);
+}
+
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
  *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
 async function playNextPick(owner: DetailState, watched: WatchedSource | null): Promise<void> {
   if (state !== owner) return;
-  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  const top = watched && allowAutomaticPlayback()
-    ? bingePick(continuityGroups(), watched, preferredQuality, sourceOrder, releases(), preferKeywords) : undefined;
+  const top = nextStream(owner.groups, watched);
   if (top && watched) return playStream(top, "binge", watched);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
