@@ -747,7 +747,9 @@ class VortxNativeSessionTest {
                 try {
                     val old = withTimeout(3000) {
                         var value = updates.receive()
-                        while (value.loading) value = updates.receive()
+                        while (value.loading) {
+                            value = updates.receive()
+                        }
                         value.actions.single()
                     }
                     current = replacement

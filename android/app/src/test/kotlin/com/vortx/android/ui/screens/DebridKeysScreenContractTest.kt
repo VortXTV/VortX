@@ -42,7 +42,7 @@ class DebridKeysScreenContractTest {
             list.contains("savedServerRestrictionNote(renderedServers, canRequestLimits)"))
         assertTrue(list.contains("VortxServer.protectedTrial") && list.contains("VortxServer.protectedRuntime != null") &&
             list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", true)"))
-        assertTrue(list.contains("features and limits.requiredFlags == limits.requiredFlags") &&
+        assertTrue(list.contains("(features and limits.requiredFlags) == limits.requiredFlags") &&
             list.contains("RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)") &&
             list.contains("store.isCurrent(renderedOwner, renderedRead.revision)"))
         assertTrue(editor.contains("automaticUse != UsenetAutomaticUse.UNMETERED") &&

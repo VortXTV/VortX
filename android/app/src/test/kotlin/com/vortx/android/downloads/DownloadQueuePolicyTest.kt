@@ -430,7 +430,7 @@ class DownloadQueuePolicyTest {
         for (workers in 1..5) {
             val active = (1 until workers).map { incoming.copy(id = "$it", transferGeneration = "g$it", bytesDone = 20 * mib) }
             val generations = (active + incoming).associate { it.id to it.transferGeneration!! }
-            val needed = margin + (60 + 40 * (workers - 1)) * mib
+            val needed = margin + (60L + 40L * (workers - 1)) * mib
             fun short(free: Long) = DownloadQueuePolicy.hasStorageShortfall(
                 incoming, active + incoming, generations, emptySet(), emptyMap(), free, margin,
             )

@@ -158,7 +158,7 @@ object VortxServer {
         if (!manualTrial) {
             val file = runCatching { File(app.noBackupFilesDir, "usenet-next-launch") }.getOrNull() ?: return
             val choice = ProtectedLaunchChoice(file, { bits ->
-                RemoteConfig.isFeatureOn("protectedUsenetControl", true) && protectedFeatures and bits == bits
+                RemoteConfig.isFeatureOn("protectedUsenetControl", true) && (protectedFeatures and bits) == bits
             })
             limits = choice.consume()
             nextLaunch = choice

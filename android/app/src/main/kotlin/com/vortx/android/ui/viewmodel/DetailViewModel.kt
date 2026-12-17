@@ -783,7 +783,7 @@ class DetailViewModel(
         val waiting = progress != null && !progress.pending && progress.groups.isNotEmpty() &&
             (state.requestGeneration != request?.generation || !sourceModel.matchesSourceInputs(state))
         waitingForServerRank = progress?.takeIf { waiting }
-        _serverProgress.value = if (waiting) progress?.copy(pending = true, canRetry = false) else progress
+        _serverProgress.value = if (waiting) progress.copy(pending = true, canRetry = false) else progress
     }
 
     internal fun retryServer(notice: MediaServerLookup.Notice) {

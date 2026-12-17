@@ -22,6 +22,8 @@ internal class MovieTorrentFile private constructor(
     val quality: String,
     private val needsChoice: Boolean,
 ) {
+    override fun toString(): String = "MovieTorrentFile(<redacted>)"
+
     /** A sibling cannot inherit a different file's hash or track claims. */
     fun playbackMetadata(source: StreamSource) = source.copy(
         title = name, description = null, quality = quality, filename = name, videoHash = null, videoSize = bytes,

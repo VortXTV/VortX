@@ -349,8 +349,7 @@ class UsenetOutcomeContractTest {
                     }
                 }
                 val next = lookups.ask(listOf(url), "title", this)
-                assertTrue("a new $change lookup must not wait on the obsolete one", next != null)
-                next?.join()
+                checkNotNull(next) { "a new $change lookup must not wait on the obsolete one" }.join()
             } finally {
                 resume.complete(Unit)
                 first.join()

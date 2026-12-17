@@ -110,8 +110,6 @@ internal fun WhosWatchingScreen(
     var pinTarget by remember { mutableStateOf<PickerPinRequest?>(null) }
     var editorRequest by remember { mutableStateOf<PickerEditorRequest?>(null) }
     var pickerError by remember { mutableStateOf<String?>(null) }
-    var rosterRevision by remember { mutableStateOf(0) }
-    @Suppress("UNUSED_VARIABLE") val rosterRedraw = rosterRevision
 
     fun requestPin(profile: UserProfile, purpose: PickerPinPurpose): PickerPinRequest =
         ContinueWatchingOwnerGate.serialized { revision ->
@@ -202,7 +200,7 @@ internal fun WhosWatchingScreen(
             store = store,
             original = editing.profile,
             isNew = editing.isNew,
-            onDone = { editorRequest = null; rosterRevision++ },
+            onDone = { editorRequest = null },
             onCancel = { editorRequest = null },
             modifier = modifier,
         )

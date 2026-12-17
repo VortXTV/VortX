@@ -32,8 +32,8 @@ internal open class RecoveryDocument private constructor(
         return RecoveryFiles.Stamp(
             stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime, if (nanoseconds) stat.st_ctim.tv_nsec else 0,
             stat.st_mtime, if (nanoseconds) stat.st_mtim.tv_nsec else 0, stat.st_mode and 0xfff,
-            stat.st_uid, stat.st_nlink, OsConstants.S_ISREG(stat.st_mode), whole && flags and O_PATH == 0,
-            flags and OsConstants.O_APPEND != 0, flags and OsConstants.O_ACCMODE,
+            stat.st_uid, stat.st_nlink, OsConstants.S_ISREG(stat.st_mode), whole && (flags and O_PATH) == 0,
+            (flags and OsConstants.O_APPEND) != 0, flags and OsConstants.O_ACCMODE,
             Os.lseek(fd, 0, OsConstants.SEEK_CUR),
         )
     }

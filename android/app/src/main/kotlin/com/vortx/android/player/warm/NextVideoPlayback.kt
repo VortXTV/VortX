@@ -22,7 +22,10 @@ internal class NextVideoPlayback(
     private val lifetime = video.deliveryLifetime(wallMs())
 
     // Don't burn the one renewal of a short-lived signed CDN route several minutes too early.
-    val renewWithinMs = lifetime?.let { (it - NextVideoBuffer.CONTINUATION_MARGIN_MS - 8_000L).coerceIn(5_000L, 90_000L) } ?: Long.MAX_VALUE
+    val renewWithinMs = lifetime?.let { remaining ->
+        val margin = NextVideoBuffer.CONTINUATION_MARGIN_MS + 8_000L
+        (remaining - margin).coerceIn(5_000L, 90_000L)
+    } ?: Long.MAX_VALUE
 
     private val path = "/${UUID.randomUUID()}/${UUID.randomUUID()}"
     private val listener = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))

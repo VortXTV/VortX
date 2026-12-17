@@ -372,9 +372,8 @@ object StreamRanking {
         if (hint.isNullOrEmpty()) return 0
         val text = qualityText(s)
         var bonus = 0
-        var previous = 0
-        forEachHeight(hint) { if (it == 2160 || it == 1080 || it == 720) previous = maxOf(previous, it) }
-        if (previous != 0) forEachHeight(text) { if (it == previous) bonus = 800 }
+        val previous = highestHeight(hint) { it == 2160 || it == 1080 || it == 720 }
+        if (previous != 0 && highestHeight(text) { it == previous } == previous) bonus = 800
         // Title words are not release continuity. Use the same precedence as the picker.
         if ("remux" in hint || "web" in hint) {
             val previousTag = releaseClass(hint)?.tag
@@ -1601,24 +1600,25 @@ object StreamRanking {
         return before - word in 4..8 && countLabel.matcher(text).region(word, text.length).useTransparentBounds(true).lookingAt()
     }
 
-    private inline fun forEachHeight(text: String, visit: (Int) -> Unit) {
+    private inline fun highestHeight(text: String, accepts: (Int) -> Boolean): Int {
+        var highest = 0
         val matcher = heightToken.matcher(text)
         while (matcher.find()) {
             if (matcher.start(1) == matcher.start() && matcher.end(1) == matcher.end() &&
                 measuredNumber(text, matcher.start(), matcher.end())) continue
-            visit(matcher.group(1)!!.toInt())
+            val height = matcher.group(1)!!.toInt()
+            if (!accepts(height)) continue
+            if (height == 2160) return height
+            highest = maxOf(highest, height)
         }
+        return highest
     }
 
     /// The highest explicit height wins over marketing tokens, including a 1080p encode of a UHD disc.
-    internal fun knownResolution(t: String): Int? {
-        var highest = 0
-        forEachHeight(t) { height ->
-            if (height == 2160) return 4000
-            highest = maxOf(highest, height)
-        }
-        if (highest != 0) return highest
-        return if (boundedMatch(t, "4k|uhd")) 4000 else null
+    internal fun knownResolution(t: String): Int? = when (val height = highestHeight(t) { true }) {
+        2160 -> 4000
+        0 -> if (boundedMatch(t, "4k|uhd")) 4000 else null
+        else -> height
     }
 
     private fun resolution(t: String): Int = knownResolution(t) ?: 100

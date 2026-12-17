@@ -146,9 +146,9 @@ class SmartCollectionCatalogueTest {
 
     @Test fun incompleteDiscoveryIsRetryableWhenTheOnlyMatchIsHiddenByHistory() = runTest {
         var retry = false
-        var reads = 0
+        val reads = java.util.concurrent.atomic.AtomicInteger()
         val model = discover { path ->
-            reads++
+            reads.incrementAndGet()
             when {
                 path.startsWith("/discover/movie?") -> JSONObject(discoverPage)
                 path.startsWith("/discover/tv?") -> if (retry) JSONObject(emptyPage) else throw java.io.IOException("offline")
@@ -159,15 +159,15 @@ class SmartCollectionCatalogueTest {
         model.load(rules)
         val match = model.row(rules).items.single()
         model.history(owner, ContinueWatchingSnapshot(owner, listOf(match.copy(watched = true))))
-        val initial = reads
+        val initial = reads.get()
         assertEquals(SmartResult.FAILED, model.row(hidden).status)
         assertEquals(listOf(match), model.row(rules).items)
         model.load(hidden)
         model.load(rules, retryFailed = true)
-        assertEquals(initial, reads)
+        assertEquals(initial, reads.get())
         retry = true
         model.load(hidden, retryFailed = true)
-        assertTrue(reads > initial)
+        assertTrue(reads.get() > initial)
         assertEquals(SmartResult.READY, model.row(hidden).status)
         assertTrue(model.row(hidden).items.isEmpty())
         assertEquals(listOf(match), model.row(rules).items)

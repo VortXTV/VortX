@@ -179,7 +179,7 @@ class UsenetReleaseMemory(
     private var changes = 0L
     private var captured: Snapshot? = null
     // Standalone memories opt in explicitly. Production also negotiates the response format on each create.
-    private val canScope = nativeFeatures == null || (nativeFeatures in 0..7 && nativeFeatures and 1 == 1)
+    private val canScope = nativeFeatures == null || (nativeFeatures in 0..7 && (nativeFeatures and 1) == 1)
     private var scoped = nativeFeatures != null && canScope && RemoteConfig.isFeatureOn("releaseOutcomes", true)
     // The digest binds an indexed native create to the exact mount. Never store the playback URL.
     private data class FrameAdmission(

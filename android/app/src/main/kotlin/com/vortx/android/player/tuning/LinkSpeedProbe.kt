@@ -127,17 +127,17 @@ object LinkSpeedProbe {
             if (code !in 200..299) return null
             val buf = ByteArray(READ_CHUNK)
             val samples = mutableListOf<Long>()
-            var total = 0L
             var sampleBytes = 0L
             val start = System.nanoTime()
             var nextSampleAt = start + SAMPLE_INTERVAL_MS * 1_000_000
             val deadline = start + MEASURE_WINDOW_MS * 1_000_000
-            conn.inputStream.use { input ->
-                while (total < MEASURE_BYTES) {
+            val total = conn.inputStream.use { input ->
+                var bytesRead = 0L
+                while (bytesRead < MEASURE_BYTES) {
                     coroutineContext.ensureActive()
                     val n = input.read(buf)
                     if (n < 0) break
-                    total += n
+                    bytesRead += n
                     sampleBytes += n
                     val now = System.nanoTime()
                     if (now >= nextSampleAt) {
@@ -147,6 +147,7 @@ object LinkSpeedProbe {
                     }
                     if (now >= deadline) break
                 }
+                bytesRead
             }
             val elapsedNs = (System.nanoTime() - start).coerceAtLeast(1)
             if (total < MIN_MEASURE_BYTES || samples.size < MIN_SAMPLES) return null

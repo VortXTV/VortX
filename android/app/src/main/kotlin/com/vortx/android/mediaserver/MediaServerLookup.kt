@@ -138,6 +138,8 @@ internal class MediaServerLookup(
 ) {
     enum class Stage { WAITING, READY, EMPTY, RECONNECT, DENIED, UNSUPPORTED, INCOMPLETE, AMBIGUOUS, MALFORMED, UNAVAILABLE, CANCELLED }
     class Notice(val name: String, val stage: Stage) {
+        override fun toString(): String = "Notice(<redacted>)"
+
         val canRetry get() = stage == Stage.INCOMPLETE || stage == Stage.MALFORMED || stage == Stage.UNAVAILABLE || stage == Stage.CANCELLED
     }
     class Target(val name: String, val blocked: () -> Stage? = { null }, val refuse: (Int) -> Unit = {},

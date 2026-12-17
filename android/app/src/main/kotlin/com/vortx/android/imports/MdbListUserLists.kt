@@ -176,7 +176,8 @@ internal object MdbListUserLists {
         var quota: MdbListQuota? = null
         var requests = 0
         var partialFailure: MdbListFailure? = null
-        while (requests < MAX_PAGES && isSelected()) {
+        for (pageNumber in 1..MAX_PAGES) {
+            if (!isSelected()) break
             val url = itemsUrl(listId, key, limit, cursor) ?: return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
             val response = getOrNull(url, transport)
             if (response == null) {
@@ -184,7 +185,7 @@ internal object MdbListUserLists {
                 partialFailure = MdbListFailure.NETWORK
                 break
             }
-            requests += 1
+            requests = pageNumber
             quota = quotaFrom(response) ?: quota
             val failure = failureFor(response)
             if (failure != null) {

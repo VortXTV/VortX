@@ -69,7 +69,7 @@ internal class Media3ReferenceTrackOutput(
         delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
         if (disabled) return
         if (!capture.acceptsSamples(originalTrack)) { clear(); return }
-        if (cryptoData != null || flags and C.BUFFER_FLAG_ENCRYPTED != 0 || size < 0 || offset < 0 ||
+        if (cryptoData != null || (flags and C.BUFFER_FLAG_ENCRYPTED) != 0 || size < 0 || offset < 0 ||
             offset > pendingSize || size > pendingSize - offset) {
             disable()
             return

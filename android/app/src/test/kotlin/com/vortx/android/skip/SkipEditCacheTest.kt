@@ -48,10 +48,10 @@ class SkipEditCacheTest {
                     url.startsWith("https://api.skipdb.tv/") -> 2
                     else -> 4
                 }
-                if (mask and bit != 0) SkipHttp.Result(201, """{"status":"approved"}""")
+                if ((mask and bit) != 0) SkipHttp.Result(201, """{"status":"approved"}""")
                 else SkipHttp.Result(429, "")
             }
-            assertEquals(mask and 1 != 0, result.stored)
+            assertEquals((mask and 1) != 0, result.stored)
             val reopened = SkipTimestampStore(file)
             for ((index, key) in edited.withIndex()) {
                 val expected = old.takeIf { mask and (1 shl index) == 0 }

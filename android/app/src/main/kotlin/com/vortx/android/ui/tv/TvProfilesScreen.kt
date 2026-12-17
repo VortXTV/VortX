@@ -225,8 +225,6 @@ internal fun TvProfileManagement(
             else -> restoreKey = snapshot.activeID ?: "add"
         }
     }
-    // Reading refresh is intentional: ProfileStore has plain roster fields in comparison mode.
-    @Suppress("UNUSED_VARIABLE") val redraw = refresh
     val original = editing
     if (original != null) {
         TvProfileEditor(gateway, original, adding, checkNotNull(admission), onDone = ::finishEditor, onBack = ::finishEditor, modifier = modifier)

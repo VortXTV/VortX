@@ -275,7 +275,7 @@ internal fun UsenetServersSettingsScreen(
                 limits != null && VortxServer.permitsLimits(viewer, limits)
             val choice = VortxServer.nextLaunch
             if (choice != null && limits != null && viewer != null && renderedOwner != null &&
-                features and limits.requiredFlags == limits.requiredFlags &&
+                (features and limits.requiredFlags) == limits.requiredFlags &&
                 RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)) {
                 var queued by remember(renderedRead, viewer, epoch) { mutableStateOf<Boolean?>(null) }
                 var updating by remember(renderedRead, viewer, epoch) { mutableStateOf(false) }
@@ -313,12 +313,12 @@ internal fun UsenetServersSettingsScreen(
                         })
                 }
             }
-            if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
+            if (showDownloadRepair && renderedOwner != null && (features and 4) != 0 && epoch != null && viewer != null &&
                 VortxServer.protectedTrial && RepairOptIn.enabled(RemoteConfig.current()) &&
                 RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)) {
                 Text(RepairOptIn.PROTECTED_NOTE)
             }
-            if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
+            if (showDownloadRepair && renderedOwner != null && (features and 4) != 0 && epoch != null && viewer != null &&
                 RepairOptIn.eligible(renderedOwner, epoch, viewer)) {
                 val ready = remember(renderedServers) { NativeNzbInputs.lookupServers(renderedServers).isNotEmpty() }
                 val enabled = RepairOptIn.local.current(grant)

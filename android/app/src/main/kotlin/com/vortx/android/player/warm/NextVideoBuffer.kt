@@ -169,6 +169,8 @@ internal class NextVideoBuffer private constructor(
     private val prefix: ByteArray,
     private val suffix: ByteArray,
 ) {
+    override fun toString(): String = "NextVideoBuffer(<redacted>)"
+
     val length get() = file.length
     val byteCount get() = prefix.size + suffix.size
     val mediaType = if (prefix[0] == 0x1a.toByte()) "video/x-matroska" else "video/mp4"

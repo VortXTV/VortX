@@ -225,8 +225,9 @@ class PlaybackGainTest {
         gain.attach(key, 44100) { 4 }
         assertTrue(gain.select(SessionAudioPreset.DIALOGUE, gain.presetState()))
         val pulse = buffer(1).putShort(20000).apply { flip() }
-        var peek = 0
-        assertFalse(gain.write(key, limiter, pulse) { peek = it.getShort(0).toInt(); false })
+        val offered = mutableListOf<Int>()
+        assertFalse(gain.write(key, limiter, pulse) { offered += it.getShort(0).toInt(); false })
+        val peek = offered.single()
         assertTrue(peek > 20000)
         assertEquals(0, pulse.position())
         gain.write(key, limiter, pulse) { assertEquals(peek, it.short.toInt()); true }
