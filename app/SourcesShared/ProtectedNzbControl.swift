@@ -9,6 +9,11 @@ final class ProtectedNzbControl: @unchecked Sendable {
     typealias Release = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
     typealias Recover = @Sendable (Data, Data, Data) -> Data?
     typealias RecoverDescriptors = @Sendable (Data, Int32, Int32, Int32) -> UInt32
+    typealias RecoverVolumes = @Sendable (Data, Int32, [Int32], Int32) -> UInt32
+    static let maximumParityFiles = 32
+    private typealias VolumeFunction = @convention(c) (
+        UnsafePointer<UInt8>?, UInt32, Int32, UnsafePointer<Int32>?, UInt32, Int32
+    ) -> UInt32
     private typealias DescriptorFunction = @convention(c) (
         UnsafePointer<UInt8>?, UInt32, Int32, Int32, Int32
     ) -> UInt32
@@ -70,12 +75,16 @@ final class ProtectedNzbControl: @unchecked Sendable {
 
     private let recovery: Recover?
     private let descriptorRecovery: RecoverDescriptors?
+    private let volumeRecovery: RecoverVolumes?
+    var supportsVolumes: Bool { supportsDescriptors && volumeRecovery != nil }
     var supportsDescriptors: Bool { descriptorRecovery != nil }
     private var recoveryVersion: Int { supportsDescriptors ? 2 : 1 }
 
-    init(recovery: Recover? = nil, descriptors: RecoverDescriptors? = nil, call: Call?) {
+    init(recovery: Recover? = nil, descriptors: RecoverDescriptors? = nil,
+         volumes: RecoverVolumes? = nil, call: Call?) {
         self.recovery = recovery
         self.descriptorRecovery = descriptors
+        self.volumeRecovery = volumes
         self.call = call
     }
 
@@ -141,6 +150,22 @@ final class ProtectedNzbControl: @unchecked Sendable {
                 }
             }
         }
+        var volumes: RecoverVolumes?
+        if let symbol = dlsym(image, "vortx_server_recover_volumes_v2") {
+            var files = Dl_info()
+            guard descriptors != nil, dladdr(symbol, &files) != 0, files.dli_fbase == entry.dli_fbase else { return nil }
+            let repair = unsafeBitCast(symbol, to: VolumeFunction.self)
+            volumes = { control, original, parity, output in
+                guard (1...controlLimit).contains(control.count), (2...maximumParityFiles).contains(parity.count)
+                else { return 0 }
+                return control.withUnsafeBytes { bytes in
+                    parity.withUnsafeBufferPointer { parts in
+                        repair(bytes.bindMemory(to: UInt8.self).baseAddress, UInt32(bytes.count), original,
+                               parts.baseAddress, UInt32(parts.count), output)
+                    }
+                }
+            }
+        }
         let convert = unsafeBitCast(transform, to: RecoverBytes.self)
         let recover: Recover = { control, original, parity in
             let length = original.count
@@ -165,7 +190,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             }
             return result
         }
-        return ProtectedNzbControl(recovery: recover, descriptors: descriptors,
+        return ProtectedNzbControl(recovery: recover, descriptors: descriptors, volumes: volumes,
                                    call: bridge(unsafeBitCast(invoke, to: Invoke.self),
                                                 release: unsafeBitCast(release, to: Release.self)))
     }
@@ -370,15 +395,19 @@ final class ProtectedNzbControl: @unchecked Sendable {
     }
 
     func recoverDescriptors(_ bound: Owner, created: Created, key: String, post: String, digest: String,
-                            length: Int64, free: Int64, original: Int32, parity: Int32, output: Int32) async throws {
+                            length: Int64, free: Int64, original: Int32, parity: [Int32], output: Int32) async throws {
         guard let descriptorRecovery, length >= 12, length <= free / 2,
-              original >= 0, parity >= 0, output >= 0, original != parity, original != output, parity != output
+              (1...Self.maximumParityFiles).contains(parity.count), parity.count == 1 || supportsVolumes,
+              original >= 0, output >= 0, parity.allSatisfy({ $0 >= 0 }),
+              Set([original, output] + parity).count == parity.count + 2
         else { throw Failure.invalid }
         let control = try await recoveryRequest(owner: bound, created: created, key: key, post: post,
                                                 digest: digest, requested: length, free: free)
-        guard !Task.isCancelled, bound.isCurrent(),
-              descriptorRecovery(control, original, parity, output) == 1,
-              !Task.isCancelled, bound.isCurrent() else { throw Failure.retired }
+        guard !Task.isCancelled, bound.isCurrent() else { throw Failure.retired }
+        let status = parity.count == 1
+            ? descriptorRecovery(control, original, parity[0], output)
+            : volumeRecovery?(control, original, parity, output)
+        guard status == 1, !Task.isCancelled, bound.isCurrent() else { throw Failure.retired }
     }
 
     func attach(after previous: Owner, isCurrent: @escaping Current) async throws -> Owner {

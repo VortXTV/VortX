@@ -184,18 +184,23 @@ enum AppleDownloadRepairTests {
         profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = nil
         precondition(!explicit.current(), "resuming inheritance hid a source")
         profiles.profiles.removeLast()
-        for mode in ["files-probe", "legacy-echo"] {
+        for mode in ["files-probe", "volumes-probe", "legacy-echo"] {
             let probe = Fake(mode)
+            let volumes: ProtectedNzbControl.RecoverVolumes = { _, _, _, _ in
+                preconditionFailure("a launch probe must not open volumes")
+            }
             let files = UsenetDownloadRepair {
                 ProtectedNzbControl(recovery: probe.repair, descriptors: { _, _, _, _ in
                     preconditionFailure("a launch probe must not open files")
-                }, call: probe.control)
+                }, volumes: mode == "files-probe" ? nil : volumes, call: probe.control)
             }
             guard let candidate = access.begin(credentials) else { preconditionFailure("missing file grant") }
             await access.enable(candidate, service: files)
             precondition(probe.descriptorLaunch.withLock { $0 } && !probe.calls.contains("submit"))
-            if mode == "files-probe" { precondition(access.grant?.descriptors == true) }
-            else { precondition(access.grant == nil && probe.calls == ["startRecovery", "stop"]) }
+            if mode == "legacy-echo" { precondition(access.grant == nil && probe.calls == ["startRecovery", "stop"]) }
+            else {
+                precondition(access.grant?.descriptors == true && access.grant?.volumes == (mode == "volumes-probe"))
+            }
         }
         for change in ["picker", "child", "disabledAddon", "disable", "switch", "providers", "gate", "repair", "credential"] {
             await enable()
@@ -640,6 +645,96 @@ enum AppleDownloadRepairTests {
         print("PASS two sparse inputs and selected gap beyond the legacy limit, verified MKV saved after stop")
     }
 
+    private static func volumeChecks(in folder: URL) async throws {
+        let fm = FileManager.default
+        let video = folder.appendingPathComponent("local.mp4")
+        let urls = (0...32).map { folder.appendingPathComponent("part\($0).par2") }
+        let packet = Data("PAR2\0PKT".utf8) + Data(count: 55)
+        for (index, url) in urls.enumerated() {
+            try (packet + Data([UInt8(index)])).write(to: url)
+            precondition(chmod(url.path, 0o600) == 0)
+        }
+        precondition(UsenetDownloadRepair.volumeRequirements.contains("32 complete PAR2 files") &&
+                     UsenetDownloadRepair.volumeRequirements.contains("512 MiB total"))
+        for mode in ["pair", "full", "empty", "many", "duplicate", "original", "alias", "unprobed",
+                     "legacy", "missing", "short", "malformed", "exact", "over", "denied", "unexpected",
+                     "changed", "revoked", "corrupt", "intact"] {
+            let fake = Fake(mode)
+            var damaged = fake.movie
+            if mode != "intact" { damaged[100] = 60 }
+            try damaged.write(to: video)
+            precondition(chmod(video.path, 0o600) == 0)
+            var picked = Array(urls.prefix(mode == "full" ? 32 : 2))
+            switch mode {
+            case "empty": picked = []
+            case "many": picked = urls
+            case "duplicate": picked[1] = urls[0]
+            case "original": picked[1] = video
+            case "alias": picked[1] = folder.appendingPathComponent("./part0.par2")
+            default: break
+            }
+            let last = urls[1]
+            try (packet + Data([1])).write(to: last)
+            if mode == "short" { try packet.write(to: last) }
+            if mode == "malformed" { try Data(count: 64).write(to: last) }
+            if mode == "exact" || mode == "over" {
+                let file = try FileHandle(forWritingTo: last)
+                let limit: UInt64 = 512 * 1024 * 1024
+                try file.truncate(atOffset: limit - (mode == "exact" ? 64 : 63))
+                try file.close()
+            }
+            let transform: ProtectedNzbControl.RecoverVolumes = { data, original, parts, output in
+                fake.record("volumes")
+                let body = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+                precondition(body["version"] as? Int == 2 && body["requestedBytes"] as? Int == 128 &&
+                             body["sha256"] as? String == fake.digest && body.count == 9)
+                precondition(parts.count == (mode == "full" ? 32 : 2))
+                precondition(Set([original, output] + parts).count == parts.count + 2)
+                for (index, fd) in parts.enumerated() {
+                    var byte: UInt8 = 0
+                    precondition(fcntl(fd, F_GETFL) & O_ACCMODE == O_RDONLY && lseek(fd, 0, SEEK_CUR) == 0)
+                    precondition(pread(fd, &byte, 1, 63) == 1 && Int(byte) == index)
+                }
+                if mode == "changed" { try! packet.write(to: last, options: .atomic) }
+                if mode == "revoked" { fake.live.withLock { $0 = false } }
+                var result = fake.movie
+                if mode == "corrupt" { result[111] = 3 ^ 1 }
+                let written = result.withUnsafeBytes { pwrite(output, $0.baseAddress!, $0.count, 0) }
+                precondition(written == result.count)
+                return mode == "denied" ? 0 : (mode == "unexpected" ? 2 : 1)
+            }
+            let service = UsenetDownloadRepair {
+                ProtectedNzbControl(recovery: fake.repair, descriptors: { _, _, _, _ in
+                    preconditionFailure("a PAR2 set cannot be retried as a single file")
+                }, volumes: mode == "missing" ? nil : transform, call: fake.control)
+            }
+            let before = try fm.contentsOfDirectory(atPath: folder.path)
+            let result = await service.repairFiles(link: "https://index.invalid/file", servers: ["nntps://recovery.invalid:563/1"],
+                                                   selection: .init(fileIdx: 3), digest: fake.digest, original: video,
+                                                   parity: picked, descriptors: mode != "legacy", volumes: mode != "unprobed",
+                                                   scratch: folder, disk: { (128, 256) }, current: { fake.live.withLock { $0 } })
+            let accepted = ["pair", "full", "exact"].contains(mode)
+            if accepted {
+                guard case .file(let verified)? = result else { preconditionFailure("lost volume set " + mode) }
+                precondition(fake.calls == ["startRecovery", "attach", "submit", "volumes", "remove", "retire", "stop"])
+                guard let saved = await verified.save(in: folder) else { preconditionFailure("missing verified copy") }
+                let bytes = try Data(contentsOf: saved)
+                precondition(bytes == fake.movie)
+                try fm.removeItem(at: saved)
+            } else {
+                precondition(result == nil && !fake.calls.contains("solve"), mode)
+                let attempted = ["denied", "unexpected", "changed", "revoked", "corrupt"].contains(mode)
+                precondition(fake.calls.filter { $0 == "volumes" }.count == (attempted ? 1 : 0), mode)
+                if ["empty", "many", "duplicate", "original", "unprobed", "legacy", "missing"].contains(mode) {
+                    precondition(fake.calls.isEmpty, mode)
+                }
+            }
+            let after = try fm.contentsOfDirectory(atPath: folder.path)
+            precondition(Set(before) == Set(after), mode)
+        }
+        print("PASS ordered PAR2 sets, 2 and 32 descriptors, 512 MiB total, ownership, refusal and verified export")
+    }
+
     private static func descriptorChecks(in root: URL) async throws {
         let gib: Int64 = 1024 * 1024 * 1024
         let limits: [(Int64, Int64?, Int64, Bool)] = [
@@ -664,6 +759,7 @@ enum AppleDownloadRepairTests {
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: folder) }
         try await largeFileCheck(in: folder)
+        try await volumeChecks(in: folder)
         let original = folder.appendingPathComponent("video")
         let parity = folder.appendingPathComponent("parity")
         let alias = folder.appendingPathComponent("alias")

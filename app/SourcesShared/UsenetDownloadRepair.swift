@@ -22,7 +22,12 @@ actor UsenetDownloadRepair {
 
     private enum Input: Sendable {
         case bytes(Reader)
-        case files(URL, URL, URL)
+        case files(URL, [URL], URL)
+
+        var requiresVolumes: Bool {
+            if case .files(_, let parity, _) = self { return parity.count > 1 }
+            return false
+        }
 
         var descriptors: Bool {
             if case .files = self { return true }
@@ -38,11 +43,14 @@ actor UsenetDownloadRepair {
     private static let parityLimit: Int64 = 512 * 1024 * 1024
     private static let commonRequirements = "Use a raw MP4 or MKV at its original length. Archive entries cannot be repaired. "
         + "The source must have a verified start and confirmed missing parts. "
-        + "Choose a matching PAR2 file and supply the original video’s SHA-256. "
-    static let fileRequirements = commonRequirements
-        + "Local videos use your saved storage limit, up to \(videoLimit / gib) GiB. The default is \(defaultVideoLimit / gib) GiB. "
-        + "A zero limit disables repair. PAR2 files can be up to 512 MiB. Keep the app open with twice the video size free."
-    static let requirements = commonRequirements + "Each local file can be up to \(maximum / (1024 * 1024)) MiB."
+        + "Supply the original video’s SHA-256. "
+    private static let storageRequirements = "Local videos use your saved storage limit, up to \(videoLimit / gib) GiB. "
+        + "The default is \(defaultVideoLimit / gib) GiB. A zero limit disables repair. Keep the app open with twice the video size free."
+    static let volumeRequirements = commonRequirements
+        + "Choose up to \(Control.maximumParityFiles) complete PAR2 files from the same set, up to 512 MiB total. "
+        + storageRequirements
+    static let fileRequirements = commonRequirements + "Choose one matching PAR2 file up to 512 MiB. " + storageRequirements
+    static let requirements = commonRequirements + "Choose one matching PAR2 file. Each local file can be up to \(maximum / (1024 * 1024)) MiB."
     private let factory: @Sendable () -> Control?
     private var busy = false
     private var uncertain: Control?
@@ -127,12 +135,12 @@ actor UsenetDownloadRepair {
     }
 
     /// Nil indicates an unavailable session. Only a successful legacy probe permits an in-memory repair.
-    func descriptorSupport(current: @escaping Current) async -> Bool? {
-        await operate(current: current) { control, _, _ in control.supportsDescriptors }
+    func descriptorSupport(current: @escaping Current) async -> (descriptors: Bool, volumes: Bool)? {
+        await operate(current: current) { control, _, _ in (control.supportsDescriptors, control.supportsVolumes) }
     }
 
     private func operate<T: Sendable>(current: @escaping Current, servers: [String] = [],
-                                      descriptors: Bool? = nil,
+                                      descriptors: Bool? = nil, requiresVolumes: Bool = false,
                                       work: (Control, Control.Owner, OSAllocatedUnfairLock<Draft?>) async throws -> T) async -> T? {
         guard !busy, !Task.isCancelled, current() else { return nil }
         busy = true
@@ -159,7 +167,8 @@ actor UsenetDownloadRepair {
             }
         }
         #endif
-        guard let control = factory(), descriptors == nil || descriptors == control.supportsDescriptors else { return nil }
+        guard let control = factory(), descriptors == nil || descriptors == control.supportsDescriptors,
+              !requiresVolumes || control.supportsVolumes else { return nil }
         let owner: Control.Owner
         do { owner = try await control.startRecovery(isCurrent: current) }
         catch {
@@ -206,10 +215,19 @@ actor UsenetDownloadRepair {
     func repairFiles(link: String, servers: [String], selection: UsenetNodeClient.Selection, digest: String,
                      original: URL, parity: URL, descriptors: Bool, scratch: URL = FileManager.default.temporaryDirectory,
                      disk: @escaping Disk, current: @escaping Current) async -> Repaired? {
-        guard original != parity else { return nil }
+        await repairFiles(link: link, servers: servers, selection: selection, digest: digest, original: original,
+                          parity: [parity], descriptors: descriptors, volumes: false, scratch: scratch, disk: disk, current: current)
+    }
+
+    func repairFiles(link: String, servers: [String], selection: UsenetNodeClient.Selection, digest: String,
+                     original: URL, parity: [URL], descriptors: Bool, volumes: Bool,
+                     scratch: URL = FileManager.default.temporaryDirectory,
+                     disk: @escaping Disk, current: @escaping Current) async -> Repaired? {
+        guard (1...Control.maximumParityFiles).contains(parity.count), parity.count == 1 || (descriptors && volumes),
+              !parity.contains(original), Set(parity).count == parity.count else { return nil }
         let input: Input = descriptors ? .files(original, parity, scratch) : .bytes { useParity, accepts in
             guard current() else { return nil }
-            return Self.readLocal(useParity ? parity : original, accepts: accepts)
+            return Self.readLocal(useParity ? parity[0] : original, accepts: accepts)
         }
         return await repaired(link: link, servers: servers, selection: selection,
                               digest: digest, input: input, disk: disk, current: current)
@@ -228,7 +246,8 @@ actor UsenetDownloadRepair {
             payload["episode"] = ["season": episode.season, "episode": episode.episode]
         }
         guard payload.count > 3, let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        return await operate(current: current, servers: servers, descriptors: input.descriptors) { control, owner, draft in
+        return await operate(current: current, servers: servers, descriptors: input.descriptors,
+                             requiresVolumes: input.requiresVolumes) { control, owner, draft in
             let created = try await control.create(owner, route: .saved, request: body, requestedBytes: 0, freeBytes: nil,
                                                    routeDeadline: .now.advanced(by: .seconds(35)),
                                                    retainLease: true, isCurrent: current)
@@ -468,7 +487,7 @@ actor UsenetDownloadRepair {
     }
 
     private static func verifyFiles(control: Control, owner: Control.Owner, created: Control.Created,
-                                    evidence: Evidence, digest: String, original: URL, parity: URL, scratch: URL,
+                                    evidence: Evidence, digest: String, original: URL, parity: [URL], scratch: URL,
                                     draft: OSAllocatedUnfairLock<Draft?>,
                                     disk: @escaping Disk, current: @escaping Current) async throws -> VerifiedFile {
         guard !Task.isCancelled, owner.isCurrent() else { throw Control.Failure.retired }
@@ -476,11 +495,22 @@ actor UsenetDownloadRepair {
         let length = video.info.st_size
         guard length > evidence.gap, fileAllowance(length, disk) != nil, owner.isCurrent() else { throw Control.Failure.invalid }
         let format = try container(video.fd)
-        let parts = try Local(parity)
-        guard (64...parityLimit).contains(parts.info.st_size), !sameFile(video.info, parts.info),
-              try header(parts.fd).starts(with: "PAR2\0PKT".utf8),
-              try checksum(video.fd, length: length, current: owner.isCurrent) != digest,
-              !Task.isCancelled, owner.isCurrent(), video.current, parts.current else { throw Control.Failure.invalid }
+        // An intact local video needs no access to any parity document.
+        guard try checksum(video.fd, length: length, current: owner.isCurrent) != digest, video.current
+        else { throw Control.Failure.invalid }
+        var parts: [Local] = []
+        var remaining = parityLimit
+        for url in parity {
+            guard !Task.isCancelled, owner.isCurrent() else { throw Control.Failure.retired }
+            let part = try Local(url)
+            guard part.info.st_size >= 64, part.info.st_size <= remaining,
+                  !sameFile(video.info, part.info), !parts.contains(where: { sameFile($0.info, part.info) }),
+                  try header(part.fd).starts(with: "PAR2\0PKT".utf8) else { throw Control.Failure.invalid }
+            remaining -= part.info.st_size
+            parts.append(part)
+        }
+        guard !Task.isCancelled, owner.isCurrent(), video.current, parts.allSatisfy(\.current)
+        else { throw Control.Failure.invalid }
         let folder = try Local(scratch, directory: true)
         guard let local = folder.available, let free = fileAllowance(length, disk), local / 2 >= length
         else { throw Control.Failure.unavailable }
@@ -488,16 +518,17 @@ actor UsenetDownloadRepair {
         draft.withLock { $0 = output }
         defer { draft.withLock { $0 = nil } }
         let empty = try output.checked(0)
-        guard !sameFile(empty, video.info), !sameFile(empty, parts.info), video.current, parts.current,
+        guard !sameFile(empty, video.info), !parts.contains(where: { sameFile(empty, $0.info) }),
+              video.current, parts.allSatisfy(\.current),
               !Task.isCancelled, owner.isCurrent() else { throw Control.Failure.invalid }
         try await control.recoverDescriptors(owner, created: created, key: evidence.key, post: evidence.post,
                                              digest: digest, length: length, free: min(local, free),
-                                             original: video.fd, parity: parts.fd, output: output.fd)
+                                             original: video.fd, parity: parts.map(\.fd), output: output.fd)
         let repaired = try output.checked(length)
-        guard !Task.isCancelled, owner.isCurrent(), video.current, parts.current,
+        guard !Task.isCancelled, owner.isCurrent(), video.current, parts.allSatisfy(\.current),
               try container(output.fd) == format,
               try checksum(output.fd, length: length, current: owner.isCurrent) == digest,
-              !Task.isCancelled, owner.isCurrent(), video.current, parts.current,
+              !Task.isCancelled, owner.isCurrent(), video.current, parts.allSatisfy(\.current),
               unchanged(repaired, output.fd), output.remove()
         else { throw Control.Failure.invalid }
         // The verified data now has no pathname. Only the pending user export owns a descriptor.

@@ -91,7 +91,7 @@ private enum UsenetProviderCopyTests {
         let repair = read("app/SourcesiOS/UsenetRepairView.swift")
         let form = repair.components(separatedBy: "Text(\"Repair a local download\")").last ?? ""
         let beforeFiles = form.components(separatedBy: "Button(original == nil").first ?? ""
-        require(beforeFiles.contains("Text(UsenetDownloadRepair.requirements)") &&
+        require(beforeFiles.contains("grant.descriptors ? UsenetDownloadRepair.fileRequirements : UsenetDownloadRepair.requirements") &&
                 repair.contains("Text(UsenetRepairAccess.protectedNote)"),
                 "the file limits precede the picker and the current protected launch is explained")
         require(list.contains("UsenetRepairToggle(capture: ownerCapture,") && repair.contains("access.mayExplain(capture)"),
@@ -105,6 +105,10 @@ private enum UsenetProviderCopyTests {
                 repair.contains("guard active, work == nil,") && repair.contains("guard active, let saved ="),
                 "both local file pickers must revalidate the permission and the complete saved set")
 
+        require(repair.contains("allowsMultipleSelection: choosingParity && verifiedFile == nil && grant.volumes") &&
+                repair.contains("approved.volumes = support.volumes") && repair.contains("volumes: grant.volumes") &&
+                beforeFiles.contains("UsenetDownloadRepair.volumeRequirements"),
+                "only a probed PAR2 picker admits complete sets and discloses their shared limit")
         if failures > 0 {
             print("\(failures) failure(s)")
             exit(1)

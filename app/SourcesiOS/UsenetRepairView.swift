@@ -10,6 +10,7 @@ import os
         let credential: CredentialScopeRegistry.Capture
         let profile: UUID
         var descriptors = false
+        var volumes = false
         let current: ProtectedNzbControl.Current
     }
 
@@ -76,11 +77,12 @@ import os
 
     func enable(_ candidate: Grant, service: UsenetDownloadRepair = .shared) async {
         guard !Task.isCancelled, candidate.current(),
-              let descriptors = await service.descriptorSupport(current: candidate.current),
+              let support = await service.descriptorSupport(current: candidate.current),
               !Task.isCancelled, candidate.current(), mayOffer(candidate.credential),
               ProfileStore.shared.activeID == candidate.profile else { return }
         var approved = candidate
-        approved.descriptors = descriptors
+        approved.descriptors = support.descriptors
+        approved.volumes = support.volumes
         grant = approved
     }
 }
@@ -99,12 +101,12 @@ struct UsenetRepairToggle: View {
             } else if !ready {
                 Text(UsenetRepairAccess.serverNote).font(.caption).foregroundStyle(.secondary)
             } else {
-                availableToggle(descriptors: control.supportsDescriptors)
+                availableToggle(descriptors: control.supportsDescriptors, volumes: control.supportsVolumes)
             }
         }
     }
 
-    @ViewBuilder private func availableToggle(descriptors: Bool) -> some View {
+    @ViewBuilder private func availableToggle(descriptors: Bool, volumes: Bool) -> some View {
         Toggle("Allow local download repair for this session", isOn: Binding(
             get: { access.grant.map(access.accepts) == true },
             set: { enabled in
@@ -122,7 +124,8 @@ struct UsenetRepairToggle: View {
             .onDisappear { check?.cancel(); check = nil }
         Text(unavailable ? "Local repair is unavailable. Check your server settings and try again."
             : "Choose Repair from a Usenet source menu. "
-                + (descriptors ? UsenetDownloadRepair.fileRequirements : UsenetDownloadRepair.requirements))
+                + (volumes ? UsenetDownloadRepair.volumeRequirements
+                    : descriptors ? UsenetDownloadRepair.fileRequirements : UsenetDownloadRepair.requirements))
             .font(.caption)
             .foregroundStyle(.secondary)
     }
@@ -159,7 +162,7 @@ struct UsenetRepairView: View {
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var access = UsenetRepairAccess.shared
     @State private var original: URL?
-    @State private var parity: URL?
+    @State private var parity: [URL] = []
     @State private var digest = ""
     @State private var picking = false
     @State private var choosingParity = false
@@ -174,14 +177,15 @@ struct UsenetRepairView: View {
     private var checksum: String { digest.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     private var ready: Bool {
         active && work == nil && !picking && !exporting && verifiedFile == nil
-            && original != nil && parity != nil && original != parity
+            && original != nil && !parity.isEmpty && !parity.contains(where: { $0 == original })
             && UsenetDownloadRepair.validDigest(checksum)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Repair a local download").font(.headline)
-            Text(grant.descriptors ? UsenetDownloadRepair.fileRequirements : UsenetDownloadRepair.requirements)
+            Text(grant.volumes ? UsenetDownloadRepair.volumeRequirements
+                 : grant.descriptors ? UsenetDownloadRepair.fileRequirements : UsenetDownloadRepair.requirements)
                 .fixedSize(horizontal: false, vertical: true)
             Text("Repair checks the selected source with your saved unmetered servers. Your files and checksum stay on this device.")
                 .font(.caption)
@@ -189,7 +193,9 @@ struct UsenetRepairView: View {
                 Button(original == nil ? "Choose damaged video…" : "Change damaged video…") {
                     choose(parity: false)
                 }
-                Button(parity == nil ? "Choose PAR2 file…" : "Change PAR2 file…") {
+                Button(grant.volumes
+                       ? (parity.isEmpty ? "Choose PAR2 files…" : "Change PAR2 files (\(parity.count) selected)…")
+                       : (parity.isEmpty ? "Choose PAR2 file…" : "Change PAR2 file…")) {
                     choose(parity: true)
                 }
                 TextField("Expected SHA-256 of the undamaged video", text: $digest)
@@ -214,16 +220,34 @@ struct UsenetRepairView: View {
         #if os(macOS)
         .frame(minWidth: 380, idealWidth: 440)
         #endif
-        .fileImporter(isPresented: $picking, allowedContentTypes: verifiedFile == nil ? [.data] : [.folder]) { result in
+        .fileImporter(isPresented: $picking, allowedContentTypes: verifiedFile == nil ? [.data] : [.folder],
+                      allowsMultipleSelection: choosingParity && verifiedFile == nil && grant.volumes) { result in
             guard active else { close(); return }
-            guard let url = try? result.get(), url.isFileURL else { return }
+            guard let urls = try? result.get() else { return }
             if let file = verifiedFile {
+                guard urls.count == 1, let folder = urls.first, folder.isFileURL else { return }
                 verifiedFile = nil
-                save(file, in: url)
+                save(file, in: folder)
                 return
             }
             status = nil
-            if choosingParity { parity = url } else { original = url }
+            if choosingParity {
+                let limit = grant.volumes ? ProtectedNzbControl.maximumParityFiles : 1
+                guard (1...limit).contains(urls.count), urls.allSatisfy(\.isFileURL),
+                      Set(urls).count == urls.count, !urls.contains(where: { $0 == original }) else {
+                    parity = []
+                    status = "Choose distinct PAR2 files within the limit."
+                    return
+                }
+                parity = urls
+            } else {
+                guard urls.count == 1, let video = urls.first, video.isFileURL, !parity.contains(video) else {
+                    original = nil
+                    status = "Choose one video separate from the PAR2 files."
+                    return
+                }
+                original = video
+            }
         }
         .fileExporter(isPresented: $exporting, document: verified, contentType: .data,
                       defaultFilename: "Repaired copy." + (verified?.verified.container ?? "data")) { result in
@@ -284,7 +308,7 @@ struct UsenetRepairView: View {
     }
 
     private func repair() {
-        guard ready, let original, let parity, let servers = checkedServers() else { return }
+        guard ready, let original, let servers = checkedServers() else { return }
         let token = retired, allowed = grant.current, source = sourceCurrent
         let current: ProtectedNzbControl.Current = { !token.withLock { $0 } && source() && allowed() }
         status = nil
@@ -292,7 +316,8 @@ struct UsenetRepairView: View {
             defer { work = nil }
             let result = await UsenetDownloadRepair.shared.repairFiles(
                 link: link, servers: servers, selection: selection, digest: checksum, original: original, parity: parity,
-                descriptors: grant.descriptors, disk: { UsenetDiskAllowance.protectedRequest() }, current: current)
+                descriptors: grant.descriptors, volumes: grant.volumes,
+                disk: { UsenetDiskAllowance.protectedRequest() }, current: current)
             guard !Task.isCancelled, current(), active else { close(); return }
             guard let result else {
                 status = conflict(servers) ?? "No verified repair. Check the source, local files, checksum and available space."
