@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import Darwin
 import os
 
 extension UsenetProviderStore {
@@ -11,10 +12,14 @@ extension UsenetProviderStore {
 }
 
 enum AppleDownloadRepairTests {
+    @TaskLocal private static var exporting = false
+
     private final class Fake: Sendable {
         let mode: String
         let events = OSAllocatedUnfairLock(initialState: [String]())
         let live = OSAllocatedUnfairLock(initialState: true)
+        let operation = OSAllocatedUnfairLock(initialState: "")
+        let descriptorLaunch = OSAllocatedUnfairLock(initialState: false)
         let key = String(repeating: "a", count: 32), post = String(repeating: "c", count: 64)
         let movie = Data([0, 0, 0, 0, 102, 116, 121, 112] + Array(repeating: UInt8(3), count: 120))
         var digest: String { SHA256.hash(data: movie).map { String(format: "%02x", $0) }.joined() }
@@ -28,9 +33,14 @@ enum AppleDownloadRepairTests {
             func json(_ object: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: object) }
             switch op {
             case "startRecovery":
-                precondition(Set(request.keys) == ["op", "version", "challenge"] && body.isEmpty)
+                let files = request["downloadRecovery"] as? Int == 2
+                let keys = files ? ["op", "version", "challenge", "downloadRecovery"] : ["op", "version", "challenge"]
+                precondition(Set(request.keys) == Set(keys) && request["version"] as? Int == 1 && body.isEmpty)
+                descriptorLaunch.withLock { $0 = files }
+                if mode == "refused" { return nil }
+                let capability = mode == "old" ? 2 : (mode == "legacy-echo" || !files ? 1 : 2)
                 return json(["kind": "launched", "port": 0, "version": 1, "runtime": String(repeating: "1", count: 48),
-                             "challenge": request["challenge"]!, "capabilities": ["downloadRecovery": mode == "old" ? 2 : 1,
+                             "challenge": request["challenge"]!, "capabilities": ["downloadRecovery": capability,
                                   "selectedGapBytes": 1], "operations": ["attach", "stop", "retire", "poll", "cancel",
                                   "submit", "abandon", "remove"]])
             case "attach": return json(["kind": "attached", "owner": String(repeating: "2", count: 16)])
@@ -40,9 +50,14 @@ enum AppleDownloadRepairTests {
                              request["freeBytes"] == nil)
                 let fields = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
                 precondition(Set(fields.keys) == ["operationId", "downloadRecovery", "nzbUrl", "servers", "segmentHealth", "fileIdx"])
-                precondition(fields["downloadRecovery"] as? Int == 1 && fields["fileIdx"] as? Int == 3)
+                let version = descriptorLaunch.withLock { $0 ? 2 : 1 }
+                precondition(request["downloadRecovery"] == nil && fields["downloadRecovery"] as? Int == version
+                             && fields["fileIdx"] as? Int == 3)
+                let submittedID = fields["operationId"] as! String
+                operation.withLock { $0 = submittedID }
                 var reply: [String: Any] = ["key": key, "postHash": mode == "post" ? "wrong" : post,
                     "segmentHealth": ["missingParts": mode == "healthy" ? 0 : 1], "selectedGapBytes": mode == "oversize" ? 128 : 4]
+                if mode == "large" { reply["selectedGapBytes"] = UsenetDownloadRepair.maximum + 1 }
                 if mode == "no-gap" { reply["selectedGapBytes"] = nil }
                 if mode == "fraction" { reply["selectedGapBytes"] = 4.5 }
                 return json(["kind": "reply", "status": 200, "body": reply])
@@ -169,6 +184,19 @@ enum AppleDownloadRepairTests {
         profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = nil
         precondition(!explicit.current(), "resuming inheritance hid a source")
         profiles.profiles.removeLast()
+        for mode in ["files-probe", "legacy-echo"] {
+            let probe = Fake(mode)
+            let files = UsenetDownloadRepair {
+                ProtectedNzbControl(recovery: probe.repair, descriptors: { _, _, _, _ in
+                    preconditionFailure("a launch probe must not open files")
+                }, call: probe.control)
+            }
+            guard let candidate = access.begin(credentials) else { preconditionFailure("missing file grant") }
+            await access.enable(candidate, service: files)
+            precondition(probe.descriptorLaunch.withLock { $0 } && !probe.calls.contains("submit"))
+            if mode == "files-probe" { precondition(access.grant?.descriptors == true) }
+            else { precondition(access.grant == nil && probe.calls == ["startRecovery", "stop"]) }
+        }
         for change in ["picker", "child", "disabledAddon", "disable", "switch", "providers", "gate", "repair", "credential"] {
             await enable()
             guard let grant = access.grant else { preconditionFailure("missing grant") }
@@ -560,6 +588,249 @@ enum AppleDownloadRepairTests {
     }
     #endif
 
+    private static func largeFileCheck(in folder: URL) async throws {
+        let original = folder.appendingPathComponent("sample.mkv")
+        let parity = folder.appendingPathComponent("sample.par2")
+        let length = Int64(UsenetDownloadRepair.maximum + 64)
+        let header = Data([0x1a, 0x45, 0xdf, 0xa3])
+        func sparse(_ url: URL, _ prefix: Data) throws {
+            try prefix.write(to: url)
+            precondition(chmod(url.path, 0o600) == 0)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(length))
+            try handle.seek(toOffset: UInt64(length - 1))
+            try handle.write(contentsOf: Data([1]))
+        }
+        try sparse(original, header)
+        try sparse(parity, Data("PAR2\0PKT".utf8))
+        var hash = SHA256()
+        hash.update(data: header)
+        let block = Data(count: 64 * 1024)
+        var remaining = Int(length) - header.count
+        while remaining > 0 {
+            let size = min(remaining, block.count)
+            hash.update(data: block.prefix(size))
+            remaining -= size
+        }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let fake = Fake("large")
+        let recovery = UsenetDownloadRepair {
+            ProtectedNzbControl(recovery: fake.repair, descriptors: { data, _, _, output in
+                fake.record("files")
+                let fields = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+                precondition(fields["requestedBytes"] as? Int64 == length && fields["freeBytes"] as? Int64 == 2 * length)
+                precondition(fields["sha256"] as? String == digest && ftruncate(output, length) == 0)
+                return header.withUnsafeBytes { pwrite(output, $0.baseAddress!, $0.count, 0) == $0.count ? 1 : 0 }
+            }, call: fake.control)
+        }
+        let result = await recovery.repairFiles(
+            link: "https://index.invalid/file", servers: ["nntps://recovery.invalid:563/1"], selection: .init(fileIdx: 3),
+            digest: digest, original: original, parity: parity, descriptors: true, scratch: folder,
+            disk: { (nil, 2 * length) }, current: { true })
+        guard case .file(let copy)? = result else { preconditionFailure("lost repair above the legacy byte limit") }
+        precondition(fake.calls == ["startRecovery", "attach", "submit", "files", "remove", "retire", "stop"])
+        guard let saved = await copy.save(in: folder) else { preconditionFailure("lost large export") }
+        let handle = try FileHandle(forReadingFrom: saved)
+        defer { try? handle.close() }
+        let end = try handle.seekToEnd()
+        try handle.seek(toOffset: end - 1)
+        let last = try handle.read(upToCount: 1)
+        precondition(saved.pathExtension == "mkv" && end == length && last == Data([0]))
+        print("PASS two sparse inputs and selected gap beyond the legacy limit, verified MKV saved after stop")
+    }
+
+    private static func descriptorChecks(in root: URL) async throws {
+        let gib: Int64 = 1024 * 1024 * 1024
+        let limits: [(Int64, Int64?, Int64, Bool)] = [
+            (2 * gib, nil, 6 * gib, true), (3 * gib, nil, 6 * gib, false),
+            (3 * gib, 3 * gib, 6 * gib, true), (3 * gib, 3 * gib, 6 * gib - 1, false),
+            (12, 0, 6 * gib, false), (3 * gib, 2 * gib, 6 * gib, false),
+            (16 * gib, 16 * gib, 32 * gib, true), (16 * gib + 1, 17 * gib, 34 * gib, false)
+        ]
+        for (length, requested, free, allowed) in limits {
+            let granted = UsenetDownloadRepair.fileAllowance(length) { (requested, free) }
+            guard granted == (allowed ? free : nil) else {
+                print("FAIL file repair storage allowance, length", length, "requested", requested.map(String.init) ?? "unset")
+                exit(1)
+            }
+        }
+        for term in ["default is 2 GiB", "up to 16 GiB", "zero limit disables repair", "512 MiB"] {
+            precondition(UsenetDownloadRepair.fileRequirements.contains(term))
+        }
+        print("PASS 2 GiB default, saved 3 GiB, zero, free-space and absolute video limits")
+        let files = FileManager.default
+        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: folder) }
+        try await largeFileCheck(in: folder)
+        let original = folder.appendingPathComponent("video")
+        let parity = folder.appendingPathComponent("parity")
+        let alias = folder.appendingPathComponent("alias")
+        let saved = folder.appendingPathComponent("Repaired copy.mp4")
+        let packet = Data("PAR2\0PKT".utf8) + Data(count: 56)
+        try packet.write(to: saved)
+        for mode in ["legacy", "missing", "downgrade", "refused", "legacy-echo", "zero", "policy", "space", "late-limit", "healthy",
+                     "already-valid", "wrong-format", "short", "bad-parity", "linked", "symlink", "reused",
+                     "changed-video", "changed-packet", "writable", "revoked", "denied", "unexpected-status",
+                     "corrupt", "short-output", "public-output", "remove", "save-retired", "save-interrupted",
+                     "bad-folder", "hold-cancel", "hold-owner", "hold-save", "hold-save-owner", "success", "stop"] {
+            let fake = Fake(mode)
+            var damaged = fake.movie
+            if mode != "already-valid" { damaged[124] = 99 }
+            if mode == "wrong-format" { damaged[4] = 0 }
+            try (mode == "short" ? Data(damaged.prefix(11)) : damaged).write(to: original)
+            try (mode == "bad-parity" ? Data(count: 64) : packet).write(to: parity)
+            precondition(chmod(original.path, mode == "writable" ? 0o622 : 0o600) == 0 && chmod(parity.path, 0o600) == 0)
+            if mode == "linked" { try files.linkItem(at: original, to: alias) }
+            if mode == "symlink" { try files.createSymbolicLink(at: alias, withDestinationURL: original) }
+            defer { if mode == "linked" || mode == "symlink" { try? files.removeItem(at: alias) } }
+            let release = DispatchSemaphore(value: 0)
+            let held = mode == "hold-cancel" || mode == "hold-owner"
+            let blockedSave = mode == "hold-save" || mode == "hold-save-owner"
+            let transform: ProtectedNzbControl.RecoverDescriptors = { data, video, parts, output in
+                fake.record("files")
+                let fields = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+                precondition(Set(fields.keys) == ["version", "runtime", "owner", "operationId", "key", "postHash",
+                                                 "sha256", "requestedBytes", "freeBytes"])
+                let operation = fields["operationId"] as! String
+                precondition(operation == fake.operation.withLock { $0 } && UUID(uuidString: operation)?.uuidString.lowercased() == operation)
+                precondition(fields["version"] as? Int == 2 && fields["runtime"] as? String == String(repeating: "1", count: 48)
+                             && fields["owner"] as? String == String(repeating: "2", count: 16)
+                             && fields["key"] as? String == fake.key && fields["postHash"] as? String == fake.post
+                             && fields["sha256"] as? String == fake.digest
+                             && fields["requestedBytes"] as? Int == 128 && fields["freeBytes"] as? Int == 256)
+                precondition(Set([video, parts, output]).count == 3)
+                for fd in [video, parts, output] {
+                    var info = stat()
+                    let flags = fcntl(fd, F_GETFL)
+                    precondition(fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1)
+                    precondition(flags & O_ACCMODE == (fd == output ? O_RDWR : O_RDONLY) && flags & O_APPEND == 0)
+                    precondition(lseek(fd, 0, SEEK_CUR) == 0)
+                    if fd == output { precondition(info.st_size == 0 && info.st_mode & 0o777 == 0o600) }
+                }
+                if mode == "changed-video" { try! fake.movie.write(to: original, options: .atomic) }
+                if mode == "changed-packet" { try! Data(repeating: 1, count: 64).write(to: parity) }
+                if mode == "revoked" { fake.live.withLock { $0 = false } }
+                if mode == "denied" { return 0 }
+                if mode == "public-output" { precondition(fchmod(output, 0o644) == 0) }
+                var result = fake.movie
+                if mode == "corrupt" { result[124] = 99 }
+                if mode == "short-output" { result.removeLast() }
+                let written = result.withUnsafeBytes { pwrite(output, $0.baseAddress!, $0.count, 0) }
+                precondition(written == result.count)
+                if held {
+                    fake.record("held")
+                    precondition(release.wait(timeout: .now() + 10) == .success)
+                }
+                return mode == "unexpected-status" ? 2 : 1
+            }
+            let recovery = UsenetDownloadRepair {
+                ProtectedNzbControl(recovery: fake.repair, descriptors: ["legacy", "missing"].contains(mode) ? nil : transform,
+                                    call: fake.control)
+            }
+            let checks = OSAllocatedUnfairLock(initialState: 0)
+            let remaining = OSAllocatedUnfairLock<Int?>(initialState: nil)
+            let task = Task.detached(priority: .utility) {
+                await recovery.repairFiles(
+                    link: "https://index.invalid/file", servers: ["nntps://recovery.invalid:563/1"], selection: .init(fileIdx: 3),
+                    digest: mode == "zero" ? String(repeating: "0", count: 64) : fake.digest,
+                    original: mode == "symlink" ? alias : original, parity: mode == "reused" ? original : parity,
+                    descriptors: mode != "legacy" && mode != "downgrade", scratch: folder,
+                    disk: {
+                        let read = checks.withLock { $0 += 1; return $0 }
+                        if mode == "legacy" { return (nil, 4000) }
+                        if mode == "policy" || (mode == "late-limit" && read >= 3) { return (127, 4000) }
+                        return (128, mode == "space" ? 255 : 256)
+                    }, current: {
+                        guard fake.live.withLock({ $0 }) else { return false }
+                        guard exporting else { return true }
+                        let live = remaining.withLock { count in
+                            guard let left = count else { return true }
+                            count = left - 1
+                            return left > 0
+                        }
+                        if !live && blockedSave {
+                            fake.record("saving")
+                            precondition(release.wait(timeout: .now() + 10) == .success)
+                            return fake.live.withLock { $0 }
+                        }
+                        return live
+                    })
+            }
+            if held {
+                let timeout = ContinuousClock.now.advanced(by: .seconds(5))
+                while !fake.calls.contains("held") && .now < timeout { try await Task.sleep(for: .milliseconds(5)) }
+                precondition(fake.calls.contains("held"))
+                if mode == "hold-cancel" { task.cancel() }
+                else { fake.live.withLock { $0 = false } }
+                while !fake.calls.contains("retire") && .now < timeout { try await Task.sleep(for: .milliseconds(5)) }
+                let names = try files.contentsOfDirectory(atPath: folder.path)
+                release.signal()
+                precondition(fake.calls.contains("retire") && !names.contains { $0.hasPrefix(".vortx-repair-") },
+                             "scratch outlived a retired native owner: " + mode)
+            }
+            let result = await task.value
+            precondition(!fake.calls.contains("solve") || mode == "legacy", "descriptor rejection downgraded")
+            if fake.calls.contains("startRecovery") {
+                precondition(fake.descriptorLaunch.withLock { $0 } == (mode != "legacy"))
+                if mode == "refused" { precondition(fake.calls == ["startRecovery"]) }
+                else { precondition(fake.calls.last == "stop") }
+                if mode == "legacy-echo" { precondition(fake.calls == ["startRecovery", "stop"]) }
+            }
+            if ["missing", "downgrade", "zero", "reused"].contains(mode) { precondition(fake.calls.isEmpty) }
+            if ["policy", "space", "late-limit", "healthy", "already-valid", "wrong-format", "short", "bad-parity",
+                "linked", "symlink", "writable"].contains(mode) { precondition(!fake.calls.contains("files")) }
+            let before = try files.contentsOfDirectory(atPath: folder.path)
+            precondition(!before.contains { $0.hasPrefix(".vortx-repair-") }, "named scratch survived " + mode)
+            if mode == "legacy" {
+                guard case .bytes(let copy)? = result else { preconditionFailure("legacy export unavailable") }
+                precondition(copy.data == fake.movie)
+            } else if ["success", "save-retired", "save-interrupted", "bad-folder"].contains(mode) || blockedSave {
+                guard case .file(let copy)? = result else { preconditionFailure("verified export missing for " + mode) }
+                precondition(fake.calls == ["startRecovery", "attach", "submit", "files", "remove", "retire", "stop"])
+                if mode == "save-retired" { fake.live.withLock { $0 = false } }
+                if mode == "save-interrupted" || blockedSave { remaining.withLock { $0 = 3 } }
+                let save = Task.detached(priority: .utility) {
+                    await $exporting.withValue(true) { await copy.save(in: mode == "bad-folder" ? original : folder) }
+                }
+                if blockedSave {
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                    while !fake.calls.contains("saving") && .now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                    func hasDraft() throws -> Bool {
+                        try files.contentsOfDirectory(atPath: folder.path).contains { $0.hasPrefix(".vortx-repair-") }
+                    }
+                    let started = try hasDraft()
+                    precondition(started)
+                    if mode == "hold-save" { save.cancel() }
+                    else { fake.live.withLock { $0 = false } }
+                    while try hasDraft() && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                    let leaked = try hasDraft()
+                    release.signal()
+                    precondition(save.isCancelled == (mode == "hold-save"))
+                    precondition(!leaked, "retired export kept a named copy while blocked: " + mode)
+                    if mode == "hold-save-owner" {
+                        print("PASS owner loss removed a blocked export draft without cancelling the save task")
+                    }
+                }
+                let destination = await save.value
+                if mode == "success" {
+                    guard let destination else { preconditionFailure("missing copy") }
+                    let bytes = try Data(contentsOf: destination)
+                    precondition(destination != saved && destination.pathExtension == "mp4" && bytes == fake.movie)
+                    try files.removeItem(at: destination)
+                } else { precondition(destination == nil) }
+                let again = await copy.save(in: folder)
+                precondition(again == nil, "a single repair cannot release a second copy")
+                let after = try files.contentsOfDirectory(atPath: folder.path)
+                precondition(Set(before) == Set(after))
+            } else { precondition(result == nil, "unsafe descriptor repair: " + mode) }
+            let existing = try Data(contentsOf: saved)
+            precondition(existing == packet, "overwrote an existing destination")
+        }
+        print("PASS descriptor repair preserves legacy admission, stable inputs, independent verification, owner and one-shot export")
+    }
+
     static func run() async throws {
         await sessionChecks()
         if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
@@ -577,6 +848,7 @@ enum AppleDownloadRepairTests {
         precondition(UsenetDownloadRepair.validSelection(.init(fileIdx: 0)))
         precondition(UsenetDownloadRepair.validSelection(.init(episode: .init(season: 0, episode: 1))))
         let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]!)
+        try await descriptorChecks(in: root)
         let sample = root.appendingPathComponent("original")
         let alias = root.appendingPathComponent("alias")
         let bytes = Data(repeating: 7, count: 64)
