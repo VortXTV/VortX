@@ -1545,23 +1545,60 @@ test("display counts do not make an indexed film change resolution", async()=>{
     return choice.needsChoice;
   };
   for (const name of ["Film 1080p 👤 2160", "Film 1080p Seeds: 2160", "Seeders 2160",
-    "Film 1080p Peers: 1440", "Film 1080p Leechers 720", "Film 1080p Seeds\n2160"]) {
+    "Film 1080p Peers: 1440", "Film 1080p Leechers 720", "Film 1080p Seeds\n2160",
+    "Film 1080p 👤️:\r\n2160", "Film 1080p 2160 peers", "Film 1080p 1440 leechers",
+    "Film 1080p 2160 seeders 7 peers", "Film 1080p 2160 MiB", "Film 1080p 720.5 GiB",
+    "Film 1080p 720 KB", "Film 1080p 2160 KiB", "Film 1080p 1440 TB", "Film 1080p 720 TiB",
+    "Film 1080p 1440 × 1080", "Film 1080p 2160 x 1080p"]) {
     assert.equal(await check({name}),false,name);
   }
   for (const fields of [
     {name:"Film 720p Seeders 1080"}, {name:"Film 2160p 👤 1080"},
     {name:"Film 1080p Seeds: 2160p"}, {name:"Film 1080p 👤 2160x720"},
-    {name:"Film 1080p Seeds:",title:"2160"}, {title:"Film 1080p Seeds 123",description:"720p"},
+    {name:"Film 1080p 👤️ 2160p"}, {name:"Film 1080p 720p 2160 MiB"},
+    {name:"Film 1080p 👤️ 2160 x 720"}, {name:"Film 1080p 720 Seeds: 120"},
+    {name:"Film 1080p 2160",title:"MiB"}, {name:"Film 1080p Seeds:",title:"2160"}, {title:"Film 1080p Seeds 123",description:"720p"},
     {name:"Film 1080p Seeds: 2160",behaviorHints:{filename:"720p/Film.1080p.mp4"}},
   ]) {
     assert.equal(await check(fields),true,JSON.stringify(fields));
   }
-  row.name="Film 1080p 👤 2160";
+  row.name="Film 1080p 👤️ 2160 | 1440 MiB";
   const before=f.creates.length;
   await press();
   assert.deepEqual(f.starts,[6]);
   assert.equal(f.creates.length,before+1);
   assert.equal(f.detail.querySelector(filmChoice),null);
+});
+
+test("movie files keep height conflicts even when their paths resemble display fields", async () => {
+  const {files, row} = await filmSource("Film.1080p.mkv");
+  const source = {...row, name:"Film 1080p",fileIdx:0};
+  const signal = new AbortController().signal;
+  const check = async folder => {
+    files.files[0].path = folder + "/" + files.files[0].name;
+    const [choice] = await desktop.checkMovieFiles(source,{type:"movie",id:"tt5"},signal);
+    return [choice?.quality,choice?.needsChoice];
+  };
+  assert.deepEqual(await check("Seeds 2160"), ["2160p / 1080p",true]);
+  assert.deepEqual(await check("Film 2160p 720 MB"), ["2160p / 1080p",true]);
+  assert.deepEqual(await check("Film 2160 MB"), ["1080p",false]);
+  assert.deepEqual(await check("Film 720 MiB"), ["1080p",false]);
+  assert.deepEqual(await check("Film 2160 × 1080"), ["1080p",false]);
+  assert.deepEqual(await check("Film 720 x 404"), ["404p / 1080p",true]);
+  assert.deepEqual(await check("Film 1080 x264"), ["1080p",false]);
+  assert.deepEqual(await check("Film 1080 x265"), ["1080p",false]);
+});
+
+test("an indexed film with a different non-standard height still needs confirmation", async () => {
+  const {f, row} = await filmSource("Film.720 × 404.mkv");
+  row.name = "Film 1080p";
+  row.fileIdx = 0;
+  await press();
+  assert.deepEqual(f.starts, []);
+  assert.deepEqual(f.addresses, []);
+  assert.ok(f.detail.querySelector(filmChoice));
+  await press(filmChoice);
+  assert.deepEqual(f.starts, [6]);
 });
 
 test("an apparent quality change needs a choice even for a single movie file", async()=>{

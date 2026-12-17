@@ -4,7 +4,7 @@ import test, { afterEach } from "node:test";
 import { createFakeDom } from "./fixtures/fakeDom.mjs";
 
 registerHooks({ resolve(specifier, context, next) {
-  if (specifier === "./desktop" || specifier === "./offlineStorage")
+  if (specifier === "./desktop" || specifier === "./offlineStorage" || specifier === "./releaseHeights")
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 }});

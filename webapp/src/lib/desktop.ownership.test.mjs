@@ -1,3 +1,4 @@
+import "./fixtures/desktopImports.mjs";
 import test, { after, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

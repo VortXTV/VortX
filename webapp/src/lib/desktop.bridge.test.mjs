@@ -1,6 +1,7 @@
+import "./fixtures/desktopImports.mjs";
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import * as desktop from "./desktop.ts";
+const desktop = await import("./desktop.ts");
 
 const base = "http://127.0.0.1:8342";
 const stream = { infoHash: "f".repeat(40), fileIdx: 3 };

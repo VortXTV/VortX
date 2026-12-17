@@ -1,8 +1,9 @@
+import "./fixtures/desktopImports.mjs";
 import test, { afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import * as desktop from "./desktop.ts";
+const desktop = await import("./desktop.ts");
 
 // Exercise the real boot sequence and IPC. No renderer, local server or accounts.
 const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");

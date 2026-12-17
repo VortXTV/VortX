@@ -195,6 +195,8 @@ test("sizes and swarm counts stay measurements across labels, ranking, Watch and
     ["Film.1080.BluRay 720 MiB", 1080], ["Season 1 576 1.720 GB", 576], ["Film 2160 12 GiB", 2160],
     ["540p 👤️:\r\n1440", 540], ["720p Seeders:\n2160", 720], ["720p 2160\nMB", 720],
     ["720p 2160 seeders 7 peers", 720], ["720p 7 seeders 2160 peers", 720],
+    ["720p 2160 peers", 720], ["720p 1080 leechers", 720], ["720p 1440 × 720", 720],
+    ["720p 2160 KB", 720], ["720p 1080 KiB", 720], ["720p 1440 TB", 720], ["720p 2160.5 TiB", 720],
     ["720p Peers: 2160", 720], ["720p 2160 seeders", 720], ["1080 Seeds 2160 | Peers 7", 1080],
     ["1080 Seeders: 2160", 1080], ["720p Seeds 42 | Peers 2160", 720], ["UHD.1080p", 1080],
   ];
@@ -204,6 +206,9 @@ test("sizes and swarm counts stay measurements across labels, ranking, Watch and
     assert.equal(ranking.resolutionOf(stream), height, title);
     assert.equal(ranking.qualityLabel(stream), label, title);
     assert.ok(ranking.watchLabel(stream).startsWith(label), title);
+  }
+  for (const title of ["720 × 404", "720 x 404"]) {
+    assert.equal(ranking.resolutionOf({ ...direct, title }), null);
   }
   const row = { ...direct, title: measured[0][0] };
   const groups = [{ streams: [row, { ...direct, title: "1440p" }, { ...direct, title: "720 MB" }] }];

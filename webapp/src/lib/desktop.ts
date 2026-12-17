@@ -1,3 +1,4 @@
+import { DIMENSION, HEIGHT, isHeight } from "./releaseHeights";
 import type { Stream, Video } from "./types";
 
 // The VortX desktop shell bridge. The desktop app (Tauri) loads this same web client and adds the two
@@ -344,10 +345,15 @@ function movieTags(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/(?:^|[^a-z0-9])\d{1,2}[x×](?=(?:[23]d|4k|(?:2160|1440|1080|720|576|540|480|360|240)[pi])(?![a-z0-9]))/g, " ");
 }
 
-function movieHeight(text: string): string[] {
-  const tokens = /(?:^|[^a-z0-9])(4k|uhd|(?:\d{3,5}[x×])?(?:2160|1440|1080|720|576|540|480|360|240)[pi]?)(?![a-z0-9]|\s*(?:kb|mb|gb|tb|seeders?)\b)/g;
-  return Array.from(text.matchAll(tokens),
-    ([, value]) => value === "4k" || value === "uhd" ? "2160" : value.replace(/^\d+[x×]|[pi]$/g, ""));
+// The picker needs every conflicting height, including an explicit tier beside a peer count.
+// Only the add-on's display fields can use a leading count label to qualify a bare number.
+function movieHeights(text: string, display = false): string[] {
+  const heights = Array.from(text.matchAll(DIMENSION), match => match[1]);
+  if (/(?<![a-z0-9])(?:4k|uhd)(?![a-z0-9])/.test(text)) heights.push("2160");
+  for (const match of text.matchAll(HEIGHT)) {
+    if (isHeight(text, match, display)) heights.push(match[1]);
+  }
+  return heights;
 }
 
 /** Indexed movie rows can select an explicit extra, but never a sample or a sibling. */
@@ -367,10 +373,8 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
   const files = await checkedFiles(owner, intent, signal);
   if (!files || signal.aborted || owner !== currentServer()) return [];
   const options: CheckedTorrentFile[] = [];
-  // A bare peer count can look like a height. Keep field boundaries, dimensions and explicit tiers intact.
-  const labels = movieTags([stream.name, stream.title, stream.description].join("\0"))
-    .replace(/(?:👤[:\s]*|(?<![a-z0-9])(?:(?:seeds|seeders?|peers?|leechers?)[:\s]+|seed\s*:\s*))\d+(?![a-z0-9]|\s*[x×]\s*\d)/gu, " ");
-  const heights = [...new Set(movieHeight(movieTags(declared ?? "") + "\0" + labels))];
+  const labels = movieTags([stream.name, stream.title, stream.description].join("\0")).replace(/\uFE0F/g, "");
+  const heights = [...movieHeights(movieTags(declared ?? "")), ...movieHeights(labels, true)];
   for (const [index, row] of files.entries()) {
     if (exact && index !== exact.fileIdx) continue;
     const name = row.name, path = row.path ?? name;
@@ -379,7 +383,7 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
     if (MOVIE_EPISODE.test(tags) || (!exact && MOVIE_EXTRA.test(tags))) continue;
     if (exact && (namesAnotherFile(files, index, declared) || namesAnotherFile(files, index, label))) return [];
     if (options.length === 64) return [];
-    const actual = [...new Set(movieHeight(tags))];
+    const actual = [...new Set(movieHeights(tags))];
     options.push({ index, length: row.length, path: name, quality: actual.map(value => value + "p").join(" / "),
       needsChoice: (!exact && /(?:^|\/)samples?\d*\//.test(tags)) ||
         (!!declared && declared.replace(/\\/g, "/") !== path && declared !== name) ||
