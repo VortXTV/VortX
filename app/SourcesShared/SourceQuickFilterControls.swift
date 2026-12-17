@@ -177,6 +177,10 @@ struct SourceQuickFilterHelp: View {
     var body: some View {
         Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")
             .font(Theme.Typography.label)
+            #if os(tvOS)
+            .vortxSourceCaption()
+            #else
             .foregroundStyle(Theme.Palette.textTertiary)
+            #endif
     }
 }

@@ -814,6 +814,7 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     @ObservedObject private var theme = ThemeManager.shared
     var faceTint: Color? = nil
     var selectedFace = false
+    var tvArtwork = false
     private var surfaceTint: Color? {
         partyChat ? Theme.Palette.accent.opacity(VortXGlass.partyChatTint) : faceTint
     }
@@ -872,7 +873,13 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     @ViewBuilder private func face(_ tier: VortXGlassTier) -> some View {
-        if nested {
+        if tvArtwork {
+            // Even nested rows can cross a white poster. Shade the ink area before adding
+            // the profile wash. No material or backdrop sample is needed while scrolling.
+            shape.fill(LinearGradient(colors: [.black.opacity(0.80), .black.opacity(0.87)],
+                                      startPoint: .top, endPoint: .bottom))
+                .overlay { shape.fill(Theme.Palette.accent.opacity(VortXGlass.normalTint)) }
+        } else if nested {
             if partyChat {
                 shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyChatTint))
             } else if onPartyChat && role == .chrome {
@@ -1120,8 +1127,11 @@ extension View {
 
     /// Source lists can include hundreds of rows. Keep the frosted edge and profile colour
     /// without scheduling an interactive material or a drop shadow for every result.
-    func vortxSourceGlass<S: InsettableShape>(in shape: S, selected: Bool = false,
-                                             shadow: VortXGlass.Shadow = .flat, forceOpaque: Bool = false) -> some View {
+    @ViewBuilder func vortxSourceGlass<S: InsettableShape>(in shape: S, selected: Bool = false,
+                                                           shadow: VortXGlass.Shadow = .flat, forceOpaque: Bool = false) -> some View {
+        #if os(tvOS)
+        vortxTVArtwork(in: shape, shadow: shadow, forceOpaque: forceOpaque, selected: selected).contentShape(shape)
+        #else
         modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.sourceTint,
                                     highlightTop: 0.18, shadow: shadow, hugsTightly: true,
                                     forceOpaque: forceOpaque, role: .content,
@@ -1129,6 +1139,7 @@ extension View {
                                                        : Theme.Palette.accent.opacity(VortXGlass.sourceTint),
                                     selectedFace: selected))
             .contentShape(shape)
+        #endif
     }
 
     func vortxGlassControl<S: InsettableShape>(in shape: S, active: Bool = false,
@@ -1213,17 +1224,74 @@ extension View {
             .overlay { if active { shape.strokeBorder(tint, lineWidth: 1.5).allowsHitTesting(false) } }
     }
 
+    /// Keep the selected fill. Unselected controls and source rows share a dark, tinted face.
+    func vortxTVArtwork<S: InsettableShape>(in shape: S, focused: Bool = false,
+                                           shadow: VortXGlass.Shadow = .flat, forceOpaque: Bool = false,
+                                           role: VortXGlassRole = .content, selected: Bool = false) -> some View {
+        modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.sourceTint,
+                                    highlightTop: focused ? 0.22 : 0.18, shadow: shadow,
+                                    forceOpaque: forceOpaque,
+                                    opaqueTVFill: focused ? Theme.Palette.surface2 : Theme.Palette.surface1,
+                                    role: role, cap: .tint,
+                                    faceTint: selected ? VortXGlass.selectedFace(Theme.Palette.accent) : nil,
+                                    selectedFace: selected, tvArtwork: !selected))
+    }
+
+    @ViewBuilder func vortxTVChip(selected: Bool, tint: Color) -> some View {
+        let shape = Capsule(style: .continuous)
+        if selected {
+            modifier(VortXGlassControlModifier(shape: shape, tint: tint, cap: .tint,
+                                              active: true, shadow: .disc))
+        } else {
+            vortxTVArtwork(in: shape, shadow: .disc, role: .chrome).contentShape(shape)
+        }
+    }
+
+    #if os(tvOS)
+    func vortxSourceCaption() -> some View {
+        foregroundStyle(Theme.Palette.textPrimary)
+            .padding(.horizontal, Theme.Space.sm)
+            .padding(.vertical, Theme.Space.xs)
+            .vortxTVArtwork(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+    #endif
+
+    #if os(iOS)
+    /// The menu host supplies interaction. Stay within the chip edge on Liquid Glass systems.
+    func vortxMenuChip(selected: Bool, tint: Color) -> some View {
+        modifier(VortXGlassControlModifier(shape: Capsule(style: .continuous), tint: tint, cap: .frost,
+                                          active: selected, shadow: .disc))
+    }
+    #endif
+
     /// Reuse the same face as the source menus. Keep custom selection colors and draw one rim.
     func vortxGlassChip(selected: Bool, tint: Color = Theme.Palette.accent) -> some View {
+        #if os(tvOS)
+        vortxTVChip(selected: selected, tint: tint)
+        #else
         modifier(VortXGlassControlModifier(shape: Capsule(style: .continuous), tint: tint,
                                           active: selected, shadow: .disc))
+        #endif
     }
 
     /// A list-row / stream-row glass fill that renders BELOW the caller's ember focus / selection ring and
     /// scale (RowFocusStyle applies those on top). `focused` lifts the fill alpha so the row brightens on
     /// focus the way the old surface1 -> surface2 step did. Uses a `flat` (near-zero) shadow because
     /// RowFocusStyle owns the focus lift shadow, so the two never fight.
-    func vortxGlassRow(focused: Bool, source: Bool = false) -> some View {
+    @ViewBuilder func vortxGlassRow(focused: Bool, source: Bool = false) -> some View {
+        #if os(tvOS)
+        if source {
+            vortxTVArtwork(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
+                           focused: focused, role: .content)
+        } else {
+            standardGlassRow(focused: focused, source: false)
+        }
+        #else
+        standardGlassRow(focused: focused, source: source)
+        #endif
+    }
+
+    private func standardGlassRow(focused: Bool, source: Bool) -> some View {
         modifier(VortXGlassModifier(
             shape: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
             fillAlpha: focused ? VortXGlass.rowFocusFillAlpha : VortXGlass.cardFillAlpha,

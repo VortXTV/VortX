@@ -111,13 +111,14 @@ struct ChipButtonStyle: ButtonStyle {
     var selected: Bool = false
     var profileTinted: Bool = false
     var overArtwork: Bool = false
+    var menu: Bool = false
     var accent: Color = Theme.Palette.accent
     var accentText: Color = Theme.Palette.accent
     var font: Font? = nil
     private let focusMargin: CGFloat = 5
 
     func makeBody(configuration: Configuration) -> some View {
-        Chip(selected: selected, profileTinted: profileTinted, overArtwork: overArtwork,
+        Chip(selected: selected, profileTinted: profileTinted, overArtwork: overArtwork, menu: menu,
              accent: accent, accentText: accentText,
              font: font, focusMargin: focusMargin, configuration: configuration)
     }
@@ -126,6 +127,7 @@ struct ChipButtonStyle: ButtonStyle {
         let selected: Bool
         let profileTinted: Bool
         let overArtwork: Bool
+        let menu: Bool
         let accent: Color
         let accentText: Color
         let font: Font?
@@ -172,6 +174,20 @@ struct ChipButtonStyle: ButtonStyle {
         }
 
         @ViewBuilder private var chipSurface: some View {
+            #if os(tvOS)
+            Color.clear.vortxGlassChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+            #elseif os(iOS)
+            if menu {
+                Color.clear.vortxMenuChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+            } else {
+                standardSurface
+            }
+            #else
+            standardSurface
+            #endif
+        }
+
+        @ViewBuilder private var standardSurface: some View {
             if overArtwork && !selected {
                 Color.clear.vortxNavigationGlass(in: Capsule(style: .continuous), shadow: .disc)
             } else {

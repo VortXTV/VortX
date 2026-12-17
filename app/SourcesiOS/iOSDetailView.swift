@@ -2991,7 +2991,12 @@ struct iOSDetailView: View {
             } label: {
                 Label("Quality", systemImage: "chevron.up.chevron.down")
             }
+            #if os(iOS)
+            .menuStyle(.button)
+            .buttonStyle(ChipButtonStyle(profileTinted: true, menu: true))
+            #else
             .buttonStyle(ChipButtonStyle(profileTinted: true))
+            #endif
         }
     }
 
@@ -3013,7 +3018,12 @@ struct iOSDetailView: View {
             Label(selectedLabel ?? "Audio",
                   systemImage: "captions.bubble")
         }
+        #if os(iOS)
+        .menuStyle(.button)
+        .buttonStyle(ChipButtonStyle(selected: selected != nil, profileTinted: true, menu: true))
+        #else
         .buttonStyle(ChipButtonStyle(selected: selected != nil, profileTinted: true))
+        #endif
         .accessibilityLabel("Audio")
         .accessibilityValue(selectedLabel ?? "Auto")
         .accessibilityHint("Changes source ranking for this title without changing your saved audio preference.")
@@ -3043,7 +3053,12 @@ struct iOSDetailView: View {
         } label: {
             Label(launchPlayerLabel, systemImage: "play.rectangle")
         }
+        #if os(iOS)
+        .menuStyle(.button)
+        .buttonStyle(ChipButtonStyle(selected: launchEnginePreference != nil, profileTinted: true, menu: true))
+        #else
         .buttonStyle(ChipButtonStyle(selected: launchEnginePreference != nil, profileTinted: true))
+        #endif
         .accessibilityLabel("Player for next launch")
         .accessibilityHint("AVPlayer is used only for compatible sources. Other sources use the safe VortX route.")
     }
@@ -5300,7 +5315,12 @@ struct iOSDetailView: View {
         } label: {
             Label("Download", systemImage: "arrow.down.circle")
         }
+        #if os(iOS)
+        .menuStyle(.button)
+        .buttonStyle(ChipButtonStyle(menu: true))
+        #else
         .buttonStyle(ChipButtonStyle())
+        #endif
     }
 
     /// Inline batch feedback for THIS series only. When this series' episode is the one resolving
@@ -8641,7 +8661,12 @@ struct iOSSourceList: View {
             } label: {
                 Label("Quality", systemImage: "chevron.up.chevron.down")
             }
+            #if os(iOS)
+            .menuStyle(.button)
+            .buttonStyle(ChipButtonStyle(profileTinted: true, menu: true))
+            #else
             .buttonStyle(ChipButtonStyle(profileTinted: true))
+            #endif
         }
     }
 
@@ -8659,7 +8684,12 @@ struct iOSSourceList: View {
             Label(selected.flatMap { code in TrackPreferences.commonLanguages.first(where: { $0.id == code })?.label } ?? "Audio",
                   systemImage: "captions.bubble")
         }
+        #if os(iOS)
+        .menuStyle(.button)
+        .buttonStyle(ChipButtonStyle(selected: selected != nil, profileTinted: true, menu: true))
+        #else
         .buttonStyle(ChipButtonStyle(selected: selected != nil, profileTinted: true))
+        #endif
     }
 
     /// Session-only route for the next launch from this source list. The parent owns the value, so
@@ -8678,7 +8708,12 @@ struct iOSSourceList: View {
             } label: {
                 Label(launchPlayerLabel, systemImage: "play.rectangle")
             }
+            #if os(iOS)
+            .menuStyle(.button)
+            .buttonStyle(ChipButtonStyle(selected: launchEnginePreference != nil, profileTinted: true, menu: true))
+            #else
             .buttonStyle(ChipButtonStyle(selected: launchEnginePreference != nil, profileTinted: true))
+            #endif
             .accessibilityLabel("Player for next launch")
             .accessibilityHint("AVPlayer is used only for compatible sources")
         }

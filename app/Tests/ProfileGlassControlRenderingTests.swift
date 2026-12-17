@@ -216,6 +216,116 @@ enum ProfileGlassControlRenderingTests {
         print("Mac first presses \(presses.counts) missed \(missed)")
         check(missed.isEmpty, "Wrong first press \(missed)")
     }
+    private static func checkArtwork() {
+        // Run the TV face helpers on the Mac host. Sample the text band, including nested badges.
+        // Shadows around text and the focus stroke must not be needed for the reading contrast.
+        var minimum = Double.infinity, failures = 0, count = 0
+        let secondary = luminance(NSColor(Theme.Palette.textSecondary).usingColorSpace(.sRGB)!)
+        let primary = luminance(NSColor(Theme.Palette.textPrimary).usingColorSpace(.sRGB)!)
+        for option in ThemeManager.accents {
+            ThemeManager.shared.accentID = option.id
+            let backgrounds = [Color.white, .yellow, .cyan, Color(.sRGB, red: 1, green: 0, blue: 1), .black]
+            let modes = backgrounds.map { ($0, false, false) } + [
+                (Color.white, true, false), (.black, true, false), (.white, false, true), (.black, false, true)
+            ]
+            for (backdrop, reduced, contrast) in modes {
+                let sample = VStack(spacing: 12) {
+                    Color.clear.frame(width: 134, height: 44)
+                        .vortxTVChip(selected: false, tint: Theme.Palette.accent)
+                        .frame(height: 66)
+                    Color.clear.frame(width: 134, height: 38)
+                        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                        .frame(width: 150, height: 66).vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12))
+                    Color.clear.frame(width: 150, height: 66)
+                        .overlay { Theme.Palette.textPrimary.opacity(0.88).frame(width: 8, height: 24).offset(x: 24) }
+                        .vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12))
+                    Color.clear.frame(width: 150, height: 66)
+                        .vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12), focused: true)
+                    Color.clear.frame(width: 150, height: 66)
+                        .vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12)).environment(\.hasGlassAncestor, true)
+                    Color.clear.frame(width: 134, height: 44)
+                        .vortxTVChip(selected: true, tint: Theme.Palette.accent)
+                        .frame(height: 66)
+                }
+                .frame(width: 190, height: 456)
+                .background(backdrop)
+                .environment(\._accessibilityReduceTransparency, reduced)
+                .environment(\._colorSchemeContrast, contrast ? .increased : .standard)
+                .environmentObject(ThemeManager.shared)
+                let bitmap = render(sample, width: 190, height: 456)
+                for row in 0..<6 {
+                    let ink = row == 5 ? luminance(NSColor(Theme.Palette.onAccent).usingColorSpace(.sRGB)!)
+                        : row < 2 ? primary : secondary
+                    for dy in [-7, 0, 7] {
+                        let fill = luminance(rgb(bitmap, 95, row * 78 + 33 + dy))
+                        let ratio = (max(fill, ink) + 0.05) / (min(fill, ink) + 0.05)
+                        minimum = min(minimum, ratio)
+                        count += 1
+                        if row == 2 {
+                            let locked = luminance(rgb(bitmap, 119, row * 78 + 33 + dy))
+                            let lockedRatio = (locked + 0.05) / (fill + 0.05)
+                            count += 1
+                            minimum = min(minimum, lockedRatio)
+                            if lockedRatio < 4.5 { failures += 1 }
+                        }
+                        if ratio < 4.5 {
+                            if failures < 4 { print("FAIL artwork", option.id, backdrop, row, dy, ratio) }
+                            failures += 1
+                        }
+                    }
+                }
+            }
+        }
+        print("TV artwork control and source contrast, samples", count, "minimum", minimum, "failures", failures)
+        if failures > 0 { exit(1) }
+        ThemeManager.shared.accentID = "vortx"
+    }
+
+    private static func renderSourceControls(in out: String) throws {
+        func chip(_ label: String, _ systemImage: String, selected: Bool = false) -> some View {
+            Label(label, systemImage: systemImage)
+                .font(Theme.Typography.label)
+                .padding(.horizontal, Theme.Space.md).padding(.vertical, Theme.Space.xs + 2)
+                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+                .vortxGlassInk(!selected)
+                .vortxTVChip(selected: selected, tint: Theme.Palette.accent)
+        }
+        let controls = VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                chip("Surprise me", "shuffle")
+                chip("Watch Party", "person.2.fill")
+                chip("Play from start", "arrow.counterclockwise")
+                chip("Queue", "text.badge.plus")
+            }
+            HStack(spacing: 14) {
+                chip("Quality", "chevron.up.chevron.down")
+                chip("Player", "play.rectangle")
+                chip("Audio", "captions.bubble")
+                chip("Download", "arrow.down.circle")
+                chip("All sources", "list.bullet", selected: true)
+                chip("Re-find sources", "arrow.clockwise")
+            }
+            HStack {
+                Text("4K").font(.caption.bold()).padding(7)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                    .overlay(Capsule().strokeBorder(Theme.Palette.accent))
+                Text("SAMPLE PROVIDER").font(.caption.weight(.semibold)).padding(7)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                Text("HDR · 7.1 · 18 GB").font(Theme.Typography.label)
+                Spacer()
+            }
+            .padding(14).foregroundStyle(Theme.Palette.textPrimary)
+            .vortxTVArtwork(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
+        .padding(18)
+        .frame(width: 850, height: 244)
+        .background(LinearGradient(colors: [.yellow, .white, .cyan, .pink], startPoint: .leading, endPoint: .trailing))
+        .environmentObject(ThemeManager.shared)
+        let bitmap = render(controls, width: 850, height: 244)
+        try bitmap.representation(using: .png, properties: [:])!
+            .write(to: URL(fileURLWithPath: out + "/artwork-controls.png"))
+    }
+
     static func main() throws {
         _ = NSApplication.shared
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -229,6 +339,8 @@ enum ProfileGlassControlRenderingTests {
             check(source.contains(".safeAreaInset(edge: .bottom, spacing: 0) { bottomTabBarRow }"),
                   "shipping compact branch contains the intended inset")
         }
+        checkArtwork()
+        try renderSourceControls(in: out)
         checkMacPresses()
         checkUpNext()
         for backdrop in [Color.white, Color.black, Color.yellow] {
