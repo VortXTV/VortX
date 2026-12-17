@@ -233,6 +233,24 @@ check(loadFileMountLane(url: dvMKV, contentIsDolbyVision: true) == .dvRemux,
 check(loadFileMountLane(url: plainMP4, contentIsDolbyVision: false) == .raw,
       "non-DV MP4 stays a raw direct AVPlayer mount (no remux)")
 
+func deferred(_ source: URL, episode: Bool = true, live: Bool = false, trailer: Bool = false,
+              torrent: Bool = false, sidecar: Bool = false, handoff: Bool = false) -> Bool {
+    PlayerEngineRouter.deferEpisodeStart(source, episode: episode, live: live, trailer: trailer,
+                                         torrent: torrent, sidecar: sidecar, handoff: handoff)
+}
+check(deferred(konrepoMKV) && deferred(url("https://media.invalid/s?file=ep.mkv")),
+      "an explicit network episode MKV uses the guarded post-frame seek")
+for unchanged in [plainMP4, hlsManifest, loopbackMKV, extensionless,
+                  url("file:///episode.mkv"), url("http://[::1]/episode.mkv"),
+                  url("http://127.0.0.2/episode.mkv"), url("vortx-plex://media/part.mkv"),
+                  url("https://media.invalid/play.m3u8?file=ep.mkv")] {
+    check(!deferred(unchanged), "no change to other containers, local playback or multipart")
+}
+check(!deferred(konrepoMKV, episode: false) && !deferred(konrepoMKV, live: true)
+      && !deferred(konrepoMKV, trailer: true) && !deferred(konrepoMKV, torrent: true)
+      && !deferred(konrepoMKV, sidecar: true) && !deferred(konrepoMKV, handoff: true),
+      "movies and specialised mounts retain their origin")
+
 // 5. Proactive candidacy is EXPLICIT-Matroska only.
 check(PlayerEngineRouter.isPlainRemuxCandidate(konrepoMKV), "candidate: .mkv path extension")
 check(PlayerEngineRouter.isPlainRemuxCandidate(queryMKV), "candidate: mkv token in the query filename")

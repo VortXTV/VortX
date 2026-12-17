@@ -3798,6 +3798,20 @@ struct PlayerScreen: View {
         #endif
     }
 
+    private var mpvStartOrigin: Double? {
+        guard !hasStartedPlaying else { return nil }
+        let requested = avSurfaceResumeOrigin ?? episodeResumeOrigin
+        guard requested.isFinite, requested > 0 else { return requested }
+        let transferring = avSurfaceResumeOrigin != nil || avEngineFailed || engineSurfaceUsesActiveTuple
+            || engineSurfaceTransfer != nil || pendingAdvance != nil || committedAdvanceResume != nil
+        if PlayerEngineRouter.deferEpisodeStart(url, episode: isEpisodePlaybackContext,
+                live: initialIsLive, trailer: isTrailer, torrent: recordIsTorrent,
+                sidecar: audioSidecarURL != nil, handoff: transferring) {
+            return nil
+        }
+        return requested
+    }
+
     @ViewBuilder private var mpvSurface: some View {
         MPVMetalPlayerView(coordinator: coordinator)
             // libmpv KEEPS the proxied initialPlayback tuple: the embedded server applies per-stream headers
@@ -3809,7 +3823,7 @@ struct PlayerScreen: View {
             // Open a resumed start at its origin instead of at zero plus a post-first-frame seek (~4 s on
             // a resumed 4K start). Same origin the asset-sanity attempt records for this mount, so the
             // duration handler sees an owned origin and skips the deferred libmpv resume seek.
-            .startOrigin(hasStartedPlaying ? nil : (avSurfaceResumeOrigin ?? episodeResumeOrigin))
+            .startOrigin(mpvStartOrigin)
             .initiallyPaused(enginePauseForSurface(engine: .libmpv))
             .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
             .ignoresSafeArea()
@@ -5094,18 +5108,7 @@ struct PlayerScreen: View {
                     // AVPlayer never stashes one (its resume is a pre-mount remux origin), so this is a no-op there.
                     if let t = pendingLibmpvResumeSeek {
                         pendingLibmpvResumeSeek = nil
-                        // Arm the persistence fence synchronously with the seek (mirrors nudgeResume): a low
-                        // tick or exit callback before the seek lands must not regress the stored resume.
-                        if let floor = DeferredResumeFloorPolicy.armedFloor(targetSeconds: t) {
-                            suppressedResumeFloor = max(suppressedResumeFloor ?? 0, floor)
-                            lastReported = max(lastReported, suppressedResumeFloor ?? floor)
-                        }
-                        if permitsDecoderResumeSeek {
-                            coordinator.player?.seekForResume(to: t)
-                            armPostFrameResumeSeekWatchdog(target: t)
-                        } else {
-                            reconcileUnavailableResume(target: t, actualPosition: d, owner: event.loadToken)
-                        }
+                        seekAfterFirstFrame(to: t, actualPosition: d, owner: event.loadToken)
                     }
                     // FIRST-FRAME COMMIT (binge-desync fix): the incoming episode's file actually
                     // rendered, so publish an in-flight advance NOW, before anything below
@@ -5401,13 +5404,18 @@ struct PlayerScreen: View {
                             // commit so it lands as an ordinary warm scrub, which is proven to render. If the
                             // pipeline is already warm (a deferred-duration re-injection at the first frame), seek
                             // now - that is the normal scrub path.
-                            if hasStartedPlaying {
-                                coordinator.player?.seek(to: initialResume)
-                            } else {
-                                pendingLibmpvResumeSeek = initialResume
-                            }
+                            let actualPosition = currentTime
                             currentTime = initialResume
                             lastReported = initialResume
+                            if !hasStartedPlaying {
+                                pendingLibmpvResumeSeek = initialResume
+                            } else if !isAVPlayerActive, !isAetherEngineActive, let loadToken {
+                                // Duration can arrive after the first frame. Use the same
+                                // recovery ticket and floor regardless of event order.
+                                seekAfterFirstFrame(to: initialResume, actualPosition: actualPosition, owner: loadToken)
+                            } else {
+                                coordinator.player?.seek(to: initialResume)
+                            }
                         }
                     }
                 }
@@ -6678,7 +6686,18 @@ struct PlayerScreen: View {
             u, headers: headers, live: live, resumeOrigin: resumeTarget,
             preservingAbandonedResume: true, recoveryOwner: recoveryOwner, audioRecoveryOwner: audioRecoveryOwner
         ) else { return nil }
-        if !live && resumeTarget > 5 {
+        if coordinator.player is MPVMetalViewController {
+            // The old file may have reported a duration but no frame, or neither. Once a
+            // replacement is accepted, only its ticket may seek. A refused retry above
+            // leaves the original request and any viewer adjustment intact.
+            pendingLibmpvResumeSeek = nil
+            appliedInitialResume = true
+            deferredResumeAttempt.invalidate()
+            cancelPostFrameResumeSeekWatchdog()
+            if !live, resumeTarget.isFinite, resumeTarget > 0 {
+                nudgeResume(to: resumeTarget, allowShortResume: resumeTarget <= 5, retryOwner: issuedToken)
+            }
+        } else if !live && resumeTarget > 5 {
             nudgeResume(to: resumeTarget)
         }
         return issuedToken
@@ -7238,7 +7257,9 @@ struct PlayerScreen: View {
             if let acceptedOwner = coordinator.player?.activeLoadToken, acceptedOwner != resumeRetry.owner {
                 failedResumeSeekRetry = nil
                 viewerPlay()   // release only the accepted replacement from terminal parking
-                if resumeRetry.target <= 5 { nudgeResume(to: resumeRetry.target, allowShortResume: true) }
+                if resumeRetry.target <= 5, !(coordinator.player is MPVMetalViewController) {
+                    nudgeResume(to: resumeRetry.target, allowShortResume: true)
+                }
             } else {
                 curURL = previousURL
                 loadErrorMsg = "This source could not reach your resume point. Retry or choose another source."
@@ -7946,6 +7967,21 @@ struct PlayerScreen: View {
         coordinator.player?.pause()
         loadErrorMsg = "This source could not reach your resume point. Retry or choose another source."
         presentTerminalLoadFailure()
+    }
+
+    private func seekAfterFirstFrame(to target: Double, actualPosition: Double, owner: PlayerLoadToken) {
+        guard coordinator.player?.activeLoadToken == owner else { return }
+        // A low tick or exit before the seek lands must not regress the stored resume.
+        if let floor = DeferredResumeFloorPolicy.armedFloor(targetSeconds: target) {
+            suppressedResumeFloor = max(suppressedResumeFloor ?? 0, floor)
+            lastReported = max(lastReported, suppressedResumeFloor ?? floor)
+        }
+        if permitsDecoderResumeSeek {
+            coordinator.player?.seekForResume(to: target)
+            armPostFrameResumeSeekWatchdog(target: target)
+        } else {
+            reconcileUnavailableResume(target: target, actualPosition: actualPosition, owner: owner)
+        }
     }
 
     private var permitsDecoderResumeSeek: Bool {
@@ -9076,7 +9112,7 @@ struct PlayerScreen: View {
     /// so this waits for its authoritative achieved keyframe and never seeks into forward-only bytes. Other
     /// engines keep the ordinary post-load absolute seek.
     @State private var deferredResumeAttempt = DeferredResumeAttempt()
-    private func nudgeResume(to seconds: Double, allowShortResume: Bool = false) {
+    private func nudgeResume(to seconds: Double, allowShortResume: Bool = false, retryOwner: PlayerLoadToken? = nil) {
         let ticket = deferredResumeAttempt.begin(targetSeconds: seconds)
         if let floor = DeferredResumeFloorPolicy.armedFloor(
             targetSeconds: ticket.targetSeconds, allowShortResume: allowShortResume
@@ -9094,6 +9130,10 @@ struct PlayerScreen: View {
             for _ in 0..<DeferredResumePolicy.maximumPollCount {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, deferredResumeAttempt.owns(ticket) else { return }
+                if let retryOwner, coordinator.player?.activeLoadToken != retryOwner {
+                    _ = deferredResumeAttempt.complete(ticket)
+                    return
+                }
                 if let av = coordinator.player as? AVPlayerEngineController, av.isRemuxMounted {
                     guard let origin = av.achievedRemuxTimelineOriginSeconds else { continue }
                     let retainedFloor = DeferredResumeSeekReconciliationPolicy.floorAfterAutomaticResume(
@@ -9148,11 +9188,22 @@ struct PlayerScreen: View {
                    let mpv = coordinator.player as? MPVMetalViewController {
                     guard let loadedDuration = mpv.durationForPausedRecovery(owner: owner) else { continue }
                     resumeDuration = loadedDuration
+                } else if let retryOwner {
+                    // The display and decoder can both still report the previous file’s
+                    // duration. Accept only this load’s event or a loaded-file witness.
+                    if let observed = completionEvidence.observedDuration(owner: retryOwner) {
+                        resumeDuration = observed
+                    } else if let mpv = coordinator.player as? MPVMetalViewController,
+                              mpv.durationForPausedRecovery(owner: retryOwner) != nil {
+                        resumeDuration = mpv.editionDurationSeconds()
+                    } else {
+                        continue
+                    }
                 }
                 let decision = DeferredResumePolicy.decision(
                     targetSeconds: ticket.targetSeconds,
                     observedDurationSeconds: resumeDuration,
-                    engineDurationSeconds: coordinator.player?.editionDurationSeconds() ?? 0,
+                    engineDurationSeconds: retryOwner == nil ? coordinator.player?.editionDurationSeconds() ?? 0 : 0,
                     deadlineReached: false,
                     allowShortResume: allowShortResume
                 )
@@ -9173,6 +9224,12 @@ struct PlayerScreen: View {
                         }
                         recoveryPauseTarget = target
                         pendingLibmpvResumeSeek = nil
+                    } else if hasStartedPlaying, let retryOwner {
+                        _ = deferredResumeAttempt.complete(ticket)
+                        let actualPosition = lastRawTimePosOwner == retryOwner ? lastRawTimePos : currentTime
+                        currentTime = target
+                        seekAfterFirstFrame(to: target, actualPosition: actualPosition, owner: retryOwner)
+                        return
                     } else if hasStartedPlaying {
                         coordinator.player?.seek(to: target)
                     } else {
