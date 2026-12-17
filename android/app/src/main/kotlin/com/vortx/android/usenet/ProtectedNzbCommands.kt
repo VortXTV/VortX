@@ -31,14 +31,21 @@ internal class ProtectedNzbCommands(
     private val nativeRecover: (ByteArray, ByteArray, ByteArray) -> ByteArray? = { control, original, parity ->
         VortxServer.nativeRecoverV1(control, original, parity)
     },
+    private val descriptorSupport: () -> Boolean = {
+        VortxServer.isAvailable() && VortxServer.nativeDescriptorRecoveryAvailableV2()
+    },
+    private val nativeRecoverFiles: (ByteArray, Int, Int, Int) -> Boolean = { control, original, parity, output ->
+        VortxServer.nativeRecoverDescriptorsV2(control, original, parity, output)
+    },
 ) {
     enum class Route(internal val wire: String) { SAVED("saved"), ADDON("addon") }
 
     class Launch(
         val runtime: String, val port: Int, private val savedEligibility: Boolean,
         private val savedBackup: Boolean, val selectedGapBytes: Boolean, val preparationBudgetMs: Boolean,
-        val downloadRecovery: Boolean = false,
+        val recoveryVersion: Long = 0,
     ) {
+        val downloadRecovery get() = recoveryVersion == 1L || recoveryVersion == 2L
         fun permits(policy: NativeNzbInputs.RestrictedSaved): Boolean = savedEligibility &&
             (UsenetAutomaticUse.BACKUP !in policy.usage || savedBackup)
     }
@@ -115,7 +122,7 @@ internal class ProtectedNzbCommands(
             attempt { caps.integer("savedProviderBackup") } == 1L,
             attempt { caps.integer("selectedGapBytes") } == 1L,
             attempt { caps.integer("preparationBudgetMs") } == 1L,
-            attempt { caps.integer("downloadRecovery") } == 1L)
+            if (attempt { caps.integer("downloadRecovery") } == 1L) 1L else 0L)
     }
 
     /** Dedicated Android capability. No bind address, server home, player endpoint or fallback. */
@@ -123,7 +130,17 @@ internal class ProtectedNzbCommands(
         val bytes = ByteArray(32).also(SecureRandom()::nextBytes)
         require(bytes.any { it != 0.toByte() })
         val challenge = bytes.joinToString("") { "%02x".format(it) }
-        val receipt = exchange(command("startRecovery").number("version", 1).field("challenge", challenge))
+        // Only an absent capability symbol identifies the old buffer-only ABI. Never
+        // retry a disabled, malformed or refused file operation with a different version.
+        val version = try {
+            require(descriptorSupport())
+            2L
+        } catch (_: UnsatisfiedLinkError) {
+            1L
+        }
+        val request = command("startRecovery").number("version", 1).field("challenge", challenge)
+        if (version == 2L) request.number("downloadRecovery", version)
+        val receipt = exchange(request)
         require(receipt.text("kind") == "launched" && receipt.integer("version") == 1L &&
             receipt.text("challenge") == challenge && receipt.integer("port") == 0L)
         val runtime = receipt.identifier("runtime", 48)
@@ -136,8 +153,8 @@ internal class ProtectedNzbCommands(
             require(operations.size == expected.size && operations.toSet() == expected)
             val caps = receipt.obj("capabilities")
             require(caps.keys == setOf("downloadRecovery", "selectedGapBytes") &&
-                caps.integer("downloadRecovery") == 1L && caps.integer("selectedGapBytes") == 1L)
-            Launch(runtime, 0, false, false, true, false, true)
+                caps.integer("downloadRecovery") == version && caps.integer("selectedGapBytes") == 1L)
+            Launch(runtime, 0, false, false, true, false, version)
         } catch (failure: Throwable) {
             stopLocked(runtime, null)
             throw failure
@@ -280,7 +297,7 @@ internal class ProtectedNzbCommands(
                             require(owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
                                 route == Route.SAVED && restricted == null && requestedBytes == 0L && disk == null &&
                                 "nzbUrl" in create.keys && "nzbUrls" !in create.keys && create.enabled("segmentHealth"))
-                            create.number("downloadRecovery", 1)
+                            create.number("downloadRecovery", owner.launch.recoveryVersion)
                         }
                         if (restricted != null) {
                             require(route == Route.SAVED && owner.launch.permits(restricted) &&
@@ -368,11 +385,15 @@ internal class ProtectedNzbCommands(
      * The session owns cleanup, including cancellation while the JNI call is busy. */
     suspend fun recover(
         owner: Owner, body: ByteArray, read: RecoveryDocuments, disk: () -> Pair<Long?, Long?>,
-        bind: (Lease?) -> Unit, permitted: () -> Boolean,
-    ): RecoveryInput.Verified? {
+        bind: (Lease?) -> Unit, files: RecoveryFiles? = null, permitted: () -> Boolean,
+    ): RecoveryCopy? {
         fun allowed() = owner.port == 0 && owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
             current(owner) && permitted()
-        if (!allowed() || RecoveryInput.allowance(12, disk()) == null) return null
+        if (!allowed()) return null
+        val selected = if (owner.launch.recoveryVersion == 2L) files ?: return null else null
+        fun grant(length: Long) = if (selected != null) RecoveryFiles.allowance(length, disk())
+            else RecoveryInput.allowance(length, disk())
+        if (!allowed() || grant(12) == null) return null
         val reply = submitOperation(owner, Route.SAVED, body, 0L, { null }, null, null,
             NativeNzbRouting.LocalBudget(), true, ::allowed) ?: return null
         bind(reply.lease)
@@ -381,21 +402,39 @@ internal class ProtectedNzbCommands(
             val result = Obj(reply.body)
             val gap = reply.selectedGapBytes ?: return null
             if (result.keys != setOf("key", "postHash", "segmentHealth") ||
-                gap !in 1L until RecoveryInput.LIMIT.toLong() ||
+                gap !in 1L until (if (selected != null) RecoveryFiles.MAX_VIDEO else RecoveryInput.LIMIT.toLong()) ||
                 NativeNzbTransport.selectedMissingParts(reply.body.toString(Charsets.UTF_8)) == null) return null
             val post = attempt { result.identifier("postHash", 64) } ?: return null
             val key = attempt { result.identifier("key", 32) } ?: return null
-            fun accepts(length: Long) = length > gap && allowed() && RecoveryInput.allowance(length, disk()) != null
+            fun accepts(length: Long) = length > gap && allowed() && grant(length) != null
             if (!accepts(maxOf(12L, gap + 1))) return null
+            fun proof(version: Long, digest: String, requested: Long, free: Long) =
+                Obj().number("version", version).field("runtime", owner.runtime).field("owner", owner.token)
+                    .field("operationId", lease.operationId).field("key", key).field("postHash", post)
+                    .field("sha256", digest).number("requestedBytes", requested).number("freeBytes", free).encoded()
+            if (selected != null) {
+                currentCoroutineContext().ensureActive()
+                return attempt {
+                    selected.recover(::accepts) solve@{ length, original, parity, output ->
+                        val (requested, free) = grant(length) ?: return@solve false
+                        val control = proof(2, selected.digest, requested, free)
+                        try {
+                            // As with the bounded ABI, retirement must work during a native call.
+                            control.size <= MAX_CONTROL && allowed() &&
+                                nativeRecoverFiles(control, original, parity, output) && allowed()
+                        } finally {
+                            control.fill(0)
+                        }
+                    }
+                }
+            }
             // A healthy or unselected file must never cause a document open. Repeat the
             // space check against the exact original before reading and before the solver.
             val documents = attempt { read(::accepts) } ?: return null
             documents.use { input ->
                 if (!allowed() || !input.valid() || gap >= input.original.size) return null
                 val (requested, free) = input.allowance(disk()) ?: return null
-                val control = Obj().number("version", 1).field("runtime", owner.runtime).field("owner", owner.token)
-                    .field("operationId", lease.operationId).field("key", key).field("postHash", post)
-                    .field("sha256", input.digest).number("requestedBytes", requested).number("freeBytes", free).encoded()
+                val control = proof(1, input.digest, requested, free)
                 try {
                     currentCoroutineContext().ensureActive()
                     if (!allowed() || control.size > MAX_CONTROL) return null

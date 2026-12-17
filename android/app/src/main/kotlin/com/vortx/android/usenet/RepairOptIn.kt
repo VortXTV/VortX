@@ -18,7 +18,10 @@ internal object RepairOptIn {
     const val FLAG = "usenetDownloadRepair"
     const val PROTECTED_NOTE = "Download repair is unavailable while protected playback is active. " +
         "Reopen the app without saved server limits to use repair with unmetered servers."
-    class Grant(val account: DebridOwnerToken, val epoch: PlaybackOwnerToken, val viewer: String)
+    class Grant(
+        val account: DebridOwnerToken, val epoch: PlaybackOwnerToken, val viewer: String,
+        val recoveryVersion: Long = 1L,
+    )
 
     val local = Session { eligible(it.account, it.epoch, it.viewer) }
 

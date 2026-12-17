@@ -52,7 +52,10 @@ internal class RecoveryOffer(
         if (!confirming.compareAndSet(false, true)) return false
         return try {
             DownloadDiscovery.run("debrid", isCurrent = { job.isActive && current() }) {
-                DownloadManager.recoverCopy(this) { acceptsLength ->
+                DownloadManager.recoverCopy(this, digest,
+                    original = { RecoveryDocument(open(original)) },
+                    parity = { RecoveryDocument(open(parity)) },
+                ) { acceptsLength ->
                     // Two bounded inputs, one returned buffer and room for the local index.
                     val vm = Runtime.getRuntime()
                     check(vm.maxMemory() - (vm.totalMemory() - vm.freeMemory()) >= 4L * RecoveryInput.LIMIT)

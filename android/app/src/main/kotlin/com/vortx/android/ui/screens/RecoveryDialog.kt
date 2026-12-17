@@ -118,6 +118,7 @@ private fun RecoveryForm(
                 Text(offer.title)
                 offer.file.episode?.let { Text("Season ${offer.file.season}, episode $it") }
                 Text(RecoveryInput.requirements)
+                Text(RecoveryInput.limits(permission?.recoveryVersion))
                 TextButton(enabled = !busy && !checking, onClick = { choose(true) }) {
                     Text(if (raw == null) "Choose damaged video" else "Video selected · Change")
                 }
