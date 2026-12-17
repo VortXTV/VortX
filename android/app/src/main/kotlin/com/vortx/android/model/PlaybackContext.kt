@@ -45,6 +45,9 @@ data class PlaybackContext(
     val provenance: Provenance,
     /** Native streaming attribution includes the process-unique owner epoch; null on legacy/offline records. */
     val nativeSessionRevision: Long? = null,
+    // The catalogue uses zero as a display default. Only an explicit season zero means specials.
+    @Transient val hasExplicitSeason: Boolean = season != null && season > 0,
+    @Transient val hasExplicitEpisode: Boolean = episode != null && episode > 0,
 ) {
     /**
      * Who is watching. [usesEngineHistory] mirrors `ProfileStore.activeUsesEngineHistory` (true =

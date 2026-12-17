@@ -46,6 +46,133 @@ struct SourceQuickFilterControls: View {
     }
 }
 
+/// Compute candidate sets only on request. Selecting a file narrows the existing list,
+/// leaving each installation's play, download, pin and quality controls in their usual place.
+struct SourceFileComparisonControls: View {
+    let groups: [SourceQuickFilterPolicy.Group]
+    let selection: SourceQuickFilterPolicy.Selection
+    let compare: @MainActor (SourceQuickFilterPolicy.Selection) -> Void
+    @State private var open = false
+
+    var body: some View {
+        if selection.comparison != nil {
+            Button("Show all files") { var next = selection; next.comparison = nil; compare(next) }
+                .buttonStyle(ChipButtonStyle(selected: true))
+        } else if groups.count > 1 {
+            Button("Compare routes") { open = true }
+                .buttonStyle(ChipButtonStyle())
+                .sheet(isPresented: $open) {
+                    FileChoices(groups: groups) { file in
+                        open = false
+                        guard let file else { return }
+                        var next = selection
+                        next.comparison = file
+                        compare(next)
+                    }
+                }
+                .onValueChange(of: groups) { _, _ in open = false }
+        }
+    }
+
+    private struct FileChoices: View {
+        let groups: [SourceQuickFilterPolicy.Group]
+        let finish: @MainActor (SourceQuickFilterPolicy.Comparison?) -> Void
+        @State private var pages: SourceQuickFilterPolicy.ComparisonPages?
+        @State private var position = 0
+
+        var body: some View {
+            VStack(spacing: Theme.Space.sm) {
+                Text("Same file from different add-ons").font(.headline)
+                if let pages {
+                    let files = pages.page(position)
+                    if files.isEmpty {
+                        Text("No matching files across these add-ons")
+                    } else {
+                        ScrollView {
+                            VStack(spacing: Theme.Space.sm) {
+                                ForEach(files.indices, id: \.self) { index in
+                                    let file = files[index]
+                                    let quality = pages.samples[file.first].map(StreamRanking.qualityLabel) ?? "Other"
+                                    Button("File \(index + 1) · \(quality) · \(file.ids.count) sources") { finish(file) }
+                                        .buttonStyle(ChipButtonStyle())
+                                }
+                            }
+                            .padding()
+                        }
+                        .id(position)
+                        if pages.lastPage > 0 {
+                            HStack {
+                                Button("Previous") { position -= 1 }.disabled(position == 0)
+                                Text("\(position + 1) of \(pages.lastPage + 1)")
+                                Button("Next") { position += 1 }.disabled(position >= pages.lastPage)
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                        }
+                    }
+                } else {
+                    ProgressView("Comparing files")
+                }
+                Button("Close") { finish(nil) }.buttonStyle(ChipButtonStyle())
+            }
+            .padding()
+            .task {
+                let current = groups
+                let result = await Task.detached(priority: .userInitiated) {
+                    SourceQuickFilterPolicy.ComparisonPages(groups: current)
+                }.value
+                if !Task.isCancelled { pages = result }
+            }
+        }
+    }
+}
+
+/// These bounds only apply to fresh reports for torrents the connected account is waiting for.
+struct SourceWaitingFilterControls: View {
+    let groups: [SourceQuickFilterPolicy.Group]
+    let selection: SourceQuickFilterPolicy.Selection
+    let apply: @MainActor (SourceQuickFilterPolicy.Selection) -> Void
+    private typealias Bounds = SourceQuickFilterPolicy.Swarm
+
+    var body: some View {
+        let now = Date()
+        let limits = selection.swarm
+        let available = groups.contains { ($0.latestWaitingExpiry ?? .distantPast) > now }
+        if available || limits.active {
+            Menu {
+                if limits.active {
+                    Button("Clear waiting limits") { var next = selection; next.swarm = .init(); apply(next) }
+                }
+                if available {
+                    let seeds = [0, 1, 5, 10, 25, 50, 100, 500]
+                    let days = [1, 7, 30, 90, 180, 365, 730, 1825]
+                    bound("Minimum seeders", \.minSeeds, options: seeds.filter { $0 <= (limits.maxSeeds ?? .max) })
+                    bound("Maximum seeders", \.maxSeeds, options: seeds.filter { $0 >= (limits.minSeeds ?? 0) })
+                    bound("Minimum age in days", \.minDays, options: days.filter { $0 <= (limits.maxDays ?? .max) })
+                    bound("Maximum age in days", \.maxDays, options: days.filter { $0 >= (limits.minDays ?? 0) })
+                }
+                Text("Only checked TorBox misses in the last two minutes. Unknowns stay visible.")
+            } label: {
+                Label("Waiting torrents", systemImage: "hourglass")
+            }
+            .buttonStyle(ChipButtonStyle(selected: limits.active))
+        }
+    }
+
+    private func bound(_ title: String, _ key: WritableKeyPath<Bounds, Int?>, options: [Int]) -> some View {
+        let selected = selection.swarm[keyPath: key]
+        return Menu(title + (selected.map { " · \($0)" } ?? "")) {
+            Button("No limit") { var next = selection; next.swarm[keyPath: key] = nil; apply(next) }
+            ForEach(options, id: \.self) { value in
+                Button(value == selected ? "✓ \(value)" : "\(value)") {
+                    var next = selection
+                    next.swarm[keyPath: key] = value
+                    apply(next)
+                }
+            }
+        }
+    }
+}
+
 struct SourceQuickFilterHelp: View {
     var body: some View {
         Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")

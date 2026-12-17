@@ -183,18 +183,35 @@ private struct AddonPanelScrollContainer<Content: View>: View {
             && ProfileAddonPreferencesPolicy.unique(ordered.map(\.transportUrl)).count == ordered.count
     }
 
-    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
-              revision: Int, signedIn: Bool) {
-        guard signedIn, canMove, rows.indices.contains(index), delta == -1 || delta == 1,
+    private func isCurrent(at index: Int, core: CoreBridge, profiles: ProfileStore,
+                           revision: Int, signedIn: Bool) -> Bool {
+        guard signedIn, rows.indices.contains(index),
               self.revision == revision, let profileID, profiles.activeID == profileID,
               profiles.activeSharesMainAddons == sharesMain, !profiles.needsPicker, profiles.active?.isKids == false,
-              let viewer, core.nativeNavigationTargetIsCurrent(viewer), core.nativePlaybackTargetIsCurrent(target)
-        else { return }
-        let urls = rows.map(\.addon.transportUrl)
+              let viewer, core.nativeNavigationTargetIsCurrent(viewer), core.nativePlaybackTargetIsCurrent(target),
+              let registryGeneration, let profile = profiles.active,
+              core.nativeAddonOrderGeneration(for: profile) == registryGeneration else { return false }
         let live = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
-        guard live.map(\.transportUrl) == urls, let registryGeneration, let profile = profiles.active,
-              core.nativeAddonOrderGeneration(for: profile) == registryGeneration,
-              let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return }
+        return live.map(\.transportUrl) == rows.map(\.addon.transportUrl)
+    }
+
+    func editTarget(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) -> CoreBridge.NativeAddonEditTarget? {
+        guard !sharesMain, isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn),
+              !rows[index].addon.isProtected, let viewer, let registryGeneration else { return nil }
+        return .init(viewer: viewer, generation: registryGeneration)
+    }
+
+    func remove(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) {
+        guard let edit = editTarget(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
+        core.uninstallAddon(rows[index].addon, presented: edit)
+    }
+
+    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
+              revision: Int, signedIn: Bool) {
+        guard canMove, delta == -1 || delta == 1, let profileID, let registryGeneration,
+              isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
+        let urls = rows.map(\.addon.transportUrl)
+        guard let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return }
         profiles.setAddonOrder(moved.order, for: profileID, expectedGeneration: registryGeneration)
     }
 }
@@ -213,16 +230,26 @@ struct AddonsView: View {
     #endif
     @ObservedObject private var health = AddonHealthStore.shared
     @State private var newAddonURL = ""
-    @State private var installing = false
+    @State private var installOwner: CoreBridge.NativeAddonEditTarget?
+    @State private var installWork: Task<Void, Never>?
+    private var installing: Bool { installWork != nil }
     @State private var showSignIn = false
     @State private var installMessage: String?
     @State private var installFailed = false
     @State private var addonSheet: AddonSheet?   // the per-add-on Configure / Change-URL sheet
-    @State private var showUpdateConfirm = false   // "already installed -> update?" prompt
+    @State private var updateReview: CoreBridge.AddonUpdateReview?
     @State private var showPairing = false         // the Install-by-QR "pair once, add many" sheet
     @State private var visibilityUpdate: String?
     @State private var visibilityOperation = UUID()
     @State private var visibilityMessages: [String: String] = [:]
+    @Environment(\.engineObservationActive) private var observing
+    @State private var websiteRevision = UUID()
+    @State private var websiteNotice: (read: WebsiteRead, owner: CoreBridge.NativeAcceptedNavigationTarget,
+                                       status: VortxNativeWebsiteAddonEdits.Status)?
+    private struct WebsiteRead: Equatable {
+        let profileID: UUID
+        let revision: UUID
+    }
     // Observed + READ in body (see `let _ = orderObserver.revision`) so the list re-sorts LIVE after a
     // reorder. appliedAddonOrder is a plain UserDefaults static, not @Published, so this is SwiftUI's only
     // signal to re-run orderedByApplied; without it the new order showed only on the next cold launch.
@@ -253,7 +280,7 @@ struct AddonsView: View {
                     // Read the shared order revision so a reorder (in-app drag or remote pull) re-runs body and
                     // re-sorts the ForEach below via orderedByApplied. Must be READ in body to be tracked.
                     let _ = orderObserver.revision
-                    Text("Add-ons").screenTitleStyle()
+                    addonHeading
                     if !(account.isSignedIn || vortxSync.isSignedIn) {
                         hint("Sign in to manage your add-ons. They sync across your devices and the official apps.")
                         Button { showSignIn = true } label: {
@@ -362,18 +389,16 @@ struct AddonsView: View {
             .phonePartyTitle(String(localized: "Add-ons"))
             #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }
-            .onValueChange(of: profiles.activeID) { _ in
-                addonSheet = nil
-                showPairing = false
-                showUpdateConfirm = false
-                visibilityOperation = UUID()
-                visibilityUpdate = nil
-                visibilityMessages = [:]
-            }
+            .onValueChange(of: profiles.activeID) { _ in retireAddonViewer() }
+            .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in if !picked { retireAddonViewer() } }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)) { _ in retireAddonViewer() }
+            .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in retireAddonViewer() }
+            .onDisappear { clearInstall() }
             .sheet(item: $addonSheet) { sheet in
                 switch sheet {
                 case .configure(let a): ConfigureAddonView(addon: a)
-                case .editURL(let a): EditAddonURLView(addon: a)
+                case .editURL(let addon, let target): EditAddonURLView(addon: addon, target: target)
+                case .services(let name, let selection): InstalledServiceEditor(name: name, selection: selection)
                 }
             }
             .sheet(isPresented: $showPairing) { AddonPairingView() }
@@ -382,11 +407,13 @@ struct AddonsView: View {
             #else
             .sheet(isPresented: $showSignIn) { iOSSignInView().vortxDialogSurface() }
             #endif
-            .confirmationDialog("Add-on already installed", isPresented: $showUpdateConfirm, titleVisibility: .visible) {
-                Button("Update") { runInstall(replacingExisting: true) }
+            .confirmationDialog("Add-on already installed", isPresented: Binding(
+                get: { self.updateReview != nil }, set: { if !$0 { self.updateReview = nil } }
+            ), titleVisibility: .visible, presenting: updateReview) { review in
+                Button("Update") { self.runInstall(review: review) }
                     .disabled(installing)
                 Button("Cancel", role: .cancel) {}
-            } message: {
+            } message: { _ in
                 Text("This add-on is already installed. Update it to its latest manifest?")
             }
         }
@@ -394,20 +421,24 @@ struct AddonsView: View {
     }
 
     private var installSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let editor = core.captureNativeAddonEditTarget(requirePublishedOrder: false)
+        let field = installField(editor)
+        let shown = field.wrappedValue
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Add an add-on")
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
             HStack(spacing: Theme.Space.md) {
-                TextField("https://…/manifest.json", text: $newAddonURL)
+                TextField("https://…/manifest.json", text: field)
                     .font(.system(size: 16, design: .monospaced))
                     .disableAutocorrection(true)
                     .frame(maxWidth: 560)
-                Button(installing ? "Installing…" : "Install") { install() }
+                    .disabled(installing || editor == nil)
+                Button(installing ? "Installing…" : "Install") { install(editor, text: shown) }
                     .buttonStyle(PrimaryActionStyle())
-                    .disabled(installing || newAddonURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(installing || shown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            if let installMessage {
+            if let installMessage, let installOwner, core.nativeAddonEditorIsCurrent(installOwner) {
                 Text(installMessage)
                     .font(Theme.Typography.label)
                     .foregroundStyle(installFailed ? Theme.Palette.danger : Theme.Palette.textSecondary)
@@ -447,7 +478,41 @@ struct AddonsView: View {
         .vortxCardButton()
     }
 
-    private func install() {
+    private func installField(_ editor: CoreBridge.NativeAddonEditTarget?) -> Binding<String> {
+        Binding(get: {
+            guard let editor, self.core.nativeAddonEditorIsCurrent(editor),
+                  let owner = self.installOwner, self.core.nativeAddonEditorIsCurrent(owner) else { return "" }
+            return self.newAddonURL
+        }, set: { text in
+            guard !self.installing, let editor, self.core.nativeAddonEditorIsCurrent(editor) else { return }
+            self.installOwner = editor
+            self.newAddonURL = text
+            self.installMessage = nil
+        })
+    }
+
+    private func retireAddonViewer() {
+        addonSheet = nil
+        showPairing = false
+        clearInstall()
+        visibilityOperation = UUID()
+        visibilityUpdate = nil
+        visibilityMessages = [:]
+    }
+
+    private func clearInstall() {
+        installWork?.cancel()
+        installWork = nil
+        installOwner = nil
+        newAddonURL = ""
+        installMessage = nil
+        installFailed = false
+        updateReview = nil
+    }
+
+    private func install(_ editor: CoreBridge.NativeAddonEditTarget?, text: String) {
+        guard !installing, let editor, core.nativeAddonEditorIsCurrent(editor),
+              let owner = installOwner, core.nativeAddonEditorIsCurrent(owner), text == newAddonURL else { return }
         // A pasted /configure PAGE is not an installable manifest: the add-on mints a per-user manifest only
         // after you sign in on that page and enter your debrid key. Installing the bare /configure link used to
         // silently add a DEAD add-on that returned no sources on every title (owner-reported Lumio / AllDebrid
@@ -461,25 +526,32 @@ struct AddonsView: View {
         // Already installed? Offer to UPDATE (re-fetch the manifest) instead of erroring (owner request).
         if let normalized = core.normalizedAddonURL(newAddonURL),
            core.addonsForManagement.contains(where: { $0.transportUrl == normalized }) {
-            showUpdateConfirm = true
+            guard let review = core.captureAddonUpdateReview(normalized) else {
+                installFailed = true
+                installMessage = "This add-on cannot be updated. Reopen Add-ons and try again."
+                return
+            }
+            updateReview = review
             return
         }
-        runInstall(replacingExisting: false)
+        runInstall()
     }
 
-    private func runInstall(replacingExisting: Bool) {
-        guard !installing else { return }
-        installing = true
+    private func runInstall(review: CoreBridge.AddonUpdateReview? = nil) {
+        guard !installing, let owner = installOwner else { return }
         installMessage = nil
         let url = newAddonURL
-        Task { @MainActor in
-            let error = await core.installAddon(urlString: url, replacingExisting: replacingExisting)
-            installing = false
+        installWork = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            let error = await core.installAddon(urlString: url, updateReview: review, presented: owner)
+            guard !Task.isCancelled else { return }
+            guard core.nativeAddonEditorIsCurrent(owner) else { clearInstall(); return }
+            installWork = nil
             installFailed = error != nil
             if let error {
                 installMessage = error
             } else {
-                installMessage = replacingExisting ? String(localized: "Updated.") : String(localized: "Installed.")
+                installMessage = review != nil ? String(localized: "Updated.") : String(localized: "Installed.")
                 newAddonURL = ""
             }
         }
@@ -617,7 +689,7 @@ struct AddonsView: View {
         #if os(tvOS)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
-                addonActionChips(row.addon, isOff: isOff)
+                addonActionChips(row, cards: cards, isOff: isOff)
                 if cards.canMove {
                     Menu { moveActions(cards, index: row.index) } label: {
                         Label("Move", systemImage: "arrow.up.arrow.down")
@@ -628,13 +700,27 @@ struct AddonsView: View {
             }
         }
         #else
-        FlowLayout(spacing: Theme.Space.sm) { addonActionChips(row.addon, isOff: isOff) }
+        FlowLayout(spacing: Theme.Space.sm) { addonActionChips(row, cards: cards, isOff: isOff) }
         #endif
     }
 
-    @ViewBuilder private func addonActionChips(_ addon: CoreDescriptor, isOff: Bool) -> some View {
+    @ViewBuilder private func addonActionChips(_ row: AddonCardOrder.Row, cards: AddonCardOrder, isOff: Bool) -> some View {
+        let addon = row.addon
         // Configurable add-ons (Torrentio, debrid configs, …) expose a web settings page. Available
         // regardless of protected state; protected defaults are not configurable anyway.
+        if !isOff, profiles.active?.isKids == false, addon.providesStreams || addon.providesMeta {
+            Button {
+                guard !profiles.needsPicker, profiles.active?.isKids == false,
+                      let selection = core.installedDebridChoice(for: addon.transportUrl) else {
+                    visibilityMessages[addon.transportUrl] = "This add-on changed. Reopen Add-ons and try again."
+                    return
+                }
+                visibilityMessages[addon.transportUrl] = nil
+                addonSheet = .services(addon.manifest.name, selection)
+            } label: { Label("Playback services", systemImage: "checklist") }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .fixedSize()
+        }
         if addon.isConfigurable && !profiles.activeSharesMainAddons {
             Button { addonSheet = .configure(addon) } label: { Label("Configure", systemImage: "slider.horizontal.3") }
                 .buttonStyle(ChipButtonStyle(selected: false))
@@ -644,13 +730,21 @@ struct AddonsView: View {
             // Change the add-on's manifest URL in place (e.g. after reconfiguring it): installs the new
             // URL first, then removes the old, so a bad URL never leaves you with neither.
             if !profiles.activeSharesMainAddons {
-                Button { addonSheet = .editURL(addon) } label: { Image(systemName: "link") }
+                Button {
+                    if let target = cards.editTarget(at: row.index, core: core, profiles: profiles,
+                                                     revision: orderObserver.revision, signedIn: account.isSignedIn || vortxSync.isSignedIn) {
+                        addonSheet = .editURL(addon, target)
+                    }
+                } label: { Image(systemName: "link") }
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .fixedSize()
             }
             visibilityToggle(addon, isOff: isOff)
             if !profiles.activeSharesMainAddons {
-                Button { core.uninstallAddon(addon) } label: { Label("Remove", systemImage: "trash") }
+                Button {
+                    cards.remove(at: row.index, core: core, profiles: profiles, revision: orderObserver.revision,
+                                 signedIn: account.isSignedIn || vortxSync.isSignedIn)
+                } label: { Label("Remove", systemImage: "trash") }
                     .buttonStyle(ChipButtonStyle(selected: true, accent: Theme.Palette.danger, accentText: Theme.Palette.danger))
                     .fixedSize()
             }
@@ -689,6 +783,45 @@ struct AddonsView: View {
                 visibilityMessages[addon.transportUrl] = profiles.nativeProfileError
                     ?? "Couldn't change this add-on's visibility. Try again."
             }
+        }
+    }
+
+    private var websiteRead: WebsiteRead? {
+        guard observing, vortxSync.isSignedIn, !profiles.needsPicker, !profiles.activeSharesMainAddons,
+              let profile = profiles.active, profiles.activeID == profile.id, !profile.isKids else { return nil }
+        return WebsiteRead(profileID: profile.id, revision: websiteRevision)
+    }
+
+    private var addonHeading: some View {
+        let read = websiteRead
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("Add-ons").screenTitleStyle()
+            if let read, let notice = websiteNotice, notice.read == read,
+               core.nativeAcceptedNavigationTargetIsCurrent(notice.owner) {
+                switch notice.status.outcome {
+                case .applied: hint(String(localized: "Website add-on change · Applied"))
+                case .keptDevice: hint(String(localized: "Website add-on change · Kept the newer device change"))
+                case .waiting: hint(String(localized: "Website add-on change · Waiting to sync"))
+                case nil: EmptyView()
+                }
+                if notice.status.hasRejected {
+                    hint(notice.status.outcome == nil
+                        ? String(localized: "A website add-on change couldn’t be applied.")
+                        : String(localized: "A different website add-on change couldn’t be applied."))
+                }
+            }
+        }
+        // Both publishers signal fresh reads. Neither a conflict count nor a catalog change
+        // reveals the outcome of the current viewer's last website edit.
+        .onReceive(vortxSync.$nativeAddonEditConflicts.dropFirst()) { _ in if observing { websiteRevision = UUID() } }
+        .onReceive(core.$addons.dropFirst()) { _ in if observing { websiteRevision = UUID() } }
+        .task(id: read) {
+            guard !Task.isCancelled, read == websiteRead else { return }
+            websiteNotice = nil
+            guard let read, let owner = core.captureNativeAcceptedNavigationTarget(),
+                  let status = await core.websiteAddonStatus(for: read.profileID, target: owner),
+                  !Task.isCancelled, read == websiteRead, core.nativeAcceptedNavigationTargetIsCurrent(owner) else { return }
+            websiteNotice = (read, owner, status)
         }
     }
 
@@ -1002,15 +1135,72 @@ private struct ConfigureAddonView: View {
     #endif
 }
 
-/// Which per-add-on sheet is open (Configure or Change-URL). One sheet binding avoids SwiftUI's
+private struct InstalledServiceEditor: View {
+    let name: String
+    let selection: InstalledDebridAccess.Selection
+    @State private var services: Set<DebridService>
+    @State private var failed = false
+    @Environment(\.dismiss) private var dismiss
+
+    init(name: String, selection: InstalledDebridAccess.Selection) {
+        self.name = name
+        self.selection = selection
+        _services = State(initialValue: selection.services)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                Text("Playback services").font(.title2).bold()
+                Text(name).font(.headline)
+                Text("Choose which accounts VortX may use for this add-on on this device and profile. TorBox also applies to NZBs. Your saved Usenet servers and direct links stay available.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                ForEach(DebridService.allCases) { service in
+                    Toggle(service.displayName, isOn: Binding(
+                        get: { services.contains(service) },
+                        set: { enabled in
+                            if enabled { services.insert(service) } else { services.remove(service) }
+                        }
+                    ))
+                }
+                if failed {
+                    Text("The settings changed or could not be saved. Close and reopen this add-on.")
+                        .foregroundStyle(Theme.Palette.danger)
+                }
+                HStack {
+                    Button("Cancel") { dismiss() }.buttonStyle(ChipButtonStyle(selected: false))
+                    Button("Save") {
+                        guard ProfileStore.shared.active?.isKids == false,
+                              InstalledDebridAccess.shared.save(services, replacing: selection) else {
+                            failed = true
+                            return
+                        }
+                        dismiss()
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+                    .disabled(failed)
+                }
+            }
+            .frame(maxWidth: 600, alignment: .leading)
+            .padding(Theme.Space.lg)
+        }
+        #if os(macOS)
+        .frame(width: 540, height: 460)
+        #endif
+    }
+}
+
+/// Which per-add-on sheet is open. One sheet binding avoids SwiftUI's
 /// multiple-`.sheet` conflict.
 private enum AddonSheet: Identifiable {
     case configure(CoreDescriptor)
-    case editURL(CoreDescriptor)
+    case editURL(CoreDescriptor, CoreBridge.NativeAddonEditTarget)
+    case services(String, InstalledDebridAccess.Selection)
     var id: String {
         switch self {
         case .configure(let a): return "cfg-" + a.transportUrl
-        case .editURL(let a): return "url-" + a.transportUrl
+        case .editURL(let a, _): return "url-" + a.transportUrl
+        case .services(_, let selection): return selection.id.uuidString
         }
     }
 }
@@ -1020,13 +1210,15 @@ private enum AddonSheet: Identifiable {
 /// a failed install never leaves you with neither add-on.
 private struct EditAddonURLView: View {
     let addon: CoreDescriptor
+    let target: CoreBridge.NativeAddonEditTarget
     @Environment(\.dismiss) private var dismiss
     @State private var url: String
     @State private var working = false
     @State private var message: String?
 
-    init(addon: CoreDescriptor) {
+    init(addon: CoreDescriptor, target: CoreBridge.NativeAddonEditTarget) {
         self.addon = addon
+        self.target = target
         _url = State(initialValue: addon.transportUrl)
     }
 
@@ -1054,7 +1246,8 @@ private struct EditAddonURLView: View {
                     .buttonStyle(ChipButtonStyle(profileTinted: true))
                     .tint(Theme.Palette.textPrimary)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Button(working ? "Updating…" : (url.trimmingCharacters(in: .whitespacesAndNewlines) == addon.transportUrl ? "Refresh manifest" : "Update URL")) { update() }
+                let refreshing = canonicalAddonIdentity(url).map { $0 == canonicalAddonIdentity(addon.transportUrl) } ?? false
+                Button(working ? "Updating…" : (refreshing ? "Refresh manifest" : "Update URL")) { update() }
                     .buttonStyle(PrimaryActionStyle())
                     .disabled(working || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -1075,9 +1268,13 @@ private struct EditAddonURLView: View {
         message = nil
         let newURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         Task { @MainActor in
+            guard CoreBridge.shared.nativeAddonEditTargetIsCurrent(target) else {
+                message = "Your add-ons changed. Reopen this add-on and try again."
+                working = false
+                return
+            }
             if let error = await CoreBridge.shared.installAddon(urlString: newURL,
-                                                                 replacingExisting: true,
-                                                                 replacingDescriptor: addon) {
+                                                                 replacingDescriptor: addon, presented: target) {
                 message = error; working = false; return
             }
             working = false

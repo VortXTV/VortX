@@ -14,6 +14,24 @@ SPEC.loader.exec_module(NATIVE)
 TEMPORARY_DIRECTORY = tempfile.TemporaryDirectory
 
 
+class RuntimeExportProofTests(unittest.TestCase):
+    def test_mobile_lookup_needs_each_callable_dynamic_export_once(self):
+        expected = ("vortx_server_protected_v1", "vortx_server_protected_capabilities_v1",
+                    "vortx_server_recovery_control_v1", "vortx_server_recover_file_v1", "vortx_string_free")
+        symbols = "".join(f"{i:016x} T _{name}\n" for i, name in enumerate(expected, 1))
+        exports = "".join(f"    0x{i:08X}  _{name}\n" for i, name in enumerate(expected, 1))
+        NATIVE.verify_runtime_exports(symbols, exports)
+        for name in expected:
+            for label, bad_symbols, bad_exports in [
+                ("absent", symbols, exports.replace("_" + name, "_" + name + "_old")),
+                ("import", symbols.replace("T _" + name, "U _" + name), exports),
+                ("alias", symbols, exports.replace("_" + name, "_" + name + " [re-export]")),
+                ("ambiguous", symbols, exports + f"    0x00000012  _{name}\n"),
+            ]:
+                with self.subTest(name=name, label=label), self.assertRaises(ValueError):
+                    NATIVE.verify_runtime_exports(bad_symbols, bad_exports)
+
+
 class LinkMapProofTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="vortx-linkmap-contract-")

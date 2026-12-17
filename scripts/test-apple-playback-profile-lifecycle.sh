@@ -61,16 +61,18 @@ const configure=between(controller,'        configureLiveMode(live)','        le
 const cache=between(controller,'        // Apply before load admission','        // `loadfile replace`',loadStart);
 const command=between(controller,'        var commandNode = mpv_node()','        let entryID:',loadStart);
 const settlement=between(controller,'        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery','\n        return issuedToken',loadStart);
-// Exercise the real native admission branch for this macOS fixture's ordinary
-// URL. Only the enclosing types are stand-ins. No protected server is started.
+// Compile the complete lease and child-publication checks. The fixture uses an
+// ordinary media URL and never starts a server.
 const transfersLease=settlement.includes('UsenetNodeClient.OperationLease.nativeAdmission');
 const leaseFields=transfersLease ? between(controller, '    weak var nativePlaybackLease:',
     '\n    private func admitsNativeLoad(') : '';
-const leaseSupport=transfersLease ? `enum UsenetNodeClient {
-    final class OperationLease {
-${declaration(read('app/SourcesShared/UsenetNodeClient.swift'), '        static func nativeAdmission(for url: URL, lease: OperationLease?)')}
-    }
-}` : '';
+const leaseClient=transfersLease ? read('app/SourcesShared/UsenetNodeClient.swift') : '';
+const leaseSupport=transfersLease ? [
+  read('app/SourcesShared/NativeTransportPolicy.swift'),
+  leaseClient.includes('OwnerHistoryExactJSON.')
+    ? read('app/SourcesShared/OwnerHistoryExactJSON.swift') : '',
+  leaseClient
+].join('\n') : '';
 function continuation(s) {
   return between(s,'            let mounted = await awaitReplacementMPVMount(for: handoff)','            if followedDeadInput');
 }
@@ -284,6 +286,6 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
 shasum -a 256 app/Sources/Player/MPVMetalViewController.swift app/Sources/Player/MPVTLSOptions.swift \
     app/Sources/Player/CacheShedPolicy.swift app/Sources/PlayerScreen.swift app/SourcesTV/TVPlayerView.swift \
     app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift app/SourcesShared/CoreModels.swift \
-    app/SourcesShared/UsenetNodeClient.swift \
+    app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/OwnerHistoryExactJSON.swift \
     app/Tests/ApplePlaybackProfileLifecycleTests.swift "$test_dir/Generated.swift" \
     scripts/test-apple-playback-profile-lifecycle.sh

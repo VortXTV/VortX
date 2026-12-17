@@ -206,6 +206,10 @@ protocol PlayerEngine: AnyObject {
 
     // Video sizing
     func setVideoSize(_ mode: String)
+    #if os(iOS)
+    /// Temporary, linear magnification of the picture, independent of the saved aspect.
+    func setPictureZoom(_ scale: CGFloat)
+    #endif
     var videoSizeMode: String { get }
 
     // Tracks + subtitles

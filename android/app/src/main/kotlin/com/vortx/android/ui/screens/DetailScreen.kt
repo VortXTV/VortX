@@ -52,6 +52,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,6 +63,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -101,7 +104,6 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
-import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.sortedSources
@@ -109,13 +111,15 @@ import com.vortx.android.sources.AnimeReleaseAccess
 import com.vortx.android.sources.SourcePressKey
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
-import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
+import com.vortx.android.ui.components.ServerLookupNotices
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
+import com.vortx.android.ui.components.rememberSourceCountRevision
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Episode
@@ -138,7 +142,10 @@ import com.vortx.android.player.PlayerLaunchChoice
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.metadata.rememberBackdropTint
+import com.vortx.android.metadata.MetadataProviderKeys
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.MdbListClient
+import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingsFormat
@@ -152,6 +159,7 @@ import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_PHONE_LIMIT
+import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.episodeRailTargetIndex
@@ -190,6 +198,7 @@ import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
 import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -248,52 +257,14 @@ fun DetailScreen(
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
-    val serverDownload by viewModel.serverDownload.collectAsStateWithLifecycle()
+    com.vortx.android.ui.components.MovieFileDialog(viewModel.movieFiles)
+    com.vortx.android.ui.components.ServerDownloadConfirmation(viewModel)
     val recovery by viewModel.recovery.collectAsStateWithLifecycle()
     recovery?.let { prompt ->
         key(prompt) {
             RecoveryDialog(prompt, { if (viewModel.recovery.value === prompt) viewModel.dismissRecovery() }) { original, parity, digest ->
                 viewModel.confirmRecovery(prompt, original, parity, digest)
             }
-        }
-    }
-    DisposableEffect(viewModel) {
-        onDispose { viewModel.dismissServerDownload() }
-    }
-    serverDownload?.let { prompt ->
-        LaunchedEffect(prompt) {
-            while (prompt.current()) kotlinx.coroutines.delay(500)
-            if (viewModel.serverDownload.value === prompt) viewModel.dismissServerDownload()
-        }
-        if (prompt.current()) {
-            val row = prompt.offer.row
-            val partial = prompt.partial > 0
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = viewModel::dismissServerDownload,
-                title = { Text(if (partial) "Continue saving this original?" else "Save the original file?") },
-                text = {
-                    Text(buildString {
-                        append(row.displayTitle)
-                        append("\n${com.vortx.android.downloads.DownloadStore.formatBytes(row.bytesTotal)} · ")
-                        append(row.qualityText ?: prompt.offer.grant.file.container.uppercase())
-                        append("\nOnly embedded tracks are saved. The server checks download permission again.")
-                        if (partial) append("\nRestarting replaces this partial download from the beginning.")
-                    })
-                },
-                confirmButton = {
-                    androidx.compose.material3.TextButton(
-                        onClick = { viewModel.confirmServerDownload(prompt, resume = prompt.canResume) },
-                    ) { Text(if (prompt.canResume) "Resume" else if (partial) "Restart" else "Save") }
-                },
-                dismissButton = {
-                    Row {
-                        if (prompt.canResume) androidx.compose.material3.TextButton(
-                            onClick = { viewModel.confirmServerDownload(prompt, resume = false) },
-                        ) { Text("Restart") }
-                        androidx.compose.material3.TextButton(onClick = viewModel::dismissServerDownload) { Text("Cancel") }
-                    }
-                },
-            )
         }
     }
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()
@@ -482,26 +453,32 @@ fun DetailScreen(
         }
     }
 
-    // DET ratings: the keyless VortX ratings service (IMDb + RT / MC / TMDB), FILLED from the user's own
-    // MDBList key for any RT / MC the service did not return (most users need no key). Keyed off the meta's
-    // imdb id, rendered as the hero rating token strip ([RatingsFormat]). Fail-soft: null leaves only the
-    // instant engine IMDb in the strip. Held here (not in DetailViewModel), as on iOS.
-    var ratings by remember { mutableStateOf<MdbListRatings?>(null) }
+    // Show each available score immediately. The optional fill belongs only to this credential generation.
+    val ratingsRevision by MetadataProviderKeys.credentialRevision.collectAsStateWithLifecycle()
+    var primaryRatings by remember(castImdbId, castType) { mutableStateOf<MdbListRatings?>(null) }
+    var primaryLoaded by remember(castImdbId, castType) { mutableStateOf(false) }
     LaunchedEffect(castImdbId, castType) {
-        ratings = null
         if (castImdbId != null && castImdbId.startsWith("tt") && castType != null) {
-            val vx = VortXRatingsClient.ratings(castImdbId, castType.id)
-            val needsMore = vx == null || vx.rottenTomatoes == null || vx.metacritic == null
-            val mdb = if (needsMore) MdbListClient.ratings(context, castImdbId, castType.id) else null
-            val merged = MdbListRatings(
-                imdb = vx?.imdb ?: mdb?.imdb,
-                rottenTomatoes = vx?.rottenTomatoes ?: mdb?.rottenTomatoes,
-                metacritic = vx?.metacritic ?: mdb?.metacritic,
-                tmdb = vx?.tmdb ?: mdb?.tmdb,
-            )
-            ratings = if (merged.hasAny) merged else null
+            primaryRatings = VortXRatingsClient.ratings(castImdbId, castType.id)
+            primaryLoaded = true
         }
     }
+    val viewer = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value
+    val fill = remember(castImdbId, castType, viewer?.id, viewer?.isKids) {
+        if (castImdbId != null && castType != null && viewer?.isKids == false) {
+            MdbListClient.DetailFill(castImdbId, castType.id, viewer.id)
+        } else null
+    }
+    var personalRatings by remember(fill, ratingsRevision) { mutableStateOf<MdbListRatings?>(null) }
+    LaunchedEffect(fill, primaryLoaded, ratingsRevision) {
+        if (fill != null && primaryLoaded && RatingPresentation.needsFill(primaryRatings)) {
+            val revision = ratingsRevision
+            val result = fill.load(revision)
+            if (revision == MetadataProviderKeys.credentialRevision.value) personalRatings = result
+        }
+    }
+    val heroRatings = RatingPresentation.merged(primaryRatings, personalRatings, loadedMeta?.data?.imdbRating)
+    val ratings = RatingPresentation.belowHero(heroRatings)
 
     // DET-3 "More Like This": the TMDB-recommendations leg keyed off the ROUTE id so the rail populates
     // BEFORE the engine meta resolves (Apple's `loadSimilarFallback`). Once meta lands with genres, the
@@ -667,7 +644,7 @@ fun DetailScreen(
     }
 
     val resolving = playback is Playback.Resolving
-    var sourcesOpen by remember { mutableStateOf(false) }
+    var sourcesOpen by remember(viewModel) { mutableStateOf(viewModel.choosingDownloadSource) }
     val detailListState = rememberLazyListState()
     val scrolledSources by remember(detailListState) {
         androidx.compose.runtime.derivedStateOf {
@@ -690,6 +667,17 @@ fun DetailScreen(
         (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
         (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
         (if (titleLanguageChips.isNotEmpty()) 1 else 0)
+    LaunchedEffect(viewModel, currentDetail?.id) {
+        if (currentDetail != null && viewModel.choosingDownloadSource && sourcesOpen && viewModel.isRouteAdmissionCurrent())
+            detailListState.requestScrollToItem(2 + detailFacts)
+    }
+    LaunchedEffect(viewModel, playback) {
+        if ((playback as? Playback.Failed)?.retryServerVersion == true &&
+            viewModel.playback.value === playback && viewModel.isRouteAdmissionCurrent()) {
+            sourcesOpen = true
+            detailListState.requestScrollToItem(2 + detailFacts)
+        }
+    }
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect
@@ -708,7 +696,8 @@ fun DetailScreen(
 
     // Quick View deliberately delegates to the ordinary ranked source path. The request is consumed before
     // dispatch so recomposition, an arriving source group, or returning from the player cannot launch twice.
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
         beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
@@ -730,7 +719,7 @@ fun DetailScreen(
     }
     Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
-            downloadAvailability.allowsMetadataFallback) {
+            !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             DownloadedDetailFallback(
                 title = title,
                 records = downloads,
@@ -760,7 +749,7 @@ fun DetailScreen(
                 state = detailListState,
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
             ) {
-                item { Backdrop(m.data) }
+                item { Backdrop(m.data, heroRatings?.imdb) }
                 item {
                     Column {
                     ActionsCluster(
@@ -854,9 +843,7 @@ fun DetailScreen(
                         )
                     }
                 }
-                // DET ratings token strip (RatingsFormat): the cross-provider set led by the accent star
-                // (IMDb) then RT / MC / TMDB, shown once the keyless VortX service (+ any MDBList fill)
-                // resolves. Per-score fail-soft; the caller already dropped a fully-empty result.
+                // IMDb is in the hero. Only add a row when another score is available.
                 ratings?.let { r ->
                     item {
                         RatingsTokenStrip(
@@ -897,6 +884,7 @@ fun DetailScreen(
                     item(key = "detail-source-controls") {
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
+                                ServerLookupNotices(viewModel, tv = false, onManualAction = onAutoWatchCancelled)
                                 SourcesSection(
                                     state = pickerState,
                                     onFilterServerCopies = onAutoWatchCancelled,
@@ -989,6 +977,10 @@ fun DetailScreen(
                 }
                 if (m.data.type == MediaType.SERIES && m.data.videos.isNotEmpty()) {
                     item {
+                        SeriesSubtitleDetailControl(
+                            viewModel, m.data, tv = false, manual = beginDetailInteraction,
+                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                        )
                         SeasonSelector(
                             detail = m.data,
                             wide = wideDetail,
@@ -1303,7 +1295,7 @@ private fun DetailSkeleton(title: String) {
 /// (readability against the content column below) plus a leading horizontal fade (readability behind
 /// the bottom-left title block) -- with the title/logo + single-line meta row anchored bottom-left.
 @Composable
-private fun Backdrop(m: MetaDetail) {
+private fun Backdrop(m: MetaDetail, imdb: Double?) {
     val colors = VortXTheme.colors
     // BoxWithConstraints + an explicitly computed height, NOT `.heightIn(max = 260.dp).aspectRatio(...)`
     // -- that combination is the actual bug behind the tablet "synopsis painted over the hero"
@@ -1390,7 +1382,7 @@ private fun Backdrop(m: MetaDetail) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 DetailTitle(m)
-                MetaRow(m)
+                MetaRow(m, imdb)
             }
         }
     }
@@ -1439,9 +1431,9 @@ private fun heroHeight(width: Dp): Dp = minOf(width * 9f / 16f, 260.dp)
 
 /// rating · year · runtime · genres, the same one-line metadata strip as tvOS `metaRow`.
 @Composable
-private fun MetaRow(m: MetaDetail) {
+private fun MetaRow(m: MetaDetail, imdb: Double?) {
     Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-        m.imdbRating?.let { rating ->
+        imdb?.let { rating ->
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1452,7 +1444,7 @@ private fun MetaRow(m: MetaDetail) {
                     tint = VortXTheme.colors.accentBright,
                     modifier = Modifier.size(14.dp),
                 )
-                MetaText(rating)
+                MetaText(RatingsFormat.imdb(rating))
             }
         }
         m.releaseInfo?.let { MetaText(it) }
@@ -1468,10 +1460,7 @@ private fun MetaText(text: String) {
     Text(text = text, style = VortXTheme.type.label.copy(color = Color.White.copy(alpha = 0.82f)))
 }
 
-/// DET ratings token strip ([RatingsFormat]): the cross-provider set led by the accent star (IMDb, whose
-/// label is dropped in favour of the star), then RT / MC / TMDB / Popcorn / Letterboxd / Trakt / MAL, each
-/// `label value`. ONE formatting shared with the rest of VortX so the number and order never drift. The
-/// caller already dropped a fully-empty result; a title carrying only IMDb renders exactly one token.
+/// Secondary scores use the same token order and scales as the card badges.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RatingsTokenStrip(ratings: MdbListRatings, modifier: Modifier = Modifier) {
@@ -1913,7 +1902,7 @@ private fun SimilarRail(type: MediaType, titles: List<MetaItem>, onOpen: (MetaIt
                     onClick = { onOpen(item) },
                     modifier = Modifier.width(120.dp),
                     cinema = true,
-                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
                 )
             }
         }
@@ -1947,7 +1936,7 @@ private fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen:
                     onClick = { onOpen(item) },
                     modifier = Modifier.width(120.dp),
                     cinema = true,
-                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
                 )
             }
         }
@@ -2464,15 +2453,16 @@ private fun SourcesSection(
                 val total = groups.sumOf { it.streams.size }
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
-                val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts) }
-                val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
-                    facetIndex.matchingGroups(quickFilters, currentCacheRevision)
-                }
-                val copies = remember(matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
+                val facetIndex = rememberSourceFilterSession(quickFilterScope, filteredGroups, currentCacheRevision)
+                val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+                val matches = result.orEmpty()
+                val copies = remember(facetIndex, matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
                 val serverCount = copies.sumOf { it.streams.size }
-                val listed = if (serverOnly) copies else matches
-                val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
-                val facetGroups = library?.filter?.displayed(listed) ?: listed
+                val listed = if (serverOnly) copies else result
+                val library = if (serverOnly) null else key(facetIndex) {
+                    rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+                }
+                val facetGroups = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
                 var renderLimit by remember(quickFilterScope, effectiveSourceFilter, quickFilters, serverOnly,
                     library?.filter?.isFiltering) { mutableStateOf(SOURCE_WINDOW_INITIAL) }
                 var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
@@ -2484,10 +2474,14 @@ private fun SourcesSection(
                 }
                 // A selected add-on is an actual jump into its source section as well as the established
                 // filter. The parent LazyColumn owns the scroll, and the incoming/user order is retained.
+                val rowsReady by rememberUpdatedState(result != null)
                 LaunchedEffect(effectiveSourceFilter, sourceJumpRevision) {
-                    effectiveSourceFilter?.let { sourceAnchors[it]?.bringIntoView() }
+                    val id = effectiveSourceFilter ?: return@LaunchedEffect
+                    // A typed query temporarily removes the section until the matching rows are mounted.
+                    snapshotFlow { rowsReady }.first { it }
+                    sourceAnchors[id]?.bringIntoView()
                 }
-                val availableAudioLanguages = detailAudioLanguageOptions(filteredGroups)
+                val availableAudioLanguages = remember(facetIndex) { detailAudioLanguageOptions(filteredGroups) }
                 // Header + the "Re-find" escape hatch: re-query the add-ons fresh so an expired/dead source
                 // (or an empty result) is replaced. All the work lives in [DetailViewModel.refreshSources];
                 // this only calls [onRefresh]. Disabled mid-resolve so a re-find can't race an in-flight play.
@@ -2568,7 +2562,7 @@ private fun SourcesSection(
                         // chosen variant straight through [onPlay]. Hidden until at least one tier resolves.
                         // Quality choices are built from the active add-on filter, so a visible option always
                         // maps to a source the viewer can actually play in the selected provider scope.
-                        val tiers = StreamRanking.tiers(filteredGroups)
+                        val tiers = remember(facetIndex) { StreamRanking.tiers(filteredGroups) }
                         if (tiers.isNotEmpty()) {
                             Box {
                                 Chip(
@@ -2646,7 +2640,7 @@ private fun SourcesSection(
                         }
                         // Copy every playable (direct / debrid / HLS) link for pasting into a debrid panel or
                         // another player; shown only when at least one source carries a copyable URL.
-                        val links = copyableSourceLinks(filteredGroups)
+                        val links = remember(facetIndex) { copyableSourceLinks(filteredGroups) }
                         if (links.isNotEmpty()) {
                             Chip(
                                 label = "Copy all links",
@@ -2656,6 +2650,7 @@ private fun SourcesSection(
                         }
                         SourceQuickFilterControls(
                             filters = quickFilters,
+                            comparisonGroups = facetGroups,
                             onChange = {
                                 quickFilters = it
                                 quickFilterMemory.remember(it)
@@ -2665,7 +2660,8 @@ private fun SourcesSection(
                             button = { label, selected, click -> Chip(label = label, selected = selected, onClick = click) },
                         )
                     }
-                    Text(
+                    if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    else Text(
                         (if (serverOnly) "Server copies" else "List filters") +
                             " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
                             "Range/codec are provider-reported; cache Unknown means not confirmed. " +
@@ -2673,7 +2669,7 @@ private fun SourcesSection(
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
-                library?.let { it.filter.Control(it.check, tv = false, onManual = onLibraryCheck) }
+                library?.let { it.filter.Control(tv = false, visible = listed != null, onManual = onLibraryCheck) }
                 failure?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.danger))
                 }
@@ -2682,11 +2678,11 @@ private fun SourcesSection(
                 downloadNotice?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.accent))
                 }
-                if (serverOnly && facetCount == 0) {
+                if (result != null && serverOnly && facetCount == 0) {
                     Text("No matching server copies. Choose Show all matches to return.", style = VortXTheme.type.body)
                 } else if (total == 0) {
                     Text("No sources yet -- your add-ons may still be answering.", style = VortXTheme.type.body)
-                } else if (facetCount == 0) {
+                } else if (result != null && facetCount == 0) {
                     Text(
                         if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
                         else "No sources match these list filters. Choose All or Reset list filters.",
@@ -2704,6 +2700,7 @@ private fun SourcesSection(
                 val reading = StreamRanking.reading()
                 val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
                 val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
+                val countRevision = rememberSourceCountRevision(currentCacheRevision)
                 var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
                 for (group in filtered) {
@@ -2725,12 +2722,18 @@ private fun SourcesSection(
                     if (!isCollapsed && page.shown > 0) {
                         val sorted = sortedStreamsInGroup(group.streams, sort)
                             .let { animeOrder?.order(it, sort, pin.resolved != null, useAddonOrder) ?: it }
+                            .let { library?.filter?.promote(it) ?: it }
                         val take = page.shown
                         shownRows += take
-                        sorted.take(take).forEach { source ->
-                            val facts = remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
+                        sorted.take(take).forEach row@ { source ->
+                            val notice = source.archiveNotice
+                            if (notice != null) {
+                                Text(notice, modifier = Modifier.fillMaxWidth().padding(12.dp))
+                                return@row
+                            }
+                            val facts = remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
                             if (previewFacts == null) previewFacts = facts
-                            val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.addon, it) } == true
+                            val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.pinOrigin, it) } == true
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,
@@ -2738,6 +2741,7 @@ private fun SourcesSection(
                                 facts = facts,
                                 release = StreamRanking.releaseLabel(source, releases) ?: anime?.matches?.label(source),
                                 pinned = pinned,
+                                canPin = group.pinOrigin != null,
                                 resolving = resolving,
                                 pin = pin,
                                 entryNoun = entryNoun,
@@ -2829,6 +2833,7 @@ private fun StreamRowWithPinMenu(
     // What this device remembers about the usenet release, read by the caller from the list state it renders.
     release: String?,
     pinned: Boolean,
+    canPin: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
     entryNoun: String,
@@ -2882,23 +2887,25 @@ private fun StreamRowWithPinMenu(
             )
             val repair = com.vortx.android.usenet.RepairOptIn.local.state.collectAsStateWithLifecycle().value
             if (com.vortx.android.usenet.RepairOptIn.local.current(repair) &&
-                source.isUsenet && !source.isTorrent && !source.communityJsTransport &&
-                source.sourceInstallation?.usenetRouteSlot != null && source.usenetServers.isEmpty() &&
-                source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
-                !com.vortx.android.downloads.ServerDownloads.requiresConsent(source)) {
+                com.vortx.android.usenet.RepairOptIn.offers(source)) {
                 DropdownMenuItem(
                     text = { Text("Repair a local download…") },
-                    onClick = { onDismissMenu(); onRecover(source) },
+                    onClick = {
+                        onDismissMenu()
+                        if (com.vortx.android.usenet.RepairOptIn.local.current(repair)) onRecover(source)
+                    },
                 )
             }
-            DropdownMenuItem(
-                text = { Text("Pin for this $entryNoun") },
-                onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },
-            )
-            DropdownMenuItem(
-                text = { Text("Pin everywhere") },
-                onClick = { onDismissMenu(); onPin(source, SourcePinScope.GLOBAL) },
-            )
+            if (canPin) {
+                DropdownMenuItem(
+                    text = { Text("Pin for this $entryNoun") },
+                    onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Pin everywhere") },
+                    onClick = { onDismissMenu(); onPin(source, SourcePinScope.GLOBAL) },
+                )
+            }
             if (pin.hasEntry) {
                 DropdownMenuItem(
                     text = { Text("Unpin this $entryNoun") },

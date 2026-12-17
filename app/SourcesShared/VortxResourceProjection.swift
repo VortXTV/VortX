@@ -11,12 +11,34 @@ enum VortxResourceProjection {
               }) else { throw VortxNativeError.invalidResponse }
     }
     static func entry(_ group: VortxResourceGroup, request: VortxResourceRequest,
-                      registry: [VortxResourceAddon]) throws -> VortxJSON {
+                      registry: [VortxResourceAddon], generation: String? = nil) throws -> VortxJSON {
+        var seen = Set<[String]>()
+        return try entry(group, request: request, registry: registry, generation: generation, seen: &seen)
+    }
+
+    private static func entry(_ group: VortxResourceGroup, request: VortxResourceRequest,
+                              registry: [VortxResourceAddon], generation: String?, seen: inout Set<[String]>) throws -> VortxJSON {
         guard let addon = registry.first(where: { $0.id == group.addonId }) else { throw VortxNativeError.invalidResponse }
         let payload: VortxJSON
         if group.status == .ready {
             let items = try group.items(for: request.resource)
-            if request.resource == .meta, items.isEmpty {
+            if request.resource == .catalog {
+                // The provider counts raw entries. Visible growth is a separate question, so a
+                // boundary overlap must never change the offset sent for the next page.
+                var hasIdentity = false
+                let fresh = items.filter { item in
+                    guard case .string(let type) = item["type"], !type.allSatisfy(\.isWhitespace),
+                          case .string(let id) = item["id"], !id.allSatisfy(\.isWhitespace) else { return false }
+                    hasIdentity = true
+                    return seen.insert([type, id]).inserted
+                }
+                if !items.isEmpty && !hasIdentity {
+                    payload = .object(["type": .string("Err"), "content": .object(["code": .string("invalid_response")])])
+                } else {
+                    payload = .object(["type": .string("Ready"), "content": .array(fresh),
+                                       "sourceCount": .integer(Int64(items.count))])
+                }
+            } else if request.resource == .meta, items.isEmpty {
                 payload = .object(["type": .string("Err"), "content": .object(["code": .string("empty_resource")])])
             } else {
                 let value = request.resource == .meta || request.resource == .manifest ? items.first ?? .null : .array(items)
@@ -28,7 +50,13 @@ enum VortxResourceProjection {
             if let status = failure.status { receipt["status"] = .integer(Int64(status)) }
             payload = .object(["type": .string("Err"), "content": .object(receipt)])
         }
-        return .object(["request": .object(["base": .string(addon.transportUrl), "path": try path(request)]), "content": payload])
+        var entry: [String: VortxJSON] = [
+            "request": .object(["base": .string(addon.transportUrl), "path": try path(request)]), "content": payload
+        ]
+        // A local receipt binds delayed view callbacks to this settled page, even when the
+        // same account selects the same catalogue again. It never enters a provider request.
+        if request.resource == .catalog { entry["pageGeneration"] = .string(generation ?? UUID().uuidString) }
+        return .object(entry)
     }
 
     static func path(_ request: VortxResourceRequest) throws -> VortxJSON {
@@ -41,15 +69,17 @@ enum VortxResourceProjection {
         var rows: [[VortxJSON]] = []
         var keys: [[String]] = []
         var seenPages = Set<String>()
+        var seenTitles = [[String]: Set<[String]>]()
         for page in pages {
             try validate(page, registry: registry)
             guard page.request.resource == .catalog, page.ownerID == pages.first?.ownerID else { throw VortxNativeError.invalidResponse }
             for group in page.groups {
-                let key = [group.addonId, page.request.type, page.request.id]
+                let filters = page.request.extra.filter { $0.first != "skip" }.flatMap { $0 }
+                let key = [group.addonId, page.request.type, page.request.id] + filters
                 // Exact page identity includes all extras (search/genre/skip), not just the title ID.
                 let pageKey = String(decoding: try JSONEncoder().encode(key + [String(decoding: JSONEncoder().encode(page.request.extra), as: UTF8.self)]), as: UTF8.self)
                 guard seenPages.insert(pageKey).inserted else { throw VortxNativeError.invalidResponse }
-                let value = try entry(group, request: page.request, registry: registry)
+                let value = try entry(group, request: page.request, registry: registry, generation: page.requestID, seen: &seenTitles[key, default: []])
                 if let index = keys.firstIndex(of: key) { rows[index].append(value) }
                 else { keys.append(key); rows.append([value]) }
             }

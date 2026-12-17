@@ -28,6 +28,8 @@ FROZEN_SOURCES = {
     "v0.5.6-beta.11": "147390ef7af555c07e56d6095362518e4bc38b54",
     "v0.5.6-beta.15-candidate.6": "44c1fe53ed4012561f5326baba6e2d5951af18d4",
     "v0.5.8-beta.1-candidate.3": "b9a01645ee341035e2e0c798d60234ac924b6ccb",
+    "v0.5.8-beta.2-candidate.4": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1",
+    "v0.5.8-beta.2-candidate.6": "1acd7d7ce35ffd63c5df44ba41a426c154330db9",
 }
 
 
@@ -213,6 +215,9 @@ class FrozenSourceContract(unittest.TestCase):
         # A stalled fetch fails this step in bounded time instead of using up the Apple policy job's limit.
         self.assertEqual(re.findall(r"^        timeout-minutes: (\d+)$", fetch, re.M), ["5"])
         self.assertEqual(NativeBeta058Contract.frozen_source, FROZEN_SOURCES[NativeBeta058Contract.candidate])
+        for lane in ("apple", "android"):
+            candidate = MODULE.build_tag(NativeBeta058Beta2Contract.tag, lane)
+            self.assertEqual(FROZEN_SOURCES[candidate], MODULE.BUILD_306[lane]["sourceCommit"])
         runner = (ROOT / "scripts/test-release-orchestration-contracts.sh").read_text()
         for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py"):
             with self.subTest(name=name):
@@ -220,6 +225,12 @@ class FrozenSourceContract(unittest.TestCase):
         for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py", "ci-direct-beta-preflight-fixtures.json"):
             with self.subTest(path=name):
                 self.assertEqual(workflow.count(f'      - "scripts/tests/{name}"\n'), 2)
+
+    def test_shared_release_evidence_triggers_both_source_checks(self):
+        workflow = (ROOT / ".github/workflows/source-contracts.yml").read_text()
+        pull, push = workflow.split("\n  push:\n", 1)
+        for paths in (pull.split("\n  pull_request:\n", 1)[1], push.split("\n  workflow_dispatch:\n", 1)[0]):
+            self.assertEqual(paths.splitlines().count('      - "test/fixtures/source-release-evidence-v1.json"'), 1)
 
     def test_a_missing_frozen_tree_fails_rather_than_skips(self):
         with self.assertRaisesRegex(AssertionError, "is missing from this checkout"):
@@ -878,24 +889,13 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertEqual(MODULE.expected_engine(tag), MODULE.NATIVE_BETA7_ENGINE)
         self.assertNotEqual(MODULE.NATIVE_BETA7_ENGINE, self.engine)
 
+    def frozen_android_source(self, path):
+        return frozen_file(self, self.candidate, self.frozen_source, path)
+
     def test_release_tree_carries_exact_build_on_every_pair(self):
-        # Before cutting the new candidate, check the local version edit. Once cut, check the frozen source.
-        root = Path(__file__).resolve().parents[2]
-        if self.frozen_source:
-            # A published beta is read from its frozen commit, never from the current tree. A missing commit
-            # fails: CI checks out shallow and tagless, so source-contracts.yml fetches it first.
-            def read_source(path):
-                return frozen_file(self, self.candidate, self.frozen_source, path)
-        else:
-            ref = f"refs/tags/{self.candidate}"
-            exists = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", ref],
-                                    capture_output=True).returncode == 0
-            def read_source(path):
-                if exists:
-                    return subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"], text=True)
-                return (root / path).read_text()
-        project = read_source("app/project.yml")
-        gradle = read_source("android/app/build.gradle.kts")
+        # Build 306 used different candidates for Apple and Android.
+        project = frozen_file(self, self.apple_candidate, FROZEN_SOURCES[self.apple_candidate], "app/project.yml")
+        gradle = self.frozen_android_source("android/app/build.gradle.kts")
         self.assertEqual(MODULE.source_versions(project, gradle, self.version, self.tag), self.build)
         self.assertEqual(len(MODULE.NATIVE_TAG_TARGETS[self.tag]), 6)
 
@@ -1120,18 +1120,12 @@ class NativeBeta058Contract(NativeBeta12Contract):
             old_classes, _, old_executed, old_real = MODULE.jni_tables(tag)
             self.assertEqual((len(old_classes), old_executed, old_real), (9, 107, 52))
 
-    def test_hosted_jni_roster_matches_the_release_host_script(self):
-        # Compare each tag with its own launchers and Kotlin declarations, including frozen Beta 1.
-        def source(path):
-            if self.frozen_source:
-                return frozen_file(self, self.candidate, self.frozen_source, path)
-            return (ROOT / path).read_text()
+    def assert_hosted_jni_roster(self, source, classes, subset):
         script = source("scripts/test-android-native-sync-host.sh")
         body = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         scope = {}
         exec(compile(re.sub(r"^assert (os\.environ|pathlib\.Path\(os\.environ).*$", "", body.split(
             "assert all(names <= expected", 1)[0], flags=re.M), "native-sync-host", "exec"), scope)
-        classes, subset, _, _ = MODULE.jni_tables(self.tag)
         gradle = source("android/native-sync-hosted.init.gradle")
         counts = re.findall(r'^ +"(com[.]vortx[.]android[.][^"]+)": ([0-9]+)L,', gradle, re.M)
         self.assertEqual(len(counts), len(classes))
@@ -1145,6 +1139,11 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual({name: len(cases) for name, cases in scope["expected"].items()}, classes)
         self.assertEqual({name: len(scope["jni_required"].get(name, ())) for name in classes},
                          {name: subset.get(name, 0) for name in classes})
+        return scope["expected"], scope["jni_required"]
+
+    def test_hosted_jni_roster_matches_the_release_host_script(self):
+        classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        self.assert_hosted_jni_roster(self.frozen_android_source, classes, subset)
 
     @staticmethod
     def jni_contents(tag, source, classes, subset, engine, toolchain=None):
@@ -1507,12 +1506,24 @@ printf 'invalid marker' > "$2"
              "v0.5.8-beta.2-candidate.3": "c249b71e3f96576c4b6551bd671bee24ae3ae55b",
              "v0.5.8-beta.2-candidate.4": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1",
              "v0.5.8-beta.2-candidate.5": "b537769078f6d94debcfd02d6deed6b1bcb9823d"}
-    frozen_source = None
+    frozen_source = FROZEN_SOURCES[candidate]
     build = "306"
     engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
     jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"
     rejected_candidates = ("1", "2", "3", "4", "5", "7", "9")
+
+    def test_current_hosted_jni_roster_extends_build_306_by_one_real_mutation(self):
+        classes, subset, executed, real = MODULE.jni_tables(self.tag)
+        self.assertEqual((executed, real), (119, 64))
+        previous = self.assert_hosted_jni_roster(self.frozen_android_source, classes, subset)
+        mutation = MODULE.MUTATION_JNI_CLASS
+        current = self.assert_hosted_jni_roster(lambda path: (ROOT / path).read_text(),
+                                                {**classes, mutation: 22}, {**subset, mutation: 22})
+        self.assertEqual(tuple(sum(map(len, roster.values())) for roster in current), (120, 65))
+        method = "direct removal honours the exact reviewed installation and keeps configured peers"
+        for original, updated in zip(previous, current):
+            self.assertEqual(updated, {**original, mutation: original[mutation] | {method}})
 
     def test_protected_regressions_require_both_engine_capabilities_after_digest_from_candidate_3(self):
         workflow = (ROOT / ".github/workflows/android-release.yml").read_text()

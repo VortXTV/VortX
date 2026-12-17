@@ -7,6 +7,17 @@ import java.io.File
 
 /** Source-bound regression fences complement the actual native synthetic-mpv transaction harness. */
 class SessionAudioPresetSourceContractTest {
+    @Test fun `missing normaliser never replaces the user filter chain or exposes an inert toggle`() {
+        val root = "app/src/main/kotlin/com/vortx/android"
+        val player = source("app/src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt")
+        assertFalse(player.contains("LoudnessNormalizationSetting.mpvOptions"))
+        for (panel in listOf("screens/PlaybackSettingsScreen.kt", "tv/TvSettingsScreen.kt")) {
+            val settings = source("$root/ui/$panel")
+            assertFalse(settings.contains("LoudnessNormalizationSetting.setEnabled"))
+            assertTrue(settings.contains("loudnessNormalizationFooter()"))
+        }
+    }
+
     @Test fun `enum only JNI bridge serializes transaction and competing AF load output mutators`() {
         val seam = source("mpv-seam/src/main/kotlin/com/vortx/android/player/mpv/seam/MpvSeam.kt")
         val bridge = seam.substringAfter("fun setSessionAudioPreset(").substringBefore("fun setOptionString(")
@@ -75,17 +86,24 @@ class SessionAudioPresetSourceContractTest {
         assertOrdered(release, "released.compareAndSet", "pendingAudioOutputMode.clear()", "mpv.destroy()")
     }
 
-    @Test fun `shared Audio Settings contains presets without changing fixed controls or Media3 DSP`() {
+    @Test fun `shared Audio Settings publishes only presets admitted by the active PCM output`() {
         val chrome = source("app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
         val audioSettings = chrome.substringAfter("ControlSheet.AUDIO_SETTINGS ->")
             .substringBefore("ControlSheet.SPEED ->")
         assertTrue(audioSettings.contains("sessionAudioPresetOptions(sessionAudioPreset, onSelectSessionAudioPreset)"))
-        assertTrue(chrome.contains("R.string.player_audio_preset_media3_unavailable"))
+        assertTrue(chrome.contains("SessionAudioPresetAvailability.PCM_UNAVAILABLE"))
+        assertFalse(chrome.contains("R.string.player_audio_preset_media3_unavailable"))
         assertTrue(chrome.contains("enabled = state.canSelect(preset)"))
         assertTrue(chrome.contains("state.selected == preset"))
         val media3 = source("app/src/main/kotlin/com/vortx/android/player/ExoPlayerEngine.kt")
-        assertFalse(media3.contains("override fun setSessionAudioPreset"))
-        assertFalse(media3.contains("SessionAudioPreset.NORMAL"))
+        assertTrue(media3.contains("override fun setSessionAudioPreset"))
+        assertTrue(media3.contains("gain.select(preset,"))
+        assertTrue(media3.contains("gain.presetState()"))
+        val output = source("app/src/main/kotlin/com/vortx/android/player/Media3PlaybackGain.kt")
+        assertTrue(output.contains("LimitedPcm16(channels,"))
+        assertTrue(output.contains("track.sampleRate"))
+        val screen = source("app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        assertTrue(screen.contains("engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset"))
     }
 
     @Test fun `option JNI acquisitions refuse invalid input and release first chars on second failure`() {

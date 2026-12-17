@@ -100,7 +100,7 @@ fun HomeCatalogBrowseScreen(
                             horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
-                            Chip(label = "Load more", selected = false, onClick = viewModel::loadNextPage)
+                            Chip(label = current.data.pagePrompt?.label ?: "Load more", selected = false, onClick = viewModel::loadNextPage)
                         }
                     }
                 } else {

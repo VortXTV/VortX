@@ -141,6 +141,7 @@ enum StreamRanking {
             let avoidBehavior: String
             let keywordsAreRegex: Bool
             let excludeTerms: [String]
+            let patternTerms: [String]
             let excludePattern: String?
             let excludeOptions: UInt?
         }
@@ -154,7 +155,7 @@ enum StreamRanking {
             identity = Identity(tierWeights: SourceType.allCases.map { prefs.tierWeight(for: $0) },
                                 preferTerms: prefs.preferTerms, avoidBehavior: prefs.avoidBehavior,
                                 keywordsAreRegex: prefs.keywordsAreRegex, excludeTerms: prefs.excludeTerms,
-                                excludePattern: regex?.pattern, excludeOptions: regex?.options.rawValue)
+                                patternTerms: prefs.patternTerms, excludePattern: regex?.pattern, excludeOptions: regex?.options.rawValue)
         }
 
         func tierWeight(for type: SourceType) -> Int {
@@ -231,17 +232,37 @@ enum StreamRanking {
             case .tvRip: -300
             }
         }
+
+        var displayTag: String? {
+            switch self {
+            case .remux: "Remux"
+            case .bluRay: "BluRay"
+            case .webDL, .webRip: "WEB"
+            case .hdtv, .dvdRip, .tvRip: nil
+            }
+        }
     }
 
-    private static func sourceGrade(_ text: String) -> SourceGrade? {
-        if text.contains("remux") { return .remux }
-        if text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, #"b[dr][ .\-_]?rip"#) { return .bluRay }
-        if boundedMatch(text, #"web[ .\-_]?dl"#) { return .webDL }
-        if boundedMatch(text, #"web[ .\-_]?rip"#) { return .webRip }
-        if boundedMatch(text, "web") { return .webDL }
-        if text.contains("hdtv") { return .hdtv }
-        if boundedMatch(text, #"dvd[ .\-_]?rip"#) { return .dvdRip }
-        if text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv") { return .tvRip }
+    /// The same release class drives the score, pin, badges and quality picker.
+    /// A broadcast marker outweighs a lone "Web" in the title. Explicit WEB-DL and WEBRip still win.
+    private static let gradePatterns: [(SourceGrade, NSRegularExpression?)] = [
+        (.remux, #"(?:bd|uhd|blu[ ._-]?ray)?remux"#),
+        (.bluRay, #"blu[ ._-]?ray|b[dr][ ._-]?rip"#),
+        (.webDL, #"web[ ._-]?(?:dl|hd|cap)"#),
+        (.webRip, #"web[ ._-]?rip"#),
+        (.hdtv, "hdtv"),
+        (.dvdRip, #"dvd[ ._-]?rip"#),
+        (.tvRip, "tvrip|satrip|pdtv"),
+        // A bare Web in a title carries no class. Keep a standalone tag, a service
+        // tag or a WEB next to a height, codec, container or size.
+        (.webDL, #"^\s*web\s*$|amzn[ ._-]web|[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:(?:aac|eac3|ac3|dts|ddp?)(?:[12567][.][01])?|[xh][._-]?26[45]|av1|hevc|atmos|hdr10\+?|dv)(?![a-z0-9])|[\s·]+(?:💾\s*)?[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/))"#)
+    ].map { ($0, regex(boundedPattern($1))) }
+
+    static func sourceGrade(_ text: String) -> SourceGrade? {
+        let range = NSRange(text.startIndex..., in: text)
+        for (grade, pattern) in gradePatterns {
+            if pattern?.firstMatch(in: text, range: range) != nil { return grade }
+        }
         return nil
     }
 
@@ -254,14 +275,23 @@ enum StreamRanking {
         let numberedFileKey: String?
     }
 
-    static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
-        let base = stream.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
-        let name = stripTemplateBlobs(base?.lowercased() ?? "")
+    /// All explicit heights count when deciding whether a file meets a promised minimum.
+    static func minimumEpisodeHeight(_ name: String) -> Int? {
         // A lower explicit size in the basename wins over marketing labels such as UHD.
-        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])"#)
-        let height = sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
+        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])"#)
+        return sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
             Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
         }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
+    }
+
+    private static func episodeBasename(_ stream: CoreStream) -> String {
+        let base = stream.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
+        return stripTemplateBlobs(base?.lowercased() ?? "")
+    }
+
+    static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
+        let name = episodeBasename(stream)
+        let height = minimumEpisodeHeight(name)
         let grade = sourceGrade(name) ?? sourceGrade(technicalTags(signature(stream)))
         func key(_ value: String) -> String {
             Data(SHA256.hash(data: Data(value.utf8)).prefix(16)).base64EncodedString()
@@ -295,14 +325,18 @@ enum StreamRanking {
 
     private static func continuityBonus(text: String, hint: String) -> Int {
         var bonus = 0
-        for res in ["2160", "1080", "720"] where boundedMatch(hint, "\(res)p?") {
-            if boundedMatch(text, "\(res)p?") { bonus += 800 }
-            break
+        if let height = explicitResolution(hint), [4000, 1080, 720].contains(height),
+           explicitResolution(text) == height { bonus += 800 }
+        if let tag = sourceGrade(hint)?.displayTag, sourceGrade(text)?.displayTag == tag {
+            if tag == "Remux" { bonus += 500 }
+            else if tag == "WEB" { bonus += 300 }
         }
-        if hint.contains("remux"), text.contains("remux") { bonus += 500 }
-        else if hint.contains("web"), text.contains("web") { bonus += 300 }
-        let hdrTokens = ["hdr", "dovi", "dolby vision", "dolbyvision"]
-        if hdrTokens.contains(where: hint.contains), hdrTokens.contains(where: text.contains) { bonus += 300 }
+        // Keep the watched signature's original vocabulary. A plain DV token
+        // can inform the HDR filter without tightening automatic next admission.
+        func continuityHDR(_ value: String) -> Bool {
+            hdrTag(value) != nil || boundedMatch(positiveRangeEvidence(value), "dovi|dolby ?vision")
+        }
+        if continuityHDR(hint), continuityHDR(text) { bonus += 300 }
         return bonus
     }
 
@@ -339,15 +373,17 @@ enum StreamRanking {
         // Another row can share this link. A saved-only lookup cannot establish
         // absence on the add-on's original providers, including rejected hints.
         let memory = snapshot ?? UsenetReleaseMemory.readingOverride.get() ?? UsenetReleaseMemory.shared.snapshot()
-        return memory.verdict(forNZBURLs: s.usenetURLs, includesMissing: s.servers?.isEmpty != false)
+        return memory.verdict(forNZBURLs: s.usenetURLs, includesMissing: s.servers?.isEmpty != false, fileIdx: s.fileIdx)
     }
 
-    /// The row label for a remembered release: "Unavailable" when it was missing on every provider, "Played
-    /// fine" when it played on this device.
+    /// Opening the listing and rendering the first frame are different observations.
     static func releaseLabel(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> String? {
-        switch releaseVerdict(s, in: snapshot) {
+        guard s.isUsenet else { return nil }
+        let memory = snapshot ?? UsenetReleaseMemory.readingOverride.get() ?? UsenetReleaseMemory.shared.snapshot()
+        switch releaseVerdict(s, in: memory) {
         case .dead?: return "Unavailable"
-        case .played?: return "Played fine"
+        case .opened?: return "Opened"
+        case .played?: return memory.releaseOutcomes ? "Playback started" : "Opened"
         case nil: return nil
         }
     }
@@ -374,7 +410,7 @@ enum StreamRanking {
 
     /// The add-on-order pick: the first playable row, skipping a known-dead release while another is left.
     static func firstPlayable(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
-        knownDeadLast(groups.flatMap { $0.streams }).first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        knownDeadLast(groups.flatMap { $0.streams }).first { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
     }
 
     /// The source the viewer last chose BY HAND for this show, remembered across episodes and launches
@@ -436,11 +472,7 @@ enum StreamRanking {
 
     /// Coarse release flavor for a pin's human label only: Remux > BluRay > WEB, "" when none is tagged.
     static func releaseFlavor(_ s: CoreStream) -> String {
-        let text = qualityText(s)
-        if text.contains("remux") { return "Remux" }
-        if text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, #"b[dr][ .\-_]?rip"#) { return "BluRay" }
-        if boundedMatch(text, "web") { return "WEB" }
-        return ""
+        sourceGrade(qualityText(s))?.displayTag ?? ""
     }
 
     /// best() with the continuity and bingeGroup bonuses applied on top of the base
@@ -605,6 +637,7 @@ enum StreamRanking {
         }
         var seenURLs = Set<String>()
         return releaseOrdered.filter { s in
+            if s.needsMovieFile, let hash = s.infoHash { return seenURLs.insert("movie:" + hash.lowercased()).inserted }
             guard let u = s.playableURL?.absoluteString else { return false }
             return seenURLs.insert(u).inserted
         }
@@ -687,8 +720,13 @@ enum StreamRanking {
         groups.compactMap { group in
             let rows = group.streams.filter { stream in
                 if keepInstantSource && !allowDebridResolution && stream.isTorrent { return false }
-                if let floor = qualityFloor, floor > 0, let label = knownResolution(qualityText(stream)),
-                   !ChosenReleaseContinuityPolicy.meetsFloor(resolution: label, floor: floor) { return false }
+                if let floor = qualityFloor, floor > 0 {
+                    if let label = knownResolution(qualityText(stream)),
+                       !ChosenReleaseContinuityPolicy.meetsFloor(resolution: label, floor: floor) { return false }
+                    // As on prepared handoff, an explicit high title cannot hide a smaller file.
+                    if stream.behaviorHints?.filename != nil, let file = minimumEpisodeHeight(episodeBasename(stream)),
+                       !ChosenReleaseContinuityPolicy.meetsFloor(resolution: file, floor: floor) { return false }
+                }
                 return true
             }
             return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
@@ -716,7 +754,7 @@ enum StreamRanking {
     /// loses which add-on it came from, which the `global`/provider pin keys on).
     private static func playablePairs(_ groups: [CoreStreamSourceGroup]) -> [(addon: String, groupID: String, stream: CoreStream)] {
         groups.flatMap { g in g.streams.map { (addon: g.addon, groupID: g.id, stream: $0) } }
-            .filter { $0.stream.playableURL != nil && !$0.stream.isYouTubeTrailer }
+            .filter { $0.stream.isPlaybackCandidate && !$0.stream.isYouTubeTrailer }
     }
 
     /// The first playable stream that matches a pin, in add-on/list order. Used by the add-on-order path.
@@ -758,10 +796,41 @@ enum StreamRanking {
             + releaseSink(s)
     }
 
+    /// The TV player's two manual pickers share the score memo but only Sources
+    /// honours the session language override. Never read a live profile on the worker.
+    struct PanelScoring: Equatable, Sendable {
+        private let preferences: ScorePreferences
+        private let sourceAudio: [String]
+        private let qualityAudio: [String]
+        private let releases: UsenetReleaseMemory.Snapshot
+
+        init(source: SourcePrefsReading, sourceAudio: [String], qualityAudio: [String],
+             releases: UsenetReleaseMemory.Snapshot) {
+            preferences = ScorePreferences(source)
+            self.sourceAudio = canonicalAudioLanguagePreference(sourceAudio)
+            self.qualityAudio = canonicalAudioLanguagePreference(qualityAudio)
+            self.releases = releases
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.preferences.identity == rhs.preferences.identity && lhs.sourceAudio == rhs.sourceAudio
+                && lhs.qualityAudio == rhs.qualityAudio && lhs.releases.revision == rhs.releases.revision
+        }
+
+        var sameAudio: Bool { sourceAudio == qualityAudio }
+
+        func rank(_ stream: CoreStream, quality: Bool) -> Int {
+            score(stream, debridCachedHashes: [], preferredAudioLanguages: quality ? qualityAudio : sourceAudio,
+                  preferences: preferences) + releaseSink(stream, in: releases)
+        }
+    }
+
     /// Pure shared memo path. Both UI-live and explicit worker captures use the
     /// same semantic key/computation; this helper never reads mutable preferences.
     private static func score(_ s: CoreStream, debridCachedHashes: Set<String>,
                               preferredAudioLanguages: [String], preferences: ScorePreferences) -> Int {
+        // Display-only refusals follow ordinary rows, including unavailable releases.
+        guard s.archive == nil else { return -1_000_000 }
         // A coordinator-confirmed debrid cache hit adjusts the score, so it must NOT share a memo entry with
         // the same stream scored without the cached set (that would leak a hit-adjusted score into an empty-set
         // call and vice-versa). Earlier this BYPASSED the memo for cached hits, but that made every cached
@@ -785,7 +854,8 @@ enum StreamRanking {
     private static func computeScore(_ s: CoreStream, debridCachedHashes: Set<String> = [],
                                      preferredAudioLanguages: Set<String>, preferences: ScorePreferences) -> Int {
         let text = qualityText(s)
-        var score = resolution(text)
+        let height = resolution(text)
+        var score = height
         // Source ladder: STRICT and the dominant WITHIN-resolution key (issue #68, a remux must beat
         // a bigger WEB-DL). The gaps (remux->bluray 80, bluray->web 75) both exceed the most a lower
         // source can earn from features + size (56 + 12 = 68), so source type strictly outranks them.
@@ -804,9 +874,10 @@ enum StreamRanking {
         // HDR10 file cannot overtake DV on file size alone. +45 still sits well below the source and
         // resolution tiers (remux +230, bluray +150, and the resolution ladder), so a 1080p DV source
         // never leapfrogs a 4K HDR10 remux: DV stays a within-tier preference, not a cross-tier override.
-        if StreamRanking.isDolbyVision(text) { score += 45 }
-        else if text.contains("hdr10+") || text.contains("hdr10plus") { score += 24 }
-        else if text.contains("hdr") || text.contains("hlg") { score += 18 }
+        let range = positiveRangeEvidence(text)
+        if isDolbyVision(range) || (range.contains("_") && isDolbyVisionDisplay(range)) { score += 45 }
+        else if boundedMatch(range, #"hdr10(?:\+|plus)"#) { score += 24 }
+        else if hdrTag(range) != nil || boundedMatch(range, "hlg") { score += 18 }
         // File size is now a SMALL final tiebreaker (cap +12), not a primary signal: it only orders
         // otherwise-equal streams (same resolution, source, and features) toward the bigger, higher-
         // bitrate file. It used to score up to +600 and could lift a big WEB-DL over a smaller remux
@@ -816,7 +887,7 @@ enum StreamRanking {
         // realistic sizes score identically to the old min(Int(...), 12).
         score += Int(min(sizeGB(text) * 0.15, 12))
         // Audio quality ladder (object-based > lossless > lossy), additive with the video range above.
-        if text.contains("atmos") { score += 26 }
+        if hasAtmos(text) { score += 26 }
         else if text.contains("dts:x") || text.contains("dtsx") || text.contains("dts-x") { score += 24 }
         else if text.contains("truehd") || text.contains("true-hd") { score += 20 }
         else if text.contains("dts-hd ma") || text.contains("dts-hd.ma") || text.contains("dts-ma") { score += 16 }
@@ -827,7 +898,7 @@ enum StreamRanking {
         // Apple TV has no AV1 hardware decode on any model, so 4K AV1 lands on software decode
         // and struggles; 1080p AV1 is fine but still worth a nudge toward HEVC/H.264 peers.
         if boundedMatch(text, "av1") {
-            score -= (text.contains("2160") || text.contains("4k") || text.contains("uhd")) ? 1500 : 150
+            score -= height == 4000 ? 1500 : 150
         }
         // 3D releases render as a split frame on a flat TV. Bare "sbs" is NOT matched: it is
         // also a broadcaster tag on perfectly flat TV releases; the 3D forms below suffice.
@@ -911,7 +982,7 @@ enum StreamRanking {
             } else {
                 avoided = prefs.excludeTerms.contains(where: { text.contains($0) })
             }
-            if avoided { offset -= 20_000 }
+            if avoided || prefs.patternTerms.contains(where: { text.contains($0) }) { offset -= 20_000 }
         }
         return offset
     }
@@ -919,7 +990,11 @@ enum StreamRanking {
     /// `pattern` matched only at delimiter boundaries: no alphanumeric on either side, so "ts"
     /// can't fire inside DTS, "cam" inside camera, or "hc" inside HEVC tags. Text is lowercase.
     static func boundedMatch(_ text: String, _ pattern: String) -> Bool {
-        matches(text, "(?<![a-z0-9])(?:\(pattern))(?![a-z0-9])")
+        matches(text, boundedPattern(pattern))
+    }
+
+    private static func boundedPattern(_ pattern: String) -> String {
+        "(?<![a-z0-9])(?:\(pattern))(?![a-z0-9])"
     }
 
     /// Theatrical-rip / fake-release class parsed from the stream text, nil for anything
@@ -939,10 +1014,8 @@ enum StreamRanking {
             return "Upscaled"
         }
         // Bare tokens: honoured only when nothing marks the release as a real source.
-        // Substring checks for remux/bluray on purpose: compounds like BDRemux must count.
-        let hasGoodSource = text.contains("remux") || text.contains("bluray") || text.contains("blu-ray")
-            || boundedMatch(text, #"b[dr][ .\-_]?rip|web[ .\-_]?(dl|rip)?|hdtv|dvd[ .\-_]?rip"#)
-        guard !hasGoodSource else { return nil }
+        guard boundedMatch(text, "cam|ts|scr") else { return nil }
+        if let grade = sourceGrade(text), grade != .tvRip { return nil }
         if boundedMatch(text, "cam") { return "CAM" }
         if boundedMatch(text, "ts") { return "TS" }
         if boundedMatch(text, "scr") { return "SCR" }
@@ -1155,12 +1228,13 @@ enum StreamRanking {
         // SxxEyy token (or "season"/"episode") is the only content-type signal in the stream text.
         let isEpisode = firstMatch(text, #"s\d{1,2}[ ._-]?e\d{1,2}"#) != nil
             || text.contains("season") || text.contains("episode")
-        if text.contains("2160") || boundedMatch(text, "4k") || boundedMatch(text, "uhd") {
+        let height = knownResolution(text)
+        if height == 4000 {
             // A real 4K movie is multi-GB; a 4K episode is hundreds of MB. A 720p file merely TAGGED 4K
             // (the "200 MB 4K" case) sits far below these floors and is distrusted.
             return mb < (isEpisode ? 700 : 1800)
         }
-        if boundedMatch(text, "1080p?") {
+        if height == 1080 {
             return mb < (isEpisode ? 150 : 600)   // a 1080p feature/episode below this is not real video
         }
         return false           // 720p and below: small files are legitimately common
@@ -1342,6 +1416,7 @@ enum StreamRanking {
         // profile (or a synced setting) has Avoid behavior on "rank". Defense in depth over the per-profile
         // fold: the guard holds even if a "rank" value ever reaches a Kids profile's flat keys.
         let avoidRanks = prefs.avoidBehavior == "rank" && !kids
+        if !avoidRanks, prefs.patternTerms.contains(where: { text.contains($0) }) { return false }
         if prefs.keywordsAreRegex {
             // Power-user regex mode: Hide = drop on match, Require = drop on no-match. An invalid pattern
             // compiled to nil, so it imposes no constraint (fail-open).
@@ -1363,8 +1438,7 @@ enum StreamRanking {
         if prefs.hideDeadTorrents, sourceType(s, text) == .torrent,
            let seeders = seederCount(text), seeders == 0 { return false }               // explicitly-dead swarm
         if prefs.excludeAV1, boundedMatch(text, "av1") { return false }                 // no Apple AV1 hw decode
-        if prefs.hdrOnly, !(text.contains("hdr") || text.contains("dolby vision")
-            || text.contains("dolbyvision") || text.contains("dovi")) { return false }
+        if prefs.hdrOnly, !advertisedHDR(text) { return false }
         if prefs.maxResolution > 0, resolution(text) > prefs.maxResolution { return false }  // cap known resolutions
         if prefs.minResolution > 0, let res = knownResolution(text),
            res < prefs.minResolution { return false }   // floor KNOWN resolutions; unlabelled sources are kept (#117)
@@ -1421,12 +1495,13 @@ enum StreamRanking {
         guard threshold > 0, let target else { return groups }
         let kept = groups.compactMap { group -> CoreStreamSourceGroup? in
             let streams = group.streams.filter {
-                SourceTitleMatch.passes(texts: [$0.behaviorHints?.filename, $0.description, $0.name],
+                $0.archive != nil || SourceTitleMatch.passes(texts: [$0.behaviorHints?.filename, $0.description, $0.name],
                                         target: target, threshold: threshold)
             }
             return streams.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
         }
-        return kept.isEmpty ? groups : kept
+        // Keep refusal rows visible, but they cannot suppress the fallback for ordinary sources.
+        return kept.contains { group in group.streams.contains { $0.archive == nil } } ? kept : groups
     }
 
     static func applyUserFilters(_ groups: [CoreStreamSourceGroup], debridCachedHashes: Set<String> = []) -> [CoreStreamSourceGroup] {
@@ -1470,7 +1545,7 @@ enum StreamRanking {
     static func hasMultipleResolutions(_ groups: [CoreStreamSourceGroup]) -> Bool {
         var firstLabel: String?
         for group in groups {
-            for stream in group.streams where stream.playableURL != nil && !stream.isYouTubeTrailer {
+            for stream in group.streams where stream.isPlaybackCandidate && !stream.isYouTubeTrailer {
                 let label = qualityLabel(stream)
                 if let firstLabel, firstLabel != label { return true }
                 if firstLabel == nil { firstLabel = label }
@@ -1486,7 +1561,7 @@ enum StreamRanking {
     }
     private static func resolutionOptions(_ groups: [CoreStreamSourceGroup],
                                           scoring: (CoreStream) -> Int) -> [(label: String, stream: CoreStream)] {
-        let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        let playable = groups.flatMap { $0.streams }.filter { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
         var bestByLabel: [String: CoreStream] = [:]
         for s in playable {
             let label = qualityLabel(s)
@@ -1506,6 +1581,7 @@ enum StreamRanking {
         let isKids: Bool
         /// The remembered usenet releases, captured with the rest; empty ranks exactly as before.
         var releases: UsenetReleaseMemory.Snapshot = .empty
+        var indexerRefused: @Sendable (CoreStream) -> Bool = { _ in false }
     }
 
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
@@ -1517,6 +1593,8 @@ enum StreamRanking {
                                      providerPenalty: (@Sendable (String) -> Bool)?,
                                      debridCachedHashes: Set<String>,
                                      titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0,
+                                     manualOnlyGroups: Set<String> = [],
+                                     orderRows: (([Int], [Int]) -> [Int]?)? = nil,
                                      observeOrder: (([CoreStreamSourceGroup],
                                          [(addon: String, groupID: String, stream: CoreStream)]) -> Void)? = nil)
         -> ([CoreStreamSourceGroup], CoreStream?, [String], [(label: String, stream: CoreStream)]) {
@@ -1536,33 +1614,64 @@ enum StreamRanking {
             }
         }
         // The optional fallback can restore only rows admitted by all ordinary/parental filters.
-        let groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
+        var groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
+        if !manualOnlyGroups.isEmpty, groups.allSatisfy({ group in
+            manualOnlyGroups.contains(group.id) || group.streams.allSatisfy { $0.archive != nil }
+        }) {
+            // Without the pending file every settled row missed the optional
+            // title filter. Preserve that fallback until all servers reply.
+            let matched = groups
+            groups = admitted.compactMap { group in
+                guard manualOnlyGroups.contains(group.id) else { return group }
+                return matched.first { $0.id == group.id }
+            }
+        }
         let releases = preferences.releases
         let ranked: [CoreStreamSourceGroup]
         if prefs.useAddonOrder { ranked = knownDeadLast(groups, in: releases) }
         else {
+            func value(_ stream: CoreStream, _ group: CoreStreamSourceGroup) -> Int {
+                score(stream, debridCachedHashes: debridCachedHashes,
+                      preferredAudioLanguages: audio, preferences: scorePreferences)
+                    + releaseSink(stream, in: releases)
+                    + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin)
+            }
+            // Submit one batch of scores after filtering. Manual ordering and auto-pick stay independent.
+            var scores: [Int] = []
+            var order: [Int]?
+            if let orderRows, (2...4096).contains(groups.reduce(0) { $0 + $1.streams.count }) {
+                scores = groups.flatMap { group in group.streams.map { value($0, group) } }
+                order = orderRows(scores, groups.map { $0.streams.count })
+            }
+            var offset = 0
             ranked = groups.map { group in
+                defer { offset += group.streams.count }
+                if let order {
+                    let streams = group.streams.indices.map { group.streams[order[offset + $0] - offset] }
+                    return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
+                }
                 var scored: [(stream: CoreStream, score: Int, index: Int)] = []
                 for (index, stream) in group.streams.enumerated() {
-                    scored.append((stream, score(stream, debridCachedHashes: debridCachedHashes,
-                        preferredAudioLanguages: audio, preferences: scorePreferences)
-                        + releaseSink(stream, in: releases)
-                        + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin), index))
+                    scored.append((stream, scores.isEmpty ? value(stream, group) : scores[offset + index], index))
                 }
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
                 return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: scored.map(\.stream))
             }
         }
+        let automatic = manualOnlyGroups.isEmpty ? ranked : ranked.filter { !manualOnlyGroups.contains($0.id) }
         let best: CoreStream?
         if prefs.useAddonOrder {
-            if pin != nil, let hit = firstPinned(ranked, pin: pin) { best = hit }
+            if pin != nil, let hit = firstPinned(automatic, pin: pin) { best = hit }
             else {
-                best = knownDeadLast(ranked.flatMap(\.streams), in: releases)
-                    .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+                best = knownDeadLast(automatic.flatMap(\.streams), in: releases)
+                    .first { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
             }
         } else {
-            let eligible = playablePairs(ranked)
-            observeOrder?(groups, eligible)
+            let eligible = playablePairs(automatic)
+            if manualOnlyGroups.isEmpty { observeOrder?(groups, eligible) }
+            func penalty(_ stream: CoreStream, _ addon: String) -> Int {
+                healthPenalty(addon: addon) { preferences.indexerRefused(stream) || providerPenalty?($0) == true }
+            }
             best = eligible.max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
@@ -1570,14 +1679,14 @@ enum StreamRanking {
                     + callerBonuses(lhs.stream, addon: lhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(lhs.stream, addon: lhs.addon, groupID: lhs.groupID, pin: pin)
-                    + healthPenalty(addon: lhs.addon, isUnhealthy: providerPenalty))
+                    + penalty(lhs.stream, lhs.addon))
                 < (score(rhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
                     + releaseSink(rhs.stream, in: releases)
                     + callerBonuses(rhs.stream, addon: rhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(rhs.stream, addon: rhs.addon, groupID: rhs.groupID, pin: pin)
-                    + healthPenalty(addon: rhs.addon, isUnhealthy: providerPenalty))
+                    + penalty(rhs.stream, rhs.addon))
             }?.stream
         }
         // Preserve the old resolutionOptions(groups) behavior: its score() call
@@ -1619,7 +1728,7 @@ enum StreamRanking {
                                      debridCachedHashes: Set<String> = []) -> Int {
         var best = 0
         for group in groups {
-            for s in group.streams where s.playableURL != nil && !s.isYouTubeTrailer {
+            for s in group.streams where s.isPlaybackCandidate && !s.isYouTubeTrailer {
                 guard isCached(s, qualityText(s), debridCachedHashes: debridCachedHashes) else { continue }
                 best = max(best, resolution(qualityText(s)))
             }
@@ -1647,20 +1756,18 @@ enum StreamRanking {
     /// combination, labeled the way people actually choose ("4K · Dolby Vision · Remux",
     /// "1080p · BluRay · Atmos"). Best-first, so the top option is what Watch Now would play.
     static func qualityOptions(_ groups: [CoreStreamSourceGroup]) -> [(label: String, stream: CoreStream)] {
-        let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        let playable = groups.flatMap { $0.streams }.filter { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
         var best: [String: (label: String, score: Int, stream: CoreStream)] = [:]
         for s in playable {
             let t = qualityText(s)
             var tags = [qualityLabel(s)]
-            if StreamRanking.isDolbyVision(t) {
+            if isDolbyVisionDisplay(t) {
                 tags.append("Dolby Vision")
-            } else if t.contains("hdr") {
+            } else if hdrTag(t) != nil {
                 tags.append("HDR")
             }
-            if t.contains("remux") { tags.append("Remux") }
-            else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-            else if t.contains("web") { tags.append("WEB") }
-            if t.contains("atmos") { tags.append("Atmos") }
+            if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
+            if hasAtmos(t) { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
             if s.mediaServerSelectionID != nil, let name = s.name { tags.insert(name, at: 0) }
@@ -1678,7 +1785,7 @@ enum StreamRanking {
     /// The resolution tiers that actually have playable sources, in fixed order, for the first
     /// level of the quality picker. Everything that is not 4K/1080p/720p lands in "Others".
     static func tiers(_ groups: [CoreStreamSourceGroup]) -> [String] {
-        let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        let playable = groups.flatMap { $0.streams }.filter { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
         var present = Set<String>()
         for s in playable { present.insert(tier(of: s)) }
         return ["4K", "1080p", "720p", "Others"].filter { present.contains($0) }
@@ -1694,15 +1801,13 @@ enum StreamRanking {
             let s = pair.stream
             let t = qualityText(s)
             var tags: [String] = []
-            if StreamRanking.isDolbyVision(t) {
+            if isDolbyVisionDisplay(t) {
                 tags.append("Dolby Vision")
-            } else if t.contains("hdr") {
+            } else if hdrTag(t) != nil {
                 tags.append("HDR")
             }
-            if t.contains("remux") { tags.append("Remux") }
-            else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-            else if t.contains("web") { tags.append("WEB") }
-            if t.contains("atmos") { tags.append("Atmos") }
+            if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
+            if hasAtmos(t) { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
             if s.mediaServerSelectionID != nil, let name = s.name { tags.insert(name, at: 0) }
@@ -1752,19 +1857,15 @@ enum StreamRanking {
         let t = qualityText(s)
         var tags: [String] = []
         // Source / encode
-        if t.contains("remux") { tags.append("Remux") }
-        else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-        else if boundedMatch(t, webClass) { tags.append("WEB") }
+        if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
         // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so they're additive
         // rather than exclusive, mirrors Stremio's "HDR10 | DV | HDR" line.
         // The DV tag uses the display test, not the router's wide `isDolbyVision`, so a bare profile token
         // ("x264 p5") draws no DV.
         if isDolbyVisionDisplay(t) { tags.append("DV") }
-        if t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p") { tags.append("HDR10+") }
-        else if t.contains("hdr10") { tags.append("HDR10") }
-        else if t.contains("hdr") { tags.append("HDR") }
+        if let hdr = hdrTag(t) { tags.append(hdr) }
         // Audio format (one, best-first)
-        if t.contains("atmos") { tags.append("Atmos") }
+        if hasAtmos(t) { tags.append("Atmos") }
         else if t.contains("truehd") || t.contains("true-hd") { tags.append("TrueHD") }
         else if matches(t, #"dts[ .-]?hd[ .-]?ma"#) { tags.append("DTS-HD MA") }
         else if t.contains("dts-hd") || t.contains("dts hd") || t.contains("dtshd") { tags.append("DTS-HD") }
@@ -1778,23 +1879,20 @@ enum StreamRanking {
         if matches(t, #"(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("7.1") }
         else if matches(t, #"(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("5.1") }
         // Video codec
-        if t.contains("hevc") || t.contains("x265") || t.contains("h265") || t.contains("h.265") { tags.append("HEVC") }
+        if boundedMatch(t, #"hevc|[xh]\.?265"#) { tags.append("HEVC") }
         // A whole token, as ranking and Hide AV1 read it: "SVT-AV1" is AV1, the dav1d decoder's name is not.
         else if boundedMatch(t, "av1") { tags.append("AV1") }
-        else if t.contains("x264") || t.contains("h264") || t.contains("h.264") || boundedMatch(t, "avc") {
+        else if boundedMatch(t, #"[xh]\.?264|avc"#) {
             tags.append("H.264")
         }
         // The viewer's own media server plays directly from their server, so it reads Direct, never Cached.
-        let marker = s.vortxProvider == nil ? cacheMarker(t) : nil
+        let marker = s.vortxProvider == nil ? cacheMarker(s, t) : nil
         if s.vortxProvider != nil { tags.append("Direct") }
         else if marker ?? (s.url != nil && s.infoHash == nil) { tags.append("Cached") }
         // Why this source sits at the bottom. `score` sinks a junk name on a media server too, so it shows there.
         if let junk = junkClass(t) { tags.append(junk) }
         return (tags, marker == true)
     }
-
-    /// WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release.
-    private static let webClass = #"web[ .\-_]?(dl|rip|hd|cap)?"#
 
     /// The parsed file size ("12.4 GB" / "850 MB"), or nil when the add-on didn't advertise one.
     static func sizeText(_ s: CoreStream) -> String? {
@@ -1814,7 +1912,7 @@ enum StreamRanking {
         return (tags.joined(separator: " · "), sizeText(s))
     }
 
-    /// A source row's detail line: the release this device remembers ("Unavailable", "Played fine") first,
+    /// A source row's detail line: the release this device remembers ("Unavailable", "Opened" or "Playback started") first,
     /// then `sourceDetail`. `showsRelease` false leaves the label out (a row that already says it played).
     static func sourceRowDetail(_ s: CoreStream, showsRelease: Bool = true) -> (tags: String, size: String?) {
         let detail = rowParseCache.existingValue(for: ScoreStreamKey(s)).map { parse in
@@ -1846,9 +1944,10 @@ enum StreamRanking {
     /// (source class, codec, Direct, size, seeders for torrents, advertised audio languages) and whether
     /// the CACHED pill shows. `debridCached` is the coordinator's proof for a raw torrent. A media server
     /// is never shown as cached: it plays directly from the viewer's own server.
-    static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {
+    static func rowFacts(_ s: CoreStream, debridCached: Bool = false, checkedSwarms: [String: Int] = [:],
+                         now: Date = Date()) -> SourceRowFacts {
         let parse = rowParseCache.value(for: ScoreStreamKey(s)) { parseRow(s) }
-        return projectRow(s, parse: parse, debridCached: debridCached)
+        return projectRow(s, parse: parse, debridCached: debridCached, checkedSwarms: checkedSwarms, now: now)
     }
 
     /// The chooser and player borrow only an already drawn row. Reapply the
@@ -1865,18 +1964,26 @@ enum StreamRanking {
         return result
     }
 
-    private static func projectRow(_ s: CoreStream, parse: RowParse, debridCached: Bool) -> SourceRowFacts {
+    private static func projectRow(_ s: CoreStream, parse: RowParse, debridCached: Bool,
+                                   checkedSwarms: [String: Int] = [:], now: Date = Date()) -> SourceRowFacts {
         let codes = viewerFirst(parse.languageCodes)
         let languages = codes.isEmpty ? [] : [codes.map { $0.uppercased() }.joined(separator: " ")]
         let cached = s.vortxProvider == nil && (debridCached || parse.tags.contains("Cached"))
         var result = SourceRowFacts(quality: parse.quality, pills: parse.pills, facts: parse.facts + languages,
                                     showsCached: cached, languageCodes: codes, flavorTags: parse.tags, size: parse.size)
         result.reportedSeeders = parse.reportedSeeders
-        if !cached, parse.supportsSwarm, s.externalUrl == nil, s.ytId == nil,
-           s.nzbUrl == nil, s.nzbUrls?.isEmpty != false,
-           let hash = s.infoHash, hash.utf8.count == 40, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+        // A missing cache hit is unknown. Read only this viewer's live direct-search observation,
+        // separately from the text memo, and reject copied rows with mixed or resolved transport.
+        if !cached, parse.supportsSwarm, s.url == nil, s.externalUrl == nil, s.ytId == nil,
+           s.fileIdx == nil, s.vortxProvider == nil, s.nzbUrl == nil, s.nzbUrls == nil,
+           s.servers == nil, s.fileMustInclude == nil,
+           let sampled = s.waitingObservedAt, sampled <= now, now.timeIntervalSince(sampled) < 120,
+           let hash = s.infoHash, hash.utf8.count == 40, hash.contains(where: { $0 != "0" }),
+           hash.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+           let count = checkedSwarms[hash.lowercased()], count == s.waitingSeeders,
+           (1...1_000_000).contains(count), parse.validCount, parse.reportedSeeders == seedersText(count) {
             result.isSwarm = true
-            if parse.validCount { result.seeders = parse.reportedSeeders }
+            result.seeders = parse.reportedSeeders
         }
         return result
     }
@@ -1919,7 +2026,8 @@ enum StreamRanking {
         let size = sizeText(s)
         if let size { facts.append(size) }
         let text = qualityText(s)
-        let supportsSwarm = s.isTorrent && sourceType(s, text) == .torrent
+        // The direct account search calls itself "TorBox Search" even for raw torrents.
+        let supportsSwarm = s.isTorrent && sourceType(s, text) != .usenet
             && !advertisesCache(text) && !boundedMatch(text, "cached")
         let count = s.isTorrent ? displaySeeders(s) : nil
         let reported = count.map(seedersText)
@@ -1928,6 +2036,13 @@ enum StreamRanking {
                         reportedSeeders: reported, supportsSwarm: supportsSwarm,
                         validCount: supportsSwarm && (count.map { exactCount($0, in: s) } ?? false),
                         cacheClaim: cacheClaim, languageCodes: audioLanguageCodes(s))
+    }
+
+    /// Speak the checked fact once. Keep the full add-on text visible and all other title details audible.
+    static func spokenSourceText(_ text: String) -> String {
+        let pattern = #"(?i)(?:👤️?[:\h]*|\bseed(?:er)?s?\h*:\h*|\b(?:seeds|seeders)\h+(?=\d+\h*[|,/]?\h*(?:peers?|leech(?:ers|es)?)(?![a-z])))[+-]?\d[\d,.\x{202f}]*(?:e[+-]?\d+|k)?|\b\d[\d,.\x{202f}]*(?:e[+-]?\d+|k)?\h+(?:seeds|seeders?)\b"#
+        return regex(pattern)?.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                                        withTemplate: " ").trimmingCharacters(in: .whitespacesAndNewlines) ?? text
     }
 
     /// Ranking can clamp a numeric prefix. A displayed count needs a whole,
@@ -2039,16 +2154,63 @@ enum StreamRanking {
     }
     private static let spokenSizeUnits = [("GB", "gigabytes"), ("MB", "megabytes")]
 
-    /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.
+    /// A bare number can label a resolution, but it can also be a file size or a seeder count.
+    /// Keep the measurements in the original text for their own filters and scoring.
+    private static let resolutionMeasurements: [NSRegularExpression] = {
+        let column = #"(?:seed(?:er)?s?|peers?|leech(?:er)?s?)"#
+        // Remove sizes first so "2160 seeders 960 MB" cannot report 960 seeders and 4K.
+        // Read labelled counts before suffixes so "1080 Seeds 2160" preserves the bare 1080.
+        return [
+            #"(?<![a-z0-9])[0-9]+(?:\.[0-9]+)?\s*[gm]i?b(?![a-z0-9])"#,
+            #"(?:👤\uFE0F?|(?<![a-z0-9])\#(column))\s*(?:[:=]\s*)?[0-9]+(?![a-z0-9])"#,
+            #"(?<![a-z0-9])[0-9]+\s*\#(column)(?![a-z0-9])"#
+        ].compactMap { regex("(?i)" + $0) }
+    }()
+    private static let heights = [2160, 1440, 1080, 720, 576, 540, 480]
+    // Consume a complete dimension even when its height is unknown. A following
+    // x264 or x265 is a codec, so it must not erase a preceding bare height.
+    private static let heightPattern = regex(boundedPattern(
+        #"(?:[0-9]{3,5}\s*(?:x(?!26[45]\b)|×)\s*)?([0-9]{3,5})[pi]?"#))
+
+    /// Most labels have an explicit scan suffix and ordinary measurements. Only run
+    /// the measurement regex when a number could change a resolution decision.
+    private static func mayMeasureHeight(_ text: String) -> Bool {
+        var digits = 0
+        for byte in text.utf8 {
+            if (48...57).contains(byte) {
+                // Keep at most four digits even for an arbitrarily large count.
+                digits = (digits % 1000) * 10 + Int(byte - 48)
+            } else if digits != 0 {
+                if byte != 112, byte != 105, heights.contains(digits) { return true } // ASCII p or i
+                digits = 0
+            }
+        }
+        return heights.contains(digits)
+    }
+
+    private static func resolutionText(_ text: String) -> String {
+        guard mayMeasureHeight(text) else { return text }
+        return resolutionMeasurements.reduce(text) { label, pattern in
+            pattern.stringByReplacingMatches(in: label, range: NSRange(label.startIndex..., in: label), withTemplate: " ")
+        }
+    }
+
+    /// Numeric height drives the same quality tier for interlaced and progressive sources.
     /// It must WIN over the marketing tokens ("UHD", "4K"): a "UHD.BluRay.1080p.Remux" is a
     /// 1080p encode OF a UHD disc, and reading it as 4K both mislabelled the Watch button
     /// and made best() pick that 1080p file over genuine peers.
     private static func explicitResolution(_ t: String) -> Int? {
-        for (token, value) in [("2160", 4000), ("1440", 1440), ("1080", 1080),
-                               ("720", 720), ("576", 576), ("540", 540), ("480", 480)] {
-            if boundedMatch(t, "\(token)p?") { return value }
+        let label = resolutionText(t)
+        let range = NSRange(label.startIndex..., in: label)
+        // Consume the whole dimension so the width in "720 × 576" is never a second height.
+        var highest = 0
+        heightPattern?.enumerateMatches(in: label, range: range) { match, _, stop in
+            guard let match, let digits = Range(match.range(at: 1), in: label),
+                  let height = Int(label[digits]), heights.contains(height) else { return }
+            highest = max(highest, height)
+            if highest == 2160 { stop.pointee = true }
         }
-        return nil
+        return highest == 0 ? nil : (highest == 2160 ? 4000 : highest)
     }
 
     /// A short resolution tag for the Watch-Now button ("4K" / "1080p" / …), or "Other" when the
@@ -2077,10 +2239,8 @@ enum StreamRanking {
         let t = qualityText(s)
         var tags = [qualityLabel(s)]
         if isDolbyVisionDisplay(t) { tags.append("DV") }
-        else if t.contains("hdr") { tags.append("HDR") }
-        if t.contains("remux") { tags.append("Remux") }
-        else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-        else if boundedMatch(t, webClass) { tags.append("WEB") }
+        else if hdrTag(t) != nil { tags.append("HDR") }
+        if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
         if s.mediaServerSelectionID != nil, let name = s.name { tags.append(name) }
         return tags.joined(separator: " · ")
     }
@@ -2108,8 +2268,10 @@ enum StreamRanking {
         // "ranked down" whenever the Avoid demotion actually applied (avoidBehavior == "rank"), derived the
         // SAME way computeScore's -20000 demotion decides it: substring terms in plain mode, the compiled
         // excludeRegex in regex mode. The regex badge is generic (a regex match has no single "term").
-        if prefs.avoidBehavior == "rank" {
-            if prefs.keywordsAreRegex {
+        if prefs.avoidBehavior == "rank", !prefs.useAddonOrder {
+            if prefs.patternTerms.contains(where: { t.contains($0) }) {
+                why.append("ranked down")
+            } else if prefs.keywordsAreRegex {
                 if let rx = prefs.excludeRegex, prefs.matches(rx, t) { why.append("ranked down") }
             } else if let term = prefs.excludeTerms.first(where: { t.contains($0) }) {
                 why.append("ranked down: \(term)")
@@ -2137,7 +2299,35 @@ enum StreamRanking {
     /// with its FEL / MEL layer ("p7 fel"), so "x264 p5", "| p8" or "s01e05.p7" never draw a DV pill. Routing
     /// and the ranking bonus keep `isDolbyVision`, where a false positive is harmless.
     static func isDolbyVisionDisplay(_ text: String) -> Bool {
-        matches(text.lowercased(), #"(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"#)
+        let text = positiveRangeEvidence(text.lowercased())
+        return boundedMatch(text, #"dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"#)
+    }
+
+    // Remove the denied tag only. An independent HDR claim survives "No.DV",
+    // and a positive file tag can still stand on its own. Routing reads the original text.
+    private static let negatedRange = regex(boundedPattern(
+        #"(?:no|not|non|without)[ ._-]+(?:(?:dv|dovi|dolby[ ._-]?vision)(?:hdr|[ ._-]?p?[578](?:\.[0-9])?(?:[ ._-]?(?:fel|mel))?)?|hdr(?:10(?:\+|plus|p)?)?|hlg)"#))
+
+    private static func positiveRangeEvidence(_ text: String) -> String {
+        guard text.contains("no") || text.contains("without"), let negatedRange else { return text }
+        return negatedRange.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                                      withTemplate: " | ")
+    }
+
+    static func hdrTag(_ text: String) -> String? {
+        guard text.contains("hdr") else { return nil }
+        let text = positiveRangeEvidence(text)
+        if boundedMatch(text, #"hdr10(?:\+|plus|p)"#) { return "HDR10+" }
+        if boundedMatch(text, "hdr10") { return "HDR10" }
+        return boundedMatch(text, "(?:dv|dovi)?hdr") ? "HDR" : nil
+    }
+
+    private static func advertisedHDR(_ text: String) -> Bool {
+        hdrTag(text) != nil || isDolbyVisionDisplay(text)
+    }
+
+    static func hasAtmos(_ text: String) -> Bool {
+        text.contains("atmos") && boundedMatch(text, #"(?:dolby|truehd|e-?ac3|ddp|dd\+)?atmos(?:[257]\.[01])?"#)
     }
 
     private static func qualityText(_ s: CoreStream) -> String {
@@ -2156,8 +2346,19 @@ enum StreamRanking {
         // so only a real dot-extension token disappears.
         // The variation selector comes off first: add-ons emit "⚡️" (U+26A1 U+FE0F), and Swift's
         // grapheme-cluster contains() would never match a bare "⚡" against it.
-        var text = fields.compactMap { $0 }.joined(separator: " ").lowercased()
-            .replacingOccurrences(of: "\u{FE0F}", with: "")
+        // A count or negation in one field cannot consume evidence in another.
+        // A wrapped count inside one field remains a count.
+        var text = ""
+        for case let field? in fields {
+            if !text.isEmpty {
+                let numeric = field.first(where: { !$0.isWhitespace })?.isNumber == true
+                let afterCount = numeric && matches(text, #"(?i)(?:👤\uFE0F?|(?<![a-z0-9])(?:seed(?:er)?s?|peers?|leech(?:er)?s?))\s*(?:[:=]\s*)?$"#)
+                let afterNegation = matches(text, #"(?i)(?<![a-z0-9])(?:no|not|non|without)[ ._-]*$"#)
+                text += afterCount || afterNegation ? " | " : " "
+            }
+            text += field
+        }
+        text = text.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
         // Strip add-on TEMPLATE BLOBS first (H6): a failed add-on template can leak a raw expression like
         // "{cannot_apply_modifier_to_null(replace('2160p','4k'))}" into the stream text. Its literal "2160p"/
         // "4k" then POISONS resolution classification (a 720p file mislabelled 4K and auto-picked). Any
@@ -2226,19 +2427,24 @@ enum StreamRanking {
            debridCachedHashes.contains(hash) {
             return true
         }
-        return cacheMarker(text) ?? (s.url != nil && s.infoHash == nil)
+        return cacheMarker(s, text) ?? (s.url != nil && s.infoHash == nil)
     }
 
-    private static func cacheMarker(_ text: String) -> Bool? {
-        // "[RD download]" forms, "⏳" hourglass, "⬇" download arrow, "❌ not ready", "🎟" ticket.
-        // "download" is only a cache signal inside a bracketed service tag ([PM download]); the bare
-        // word appears in ordinary release names ("Download.2005") and must not force uncached.
-        if text.contains("⏳") || text.contains("⬇") || text.contains("uncached")
-            || text.contains("not ready") || text.contains("🎟")
-            || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#) {
-            return false
-        }
+    private static func cacheMarker(_ stream: CoreStream, _ text: String) -> Bool? {
+        if deniesInstant(stream, text) { return false }
         return advertisesCache(text) ? true : nil
+    }
+
+    static func deniesInstant(_ stream: CoreStream, _ text: String) -> Bool {
+        // Preserve a literal negative status before template cleanup. A formatter
+        // expression mentioning a possible status is not an actual status.
+        if [stream.name, stream.description, stream.behaviorHints?.filename].contains(where: { field in
+            guard let field, field.utf8.contains(123) else { return false }
+            return matches(field, #"(?i)\{\s*(?:uncached|not[ ._-]+cached)\s*\}"#)
+        }) { return true }
+        return text.contains("⏳") || text.contains("⬇") || text.contains("🎟") || text.contains("❌")
+            || boundedMatch(text, #"(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|available|ready)|cached[\s:=._()\[\]-]+false"#)
+            || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#)
     }
 
     private static func advertisesCache(_ text: String) -> Bool {

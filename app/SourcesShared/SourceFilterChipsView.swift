@@ -55,6 +55,7 @@ struct SourceFilterChipsView: View {
 
             criterionChips
             keywordLanes
+            SourcePatternSettings()
             avoidBehaviorPicker
             autoPickToggle
             previewPanel

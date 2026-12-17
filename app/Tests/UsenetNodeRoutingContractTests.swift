@@ -111,10 +111,14 @@ private enum UsenetNodeRoutingContractTests {
         let sourceList = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/SourceListModel.swift"), encoding: .utf8)
         check("saved-only release lookups exclude original add-on hints before validation",
               sourceList.contains("(nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? [])"))
-        check("an indexer refusal demotes exactly the own-indexer groups CoreBridge builds",
-              bridge.contains("id: \"nzbindexer:\" + config.id") && refusals.contains("indexerGroupPrefix = \"nzbindexer:\"")
-                && sourceList.contains("UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)")
-                && sourceList.contains("refusedIndexers.contains($0.lowercased())"))
+        let ranker = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/StreamRanking.swift"), encoding: .utf8)
+        check("only an issued indexer row can inherit its own refusal, independent of host or display label",
+              bridge.contains("id: \"nzbindexer:\" + config.id") && bridge.contains("stream.indexerEvidence = UsenetIndexerRefusals.evidence(")
+                && !sourceList.contains("refusedHosts") && sourceList.contains("indexerRefused: { refusals.penalizes($0) }")
+                && ranker.contains("preferences.indexerRefused(stream)"))
+        check("indexer failures are attempt-local, bounded and rechecked before recording and ranking",
+              coordinator.contains("viewer.displayCurrent?() == true") && !coordinator.contains("lastLocalUsenetFailure")
+                && sourceList.contains("UsenetIndexerRefusals.shared.accepts(") && refusals.contains("if entries.count >= 64"))
         for (path, title) in [("app/SourcesiOS/iOSDetailView.swift", "titleID: id,"),
                               ("app/SourcesiOS/iOSDetailView.swift", "titleID: meta.id,"),
                               ("app/SourcesTV/DetailView.swift", "titleID: meta?.libraryId,")] {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sourceRows, paginateSourceRows, firstPerAddon, SourcePage } from "./sourcePaging.ts";
+import { fileAlternatives, sourceRows, paginateSourceRows, firstPerAddon, SourcePage } from "./sourcePaging.ts";
 
 const groups = ["a", "b", "c"].map(base => ({ base, addon: base,
   streams: Array.from({ length: 50 }, (_, i) => ({ url: `${base}${i}` })) }));
@@ -13,6 +13,21 @@ test("a large source pool renders 40 rows without changing group order or click 
     [["a", 48, "a48"], ["a", 49, "a49"], ["b", 0, "b0"], ["b", 1, "b1"]]);
   for (const row of page.rows) assert.equal(row.group.streams[row.index], row.stream);
 });
+test("off-page alternatives use the same file, route, limits and eligibility checks as local matches", () => {
+  const exact = (i, fields = {}) => ({ name: "1080p", infoHash: "ab".repeat(20), fileIdx: 0,
+    url: "https://media.invalid/" + i + ".mp4", ...fields });
+  const rows = sourceRows([{ addon: "Studio", base: "A", streams: [
+    exact(0), exact(1), exact(2), exact(3, { name: "4k" }), exact(4, { fileIdx: 1 }), exact(5, { drm: true }),
+    exact(6, { url: "https://media.invalid/6.mp4?audio=2" }), exact(7), exact(1), exact(2), exact(8),
+  ] }]);
+  const [bundle] = fileAlternatives(rows.slice(0, 2), s => s !== rows[7].stream, rows.slice(0, -1));
+  assert.equal(bundle.first, rows[0]);
+  assert.deepEqual(bundle.alternatives, [rows[1]]);
+  assert.deepEqual(bundle.otherPages, [rows[2]]);
+  const [last] = fileAlternatives([rows[2]], () => true, rows.slice(0, 3));
+  assert.deepEqual(last.otherPages, [rows[0], rows[1]]);
+});
+
 test("filtering retains indices and page bounds remain finite", () => {
   const rows = sourceRows(groups.filter(g => g.base === "b"));
   assert.equal(paginateSourceRows(rows, 0).rows[0].stream.url, "b0");

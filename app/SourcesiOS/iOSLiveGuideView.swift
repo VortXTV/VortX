@@ -8,7 +8,7 @@ struct iOSLiveGuideView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            LiveReminderBanner(canWatch: { key in channels.contains { $0.key == key } }, onWatch: watch)
+            LiveReminderBanner(canWatch: { key in channels.contains { $0.matches(key) } }, onWatch: watch)
             if channels.isEmpty {
                 Text("No live channels yet. Add an IPTV playlist or a live TV add-on and its channels appear here.")
                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
@@ -25,8 +25,10 @@ struct iOSLiveGuideView: View {
 
     private func watch(_ reminder: LiveReminder) {
         let live = LiveTVPreferences.shared
-        guard let channel = live.watchReminder(reminder, resolve: { key in channels.first { $0.key == key } }) else { return }
-        live.recordOpened(channel.key)
+        let access = LiveStationAccess()
+        guard let channel = live.watchReminder(reminder, resolve: { key in
+            channels.first { $0.matches(key) && access.accepts($0) }
+        }) else { return }
         onOpen(channel)
     }
 }

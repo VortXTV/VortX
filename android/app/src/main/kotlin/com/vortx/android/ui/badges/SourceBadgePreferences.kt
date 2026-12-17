@@ -29,11 +29,42 @@ internal data class BadgePreferences(
 
         fun read(style: Any?, seen: Any?, tints: Any?): BadgePreferences {
             val obj = (tints as? String)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            val valid = badgeCategories.mapNotNull { key ->
-                (obj?.opt(key) as? String)?.takeIf(badgeHex::matches)?.let { key to it.uppercase() }
-            }.toMap()
-            return BadgePreferences(styleOrClassic(style), seen == true, valid)
+            return BadgePreferences(styleOrClassic(style), seen == true, obj?.let(::validTints).orEmpty())
         }
+
+        fun validTints(obj: JSONObject) = badgeCategories.mapNotNull { key ->
+            (obj.opt(key) as? String)?.takeIf(badgeHex::matches)?.let { key to it.uppercase() }
+        }.toMap()
+    }
+}
+
+/** Missing fields preserve the existing selection. Only an empty object clears the tint map. */
+internal data class BadgePatch(
+    val style: String? = null, val seen: Boolean? = null, val tints: Map<String, String>? = null,
+) {
+    val isEmpty get() = style == null && seen == null && tints == null
+
+    fun difference(previous: BadgePatch?) = BadgePatch(
+        style.takeUnless { it == previous?.style }, seen.takeUnless { it == previous?.seen },
+        tints.takeUnless { it == previous?.tints },
+    )
+
+    fun appliedTo(old: BadgePreferences) =
+        BadgePreferences(style ?: old.style, seen ?: old.seen, tints ?: old.tints)
+
+    companion object {
+        fun read(settings: JSONObject) = BadgePatch(
+            (settings.opt("badgeStyle") as? String)?.takeIf { it == "classic" || it == "plain" || it == "tinted" },
+            settings.opt("badgeStyleChooserSeen") as? Boolean,
+            settings.optJSONObject("badgeTints")?.let { raw ->
+                BadgePreferences.validTints(raw).takeIf { raw.length() == 0 || it.isNotEmpty() }
+            },
+        )
+
+        fun change(old: BadgePreferences, next: BadgePreferences) = BadgePatch(
+            next.style.takeUnless { old.style == it }, next.seen.takeUnless { old.seen == it },
+            next.tints.takeUnless { old.tints == it },
+        )
     }
 }
 
@@ -53,7 +84,7 @@ internal class BadgePress {
     }
 }
 
-/** Local file backup can carry these settings. They are not part of the native profile event schema. */
+/** Only the selected profile can translate between local backup keys and typed roster fields. */
 internal class BadgeKeys private constructor(private val suffix: String) {
     val style = "vortx.streams.badgeStyle.$suffix"
     val seen = "vortx.streams.badgeStyleChooserSeen.$suffix"
@@ -67,6 +98,39 @@ internal class BadgeKeys private constructor(private val suffix: String) {
             val scope = "badges|${owner.length}|$owner|$profile"
             val bytes = MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
             return BadgeKeys(bytes.joinToString("") { "%02x".format(it) })
+        }
+    }
+}
+
+/** Only a current native record can be the basis of a picker edit. */
+internal data class NativeBadgeRecord(val id: String, val revision: Long, val values: BadgePatch) {
+    fun action(change: BadgePatch): JSONObject {
+        require(!change.isEmpty)
+        val edits = org.json.JSONArray()
+        fun field(name: String, value: Any) { edits.put(JSONObject().put("field", name).put("value", value)) }
+        change.style?.let { field("badgeStyle", it) }
+        change.seen?.let { field("badgeStyleChooserSeen", it) }
+        change.tints?.let { field("badgeTints", JSONObject(it)) }
+        return JSONObject().put("type", "patch_profile").put("id", id).put("edits", edits)
+    }
+
+    fun acknowledges(change: BadgePatch): Boolean =
+        (change.style == null || change.style == values.style) &&
+            (change.seen == null || change.seen == values.seen) &&
+            (change.tints == null || change.tints == values.tints)
+
+    companion object {
+        fun read(profile: JSONObject?, id: String): NativeBadgeRecord? {
+            if (profile == null || id.isBlank() || profile.opt("id") != id || profile.opt("deleted") != false ||
+                profile.optJSONObject("parental")?.opt("kids") != false) return null
+            val revision = when (val value = profile.opt("rev")) {
+                is Int -> value.toLong()
+                is Long -> value
+                else -> return null
+            }
+            if (revision < 0) return null
+            val settings = profile.optJSONObject("settings") ?: return null
+            return NativeBadgeRecord(id, revision, BadgePatch.read(settings))
         }
     }
 }

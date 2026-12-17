@@ -13,7 +13,7 @@ struct TraktSyncSnapshotEnvelope: Sendable {
     ]
     private static let pushKeys: Set<String> = [
         "kind", "isSeries", "imdb", "tmdb", "season", "episode",
-        "sessionID", "rating", "ratedAtEpoch"
+        "sessionID", "rating", "ratedAtEpoch", "watchProfileID"
     ]
     private let sessionID: TraktSessionID
     private let unknown: [VortxNativeBootstrapArchive.RawJSONMember]

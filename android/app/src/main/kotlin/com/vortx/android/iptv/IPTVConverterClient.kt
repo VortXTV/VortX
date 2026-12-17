@@ -75,17 +75,15 @@ object IPTVConverterClient {
 
     // MARK: - Revoke
 
-    /// Revoke a slug server-side so its playlist can no longer be served. Fail-soft: a failure here is not
-    /// surfaced (the add-on is uninstalled either way). Returns true on a clean revoke. Mirrors Apple
-    /// `revoke(slug:)`.
+    /// Keep the pending cleanup until the converter confirms completion.
     suspend fun revoke(slug: String): Boolean {
-        if (slug.isEmpty()) return false
+        val path = revokePath(slug) ?: return false
         val response = IPTVHttp.request(
             method = "POST",
-            urlString = "$BASE_URL/${revokePath(slug)}",
+            urlString = "$BASE_URL/$path",
             timeoutMs = IPTVHttp.REVOKE_TIMEOUT_MS,
         )
-        return response.isSuccess
+        return response.confirmedRevocation
     }
 
     // MARK: - Pure request-shape + result seams (unit-tested)
@@ -93,9 +91,16 @@ object IPTVConverterClient {
     /// The worker's register path (Apple `baseURL.appendingPathComponent("register")`).
     internal const val REGISTER_PATH = "register"
 
-    /// The worker's revoke path for a slug (Apple `baseURL/c/<slug>/revoke`). The slug is a worker-generated
-    /// opaque capability token, so it is interpolated as a single already-safe path segment.
-    internal fun revokePath(slug: String): String = "c/$slug/revoke"
+    // A restored id must remain one path segment even if it came from an older client.
+    private fun validSlug(slug: String): Boolean =
+        slug.isNotEmpty() && slug != "." && slug != ".." && slug.all {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "-_.~"
+        }
+
+    internal fun revokePath(slug: String): String? = if (validSlug(slug)) "c/$slug/revoke" else null
+
+    internal fun matchesRegistration(slug: String, url: String): Boolean =
+        validSlug(slug) && url == "$BASE_URL/c/$slug/manifest.json"
 
     /// The M3U register body: `{"m3u_url": url}`, with `xmltv_url` and `name` added ONLY when non-empty
     /// (matches the Apple `registerM3U` body construction exactly). A [LinkedHashMap] so key order is stable
@@ -143,7 +148,9 @@ object IPTVConverterClient {
     ): Result<IPTVRegistration> {
         if (status == 0) return Result.failure(ClientError.Network)
         if (status in 200..299) {
-            if (slug.isNullOrEmpty() || manifestUrl.isNullOrEmpty()) return Result.failure(ClientError.BadResponse)
+            if (slug == null || manifestUrl == null || !matchesRegistration(slug, manifestUrl)) {
+                return Result.failure(ClientError.BadResponse)
+            }
             return Result.success(IPTVRegistration(slug = slug, manifestUrl = manifestUrl))
         }
         val code = errorCode?.takeIf { it.isNotEmpty() } ?: status.toString()

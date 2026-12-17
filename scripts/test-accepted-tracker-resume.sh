@@ -12,7 +12,17 @@ tv = Path("app/SourcesTV/DetailView.swift").read_text()
 touch = Path("app/SourcesiOS/iOSDetailView.swift").read_text()
 assert "AcceptedTrackerResume.offer(for: meta" in tv
 assert "AcceptedTrackerResume.offer(for: moviePlaybackMeta" in touch
-assert tv.count("startAtSeconds: admittedStart.seconds, trackerResume: trackerResume") == 4
+assert tv.count("startAtSeconds: admittedStart.seconds, trackerResume: trackerResume") == 3
+assert tv.count("startAtSeconds: serverStart ?? admittedStart.seconds, trackerResume: trackerResume") == 1
+server = tv[tv.index("var serverStart: Double?"):tv.index("startAtSeconds: serverStart ??")]
+assert "if stream.mediaServerPlaybackURL != nil, !fromStart, trackerResume == nil," in server
+assert server.count("serverStart =") == 1
+assert "serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)" in server
+assert "guard !Task.isCancelled, editionIsCurrent()" in server
+assert server.index("partyLaunchIsCurrent") < server.index("guard serverStart != nil else") < server.index("sourcePlaybackMessage = ServerEditionPlayback.retryMessage")
+assert touch.count("retryServerSelection: retryServerSelection") == 2
+assert "lhs.retryServerSelection == rhs.retryServerSelection" in touch
+assert ".onValueChange(of: retryServerSelection)" in touch
 assert touch.count("resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion") == 3
 assert "trackerResume: req.trackerResume" in Path("app/SourcesTV/RootTabView.swift").read_text()
 assert "trackerResume: launch.trackerResume" in touch
@@ -20,8 +30,13 @@ for page in [tv, touch]:
     assert "trackerPlaybackTask?.cancel()" in page and "trackerPlaybackTask = nil" in page
 routes = tv[tv.index("private func playBestResolving("):tv.index("private var launchPlayerLabel:")]
 assert routes.count("let engineVideoID = bindEngine(") == 4
-for before in routes.split("let engineVideoID = bindEngine(")[:-1]:
-    assert before.rstrip().endswith("guard trackerChoiceIsCurrent(trackerResume) else { return }")
+before_bind = [part.rstrip().splitlines()[-1].strip() for part in routes.split("let engineVideoID = bindEngine(")[:-1]]
+assert before_bind == [
+    "guard trackerChoiceIsCurrent(trackerResume) else { return }",
+    "guard trackerChoiceIsCurrent(trackerResume) else { return }",
+    "guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }",
+    "guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }",
+]
 movie = touch[touch.index("private func playMovie("):touch.index("/// #95: play a source-list TRAILER row")]
 for route in movie.split("core.loadEnginePlayer(for:")[:-1]:
     assert "trackerChoiceIsCurrent()" in route.rsplit("await ", 1)[-1]

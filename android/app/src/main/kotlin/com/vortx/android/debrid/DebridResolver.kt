@@ -1,7 +1,9 @@
 package com.vortx.android.debrid
 
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.usenet.AddonUsenetSelection
+import com.vortx.android.usenet.UsenetFallbackCreates
 import kotlin.coroutines.EmptyCoroutineContext
 import android.util.Log
 import com.vortx.android.integrations.ProviderSubmissionReceipt
@@ -23,7 +25,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
@@ -88,6 +91,10 @@ internal suspend fun <T> withProviderSource(isCurrent: () -> Boolean, profile: S
 internal suspend fun providerPlayIsCurrent(): Boolean =
     currentCoroutineContext()[ProviderPlay]?.let { !it.spent.get() && it.current() } == true
 
+/** Recheck the original gesture after its single dispatch. This cannot authorize a second write. */
+internal suspend fun claimedProviderPlayCurrent(): () -> Boolean =
+    currentCoroutineContext()[ProviderPlay]?.takeIf { it.spent.get() }?.current ?: { false }
+
 internal suspend fun claimProviderPlay(): Boolean {
     currentCoroutineContext().ensureActive()
     val play = currentCoroutineContext()[ProviderPlay] ?: return false
@@ -99,14 +106,73 @@ private class ProviderCredential(val service: DebridService, val snapshot: Debri
     companion object Key : CoroutineContext.Key<ProviderCredential>
 }
 
-/**
- * Pure selection policy for arrays returned by debrid providers.
- *
- * [providerFileIdx] is accepted only to make the rejected provenance explicit: a Stremio stream's raw
- * torrent index is not an offset into a provider-local array. Episodes require one digit-bounded semantic
- * filename match, with a sole effective file as the only no-match fallback. Movies retain the existing
- * largest-video behavior.
- */
+private fun String.mediaLeaf(): String = substring(maxOf(lastIndexOf('/'), lastIndexOf('\\')) + 1)
+
+/** Charge every row before filtering. An independent alias also costs bytes, a derived basename does not. */
+private class ProviderInventory(initialBytes: Int = 0) {
+    private var nodes = 0
+    var pathBytes = initialBytes
+        private set
+
+    fun rows(count: Int) {
+        if (count > MAX_NODES - nodes) throw DebridResolver.DebridException.NoMatchingFile
+        nodes += count
+    }
+
+    fun path(name: String, alias: String = "") {
+        charge(name)
+        if (alias.isNotEmpty() && alias != name && alias != name.mediaLeaf()) charge(alias)
+    }
+
+    // Check the complete inventory before selecting a transfer or a recorded file ID.
+    fun files(files: JSONArray?, key: String, alias: String? = null) {
+        if (files == null) return
+        rows(files.length())
+        for (i in 0 until files.length()) {
+            val file = files.optJSONObject(i) ?: continue
+            path(file.optString(key, "").orEmpty(), alias?.let { file.optString(it, "") }.orEmpty())
+        }
+    }
+
+    fun transfers(items: JSONArray, list: String, key: String, alias: String? = null) {
+        if (items.length() > MAX_NODES) throw DebridResolver.DebridException.NoMatchingFile
+        for (i in 0 until items.length()) files(items.optJSONObject(i)?.optJSONArray(list), key, alias)
+    }
+
+    private fun charge(path: String) {
+        if (path.length > MAX_PATH_BYTES) throw DebridResolver.DebridException.NoMatchingFile
+        val size = path.toByteArray(Charsets.UTF_8).size
+        if (size > MAX_PATH_BYTES || size > MAX_TOTAL_BYTES - pathBytes)
+            throw DebridResolver.DebridException.NoMatchingFile
+        pathBytes += size
+    }
+
+    companion object {
+        const val MAX_NODES = 16_384
+        private const val MAX_PATH_BYTES = 4096
+        private const val MAX_TOTAL_BYTES = 8 * 1024 * 1024
+        // Allow JSON framing in addition to the decoded path budget.
+        private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+        fun body(declared: Long, open: () -> InputStream): String {
+            if (declared > MAX_RESPONSE_BYTES) throw DebridResolver.DebridException.NoMatchingFile
+            val output = ByteArrayOutputStream(8192)
+            val block = ByteArray(8192)
+            open().use { input ->
+                while (true) {
+                    val remaining = MAX_RESPONSE_BYTES - output.size()
+                    val count = input.read(block, 0, minOf(block.size, remaining + 1))
+                    if (count < 0) break
+                    if (count == 0 || count > remaining) throw DebridResolver.DebridException.NoMatchingFile
+                    output.write(block, 0, count)
+                }
+            }
+            return output.toString("UTF-8")
+        }
+    }
+}
+
+/** A raw torrent index is never an offset into a provider's inventory. */
 internal object DebridFileSelection {
     @Suppress("UNUSED_PARAMETER")
     fun pick(
@@ -115,28 +181,22 @@ internal object DebridFileSelection {
         providerFileIdx: Int?,
         requireEpisodeMatch: Boolean = false,
     ): DebridResolver.DebridFile? {
-        val videos = files.filter { it.isVideo }
-        val pool = videos.ifEmpty { files }
-        if (pool.isEmpty()) return null
-        if (episode == null) return pool.maxByOrNull { it.size }
-
-        if (requireEpisodeMatch) {
-            if (episode.season < 0 || episode.episode <= 0) return null
-            return videos.singleOrNull { consistentEpisode(it, episode) }
+        val inventory = ProviderInventory()
+        try {
+            inventory.rows(files.size)
+            for (file in files) inventory.path(file.name, file.shortName)
+        } catch (_: DebridResolver.DebridException.NoMatchingFile) {
+            return null
         }
-        val matches =
-            if (episode.season >= 0 && episode.episode > 0) {
-                val patterns = episodePatterns(episode.season, episode.episode)
-                pool.filter { file ->
-                    val name = file.name.ifEmpty { file.shortName }
-                    patterns.any { it.containsMatchIn(name) }
-                }
-            } else {
-                emptyList()
-            }
-        if (matches.size == 1) return matches.single()
-        if (matches.isNotEmpty()) return null
-        return pool.singleOrNull()
+        val videos = files.filter { it.isVideo }
+        if (episode == null) return videos.maxByOrNull { it.size }
+        // Preserve the legacy opaque single-file hint only outside playback. It cannot prove an episode.
+        if (!requireEpisodeMatch && videos.isEmpty()) return files.singleOrNull()?.takeIf {
+            it.name.isNotBlank() && it.name == it.shortName && it.name == it.name.mediaLeaf() &&
+                '.' !in it.name && !it.isSample && episodeClaim(it.name, episode) == null
+        }
+        if (episode.season < 0 || episode.episode <= 0) return null
+        return videos.singleOrNull { consistentEpisode(it, episode) }
     }
 
     // A matching directory alone does not identify the episode. Check every token in both names,
@@ -147,6 +207,7 @@ internal object DebridFileSelection {
         Regex("""(?i)(?<![0-9])season[ ._-]+([0-9]+)[ ._-]+episode[ ._-]+([0-9]+)"""),
     )
     private val continuation = Regex("""(?i)^(?:[ ._\p{Pd}]*(?:s[0-9]+e|episode|ep?|x|and|to)[ ._\p{Pd}]*|[ ._]*[\p{Pd}+&][ ._]*)[0-9]{1,4}(?:v[0-9]{1,2})?(?![a-z0-9])""")
+    private val folderRange = Regex("""(?i)^[ ._]*\p{Pd}[ ._]*e([0-9]+)(?![a-z0-9])""")
     private val versionTag = Regex("""(?i)^v[0-9]{1,2}(?![a-z0-9])""")
     private val codecTag = Regex("""(?i)^[ ._]+x26[45](?![a-z0-9])""")
 
@@ -155,9 +216,16 @@ internal object DebridFileSelection {
         val basename = maxOf(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1
         var matched = false
         for (format in episodeTokens) for (token in format.findAll(name)) {
-            if (token.groupValues[1].toIntOrNull() != target.season ||
-                token.groupValues[2].toIntOrNull() != target.episode) return false
-            val suffix = name.substring(token.range.last + 1).replaceFirst(versionTag, "").replaceFirst(codecTag, "")
+            if (token.groupValues[1].toIntOrNull() != target.season) return false
+            val first = token.groupValues[2].toIntOrNull() ?: return false
+            val rest = name.substring(token.range.last + 1)
+            // A season pack can contain this episode. Only a file can identify it.
+            val range = if (token.range.first < basename && format == episodeTokens.first()) folderRange.find(rest) else null
+            if (range != null) {
+                val last = range.groupValues[1].toIntOrNull() ?: return false
+                if (target.episode !in first..last) return false
+            } else if (first != target.episode) return false
+            val suffix = rest.drop(range?.value?.length ?: 0).replaceFirst(versionTag, "").replaceFirst(codecTag, "")
             if (suffix.firstOrNull()?.isLetterOrDigit() == true || continuation.containsMatchIn(suffix)) return false
             if (token.range.first >= basename) matched = true
         }
@@ -168,16 +236,6 @@ internal object DebridFileSelection {
         val claims = listOf(file.name, file.shortName).distinct().map { episodeClaim(it, target) }
         return true in claims && false !in claims
     }
-
-    private fun episodePatterns(season: Int, episode: Int): List<Regex> =
-        listOf(
-            Regex("(?<![0-9])s0*$season" + "e0*$episode(?![0-9])", RegexOption.IGNORE_CASE),
-            Regex("(?<![0-9])$season" + "x0*$episode(?![0-9])", RegexOption.IGNORE_CASE),
-            Regex(
-                "(?<![0-9])season[ ._-]+0*$season[ ._-]+episode[ ._-]+0*$episode(?![0-9])",
-                RegexOption.IGNORE_CASE,
-            ),
-        )
 }
 
 /// Native in-client debrid resolution for Android: turn a torrent (infoHash / magnet) into a DIRECT,
@@ -223,9 +281,13 @@ internal class DebridResolver(
         val size: Long,
         val mimetype: String? = null,
     ) {
+        val isSample: Boolean
+            get() = SAMPLE.containsMatchIn(name.mediaLeaf()) ||
+                (shortName != name && SAMPLE.containsMatchIn(shortName.mediaLeaf()))
+
         val isVideo: Boolean
             get() {
-                if (ARCHIVE.containsMatchIn(name) || ARCHIVE.containsMatchIn(shortName)) return false
+                if (isSample || ARCHIVE.containsMatchIn(name) || ARCHIVE.containsMatchIn(shortName)) return false
                 mimetype?.lowercase()?.let { if (it.startsWith("video/")) return true }
                 val candidate = shortName.ifEmpty { name }
                 val ext = candidate.substringAfterLast('.', "").lowercase()
@@ -270,6 +332,52 @@ internal class DebridResolver(
         val listedFile: DebridFile? = null,
     )
 
+    data class CloudFolder(val id: String, val name: String)
+
+    sealed interface CloudStep {
+        data object Start : CloudStep
+        data object More : CloudStep
+        data object Parent : CloudStep
+        data class Enter(val folder: CloudFolder) : CloudStep
+    }
+
+    enum class CloudIssue { INTERRUPTED, SIGN_IN, INCOMPLETE }
+
+    /** A cursor belongs to one account and key revision, including when all reported jobs are unfinished. */
+    data class CloudPage(
+        val service: DebridService,
+        val owner: DebridOwnerToken,
+        val revision: Long,
+        val items: List<DebridLibraryItem> = emptyList(),
+        val rawCount: Int = 0,
+        val more: Boolean = false,
+        val path: List<CloudFolder> = emptyList(),
+        val folders: List<CloudFolder> = emptyList(),
+        val root: String? = null,
+        val transfers: Set<String> = emptySet(),
+        val pathBytes: Int = 0,
+        val issue: CloudIssue? = null,
+        val retry: CloudStep? = null,
+    ) {
+        fun destination(step: CloudStep): List<CloudFolder>? = when (step) {
+            CloudStep.Start -> emptyList<CloudFolder>().takeIf { rawCount == 0 && path.isEmpty() }
+            CloudStep.More -> emptyList<CloudFolder>().takeIf { service == DebridService.REAL_DEBRID && more }
+            CloudStep.Parent -> if (path.isEmpty()) null else path.dropLast(1)
+            is CloudStep.Enter -> if (service == DebridService.PREMIUMIZE && step.folder in folders)
+                path + step.folder else null
+        }
+    }
+
+    private data class CloudBatch(
+        val items: List<DebridLibraryItem>,
+        val rawCount: Int,
+        val more: Boolean = false,
+        val transfers: Set<String> = emptySet(),
+        val pathBytes: Int = 0,
+        val folders: List<CloudFolder> = emptyList(),
+        val folderId: String? = null,
+    )
+
     /// Only an unconfigured provider permits the ordinary peer route. A failed or uncertain attempt
     /// remains terminal so the same action cannot create a second transfer elsewhere.
     suspend fun resolve(
@@ -292,7 +400,10 @@ internal class DebridResolver(
                 resolveWithIds(preference.service, infoHash, magnet, fileIdx, episode, trackers, owner).url
             }
         }
-        val chosen = service ?: keys.configuredServices(owner).firstOrNull() ?: return null
+        val selection = currentCoroutineContext()[TorrentInstallation]
+        val configured = keys.configuredServices(owner)
+        val chosen = service ?: configured.firstOrNull { selection?.permits(it) != false }
+            ?: if (configured.isEmpty()) return null else throw DebridException.OwnerChanged
         return resolveWithIds(chosen, infoHash, magnet, fileIdx, episode, trackers, owner).url
     }
 
@@ -315,6 +426,7 @@ internal class DebridResolver(
         trackers: List<String> = emptyList(),
         expectedOwner: DebridOwnerToken? = null,
     ): ResolvedLink {
+        if (currentCoroutineContext()[TorrentInstallation]?.permits(service) == false) throw DebridException.OwnerChanged
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         val hash = infoHash.trim().lowercase()
         require(hash.matches(Regex("[0-9a-f]{40}"))) { "Invalid torrent identity" }
@@ -337,7 +449,10 @@ internal class DebridResolver(
         val source = currentCoroutineContext()[ProviderSource] ?: return
         val store = keys
         val routes = currentCoroutineContext()[AddonUsenetSelection]
-        source.admission = { routes?.admitsCloud() != false && store.isCurrent(owner) && store.currentCredentialRevision() == revision }
+        val torrent = currentCoroutineContext()[TorrentInstallation]
+        val service = currentCoroutineContext()[ProviderCredential]?.service ?: DebridService.TOR_BOX
+        source.admission = { routes?.admitsCloud() != false && torrent?.permits(service) != false &&
+            store.isCurrent(owner) && store.currentCredentialRevision() == revision }
     }
 
     private suspend fun rememberPlaying(owner: DebridOwnerToken, usenet: Boolean, hash: String,
@@ -348,7 +463,7 @@ internal class DebridResolver(
         val revision = context[ProviderCredential]?.snapshot?.revision ?: return
         if (usenet) retainAdmission(owner, revision)
         source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file,
-            if (usenet) context[AddonUsenetSelection] else null)
+            if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection)
     }
 
     /** A player retry cannot adopt a replacement transfer simply because its release hash also matches. */
@@ -356,7 +471,14 @@ internal class DebridResolver(
                              episode: Episode?, index: Int?, pattern: String?, addonSlot: String? = null): String {
         val source = currentCoroutineContext()[ProviderSource] ?: throw DebridException.OwnerChanged
         val routes = proof.addonSelection
-        if (routes?.slot != addonSlot || routes?.admitsCloud() == false) throw DebridException.OwnerChanged
+        if (routes?.slot != addonSlot) throw DebridException.OwnerChanged
+        if (usenet) {
+            if (routes?.admitsCloud() == false) throw DebridException.OwnerChanged
+        } else {
+            val torrent = currentCoroutineContext()[TorrentInstallation]
+            if (routes !== torrent?.selection || torrent?.permits(DebridService.TOR_BOX) == false)
+                throw DebridException.OwnerChanged
+        }
         if (!source.current() || source.profile != proof.profile || proof.usenet != usenet ||
             hashes.none { it.equals(proof.hash, true) } || episode != proof.episode ||
             index != proof.index || pattern != proof.pattern) throw DebridException.OwnerChanged
@@ -369,6 +491,8 @@ internal class DebridResolver(
         }
         return withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX, snapshot) +
             (routes ?: EmptyCoroutineContext)) {
+            if (SourceDecisions.repairEnabled && !SourceDecisions.renew(source.current(), proof.transfer, proof.file.id,
+                    sameSource = hashes.any { it.equals(proof.hash, true) })) throw DebridException.NotCached
             retainAdmission(proof.owner, proof.revision)
             val item = requestForOwner(proof.owner) { usenetItem(usenetBase, snapshot.key, proof.transfer, proof.hash) }
             val files = usenetLook(item, null).files ?: throw DebridException.NotReady
@@ -395,6 +519,8 @@ internal class DebridResolver(
         val credential = credential(service, expectedOwner)
         if (credential.revision != expectedCredentialRevision) throw DebridException.OwnerChanged
         return withContext(Dispatchers.IO + ProviderCredential(service, credential)) {
+            if (SourceDecisions.repairEnabled && !SourceDecisions.renew(keys.isCurrent(expectedOwner), torrentId, fileId,
+                    sameSource = expectedFile == null || expectedFile.id == fileId)) throw DebridException.NotCached
             withBreaker(service.id, hash, ProviderCircuitBreaker.Phase.DOWNLOAD) {
                 val item = requestForOwner(expectedOwner) { torBoxItem(TORBOX_BASE, credential.key, torrentId) }
                 val selected = torBoxSelection(item, hash, torrentId, episode, fileIdx, expectedFile?.id)
@@ -410,9 +536,15 @@ internal class DebridResolver(
         buildMagnet(infoHash.trim().lowercase(), trackers)
 
     private suspend fun reserveCreate(kind: String, hash: String?, episode: Episode?, fileIdx: Int?, pattern: String? = null) {
-        if (!claimProviderPlay()) throw DebridException.NotCached
+        val explicit = claimProviderPlay()
+        if (!explicit) throw DebridException.NotCached
         val context = currentCoroutineContext()
         val credential = context[ProviderCredential] ?: throw DebridException.OwnerChanged
+        // Existing jobs never enter this path. A positive answer still has to claim the
+        // exact request atomically in the vault, which is authoritative for pending work.
+        if (SourceDecisions.creationEnabled && !SourceDecisions.create(
+                current = context[ProviderPlay]?.current?.invoke() == true,
+                explicit = explicit, pending = false, owned = false)) throw DebridException.NotCached
         // Without a supplied NZB identifier use a conservative file/episode veto. A link may contain credentials.
         val release = ProviderSubmissionReceipt.digest(kind, hash, episode?.season, episode?.episode, fileIdx, pattern)
         if (!keys.reserveSubmission(credential.service, credential.snapshot, context[ProviderPlay]?.profile, release))
@@ -528,28 +660,50 @@ internal class DebridResolver(
             val env = requestForOwner(owner) {
                 getJson("$TORBOX_BASE/checkcached?hash=${enc(joined)}&format=list&list_files=true", apiKey)
             }
-            val data = env.optJSONArray("data") ?: continue
-            for (i in 0 until data.length()) {
-                val c = data.optJSONObject(i) ?: continue
-                val h = c.optString("hash").lowercase()
-                if (h.isNotEmpty()) out[h] = torBoxCachedFiles(c.optJSONArray("files"))
-            }
+            mergeTorBoxCache(env, chunk, out)
         }
         return out
+    }
+
+    private fun mergeTorBoxCache(
+        env: JSONObject, chunk: List<String>, out: MutableMap<String, List<DebridFile>>,
+    ) {
+        if (env.opt("success") != true) throw DebridException.NotReady
+        val data = env.optJSONArray("data") ?: throw DebridException.NotReady
+        ProviderInventory().transfers(data, "files", "name", "short_name")
+        val requested = chunk.toHashSet()
+        for (i in 0 until data.length()) {
+            val row = data.optJSONObject(i) ?: throw DebridException.NotReady
+            val hash = (row.opt("hash") as? String)?.lowercase() ?: throw DebridException.NotReady
+            if (hash !in requested) continue
+            // Keep duplicates unconfirmed even if a third record looks valid.
+            out[hash] = if (hash in out) emptyList() else torBoxCachedFiles(row.optJSONArray("files"))
+        }
     }
 
     private fun torBoxCachedFiles(arr: JSONArray?): List<DebridFile> {
         if (arr == null) return emptyList()
         val out = ArrayList<DebridFile>(arr.length())
+        val ids = HashSet<Int>()
         for (i in 0 until arr.length()) {
-            val f = arr.optJSONObject(i) ?: continue
+            val f = arr.optJSONObject(i) ?: return emptyList()
+            val id = f.opt("id") as? Int ?: return emptyList()
+            val size = if (f.isNull("size")) 0L else when (val bytes = f.opt("size")) {
+                is Long -> bytes
+                is Int -> bytes.toLong()
+                else -> return emptyList()
+            }
+            if (id < 0 || !ids.add(id) || size < 0 ||
+                (!f.isNull("name") && f.opt("name") !is String) ||
+                (!f.isNull("short_name") && f.opt("short_name") !is String) ||
+                (!f.isNull("mimetype") && f.opt("mimetype") !is String)) return emptyList()
             val name = f.optStringOrNull("name").orEmpty()
             val shortName = f.optStringOrNull("short_name").orEmpty()
             out += DebridFile(
-                id = f.optInt("id", i),
+                id = id,
                 name = name.ifEmpty { shortName },
-                shortName = shortName.ifEmpty { name.substringAfterLast('/') },
-                size = f.optLong("size", 0L),
+                shortName = shortName.ifEmpty { name.mediaLeaf() },
+                size = size,
                 mimetype = f.optStringOrNull("mimetype"),
             )
         }
@@ -575,7 +729,9 @@ internal class DebridResolver(
     private suspend fun torBoxItem(base: String, apiKey: String, id: Int): JSONObject {
         val env = getJson("$base/mylist?id=$id&bypass_cache=true", apiKey)
         if (env.opt("success") != true) throw DebridException.NotReady
-        return env.optJSONObject("data") ?: throw DebridException.NotReady
+        val item = env.optJSONObject("data") ?: throw DebridException.NotReady
+        ProviderInventory().files(item.optJSONArray("files"), "name", "short_name")
+        return item
     }
 
     private fun JSONObject.positiveId(key: String): Int? = (opt(key) as? Int)?.takeIf { it > 0 }
@@ -584,6 +740,7 @@ internal class DebridResolver(
         val env = requestForOwner(owner) { getJson("$base/mylist?bypass_cache=true", apiKey) }
         if (env.opt("success") != true) throw DebridException.NotReady
         val list = env.optJSONArray("data") ?: throw DebridException.NotReady
+        ProviderInventory().transfers(list, "files", "name", "short_name")
         var existing: JSONObject? = null
         for (i in 0 until list.length()) {
             val item = list.optJSONObject(i) ?: throw DebridException.NotReady
@@ -639,7 +796,7 @@ internal class DebridResolver(
             out += DebridFile(
                 id = id,
                 name = name.ifEmpty { shortName },
-                shortName = shortName.ifEmpty { name.substringAfterLast('/') },
+                shortName = shortName.ifEmpty { name.mediaLeaf() },
                 size = f.optLong("size", 0L),
                 mimetype = f.optStringOrNull("mimetype"),
             )
@@ -676,6 +833,7 @@ internal class DebridResolver(
 
         // 2. Wait for RD to parse the magnet into its file list.
         var fileList = emptyList<DebridFile>()
+        var sawActive = false
         for (attempt in 0 until RD_ATTEMPTS) {
             coroutineContext.ensureActive()
             if (attempt > 0) delayForOwner(owner, RD_INTERVAL_MS)
@@ -684,6 +842,15 @@ internal class DebridResolver(
             }
             if (info.opt("id") != id || !hash.equals(info.optString("hash"), true)) throw DebridException.NotReady
             rdGuardStatus(info)
+            // Conversion can expose plausible names and provisional sizes. Only select settled files.
+            val status = info.optString("status")
+            if (status != "waiting_files_selection" && status != "downloaded") {
+                ProviderInventory().files(info.optJSONArray("files"), "path")
+                if (status == "magnet_conversion") continue
+                if (status !in RD_ACTIVE_STATUSES || sawActive) throw DebridException.NotReady
+                sawActive = true
+                continue
+            }
             val files = rdFiles(info)
             if (files.isNotEmpty()) { fileList = files; break }
         }
@@ -691,7 +858,7 @@ internal class DebridResolver(
 
         // 3. Pick the ONE target file, then select ONLY it.
         val pick = DebridFileSelection.pick(fileList, episode, fileIdx, requireEpisodeMatch = true)
-            ?.takeIf { it.isVideo } ?: throw DebridException.NoMatchingFile
+            ?.takeIf { it.isVideo && it.size > 0 } ?: throw DebridException.NoMatchingFile
         requestForOwner(owner) {
             postFormNoBody("$base/torrents/selectFiles/$id", apiKey, mapOf("files" to pick.id.toString()))
         }
@@ -713,8 +880,8 @@ internal class DebridResolver(
             rdGuardStatus(info)
             val status = info.optString("status")
             if (status == "downloaded") {
-                // RD returns links only for the selected files, in selected-file order.
-                link = rdSelectedLinks(info).singleOrNull { (file, _) -> file.id == pick.id && file.name == pick.name }
+                // A pre-existing transfer may have ignored selectFiles. Require only our exact file.
+                link = rdSelectedLinks(info).singleOrNull()?.takeIf { (file, _) -> file == pick }
                     ?.second ?: throw DebridException.NoMatchingFile
                 break
             }
@@ -739,9 +906,15 @@ internal class DebridResolver(
     private fun distinctLink(raw: Any?, seen: MutableSet<String>): String? =
         (raw as? String)?.takeIf { it.isNotBlank() && it == it.trim() && seen.add(it.substringBefore('#')) }
 
-    private fun rdSelectedLinks(info: JSONObject): List<Pair<DebridFile, String>> {
+    private fun rdSelectedLinks(info: JSONObject, historical: Boolean = false): List<Pair<DebridFile, String>> {
         val rows = info.optJSONArray("files") ?: throw DebridException.NoMatchingFile
-        val selected = rdFiles(info).filterIndexed { index, _ -> rows.getJSONObject(index).opt("selected") == 1 }
+        val selected = rdFiles(info, historical).filterIndexed { index, _ ->
+            when (rows.getJSONObject(index).opt("selected")) {
+                0 -> false
+                1 -> true
+                else -> throw DebridException.NoMatchingFile
+            }
+        }
         val links = info.optJSONArray("links") ?: throw DebridException.NotReady
         if (selected.isEmpty() || selected.size != links.length()) throw DebridException.NoMatchingFile
         val seen = mutableSetOf<String>()
@@ -750,8 +923,9 @@ internal class DebridResolver(
         }
     }
 
-    private fun rdFiles(info: JSONObject): List<DebridFile> {
+    private fun rdFiles(info: JSONObject, historical: Boolean = false): List<DebridFile> {
         val arr = info.optJSONArray("files") ?: return emptyList()
+        ProviderInventory().files(arr, "path")
         val out = ArrayList<DebridFile>(arr.length())
         val seen = HashSet<Int>()
         for (i in 0 until arr.length()) {
@@ -762,8 +936,14 @@ internal class DebridResolver(
             out += DebridFile(
                 id = id,
                 name = path,
-                shortName = path.substringAfterLast('/'),
-                size = f.optLong("bytes", 0L),
+                shortName = path.mediaLeaf(),
+                size = when (val bytes = f.opt("bytes")) {
+                    is Long -> bytes
+                    is Int -> bytes.toLong()
+                    // Older library listings can represent integral byte counts as decimal text.
+                    is String -> if (historical && bytes.all { it in '0'..'9' }) bytes.toLongOrNull() ?: 0L else 0L
+                    else -> 0L
+                },
             )
         }
         return out
@@ -817,6 +997,7 @@ internal class DebridResolver(
                 !(m.opt("hash") as? String).equals(hash, true)) throw DebridException.NotReady
             val statusCode = m.opt("statusCode") as? Int ?: throw DebridException.NotReady
             if (statusCode == 4) {
+                ProviderInventory().files(m.optJSONArray("links"), "filename")
                 links = adLinks(m) ?: throw DebridException.NoMatchingFile
                 break
             }
@@ -827,7 +1008,7 @@ internal class DebridResolver(
         // 3. Pick the file. fileIdx is torrent-wide; AD's link list may differ in order/count, so pick by
         //    the filename/size heuristic (which keeps links[pick.id] aligned), not the raw torrent index.
         val files = links.mapIndexed { idx, l ->
-            DebridFile(id = idx, name = l.filename, shortName = l.filename.substringAfterLast('/'), size = l.size)
+            DebridFile(id = idx, name = l.filename, shortName = l.filename.mediaLeaf(), size = l.size)
         }
         val pick = DebridFileSelection.pick(files, episode, providerFileIdx = fileIdx, requireEpisodeMatch = true)
             ?.takeIf { it.isVideo && it.id in links.indices }
@@ -891,6 +1072,7 @@ internal class DebridResolver(
             }
             if (env.optString("status") != "success") continue
             val magnets = env.optJSONObject("data")?.optJSONArray("magnets") ?: continue
+            ProviderInventory().transfers(magnets, "files", "n")
             for (i in 0 until magnets.length()) {
                 val m = magnets.optJSONObject(i) ?: continue
                 if (!m.optBoolean("instant", false)) continue
@@ -901,7 +1083,7 @@ internal class DebridResolver(
                     for (j in 0 until arr.length()) {
                         val f = arr.optJSONObject(j) ?: continue
                         val n = f.optStringOrNull("n") ?: continue
-                        files += DebridFile(0, n, n.substringAfterLast('/'), f.optLong("s", 0L))
+                        files += DebridFile(0, n, n.mediaLeaf(), f.optLong("s", 0L))
                     }
                 }
                 // A cached hash MUST map to a non-empty file list to count as confirmed; if the instant tree
@@ -923,7 +1105,9 @@ internal class DebridResolver(
 
     private fun premiumizeLink(item: JSONObject, seen: MutableSet<String>): String? {
         val handles = listOf("stream_link", "link").filterNot(item::isNull).map { item.opt(it) }.distinct()
-        return handles.map { distinctLink(it, seen) ?: return null }.firstOrNull()
+        // A malformed field cannot erase a valid link shared with another file.
+        val links = handles.map { distinctLink(it, seen) }
+        return if (null in links) null else links.firstOrNull()
     }
 
     // fileIdx is accepted for a uniform dispatch signature but ignored by the picker: PM's directdl content
@@ -945,6 +1129,7 @@ internal class DebridResolver(
             throw DebridException.Provider("directdl ${dl.optString("status")}")
         }
         val content = dl.optJSONArray("content") ?: throw DebridException.NotReady
+        ProviderInventory().files(content, "path")
         val items = ArrayList<PremiumizeItem>(content.length())
         val seen = mutableSetOf<String>()
         for (i in 0 until content.length()) {
@@ -961,7 +1146,7 @@ internal class DebridResolver(
         // fileIdx is torrent-wide; PM's directdl content order may differ, so pick by the filename/size
         // heuristic (which keeps items[pick.id] aligned), not by the raw torrent index.
         val files = items.mapIndexed { idx, c ->
-            DebridFile(id = idx, name = c.path, shortName = c.path.substringAfterLast('/'), size = c.size)
+            DebridFile(id = idx, name = c.path, shortName = c.path.mediaLeaf(), size = c.size)
         }
         val pick = DebridFileSelection.pick(files, episode, providerFileIdx = fileIdx, requireEpisodeMatch = true)
             ?.takeIf { it.isVideo && it.id in items.indices }
@@ -997,10 +1182,13 @@ internal class DebridResolver(
             val flags = r.optJSONArray("response") ?: continue
             val filenames = r.optJSONArray("filename")
             val filesizes = r.optJSONArray("filesize")
+            val inventory = ProviderInventory()
+            inventory.rows(maxOf(flags.length(), filenames?.length() ?: 0, filesizes?.length() ?: 0))
             for ((i, hash) in chunk.withIndex()) {
                 if (i >= flags.length() || !flags.optBoolean(i, false)) continue
                 val name = filenames?.optStringOrNull(i) ?: hash
-                out[hash.lowercase()] = listOf(DebridFile(0, name, name.substringAfterLast('/'), pmSize(filesizes, i)))
+                inventory.path(name)
+                out[hash.lowercase()] = listOf(DebridFile(0, name, name.mediaLeaf(), pmSize(filesizes, i)))
             }
         }
         return out
@@ -1054,12 +1242,7 @@ internal class DebridResolver(
                             apiKey,
                         )
                     }
-                    val data = env.optJSONArray("data") ?: continue
-                    for (i in 0 until data.length()) {
-                        val c = data.optJSONObject(i) ?: continue
-                        val h = c.optString("hash").lowercase()
-                        if (h.isNotEmpty()) out[h] = torBoxCachedFiles(c.optJSONArray("files"))
-                    }
+                    mergeTorBoxCache(env, chunk, out)
                 }
                 out.takeIf { keys.isCurrent(owner) }.orEmpty()
             }
@@ -1091,16 +1274,21 @@ internal class DebridResolver(
          */
         wait: TorBoxUsenetWait? = null,
         addonSelection: AddonUsenetSelection? = null,
-        /** Runs once TorBox acknowledged a create, so a caller can spend the one fallback download it claimed. */
+        /** Acknowledgement is separate from the one-use limit spent before submission. */
         onCreateAcknowledged: () -> Unit = {},
-        onCreateIssued: () -> Unit = {},
+        expectedRevision: Long? = null,
+        fallbackClaim: UsenetFallbackCreates.Claim? = null,
     ): String = withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX,
         keys.credentialSnapshot(DebridService.TOR_BOX)) + (addonSelection ?: EmptyCoroutineContext)) {
         if (addonSelection?.admitsCloud() == false) throw DebridException.OwnerChanged
         if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         if (!keys.isCurrent(owner)) throw DebridException.OwnerChanged
-        val apiKey = keys.key(DebridService.TOR_BOX, owner)
+        val credential = currentCoroutineContext()[ProviderCredential]?.snapshot ?: throw DebridException.OwnerChanged
+        if (credential.owner != owner || (expectedRevision != null && credential.revision != expectedRevision) ||
+            fallbackClaim?.matches(credential, knownHash?.lowercase() ?: nzbUrl) == false)
+            throw DebridException.OwnerChanged
+        val apiKey = credential.key
         if (apiKey.isEmpty()) throw DebridException.NoKey
         val base = usenetBase
         val hash = knownHash?.lowercase() ?: usenetIdentifier(nzbUrl)
@@ -1130,13 +1318,15 @@ internal class DebridResolver(
                     reserveCreate("usenet", knownHash?.lowercase()?.takeIf { it.matches(Regex("[0-9a-f]{32}")) },
                         episode, fileIdx, fileMustInclude)
                     val created = requestForOwner(owner) {
-                        if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
-                        onCreateIssued()
-                        postJson(
+                        issueOnce(
                             "$base/createusenetdownload",
                             apiKey,
-                            JSONObject().put("link", nzbUrl).put("post_processing", -1),
-                        )
+                            JSONObject().put("link", nzbUrl).put("post_processing", -1).toString(),
+                            type = "application/json",
+                        ) {
+                            if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
+                            if (fallbackClaim?.spend() == false) throw DebridException.OwnerChanged
+                        }
                     }
                     // A refused create is an error, never a job still preparing.
                     if (created.opt("success") != true) throw DebridException.Provider(CREATE_REFUSED)
@@ -1425,17 +1615,47 @@ internal class DebridResolver(
         expectedOwner: DebridOwnerToken? = null,
     ): List<DebridLibraryItem> {
         val owner = expectedOwner ?: keys.ownerToken() ?: return emptyList()
-        if (!keys.isCurrent(owner)) return emptyList()
-        if (!keys.isConfigured(service, owner)) return emptyList()
-        val snapshot = credential(service, owner)
-        return withContext(Dispatchers.IO + ProviderCredential(service, snapshot)) {
-            when (service) {
+        if (!keys.isCurrent(owner) || !keys.isConfigured(service, owner)) return emptyList()
+        val root = CloudPage(service, owner, keys.currentCredentialRevision())
+        return listCloudLibrary(root, CloudStep.Start)?.items.orEmpty()
+    }
+
+    suspend fun listCloudLibrary(page: CloudPage, step: CloudStep): CloudPage? {
+        val path = page.destination(step) ?: return null
+        val owner = page.owner
+        if (!keys.isCurrent(owner)) return null
+        val snapshot = credential(page.service, owner)
+        if (snapshot.revision != page.revision) return null
+        return withContext(Dispatchers.IO + ProviderCredential(page.service, snapshot)) {
+            requireCurrentRequest(owner)
+            val append = step == CloudStep.More
+            val offset = if (append) page.rawCount else 0
+            val batch = when (page.service) {
                 DebridService.TOR_BOX -> torBoxLibrary(owner, snapshot)
-                DebridService.REAL_DEBRID -> realDebridLibrary(owner)
+                DebridService.REAL_DEBRID -> realDebridLibrary(owner, offset, page.pathBytes)
                 DebridService.ALL_DEBRID -> allDebridLibrary(owner)
-                DebridService.PREMIUMIZE -> premiumizeLibrary(owner)
-            }.map { it.copy(credentialRevision = snapshot.revision, listedOwner = owner) }
-                .also { requireCurrentRequest(owner) }
+                DebridService.PREMIUMIZE -> premiumizeLibrary(owner, path.lastOrNull()?.id)
+            }
+            requireCurrentRequest(owner)
+            // Advance by all transfers, including queued ones. A provider ignoring the offset must stop here.
+            if ((batch.more && batch.rawCount == 0) ||
+                (append && batch.rawCount > 0 && page.transfers.containsAll(batch.transfers))) {
+                return@withContext page.copy(more = false, issue = CloudIssue.INCOMPLETE, retry = null)
+            }
+            val count = offset + batch.rawCount
+            val more = batch.more && count < ProviderInventory.MAX_NODES
+            val root = if (path.isEmpty()) batch.folderId else page.root
+            val folders = batch.folders.filter { folder ->
+                path.size < 32 && folder.id != root && path.none { it.id == folder.id }
+            }
+            val items = batch.items.map { it.copy(credentialRevision = snapshot.revision, listedOwner = owner) }
+            val merged = if (append) page.items + items else items
+            CloudPage(
+                page.service, owner, snapshot.revision, merged.distinctBy { it.id }, count, more, path, folders, root,
+                transfers = if (append) page.transfers + batch.transfers else batch.transfers,
+                pathBytes = batch.pathBytes,
+                issue = if (batch.more != more || folders.size != batch.folders.size) CloudIssue.INCOMPLETE else null,
+            ).also { requireCurrentRequest(owner) }
         }
     }
 
@@ -1464,15 +1684,27 @@ internal class DebridResolver(
 
     /// Real-Debrid cloud: `GET /torrents?limit=200` is a top-level JSON array; `status == "downloaded"` means
     /// finished + playable. Mirrors the Apple RealDebridResolver.listCloudLibrary.
-    private suspend fun realDebridLibrary(owner: DebridOwnerToken): List<DebridLibraryItem> {
+    private suspend fun realDebridLibrary(owner: DebridOwnerToken, offset: Int, pathBytes: Int): CloudBatch {
         val apiKey = keys.key(DebridService.REAL_DEBRID, owner)
         if (apiKey.isEmpty()) throw DebridException.OwnerChanged
-        val rows = requestForOwner(owner) { getJsonArray("$RD_BASE/torrents?limit=200", apiKey) }
+        val limit = minOf(200, ProviderInventory.MAX_NODES - offset)
+        if (limit <= 0) throw DebridException.NoMatchingFile
+        val (rows, total) = requestForOwner(owner) {
+            getJsonArray("$RD_BASE/torrents?limit=$limit&offset=$offset", apiKey)
+        }
+        if (rows.length() > limit) throw DebridException.NoMatchingFile
+        val budget = ProviderInventory(pathBytes)
+        budget.files(rows, "filename")
+        val transfers = mutableSetOf<String>()
         val out = ArrayList<DebridLibraryItem>()
         for (i in 0 until rows.length()) {
-            val r = rows.optJSONObject(i) ?: continue
+            val r = rows.optJSONObject(i) ?: throw DebridException.NoMatchingFile
+            val id = r.opt("id") as? String ?: throw DebridException.NoMatchingFile
+            if (id.length !in 1..256 || !id.all {
+                it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' || it == '_'
+            }) throw DebridException.NoMatchingFile
+            transfers.add(id)
             if (r.optString("status") != "downloaded") continue
-            val id = r.optStringOrNull("id") ?: continue
             out += DebridLibraryItem(
                 id = "${DebridService.REAL_DEBRID.id}:$id",
                 service = DebridService.REAL_DEBRID,
@@ -1485,7 +1717,8 @@ internal class DebridResolver(
                 directLink = null,
             )
         }
-        return out
+        val more = total?.let { offset + rows.length() < it } ?: (rows.length() == limit)
+        return CloudBatch(out, rows.length(), more, transfers, budget.pathBytes)
     }
 
     /// RD resolve: `/torrents/info/{id}` `links` align 1:1 with the SELECTED files, in file order, so pick the
@@ -1496,8 +1729,9 @@ internal class DebridResolver(
         if (apiKey.isEmpty()) throw DebridException.OwnerChanged
         val info = requestForOwner(owner) { getJson("$RD_BASE/torrents/info/${item.providerId}", apiKey) }
         if (info.opt("id") != item.providerId || info.opt("status") != "downloaded") throw DebridException.NotReady
-        val restricted = rdSelectedLinks(info).filter { it.first.isVideo }
-            .maxByOrNull { it.first.size }?.second ?: throw DebridException.NoMatchingFile
+        val videos = rdSelectedLinks(info, historical = true).filter { it.first.isVideo }
+        if (videos.size > 1 && videos.any { it.first.size <= 0 }) throw DebridException.NoMatchingFile
+        val restricted = videos.maxByOrNull { it.first.size }?.second ?: throw DebridException.NoMatchingFile
         val un = requestForOwner(owner) {
             postForm("$RD_BASE/unrestrict/link", apiKey, mapOf("link" to restricted))
         }
@@ -1516,11 +1750,12 @@ internal class DebridResolver(
     /// TorBox cloud: `GET /mylist?bypass_cache=true` -> `data` array; a row is playable when [torBoxReady].
     /// Picks the file that would stream (largest video; no episode target for a bare browse). Mirrors the Apple
     /// TorBoxResolver.listCloudLibrary.
-    private suspend fun torBoxLibrary(owner: DebridOwnerToken, snapshot: DebridCredentialSnapshot): List<DebridLibraryItem> {
+    private suspend fun torBoxLibrary(owner: DebridOwnerToken, snapshot: DebridCredentialSnapshot): CloudBatch {
         val apiKey = snapshot.key
         val env = requestForOwner(owner) { getJson("$TORBOX_BASE/mylist?bypass_cache=true", apiKey) }
-        if (env.opt("success") != true) return emptyList()
-        val data = env.optJSONArray("data") ?: return emptyList()
+        if (env.opt("success") != true) throw DebridException.NotReady
+        val data = env.optJSONArray("data") ?: throw DebridException.NotReady
+        ProviderInventory().transfers(data, "files", "name", "short_name")
         val counts = (0 until data.length()).mapNotNull { data.optJSONObject(it)?.positiveId("id") }
             .groupingBy { it }.eachCount()
         val out = ArrayList<DebridLibraryItem>()
@@ -1550,18 +1785,19 @@ internal class DebridResolver(
                 directLink = null,
             )
         }
-        return out
+        return CloudBatch(out, data.length())
     }
 
     /// AllDebrid cloud: the list form of `/magnet/status` returns `data.magnets` as an ARRAY; `statusCode == 4`
     /// is Ready. Picks the file from the link list and carries its restricted link for the on-demand unlock.
     /// Mirrors the Apple AllDebridResolver.listCloudLibrary.
-    private suspend fun allDebridLibrary(owner: DebridOwnerToken): List<DebridLibraryItem> {
+    private suspend fun allDebridLibrary(owner: DebridOwnerToken): CloudBatch {
         val apiKey = keys.key(DebridService.ALL_DEBRID, owner)
         if (apiKey.isEmpty()) throw DebridException.OwnerChanged
         val env = requestForOwner(owner) { getJsonQueryAuth(adUrl(AD_BASE, "/magnet/status", apiKey)) }
-        if (env.optString("status") != "success") return emptyList()
-        val magnets = env.optJSONObject("data")?.optJSONArray("magnets") ?: return emptyList()
+        if (env.optString("status") != "success") throw DebridException.NotReady
+        val magnets = env.optJSONObject("data")?.optJSONArray("magnets") ?: throw DebridException.NotReady
+        ProviderInventory().transfers(magnets, "links", "filename")
         val out = ArrayList<DebridLibraryItem>()
         for (i in 0 until magnets.length()) {
             val m = magnets.optJSONObject(i) ?: continue
@@ -1569,7 +1805,7 @@ internal class DebridResolver(
             val links = adLinks(m) ?: continue
             if (links.isEmpty()) continue
             val files = links.mapIndexed { idx, l ->
-                DebridFile(id = idx, name = l.filename, shortName = l.filename.substringAfterLast('/'), size = l.size)
+                DebridFile(id = idx, name = l.filename, shortName = l.filename.mediaLeaf(), size = l.size)
             }
             val pick = DebridFileSelection.pick(files, episode = null, providerFileIdx = null)
                 ?.takeIf { it.isVideo && it.id in links.indices } ?: continue
@@ -1580,7 +1816,7 @@ internal class DebridResolver(
                 id = "${DebridService.ALL_DEBRID.id}:$mid",
                 service = DebridService.ALL_DEBRID,
                 name = name,
-                size = if (declared > 0) declared else links.sumOf { it.size },
+                size = if (declared > 0) declared else librarySize(files),
                 addedEpochMillis = m.optIntOrNull("uploadDate")?.let { it.toLong() * 1000L },
                 providerId = mid.toString(),
                 fileId = null,
@@ -1588,7 +1824,7 @@ internal class DebridResolver(
                 directLink = null,
             )
         }
-        return out
+        return CloudBatch(out, magnets.length())
     }
 
     /// AD resolve: unlock the item's stored restricted link into a direct URL. Mirrors the Apple AllDebrid
@@ -1603,45 +1839,71 @@ internal class DebridResolver(
         return un.optJSONObject("data")?.optStringOrNull("link") ?: throw DebridException.Provider("unlock")
     }
 
-    /// Premiumize cloud: `GET /folder/list` (root) returns files that already carry a direct `stream_link` /
-    /// `link`. Skips subfolders; keeps video files (or anything with a stream link). Mirrors the Apple
-    /// PremiumizeResolver.listCloudLibrary.
-    private suspend fun premiumizeLibrary(owner: DebridOwnerToken): List<DebridLibraryItem> {
+    // Some account exports mix integer ids with their string representation. Compare the
+    // same identity in folders, file rows and duplicate detection, never JSON arrays or objects.
+    private fun JSONObject.cloudId(key: String): String? = when (val value = opt(key)) {
+        is String -> value.takeIf { it.isNotBlank() }
+        is Int, is Long -> value.toString()
+        else -> if (isNull(key)) null else throw DebridException.NoMatchingFile
+    }
+
+    /// One directory per explicit selection. Never retrieve child directories during the parent request.
+    private suspend fun premiumizeLibrary(owner: DebridOwnerToken, folder: String?): CloudBatch {
         val apiKey = keys.key(DebridService.PREMIUMIZE, owner)
         if (apiKey.isEmpty()) throw DebridException.OwnerChanged
-        val env = requestForOwner(owner) { getJsonQueryAuth("$PM_BASE/folder/list?apikey=${enc(apiKey)}") }
-        if (env.optString("status") != "success") return emptyList()
-        val content = env.optJSONArray("content") ?: return emptyList()
+        val query = folder?.let { "&id=" + enc(it) }.orEmpty()
+        val env = requestForOwner(owner) { getJsonQueryAuth("$PM_BASE/folder/list?apikey=${enc(apiKey)}$query") }
+        if (env.optString("status") != "success") throw DebridException.NotReady
+        val content = env.optJSONArray("content") ?: throw DebridException.NoMatchingFile
+        val folderId = env.cloudId("folder_id")
+        if (folder != null && folderId != folder) throw DebridException.NoMatchingFile
+        ProviderInventory().files(content, "name", "id")
+        val folders = mutableListOf<CloudFolder>()
+        val ids = mutableSetOf<String>()
+        val duplicateIds = mutableSetOf<String>()
         val out = ArrayList<DebridLibraryItem>()
         val duplicates = mutableSetOf<String>()
         val seen = mutableSetOf<String>()
         val aliases = mutableListOf<Set<String>>()
         for (i in 0 until content.length()) {
             val e = content.optJSONObject(i) ?: continue
-            if (e.optString("type") != "file") continue   // skip subfolders (root browse only)
+            val entryId = e.cloudId("id")
+            if (entryId != null && !ids.add(entryId)) duplicateIds += entryId
+            if (e.opt("type") == "folder" && entryId != null) {
+                folders += CloudFolder(entryId, e.optStringOrNull("name") ?: "Untitled")
+                continue
+            }
+            if (e.opt("type") != "file") continue
             // Both delivery fields identify the file. A shared fallback can be another row's preferred link.
             val handles = mutableSetOf<String>()
-            val direct = premiumizeLink(e, handles) ?: continue
+            val direct = premiumizeLink(e, handles)
             for (handle in handles) if (!seen.add(handle)) duplicates.add(handle)
+            if (direct == null) continue
             val name = e.optStringOrNull("name") ?: "Untitled"
             // Video files only: reuse DebridFile.isVideo (extension / mimetype heuristic).
-            val looksVideo = DebridFile(0, name, name.substringAfterLast('/'), 0L).isVideo
-            if (!looksVideo && e.isNull("stream_link")) continue
-            val eid = e.optStringOrNull("id")
+            val file = DebridFile(0, name, name.mediaLeaf(), 0L)
+            if (file.isSample || (!file.isVideo && e.isNull("stream_link"))) continue
+            val identity = entryId?.let { "file:$it" } ?: run {
+                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(direct.toByteArray())
+                "link:" + java.util.Base64.getEncoder().encodeToString(digest)
+            }
             aliases += handles
             out += DebridLibraryItem(
-                id = "${DebridService.PREMIUMIZE.id}:${eid ?: direct}",
+                id = "${DebridService.PREMIUMIZE.id}:$identity",
                 service = DebridService.PREMIUMIZE,
                 name = name,
                 size = e.optLong("size", 0L),
                 addedEpochMillis = e.optIntOrNull("created_at")?.let { it.toLong() * 1000L },
-                providerId = eid.orEmpty(),
+                providerId = entryId.orEmpty(),
                 fileId = null,
                 restrictedLink = null,
                 directLink = direct,
             )
         }
-        return out.filterIndexed { index, _ -> aliases[index].none { it in duplicates } }
+        val videos = out.filterIndexed { index, file ->
+            file.providerId !in duplicateIds && aliases[index].none { it in duplicates }
+        }
+        return CloudBatch(videos, content.length(), folders = folders.filterNot { it.id in duplicateIds }, folderId = folderId)
     }
 
     /// PM resolve: Premiumize folder files are already direct, so no extra unrestrict round trip. Mirrors the
@@ -1684,6 +1946,7 @@ internal class DebridResolver(
         if (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot)
             throw DebridException.OwnerChanged
         if (context[ProviderPlay]?.current?.invoke() == false ||
+            context[TorrentInstallation]?.let { credential == null || !it.permits(credential.service) } == true ||
             context[AddonUsenetSelection]?.admitsCloud() == false ||
             context[ProviderSource]?.current?.invoke() == false) throw DebridException.OwnerChanged
     }
@@ -1719,7 +1982,7 @@ internal class DebridResolver(
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (error: Exception) {
-        if (error === DebridException.OwnerChanged) throw error
+        if (error === DebridException.OwnerChanged || error === DebridException.NoMatchingFile) throw error
         null
     }
 
@@ -1797,9 +2060,9 @@ internal class DebridResolver(
     /// the socket. Credential-bound calls are enqueued under the revision lock. No blocking I/O
     /// runs under that lock, and a retired action is checked again before the worker touches the socket.
     private suspend fun <T> sendCancellable(conn: HttpURLConnection, block: () -> T): T =
-        sendCancellable(conn::disconnect, block)
+        sendCancellable(conn::disconnect, null, block)
 
-    private suspend fun <T> sendCancellable(disconnect: () -> Unit, block: () -> T): T =
+    private suspend fun <T> sendCancellable(disconnect: () -> Unit, beforeDispatch: (() -> Unit)?, block: () -> T): T =
         suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { runCatching { disconnect() } }
             val credential = cont.context[ProviderCredential]
@@ -1807,10 +2070,14 @@ internal class DebridResolver(
                 if (!cont.isActive) return@Runnable
                 val outcome = runCatching {
                     if (cont.context[ProviderPlay]?.current?.invoke() == false ||
+                        cont.context[TorrentInstallation]?.let { credential == null || !it.permits(credential.service) } == true ||
                         cont.context[AddonUsenetSelection]?.admitsCloud() == false ||
                         cont.context[ProviderSource]?.current?.invoke() == false ||
                         (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot))
                         throw DebridException.OwnerChanged
+                    // A denied or cancelled worker must leave the one-use fallback available.
+                    if (!cont.isActive) return@Runnable
+                    beforeDispatch?.invoke()
                     block()
                 }
                 if (outcome.isFailure) runCatching { disconnect() }
@@ -1835,7 +2102,8 @@ internal class DebridResolver(
     /** Provider mutations include AllDebrid's GET upload. Count network exchanges as well as calls:
      * redirects, route retries and HTTP follow-ups must never replay an ambiguous submission. */
     private suspend fun issueOnce(url: String, bearer: String? = null, payload: String? = null,
-                                  type: String = "application/x-www-form-urlencoded", empty: Boolean = false): JSONObject {
+                                  type: String = "application/x-www-form-urlencoded", empty: Boolean = false,
+                                  beforeDispatch: (() -> Unit)? = null): JSONObject {
         if (connection != null) {
             // Injected provider fixture. It is never part of the production transport.
             val conn = open(url)
@@ -1847,7 +2115,7 @@ internal class DebridResolver(
                 conn.doOutput = true
                 conn.setFixedLengthStreamingMode(bytes.size)
             }
-            return sendCancellable(conn) {
+            return sendCancellable(conn::disconnect, beforeDispatch) {
                 if (bytes != null) conn.outputStream.use { it.write(bytes) }
                 if (!empty) execute(conn) else try {
                     requireSuccess(conn.responseCodeSafe())
@@ -1859,11 +2127,12 @@ internal class DebridResolver(
         if (bearer != null) request.header("Authorization", "Bearer $bearer")
         if (payload != null) request.post(payload.toRequestBody(type.toMediaType()))
         val call = mutationClient.newCall(request.build())
-        return sendCancellable(call::cancel) {
+        return sendCancellable(call::cancel, beforeDispatch) {
             try {
                 call.execute().use { response ->
                     requireSuccess(response.code)
-                    if (empty) JSONObject() else JSONObject(response.body.string())
+                    if (empty) JSONObject() else JSONObject(
+                        ProviderInventory.body(response.body.contentLength()) { response.body.byteStream() })
                 }
             } catch (error: DebridException) {
                 throw error
@@ -1880,9 +2149,6 @@ internal class DebridResolver(
 
     private suspend fun postForm(urlString: String, bearer: String, fields: Map<String, String>) =
         issueOnce(urlString, bearer, formBody(fields))
-
-    private suspend fun postJson(urlString: String, bearer: String, json: JSONObject) =
-        issueOnce(urlString, bearer, json.toString(), "application/json")
 
     private suspend fun postFormNoBody(urlString: String, bearer: String, fields: Map<String, String>) =
         issueOnce(urlString, bearer, formBody(fields), empty = true)
@@ -1922,16 +2188,11 @@ internal class DebridResolver(
         }
     }
 
-    /// Read the response, mapping status codes to [DebridException], then parse the body as JSON. The
-    /// body is always read (2xx from the input stream, error from the error stream) so the connection
-    /// releases cleanly.
+    /// Decode only a bounded success response. The finally block closes failed connections too.
     private fun execute(conn: HttpURLConnection): JSONObject {
         try {
-            val code = conn.responseCodeSafe()
-            if (code == 401 || code == 403) throw DebridException.InvalidKey
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
-            if (code !in 200..299) throw DebridException.Provider("HTTP $code")
+            requireSuccess(conn.responseCodeSafe())
+            val text = ProviderInventory.body(conn.contentLengthLong) { conn.inputStream }
             return runCatching { JSONObject(text) }.getOrElse {
                 throw DebridException.Provider("decode: ${it.message}")
             }
@@ -1942,25 +2203,25 @@ internal class DebridResolver(
 
     /// A Bearer-auth GET whose 2xx body is a TOP-LEVEL JSON ARRAY (Real-Debrid `/torrents`), not an object.
     /// Same status-code mapping as [getJson]/[execute].
-    private suspend fun getJsonArray(urlString: String, bearer: String): JSONArray {
+    private suspend fun getJsonArray(urlString: String, bearer: String): Pair<JSONArray, Int?> {
         val conn = open(urlString)
         conn.requestMethod = "GET"
         conn.setRequestProperty("Authorization", "Bearer $bearer")
         return sendCancellable(conn) { executeArray(conn) }
     }
 
-    /// Read the response, mapping status codes to [DebridException], then parse the body as a JSON ARRAY. The
-    /// array twin of [execute]; the body is always read so the connection releases cleanly.
-    private fun executeArray(conn: HttpURLConnection): JSONArray {
+    /// The array twin of [execute] uses the same response limit.
+    private fun executeArray(conn: HttpURLConnection): Pair<JSONArray, Int?> {
         try {
             val code = conn.responseCodeSafe()
-            if (code == 401 || code == 403) throw DebridException.InvalidKey
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
-            if (code !in 200..299) throw DebridException.Provider("HTTP $code")
-            return runCatching { JSONArray(text) }.getOrElse {
-                throw DebridException.Provider("decode: ${it.message}")
+            requireSuccess(code)
+            val total = conn.getHeaderField("X-Total-Count")?.trim()?.toIntOrNull()
+            if (code == 204) return JSONArray() to total
+            val text = ProviderInventory.body(conn.contentLengthLong) { conn.inputStream }
+            val rows = runCatching { JSONArray(text) }.getOrElse {
+                throw DebridException.Provider("Invalid transfer list")
             }
+            return rows to total
         } finally {
             conn.disconnect()
         }
@@ -1998,6 +2259,7 @@ internal class DebridResolver(
     }
 
     private companion object {
+        val SAMPLE = Regex("""(?i)(?:(?<!\p{L})|(?<=[0-9][ipk]))sample(?:s|clip)?(?:[0-9]+[ipk]?)?(?:(?![\p{L}\p{N}])|(?=s[0-9]+e[0-9]))""")
         val ARCHIVE = Regex("""(?i)[.](?:zip|rar|7z|r[0-9]{2}|tar|gz|bz2|xz|tgz|iso)(?:[.][0-9]+)?$""")
         val mutationClient by lazy {
             OkHttpClient.Builder()

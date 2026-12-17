@@ -326,3 +326,114 @@ test("a toggle that finishes after a re-render paints the current section", asyn
   assert.equal(requests.length, 2);
   assert.match(current.innerHTML, /tt7654321/);
 });
+
+for (const failure of ["dailyLimit", "badResponse", "unavailable", "forbidden"]) {
+  test("a private list refresh handles " + failure + " without replacing the last complete row", async () => {
+    const scope = "snapshot-" + failure;
+    const local = scope + ":" + fixture.shownListsKey;
+    store.set(local, "[101]");
+    let refreshing = false;
+    const { view } = await setup({ scope, answer: async (url) => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === "/lists/user") return myListsResponse();
+      if (!refreshing) return listReply(fixture.items.pages[searchParams.has("cursor") ? 1 : 0]);
+      if (failure === "dailyLimit") return listReply(fixture.items.pages[0], 0);
+      if (failure === "badResponse" || !searchParams.has("cursor")) return listReply(fixture.items.pages[0]);
+      return listReply(fixture.errors[failure === "forbidden" ? 3 : 4]);
+    } });
+    const section = renderLibrary(view, libraryHost());
+    await flush();
+    assert.match(section.innerHTML, /tt7654321/);
+    refreshing = true;
+    section.querySelector("[data-mdblist-refresh]").click();
+    await flush();
+    assert.ok(section.innerHTML.includes(fixture.copy[failure]));
+    if (failure === "forbidden") {
+      assert.doesNotMatch(section.innerHTML, /Weekend films|tt7654321|data-mdblist-list=/);
+      assert.equal(store.get(local), "[]");
+    } else {
+      assert.match(section.innerHTML, /tt7654321/);
+      assert.equal(store.get(local), "[101]");
+    }
+  });
+}
+
+test("a replacement key cannot auto-select rows even for an overlapping list id", async () => {
+  const scope = "key-replacement";
+  const local = scope + ":" + fixture.shownListsKey;
+  store.set(local, "[101]");
+  const { view, requests } = await setup({ scope, answer: async (url) =>
+    new URL(url).pathname === "/lists/user" ? myListsResponse() : listReply(fixture.items.pages[1]) });
+  const host = libraryHost();
+  const section = renderLibrary(view, host);
+  await flush();
+  assert.match(section.innerHTML, /tt7654321/);
+  globalThis.mdblistView.key = "OTHER";
+  view.mountMdblistLists(host);
+  await flush();
+  assert.equal(requests.length, 3);
+  assert.equal(store.get(local), "[]");
+  assert.doesNotMatch(section.innerHTML, /tt7654321/);
+});
+
+test("hiding a row while its first page loads stops the next cursor", async () => {
+  let release;
+  const { view, requests } = await setup({ scope: "opt-out", answer: async (url) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === "/lists/user") return myListsResponse();
+    if (searchParams.has("cursor")) return listReply(fixture.items.pages[1]);
+    return new Promise((resolve) => { release = () => resolve(listReply(fixture.items.pages[0])); });
+  } });
+  const section = renderLibrary(view, libraryHost());
+  await flush();
+  section.querySelector("[data-mdblist-list]").click();
+  section.querySelector("[data-mdblist-list]").click();
+  release();
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(section.innerHTML, /tt7654321|tt2049403/);
+});
+
+test("a hidden row still accounts for the last allowed request", async () => {
+  let release;
+  const { view, requests } = await setup({ scope: "opt-out-limit", answer: async (url) => {
+    const { pathname } = new URL(url);
+    if (pathname === "/lists/user") return myListsResponse();
+    if (pathname === "/lists/101/items") return new Promise(resolve => { release = () => resolve(listReply(fixture.items.pages[0], 0)); });
+    return listReply(fixture.items.pages[1]);
+  } });
+  const section = renderLibrary(view, libraryHost());
+  await flush();
+  section.querySelector("[data-mdblist-list]").click();
+  section.querySelector("[data-mdblist-list]").click();
+  release();
+  await flush();
+  section.querySelectorAll("[data-mdblist-list]")[1].click();
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.ok(section.innerHTML.includes(fixture.copy.dailyLimit));
+});
+
+for (const refusal of [fixture.errors[0], fixture.errors[3]]) {
+  test("a hidden row's " + refusal.expected + " still clears other private rows", async () => {
+    let release;
+    const scope = "opt-out-revoked-" + refusal.expected;
+    const local = scope + ":" + fixture.shownListsKey;
+    store.set(local, "[102]");
+    const { view } = await setup({ scope, answer: async (url) => {
+      const { pathname } = new URL(url);
+      if (pathname === "/lists/user") return myListsResponse();
+      if (pathname === "/lists/101/items") return new Promise(resolve => { release = () => resolve(listReply(refusal)); });
+      return listReply(fixture.items.pages[1]);
+    } });
+    const section = renderLibrary(view, libraryHost());
+    await flush();
+    assert.match(section.innerHTML, /tt7654321/);
+    section.querySelector("[data-mdblist-list]").click();
+    section.querySelector("[data-mdblist-list]").click();
+    release();
+    await flush();
+    assert.doesNotMatch(section.innerHTML, /Weekend films|tt7654321|data-mdblist-list=/);
+    assert.equal(store.get(local), "[]");
+  });
+}

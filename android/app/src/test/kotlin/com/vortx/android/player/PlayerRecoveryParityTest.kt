@@ -279,7 +279,7 @@ class PlayerRecoveryParityTest {
             timeline.exit(cut, playable, viewerExit = true)
             assertTrue(writes.isEmpty())
             assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(rejected = false)), 0.0)
-            val back = cut.copy(hasEnded = false)
+            val back = cut.copy(hasEnded = false, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
             timeline.exit(back, playable, viewerExit = true)
             assertEquals(back.positionMs, writes.single().positionMs)
             assertEquals(96.6667, requireNotNull(timeline.scrobbleStopProgress(rejected = false)), 0.0001)

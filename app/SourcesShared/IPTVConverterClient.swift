@@ -36,6 +36,15 @@ enum IPTVConverterClient {
     /// The base URL of the converter worker.
     private static var baseURL: URL { URL(string: "https://iptv.vortx.tv")! }
 
+    // Registration contains credentials and revocation changes the service. Neither may
+    // follow a redirect, even when a redirected page would return a successful response.
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     // MARK: - Register
 
     /// Register an M3U playlist. `xmltvURL` is an optional separate EPG source.
@@ -65,8 +74,8 @@ enum IPTVConverterClient {
         VortXEdgeAuth.sign(&req)
 
         do {
-            let (respData, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { return .failure(.badResponse) }
+            let (respData, resp) = try await URLSession.shared.data(for: req, delegate: NoRedirect())
+            guard let http = resp as? HTTPURLResponse, http.url == req.url else { return .failure(.badResponse) }
             let obj = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
             if (200..<300).contains(http.statusCode) {
                 guard let obj, let slug = obj["slug"] as? String, let manifestURL = obj["manifest_url"] as? String else {
@@ -85,9 +94,7 @@ enum IPTVConverterClient {
 
     // MARK: - Revoke
 
-    /// Revoke a slug server-side so its playlist can no longer be served. Fail-soft: a failure here is logged
-    /// but does not block local removal (the add-on is uninstalled either way). Returns true on a clean revoke.
-    @discardableResult
+    /// Keep the local retry until this exact endpoint confirms completion.
     static func revoke(slug: String) async -> Bool {
         guard !slug.isEmpty else { return false }
         var req = URLRequest(url: baseURL.appendingPathComponent("c").appendingPathComponent(slug).appendingPathComponent("revoke"),
@@ -95,8 +102,9 @@ enum IPTVConverterClient {
         req.httpMethod = "POST"
         VortXEdgeAuth.sign(&req)
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            return (resp as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+            let (_, resp) = try await URLSession.shared.data(for: req, delegate: NoRedirect())
+            guard let http = resp as? HTTPURLResponse, http.url == req.url else { return false }
+            return http.statusCode == 200 || http.statusCode == 204
         } catch {
             return false
         }

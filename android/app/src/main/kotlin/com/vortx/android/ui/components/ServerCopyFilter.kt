@@ -2,9 +2,13 @@ package com.vortx.android.ui.components
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -17,7 +21,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.viewmodel.DetailViewModel
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.collectLatest
 
 /** View-only projection. A denied server must not displace a valid sibling or an unrelated add-on. */
 internal fun currentSourceGroups(groups: List<StreamGroup>, eligible: Set<StreamSource>): List<StreamGroup> =
@@ -78,21 +82,31 @@ internal fun rememberSourcePicker(
             ServerCopyAccess(owner, prepared, publication, boundary) else null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    // Start with no grants on each change. A suspended read for an earlier viewer cannot populate this one.
-    val allowed by key(viewModel, detail, target, candidates, access, lifecycle) {
+    // Clear on a new target or permission. A sibling arriving in the same request must not
+    // temporarily remove an admitted row or move TV focus off that file.
+    val latestCandidates by rememberUpdatedState(candidates)
+    var checked by remember(viewModel, detail, target, access, lifecycle) {
+        mutableStateOf<List<StreamSource>?>(null)
+    }
+    val allowed by key(viewModel, detail, target, access, lifecycle) {
         produceState<Set<StreamSource>>(emptySet()) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 if (access?.isCurrent() != true) return@repeatOnLifecycle
                 try {
-                    val rows = viewModel.currentServerCopies(target, candidates)
-                    if (access.isCurrent()) value = rows
-                    awaitCancellation()
+                    snapshotFlow { latestCandidates }.collectLatest { candidates ->
+                        val rows = viewModel.currentServerCopies(target, candidates)
+                        if (access.isCurrent()) value = rows
+                        checked = candidates
+                    }
                 } finally {
+                    checked = null
                     value = emptySet()
                 }
             }
         }
     }
     val visible = if (access?.isCurrent() == true) allowed else emptySet()
-    return remember(state.data, visible) { UiState.Success(currentSourceGroups(state.data, visible)) }
+    val current = remember(state.data, visible) { currentSourceGroups(state.data, visible) }
+    return if (current.isEmpty() && access?.isCurrent() == true && checked != candidates) UiState.Loading
+        else UiState.Success(current)
 }

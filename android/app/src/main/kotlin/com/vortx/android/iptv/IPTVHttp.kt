@@ -29,6 +29,7 @@ internal object IPTVHttp {
     /// through untouched so the caller can branch on 2xx vs the worker's error codes exactly as Apple does.
     data class Response(val status: Int, val body: String) {
         val isSuccess: Boolean get() = status in 200..299
+        val confirmedRevocation: Boolean get() = status == 200 || status == 204
     }
 
     /// Perform an HTTP request with an optional JSON [body]. [headers] are set verbatim. Returns the status +
@@ -45,6 +46,9 @@ internal object IPTVHttp {
         try {
             connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = method.uppercase()
+                // External guide downloads keep their normal GET redirects. A converter POST
+                // must never forward registration credentials or accept a redirected success.
+                if (requestMethod == "POST") instanceFollowRedirects = false
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 useCaches = false

@@ -49,6 +49,9 @@ enum SubtitleAppearanceTests {
         check(defaults["secondary-sub-pos"] == "0", "reset returns secondary to top")
         check(defaults["sub-bold"] == "no", "reset clears bold")
         check(defaults["sub-color"] == "#FFFFFF" && defaults["sub-scale"] == "1.000", "legacy default")
+        check(defaults["secondary-sub-scale"] == "1.000", "reset restores both subtitle sizes")
+        check(defaults["sub-ass-override"] == "scale" && defaults["sub-scale-signs"] == "no",
+              "selective dialogue scaling leaves authored signs at their script size")
         let native = CaptionAVFixture()
         let placement = kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String
         let edgeKey = kCMTextMarkupAttribute_CharacterEdgeStyle as String
@@ -69,6 +72,11 @@ enum SubtitleAppearanceTests {
         check(topOptions["sub-bold"] == "yes" && topOptions["sub-border-size"] == "5", "bold and strong outline")
         check(topOptions["sub-color"] == "#CCCCCC00" && topLook.rgb == "#CCCC00", "opacity independent of brightness")
         check(topLook.points == 166 && topOptions["sub-scale"] == "3.011", "named size and fine multiplier")
+        check(topOptions["secondary-sub-scale"] == topOptions["sub-scale"] &&
+              topOptions["sub-ass-override"] == "scale" && topOptions["sub-scale-signs"] == "no",
+              "both dialogue tracks follow the chosen size with selective primary scaling")
+        check(topOptions["secondary-sub-ass-override"] == nil,
+              "the secondary track keeps the player's separate opposite-edge placement")
         let topRule = native.attributes()
         check(topRule[placement] as? Double == 12 && topRule[edgeKey] as? String == kCMTextMarkupCharacterEdgeStyle_Uniform as String,
               "native top placement and strong outline")
@@ -174,8 +182,99 @@ enum SubtitleAppearanceTests {
                 if position != .bottom {
                     check(bottom + 1 >= height * 0.3, "\(width) \(position) clears visible lower controls")
                 }
+                let transport = height * 0.27
+                overlay.setControlsHeight(transport)
+                overlay.layoutSubtreeIfNeeded()
+                let visible = label.alignmentRect(forFrame: label.frame)
+                let clear = overlay.isFlipped ? height - visible.maxY : visible.minY
+                if position == .top {
+                    check(abs(clear - bottom) < 1, "the transport leaves an explicit top choice alone")
+                } else {
+                    check(clear >= transport, "the measured transport clears \(position) text on \(width)")
+                }
+                overlay.setControlsHeight(0)
+                overlay.layoutSubtreeIfNeeded()
+                let hidden = label.alignmentRect(forFrame: label.frame)
+                let restored = overlay.isFlipped ? height - hidden.maxY : hidden.minY
+                check(abs(restored - bottom) < 1.1, "hiding the transport restores original layout")
                 check(label.attributedStringValue.attribute(.strokeWidth, at: 0, effectiveRange: nil) != nil,
                       "\(width) \(position) strong edge drawn on live text")
+            }
+            if width == 1280 && bar == 0 {
+                var active = extras
+                active.position = .bottom
+                _ = SubtitleAppearanceActions()!.perform(.change(active))
+                overlay.applyStyle()
+                func baseline() -> CGFloat {
+                    overlay.layoutSubtreeIfNeeded()
+                    let frame = label.alignmentRect(forFrame: label.frame)
+                    return overlay.isFlipped ? height - frame.maxY : frame.minY
+                }
+                let file = SubtitleReferenceNativeQuery.RetimedFile(
+                    originalJob: UUID(), srt: Data("1\n00:00:00,000 --> 00:00:03,000\nOne\n\n2\n00:00:01,000 --> 00:00:02,000\nTwo\n\n".utf8),
+                    cues: [.init(startMs: 0, endMs: 3000, text: "One"), .init(startMs: 1000, endMs: 2000, text: "Two")],
+                    offsetMs: 0, driftPpm: 0, confidence: 1000)
+                let prepared = try SubtitleReferencePresentation.prepare(file)
+                var clock = SubtitleReferencePresentation.Clock()
+                let pair = clock.sample(prepared, mediaSeconds: 1.5, manualDelaySeconds: 0).presentation
+                overlay.setPreparedPresentation(pair)
+                let saved = baseline()
+                overlay.setControlsHeight(180)
+                check(pair?.activeCueCount == 2 && abs(baseline() - saved) < 1.1, "overlapping captions retain their placement")
+                overlay.setPreparedPresentation(clock.sample(prepared, mediaSeconds: 2.5, manualDelaySeconds: 0).presentation)
+                check(baseline() >= 180, "a single remaining cue clears visible controls")
+                let renderer = SubtitleCueRenderer()
+                renderer.load(cues: SubtitleCueRenderer.parse(text: """
+                WEBVTT
+
+                00:00.000 --> 00:01.000 line:75% position:60%
+                Again
+
+                00:01.000 --> 00:02.000
+                Again
+
+                00:02.000 --> 00:03.000
+                {\\an8}Again
+                """))
+                overlay.setCue(renderer.activeCue(atClock: 0.5))
+                check(label.stringValue == "Again" && abs(baseline() - saved) < 1.1, "WebVTT placement opts out of the lift")
+                overlay.setCue(renderer.activeCue(atClock: 1.5))
+                check(label.stringValue == "Again" && baseline() >= 180, "same text can regain automatic clearance")
+                overlay.setCue(renderer.activeCue(atClock: 2))
+                check(baseline() >= 180, "adjacent timestamps do not make a caption jump for one tick")
+                overlay.setCue(renderer.activeCue(atClock: 2.5))
+                check(abs(baseline() - saved) < 1.1, "inline positioning survives text cleanup")
+                overlay.setCue(renderer.activeCue(atClock: 0.25))
+                overlay.applyStyle()
+                check(abs(baseline() - saved) < 1.1, "seek and style changes preserve cue eligibility")
+                let mixed = SubtitleCueRenderer.parse(text: """
+                WEBVTT
+
+                00:00.000 --> 00:01.000 line:75%
+                Sign
+
+                00:01.000 --> 00:02.000
+                5,Default,Hello
+
+                00:02.000 --> 00:03.000
+                6,Default,Hello
+
+                00:03.000 --> 00:04.000
+                7,Default,Hello
+                """)
+                check(mixed.map(\.text) == ["Sign", "Hello", "Hello", "Hello"] &&
+                      mixed.map(\.followsControls) == [false, true, true, true],
+                      "cleaning leaked style fields keeps the opt-out on positioned cues")
+                renderer.load(cues: [.init(start: 0, end: 3, text: "One"),
+                                     .init(start: 1, end: 2, text: "Two"),
+                                     .init(start: 2.6, end: 2.8, text: "Three")])
+                for time in [2.5, 1.5, 2.5, 2.7, 2.9] {
+                    overlay.setCue(renderer.activeCue(atClock: time))
+                    let overlapping = time == 1.5 || time == 2.7
+                    check(label.stringValue == "One" && (overlapping ? abs(baseline() - saved) < 1.1 : baseline() >= 180),
+                          "ordinary and adjusted captions track only current overlaps at \(time)")
+                }
+                overlay.setControlsHeight(0)
             }
             if width == 320 && bar > 0 {
                 let longCue = "I didn't think we'd make the last train.\nBut we have ten minutes to spare."

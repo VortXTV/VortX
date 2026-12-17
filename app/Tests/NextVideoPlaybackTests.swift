@@ -2,6 +2,7 @@ import Foundation
 
 // Only unrelated application dependencies are stubbed in this standalone executable.
 struct CoreStream {
+    var communityPlaybackGrant: UUID?
     let isCommunityJavaScriptProvider = false
     let requestHeaders: [String: String]? = nil
     let vortxProvider: String? = nil

@@ -6,6 +6,28 @@ import os
 // External environment only. The extractor appends the production receive, merge,
 // projection and main-queue publication functions without replacing their bodies.
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} }
+// Receive projects a roster but never acknowledges an edit. Keep presentation
+// in RAM and check that each badge publication precedes the pattern refresh.
+@MainActor final class NativeBadgeProjection {
+    static let shared = NativeBadgeProjection()
+    private(set) var pendingRefresh = false
+    private(set) var refreshCount = 0
+    func publish(state: VortxJSON, target: PlaybackMutationTarget,
+                 acknowledging receipt: (previous: NativeBadgeRecord, change: SourceBadgePatch)?) {
+        precondition(receipt == nil && !pendingRefresh)
+        pendingRefresh = true
+    }
+    func didRefresh() {
+        precondition(pendingRefresh)
+        pendingRefresh = false
+        refreshCount += 1
+    }
+}
+@MainActor final class SourcePatternStore {
+    static let shared = SourcePatternStore()
+    func refresh() { NativeBadgeProjection.shared.didRefresh() }
+}
+
 final class UserDefaults: @unchecked Sendable {
     static let standard = UserDefaults()
     private let lock = NSLock()
@@ -14,6 +36,7 @@ final class UserDefaults: @unchecked Sendable {
     func string(forKey key: String) -> String? { object(forKey: key) as? String }
     func bool(forKey key: String) -> Bool { object(forKey: key) as? Bool ?? false }
     func stringArray(forKey key: String) -> [String]? { object(forKey: key) as? [String] }
+    func dictionary(forKey key: String) -> [String: Any]? { object(forKey: key) as? [String: Any] }
     func array(forKey key: String) -> [Any]? { object(forKey: key) as? [Any] }
     func data(forKey key: String) -> Data? { object(forKey: key) as? Data }
     func set(_ value: Any?, forKey key: String) { lock.withLock { values[key] = value } }
@@ -213,7 +236,12 @@ struct SIMKLAuth {
 }
 struct TraktArtworkPolicy {
     struct Candidate { let id: String; let type: String; let poster: String? }
-    static func matchedCandidate(seedID: String, seedAliases: [String], seedType: String, candidates: [Candidate]) -> Candidate? { fatalError("provider artwork was entered") }
+    struct CandidateIndex {
+        init(_ candidates: [Candidate]) {}
+        func match(seedID: String, seedAliases: [String], seedType: String) -> Candidate? {
+            fatalError("provider artwork was entered")
+        }
+    }
 }
 final class TraktPlaybackShadow: @unchecked Sendable {
     static let shared = TraktPlaybackShadow()
@@ -501,6 +529,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
             "installationActor": localHost?.actor ?? ""]
     }
     static func main() async {
+        defer { precondition(!NativeBadgeProjection.shared.pendingRefresh) }
         do {
             let command = try JSONDecoder().decode(Command.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
             let manager = VortXSyncManager(directory: URL(fileURLWithPath: command.directory), baseURL: URL(string: command.baseURL)!)
@@ -531,7 +560,9 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                 let facade = try await VortxNativeCoreFacade.create(session: session, registry: [], sourceEvent: core.makeHistorySourceCallbackForFixture(), changed: { _ in })
                 core.installHistoryFacadeForFixture(facade)
                 core.nativePublishedAccountGeneration = facade.accountGeneration
+                let refreshCount = NativeBadgeProjection.shared.refreshCount
                 try core.refreshProfilesForFixture()
+                precondition(NativeBadgeProjection.shared.refreshCount == refreshCount + 1)
                 // Seed the real observable cache before any receive. Reading defaults alone
                 // would pass the old implementation while the open screen stayed stale.
                 _ = CatalogPreferences.shared
@@ -643,7 +674,9 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                 let facade = try await VortxNativeCoreFacade.create(session: session, registry: [], sourceEvent: core.makeHistorySourceCallbackForFixture(), changed: { _ in })
                 core.installHistoryFacadeForFixture(facade)
                 core.nativePublishedAccountGeneration = facade.accountGeneration
+                let refreshCount = NativeBadgeProjection.shared.refreshCount
                 try core.refreshProfilesForFixture()
+                precondition(NativeBadgeProjection.shared.refreshCount == refreshCount + 1)
                 let originalAccountGeneration = facade.accountGeneration
                 var outcome = VortXSyncManager.ConflictResolutionOutcome.failed
                 _ = await manager.syncDown(reportOutcome: { outcome = $0 })

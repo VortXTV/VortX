@@ -6,7 +6,8 @@
 //   - an account-scoped journal of explicit edits, ACKed only after serialized successful writes.
 // vault.ts owns session persistence and encrypted transport. Journals carry no session/key/socket URL.
 
-import { BADGE_DEFAULTS, BADGE_KEYS } from "./sourceBadgeSettings";
+import { BADGE_DEFAULTS, BADGE_KEYS, badgeLookFromProfile, profileBadgeFields, profileBadgeRevision } from "./sourceBadgeSettings";
+import { isEpisodeFinishKey } from "./continue-watching-dedupe";
 import { clearSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
 import {
   mergeInstalledAddons,
@@ -26,6 +27,8 @@ import {
   mergeContinueWatchingForScope,
   mergeContinueWatchingTombstonesForScope,
   mergeCWTombstones,
+  isEpisodeFinish,
+  isTombstoned,
   setNativeAccountProjection,
   blockNativeAccountProjection,
   type CWEntry,
@@ -61,7 +64,7 @@ import { CINEMETA_URL, loadAddon } from "./addon";
 import { effectiveAddonRemovals, applyAddonIntents } from "./addonRemovals";
 import { projectNativeSync, type NativeSyncProjection } from "./nativeSyncProjection";
 import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, watchlistField, watchlistValue, type HostIntent, type HostTarget } from "./nativeHostEdits";
-import { applyProfileIntent, createProfileIntent, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
+import { applyProfileIntent, createProfileIntent, nativeBadgeBasis, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
 import { canonicalJSON } from "./nativeProfileEvents";
 import { purgeAllSubtitleTiming } from "./subtitleTimingStore";
 import { purgeAllLiveMemory } from "./liveGuide";
@@ -164,6 +167,18 @@ function asObjArr(v: unknown): Record<string, unknown>[] {
   return Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as Record<string, unknown>[]) : [];
 }
 
+function progressSeconds(value: unknown): number {
+  const seconds = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(seconds) ? seconds : 0;
+}
+
+// All progress decisions compare milliseconds, including older seconds and ISO clocks.
+function progressClock(value: unknown): number {
+  const stamp = typeof value === "string" ? Date.parse(value)
+    : typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : 0;
+  return Number.isFinite(stamp) && stamp > 0 ? stamp : 0;
+}
+
 /** Map synced library items (carrying t/d seconds + lastWatched + v resumeId) to CW entries. Shared by
  *  the owner library and each per-profile (byProfile) library so the logic stays in one place. */
 function cwEntriesFrom(items: unknown): CWEntry[] {
@@ -172,16 +187,12 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
   arr.forEach((it, i) => {
     const item = libraryItem(it);
     if (!item || (it.v != null && it.v !== "" && !libraryText(it.v))) return;
-    const t = typeof it.t === "number" || typeof it.t === "string" ? Number(it.t) : NaN;
-    const d = typeof it.d === "number" || typeof it.d === "string" ? Number(it.d) : NaN;
-    if (!Number.isFinite(t) || !Number.isFinite(d) || t <= 0 || d <= 0 || t / d >= 0.95) return;
+    const t = progressSeconds(it.t), d = progressSeconds(it.d);
+    if (t <= 0 || d <= 0 || t / d >= 0.95) return;
     // lastWatched may be an ISO string OR an epoch (seconds or ms). Missing/unparseable clocks retain
     // source order in the non-positive range. Never synthesize wall-clock freshness: doing that would
     // make an undated stale account row newer than a real local removal tombstone.
-    let updatedAt = NaN;
-    if (typeof it.lastWatched === "string") updatedAt = Date.parse(it.lastWatched);
-    else if (typeof it.lastWatched === "number") updatedAt = it.lastWatched < 1e12 ? it.lastWatched * 1000 : it.lastWatched;
-    if (!Number.isFinite(updatedAt) || updatedAt <= 0) updatedAt = -i;
+    const updatedAt = progressClock(it.lastWatched) || -i;
     out.push({
       ...item,
       resumeId: typeof it.v === "string" && it.v ? it.v : item.id, // overlay items carry the resume episode id
@@ -273,7 +284,9 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined): Pro
 }
 
 function nativeSettingsPatch(profile: NativeSyncProjection["profiles"][number]): Partial<Settings> {
-  return settingsPatchFromDoc({ vortx: { profiles: [{ id: profile.id, main: true, settings: profile.settings }] } });
+  const patch = settingsPatchFromDoc({ vortx: { profiles: [{ id: profile.id, main: true, settings: profile.settings }] } });
+  for (const key of BADGE_KEYS) delete patch[key]; // Flat backup keys are never profile authority.
+  return profileBadgeRevision(profile) === undefined ? patch : { ...patch, ...badgeLookFromProfile(profile.settings) };
 }
 
 function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, unknown>): void {
@@ -295,11 +308,10 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
   setNativeAccountProjection(view, () => ({
     addons: Object.values(settingsSyncState.addonIntents).filter((intent) =>
       intent.profileId === view.ownerProfileId && view.profiles.find((profile) => profile.main)?.binding === intent.binding),
-    progress: Object.fromEntries(Object.entries(settingsSyncState.progressIntents).filter(([key, intent]) => {
-      const scope = intent.scope ?? key;
+    progress: Object.fromEntries(Object.values(settingsSyncState.progressIntents).filter(({ scope, binding }) => {
       const profile = view.profiles.find((profile) => profile.main ? scope === "" : profile.id === scope);
-      return !!profile && profile.binding === intent.binding;
-    }).map(([key, intent]) => [intent.scope ?? key, intent])),
+      return !!profile && profile.binding === binding;
+    }).map(intent => [intent.scope, intent])),
     watchlist: Object.values(settingsSyncState.hostIntents).filter((edit) => !edit.intent.global && Object.keys(edit.intent.fields)[0].startsWith("watchlist.")).flatMap(({ intent }) =>
       Object.values(intent.fields).map((value) => {
         const field = Object.keys(intent.fields)[0], parts = field.split(".");
@@ -309,7 +321,9 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
       })),
   }));
   const rosterChanged = setNativeProfiles(view.scope, [...view.profiles].sort((a, b) => Number(b.main) - Number(a.main) || a.id.localeCompare(b.id))
-    .map((profile) => ({ ...profile, look: nativeSettingsPatch(profile), restricted: profile.pending || profile.locked || profile.kids })));
+    .map((profile) => ({ ...profile, look: nativeSettingsPatch(profile), badgeRevision: profileBadgeRevision(profile),
+      pendingBadges: settingsSyncState.profileIntents[JSON.stringify(hostTarget(view, profile))]?.look,
+      restricted: profile.pending || profile.locked || profile.kids })));
   settingsSyncState.profileAtLastChange = activeProfileId();
   const owner = view.profiles.find((profile) => profile.main)!;
   // Migrate already-durable local look overlays into the same target-bound outbound journal.
@@ -424,20 +438,16 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
   // seconds (the dashboard + now the web app derive Continue Watching from each item's progress).
   const libraryChanged = mergeLibrary(vortx.library);
 
-  // Apply bilateral timestamped removals BEFORE any live union so stale account/app rows cannot resurrect
-  // a clear or >=95%-finished title. Older documents simply omit webProgress.removed.
+  // Apply markers before live rows. Native clients interpret removed.byProfile as
+  // whole-title dismissals, so played-episode finishes travel in a separate sibling.
   const webProg = doc.webProgress && typeof doc.webProgress === "object" ? (doc.webProgress as Record<string, unknown>) : null;
-  const removed = webProg?.removed && typeof webProg.removed === "object"
-    ? (webProg.removed as Record<string, unknown>)
-    : null;
-  let cwChanged = mergeContinueWatchingTombstonesForScope("", tombstonesFrom(removed?.owner));
-  const removedBy = removed?.byProfile && typeof removed.byProfile === "object"
-    ? (removed.byProfile as Record<string, unknown>)
-    : null;
-  if (removedBy) {
-    for (const pid of Object.keys(removedBy)) {
-      if (mergeContinueWatchingTombstonesForScope(pid, tombstonesFrom(removedBy[pid]))) cwChanged = true;
-    }
+  const removed = markerSlots(webProg?.removed), finished = markerSlots(webProg?.finished);
+  let cwChanged = mergeContinueWatchingTombstonesForScope("", progressMarkers(removed.owner, finished.owner));
+  const viewers = new Set([...Object.keys(removed.byProfile ?? {}), ...Object.keys(finished.byProfile ?? {})]);
+  for (const pid of viewers) {
+    if (!pid) continue;
+    const markers = progressMarkers(removed.byProfile?.[pid], finished.byProfile?.[pid]);
+    if (mergeContinueWatchingTombstonesForScope(pid, markers)) cwChanged = true;
   }
 
   // Continue Watching for the OWNER: derive from the synced library items' t/d progress, plus any explicit
@@ -488,6 +498,17 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
     }
     if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
   }
+}
+
+function markerSlots(value: unknown): { owner?: unknown; byProfile?: Record<string, unknown> } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const { owner, byProfile } = value as Record<string, unknown>;
+  return { owner, byProfile: byProfile && typeof byProfile === "object" && !Array.isArray(byProfile)
+    ? byProfile as Record<string, unknown> : undefined };
+}
+
+function progressMarkers(removed: unknown, finished: unknown): CWTombstone[] {
+  return [...tombstonesFrom(removed), ...tombstonesFrom(finished).filter(isEpisodeFinish)];
 }
 
 function tombstonesFrom(value: unknown): CWTombstone[] {
@@ -810,7 +831,7 @@ interface SettingsSyncState {
   profileAtLastChange: string;
   ownerSettingsSnapshot: Settings;
   addonIntents: Record<string, AddonIntent>;
-  progressIntents: Record<string, ProgressIntent>;
+  progressIntents: Record<string, ProgressIntent & { scope: string }>;
   hostIntents: Record<string, QueuedHostEdit>;
   profileIntents: Record<string, QueuedProfileEdit>;
   addonEvents: Record<string, QueuedAddonEvent>;
@@ -878,11 +899,18 @@ function queueProfileLook(state: SettingsSyncState, profileId: string, binding: 
   const view = appliedNativeProjection, profile = view?.profiles.find((row) => row.id === profileId && row.binding === binding);
   if (!state.session || !view || !profile || profile.pending || profile.locked || profile.kids) return;
   const target = hostTarget(view, profile), id = JSON.stringify(target), prior = state.profileIntents[id];
-  const complete = { ...prior?.look, ...look }, settings = nativeLookSettings(complete);
-  state.profileIntents[id] = { intent: createProfileIntent(target, settings), revision: ++state.revision, look: complete };
+  const revision = profileBadgeRevision(profile), basis = nativeBadgeBasis(profile);
+  const complete = { ...prior?.look };
+  if (prior?.intent.badgeBase !== basis) for (const key of BADGE_KEYS) delete complete[key];
+  if (BADGE_KEYS.some(key => key in look) && (revision === undefined || profileId !== activeProfileId())) return;
+  Object.assign(complete, look);
+  const settings = nativeLookSettings(complete);
+  const badgeRevision = BADGE_KEYS.some(key => key in complete) ? revision : undefined;
+  const intent = createProfileIntent(target, settings, badgeRevision, badgeRevision !== undefined ? basis : undefined);
+  state.profileIntents[id] = { intent, revision: ++state.revision, look: complete };
 }
 function nativeLookSettings(complete: Partial<ProfileLook>): Record<string, any> {
-  const settings: Record<string, any> = {}, playback: Record<string, unknown> = {};
+  const settings: Record<string, any> = profileBadgeFields(complete), playback: Record<string, unknown> = {};
   if (complete.accentID !== undefined) settings.accent = complete.accentID;
   if (complete.background !== undefined) settings.oled = complete.background === "oled";
   if (complete.textScale !== undefined) settings.textScale = complete.textScale;
@@ -1080,16 +1108,14 @@ function restoreIntents(state: SettingsSyncState, onlyOrphans = false): boolean 
         const key = addonIntentKey(intent);
         if (!state.addonIntents[key] || state.addonIntents[key].at <= intent.at) state.addonIntents[key] = intent;
       }
-      for (const [scope, value] of Object.entries(saved.progress ?? {})) {
+      for (const [key, value] of Object.entries(saved.progress ?? {})) {
         const intent = value as ProgressIntent;
-        if (!intent || !Array.isArray(intent.entries) || !Array.isArray(intent.tombstones)) continue;
-        state.progressIntents[scope] = {
-          entries: mergeWebProgress(state.progressIntents[scope]?.entries, intent.entries),
-          tombstones: mergeWebProgressTombstones(state.progressIntents[scope]?.tombstones, tombstonesFrom(intent.tombstones)),
-          revision: ++state.revision,
-          binding: typeof intent.binding === "string" ? intent.binding : undefined,
-          scope: typeof intent.scope === "string" ? intent.scope : undefined,
-        };
+        if (!intent || !Array.isArray(intent.entries) || !Array.isArray(intent.tombstones) ||
+            (intent.scope !== undefined && typeof intent.scope !== "string") ||
+            (intent.binding !== undefined && (typeof intent.binding !== "string" || !intent.binding))) continue;
+        // Legacy journals used the bare scope as key and archived other bindings under an
+        // arbitrary key with an explicit scope. Never infer a binding from the active viewer.
+        queueProgress(state, intent.scope ?? key, intent.binding, intent.entries, tombstonesFrom(intent.tombstones));
       }
       for (const raw of Object.values(saved.host ?? {})) {
         try {
@@ -1117,9 +1143,9 @@ function restoreIntents(state: SettingsSyncState, onlyOrphans = false): boolean 
         try {
           const edit = raw as QueuedProfileEdit;
           if (edit.intent.target.scope !== `account.${state.session.account.id.toLowerCase()}` || !Number.isSafeInteger(edit.revision)) continue;
-          const intent = createProfileIntent(edit.intent.target, edit.intent.settings);
+          const intent = createProfileIntent(edit.intent.target, edit.intent.settings, edit.intent.badgeRevision, edit.intent.badgeBase);
           if (!edit.look || Object.keys(edit.look).some((key) => !PROFILE_SCOPED_SETTING_KEYS.includes(key as keyof Settings))
-            || JSON.stringify(createProfileIntent(edit.intent.target, nativeLookSettings(edit.look)).settings) !== JSON.stringify(intent.settings)) continue;
+            || JSON.stringify(createProfileIntent(edit.intent.target, nativeLookSettings(edit.look), edit.intent.badgeRevision, edit.intent.badgeBase).settings) !== JSON.stringify(intent.settings)) continue;
           if (edit.intent.event) intent.event = edit.intent.event;
           const id = JSON.stringify(intent.target);
           if (!onlyOrphans || !state.profileIntents[id]) state.profileIntents[id] = { intent, revision: edit.revision, look: edit.look };
@@ -1665,9 +1691,9 @@ registerAddonsSyncPusher((hint) => {
   const url = hint?.added ?? hint?.removed;
   if (!url) return;
   const active = appliedNativeProjection?.profiles.find((profile) => profile.id === activeProfileId());
-  const target = active && appliedNativeProjection!.addonsByProfile[active.id] === appliedNativeProjection!.ownerAddons
-    ? appliedNativeProjection!.profiles.find((profile) => profile.main) : active;
-  const intent: AddonIntent = { url, added: !!hint?.added, profileId: target?.id, binding: target?.binding,
+  if (appliedNativeProjection && (!active || (!active.main &&
+    appliedNativeProjection.addonsByProfile[active.id] === appliedNativeProjection.ownerAddons))) return;
+  const intent: AddonIntent = { url, added: !!hint?.added, profileId: active?.id, binding: active?.binding,
     at: Date.now(), revision: ++state.revision };
   const key = addonIntentKey(intent);
   state.addonIntents[key] = { ...intent,
@@ -1717,35 +1743,32 @@ async function pushWebProgress(session: Session,
         : wp.byProfile && typeof wp.byProfile === "object"
           ? (wp.byProfile as Record<string, unknown>)[pid]
           : undefined;
-      const merged = mergeWebProgress(prior, entries);
-      if (owner) {
-        wp.owner = merged;
-      } else {
-        const by: Record<string, unknown> =
-          wp.byProfile && typeof wp.byProfile === "object" ? (wp.byProfile as Record<string, unknown>) : {};
-        by[pid] = merged;
-        wp.byProfile = by;
+      const markers: CWTombstone[] = [];
+      for (const field of ["removed", "finished"] as const) {
+        const source = wp[field];
+        const slots = markerSlots(source);
+        const previous = owner ? slots.owner : slots.byProfile?.[pid];
+        const mine = tombstones.filter((marker) => isEpisodeFinish(marker) === (field === "finished"));
+        const known = tombstonesFrom(previous).filter(marker => marker.keys.length > 0 &&
+          (field === "finished" ? isEpisodeFinish(marker) : !marker.keys.some(isEpisodeFinishKey)));
+        const next = mergeCWTombstones(known, mine);
+        markers.push(...next);
+        if (!mine.length) continue;
+        // Never replace a different version's unrecognized marker channel.
+        if (source != null && (typeof source !== "object" || Array.isArray(source) ||
+            (!owner && "byProfile" in source && source.byProfile != null && !slots.byProfile)) ||
+            (previous != null && (!Array.isArray(previous) || previous.length !== known.length ||
+              known.some(marker => Object.keys(marker).some(key => key !== "keys" && key !== "removedAt"))))) {
+          throw new Error("Unrecognized progress markers; intent remains queued.");
+        }
+        wp[field] = { ...(source as object), ...(owner ? { owner: next } : { byProfile: { ...slots.byProfile, [pid]: next } }) };
       }
-      const removed: Record<string, unknown> =
-        wp.removed && typeof wp.removed === "object" ? (wp.removed as Record<string, unknown>) : {};
-      if (owner) {
-        removed.owner = mergeWebProgressTombstones(removed.owner, tombstones);
-      } else {
-        const by: Record<string, unknown> =
-          removed.byProfile && typeof removed.byProfile === "object"
-            ? (removed.byProfile as Record<string, unknown>)
-            : {};
-        by[pid] = mergeWebProgressTombstones(by[pid], tombstones);
-        removed.byProfile = by;
-      }
-      wp.removed = removed;
+      const merged = mergeWebProgress(prior, entries, markers);
+      if (owner) wp.owner = merged;
+      else wp.byProfile = { ...markerSlots(wp).byProfile, [pid]: merged };
       wp.editedAt = Date.now();
       doc.webProgress = wp;
     }, isCurrent);
-}
-
-function mergeWebProgressTombstones(prior: unknown, mine: CWTombstone[]): CWTombstone[] {
-  return mergeCWTombstones(tombstonesFrom(prior), mine);
 }
 
 export const __continueWatchingSyncTestHooks = { pushWebProgress, mergeWebProgress };
@@ -1753,24 +1776,29 @@ export const __continueWatchingSyncTestHooks = { pushWebProgress, mergeWebProgre
 // Union the doc's existing web-progress entries with this device's, keyed by id+played-id, keeping the
 // fresher lastWatched. Without this, a full-array overwrite would let two browsers clobber each other's
 // progress (LWW on the array instead of per title). Pure - returns a new array, never mutates inputs.
-function mergeWebProgress(prior: unknown, mine: ReturnType<typeof webProgressEntries>): ReturnType<typeof webProgressEntries> {
+function mergeWebProgress(prior: unknown, mine: WebProgressEntry[], tombstones: CWTombstone[] = []): WebProgressEntry[] {
   const byKey = new Map<string, (typeof mine)[number]>();
   const take = (e: unknown): void => {
     if (!e || typeof e !== "object") return;
     const r = e as Record<string, unknown>;
-    if (typeof r.id !== "string" || typeof r.v !== "string") return;
-    const key = `${r.id}|${r.v}`;
-    const lastWatched = typeof r.lastWatched === "number" ? r.lastWatched : 0;
+    // Older account documents use a missing played ID for movies and numeric strings
+    // for seconds. Match the read side when rewriting an unrelated episode.
+    const played = r.v == null || r.v === "" ? r.id : r.v;
+    if (typeof r.id !== "string" || typeof played !== "string") return;
+    const key = JSON.stringify([r.id, played]);
+    const lastWatched = progressClock(r.lastWatched);
+    const type = typeof r.type === "string" ? r.type : "";
+    if (isTombstoned({ id: r.id, type, resumeId: played, updatedAt: lastWatched }, tombstones)) return;
     const existing = byKey.get(key);
     if (!existing || lastWatched >= existing.lastWatched) {
       byKey.set(key, {
         ...existing,
         ...r,
         id: r.id,
-        type: typeof r.type === "string" ? r.type : "",
-        v: r.v,
-        t: typeof r.t === "number" ? r.t : 0,
-        d: typeof r.d === "number" ? r.d : 0,
+        type,
+        v: played,
+        t: progressSeconds(r.t),
+        d: progressSeconds(r.d),
         lastWatched,
         name: typeof r.name === "string" ? r.name : undefined,
         poster: typeof r.poster === "string" ? r.poster : undefined,
@@ -1782,6 +1810,19 @@ function mergeWebProgress(prior: unknown, mine: ReturnType<typeof webProgressEnt
   return Array.from(byKey.values())
     .sort((a, b) => b.lastWatched - a.lastWatched)
     .slice(0, 100); // cap the synced array; locally we still keep the 40 most-recent per the CW store
+}
+
+// A profile ID can survive a native account-slot replacement. Live edits and recovered tabs
+// must fold by the same exact destination, with a distinct bucket for unbound legacy edits.
+function queueProgress(state: SettingsSyncState, scope: string, binding: string | undefined,
+  entries: WebProgressEntry[], removals: CWTombstone[]): void {
+  const key = JSON.stringify([scope, binding ?? null]);
+  const prior = state.progressIntents[key];
+  const tombstones = mergeCWTombstones(prior?.tombstones ?? [], removals);
+  state.progressIntents[key] = {
+    entries: mergeWebProgress(prior?.entries, entries, tombstones),
+    tombstones, revision: ++state.revision, binding, scope,
+  };
 }
 
 // recordProgress fires ~every 5s during playback. Journal the edited row immediately and send within
@@ -1796,18 +1837,10 @@ registerCwSyncPusher((hint) => {
   // or already name a different viewer by the time storage returns.
   const { scope, binding } = hint;
   discardTransferredIntents(state);
-  const previous = state.progressIntents[scope];
-  if (previous?.binding && binding !== previous.binding) state.progressIntents[`${scope}|${previous.binding}`] = { ...previous, scope };
-  const prior = previous?.binding === binding ? previous : undefined;
   const entries = hint.entry ? [{ id: hint.entry.id, type: hint.entry.type, v: hint.entry.resumeId,
     t: hint.entry.position, d: hint.entry.duration, lastWatched: hint.entry.updatedAt,
     name: hint.entry.name, poster: hint.entry.poster }] : [];
-  state.progressIntents[scope] = {
-    entries: mergeWebProgress(prior?.entries, entries),
-    tombstones: mergeWebProgressTombstones(prior?.tombstones, hint.removal ? [hint.removal] : []),
-    revision: ++state.revision,
-    binding, scope,
-  };
+  queueProgress(state, scope, binding, entries, hint.removal ? [hint.removal] : []);
   persistIntents(state);
   scheduleIntentPush(state, WEBPROGRESS_PUSH_DELAY);
 }, () => {
@@ -1952,11 +1985,11 @@ function queueSettingsPush(state: SettingsSyncState): void {
           if (readback) withSuppressedUp(() => applyHostReadback(readback, session));
         });
       }
-      for (const [scope, intent] of Object.entries(state.progressIntents)) {
+      for (const [key, intent] of Object.entries(state.progressIntents)) {
         await attempt(async () => {
-          await pushWebProgress(session, intent.scope ?? scope, intent, isCurrent);
+          await pushWebProgress(session, intent.scope, intent, isCurrent);
           if (!isCurrent()) throw new Error("Account session changed.");
-          if (state.progressIntents[scope]?.revision === intent.revision) delete state.progressIntents[scope];
+          if (state.progressIntents[key]?.revision === intent.revision) delete state.progressIntents[key];
           persistIntents(state);
         });
       }

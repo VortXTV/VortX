@@ -334,6 +334,27 @@ class PlayerBingeHandoffTest {
         assertSame(second, requestPlayerSourceSwitch(second, a, coordinator)) // An obsolete outer host also stays untouched.
     }
 
+    @Test fun deniedNextOffersSourcesOnlyForTheAttemptedEpisodeAndRequest() {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val original = PlayerSourceSwitchState(outer, Playable("https://fixture.invalid/current", "Current"), null)
+        val next = Episode("next", "Next", 1, 2)
+        val previous = Episode("previous", "Previous", 1, 1)
+        for (action in listOf("Play now", "keyboard Next", "countdown", "retry", "menu", "Previous")) {
+            val advance = action == "Play now" || action == "keyboard Next"
+            val host = beginPlayerEpisodeSwitch(original, if (action == "Previous") previous else next,
+                requireNotNull(coordinator.beginRequest(outer)), automatic = action == "countdown",
+                retry = action == "retry", advance = advance)
+            val pending = requireNotNull(host.pendingEpisodeSwitch)
+            val failure = original.copy(failedEpisode = pending.episode)
+            assertEquals(action, action !in listOf("menu", "Previous"), pending.deniedAdvance(host, failure))
+            assertFalse(pending.deniedAdvance(original, failure))
+            assertFalse(pending.deniedAdvance(host, failure.copy(pendingEpisodeSwitch = pending)))
+            assertFalse(pending.deniedAdvance(host, failure.copy(failedEpisode = null)))
+            assertFalse(pending.deniedAdvance(host, failure.copy(failedEpisode = Episode("other", "Other", 1, 4))))
+        }
+    }
+
     @Test fun `automatic and manual requests share accepted revision and zero start while rejects preserve outgoing`() = runBlocking {
         for (automatic in listOf(false, true)) for (accepted in listOf(false, true)) {
             val coordinator = PlayerSourceSwitchCoordinator()
@@ -344,9 +365,13 @@ class PlayerBingeHandoffTest {
                 playbackLease = AutoCloseable { outgoingCloses++ })
             val request = PlayerEpisodeHandoffRequest(1, Episode("next", "Next", 1, 2), automatic)
             var host = beginPlayerEpisodeSwitch(PlayerSourceSwitchState(outer, outgoing, null), request.episode,
-                requireNotNull(coordinator.beginRequest(outer)), request.automatic)
+                requireNotNull(coordinator.beginRequest(outer)), request.automatic,
+                providerGesture = request.providerGesture, advance = true)
             val pending = requireNotNull(host.pendingEpisodeSwitch)
             assertEquals(automatic, pending.automatic)
+            assertTrue(pending.advance)
+            assertSame(request.providerGesture, pending.providerGesture)
+            assertEquals(automatic, pending.providerGesture == null)
             var history = 0
             var automaticAccepted = 0
             val resolution = PlayerSourceSwitchResolution(

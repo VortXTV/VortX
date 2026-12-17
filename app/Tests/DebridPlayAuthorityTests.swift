@@ -40,10 +40,26 @@ struct CredentialScopeRegistry {
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
     var activeID: UUID? = UUID()
+    var needsPicker = false
+    var disabled: Set<String> = []
+    func isAddonDisabledForActive(base: String) -> Bool { disabled.contains(base) }
+    struct Profile { let id: UUID; let isKids = false }
+    var active: Profile? { activeID.map { Profile(id: $0) } }
 }
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
     var session = UUID()
+    struct AddOn { let transportUrl: String; let providesStreams = true; let providesMeta = false }
+    var addonsForManagement: [AddOn] = []
+    struct Registry { let profileID: String; var generation = UUID() }
+    struct Facade {
+        var registryBinding: Registry?
+        var isCurrent = true
+        func addonOrderIsCurrent(_ urls: [String], registry: Registry) -> Bool { isCurrent }
+    }
+    var nativeFacade: Facade?
+    func captureNativePlaybackTarget() -> UUID { session }
+    func nativePlaybackTargetIsCurrent(_ target: UUID) -> Bool { target == session }
 }
 struct PlaybackMutationTarget: Equatable, Sendable {
     let session: UUID
@@ -57,8 +73,11 @@ enum DebridProbe {
     static func since(_ start: Date) -> Int { 0 }
 }
 
-enum DebridService: String, Sendable { case torBox, realDebrid, allDebrid, premiumize, other }
+enum DebridService: String, Sendable, CaseIterable { case torBox, realDebrid, allDebrid, premiumize, other }
+extension DebridService { var poolProviderTag: String { rawValue } }
 @MainActor final class DebridKeys {
+    var owner: CredentialScope { "fixture" }
+    func isConfigured(_ service: DebridService) -> Bool { service == .torBox }
     static let shared = DebridKeys()
     var revision: UInt64 = 7
     var credentialSnapshot: UInt64 { revision }
@@ -76,13 +95,25 @@ actor FixtureTransport {
     enum Mode { case cloud, cloudMoved, cloudQueued, cloudCachedPartial, cloudNoState, cloudZeroID, cloudBadHash,
                      cloudDuplicateID, cloudRejected, cloudEdited, cloudZeroFile, cloudNoSize, cloudReordered,
                      cloudSubtitle, cloudArchive, cloudDuplicateRow, cloudOversize, cloudMissingFlag, cloudRemoved, cloudEmpty,
+                     declaredBelow, declaredLimit, declaredOver, bytesBelow, bytesLimit, bytesOver,
+                     countBeforeDecode, lengthBeforeTail,
+                     combinedFiles, alignedFiles, moreLinks, repeatedLink, replacedListing,
                      owned, empty, wrongID, wrongHash, missingFlag, partial, contradiction, noFile,
                 duplicateLink, duplicateAlias, hiddenAlias, featureSample, editions, zeroID,
                      badFile, ambiguous, auth, throttle, dropped, invisible, queued, missingHash, duplicate,
                      wrongEpisode, joinedWrongEpisode, mixedEpisode, staleBeforeSelect, staleBeforeLink, mismatchedSelection, wrongTransfer }
     var mode: Mode = .owned
+    private var inventory: (offset: Int?, folder: String?, body: Data, status: Int, total: Int?)?
+    func page(offset: Int? = nil, folder: String? = nil, body: String, status: Int = 200, total: Int? = nil) {
+        inventory = (offset, folder, Data(body.utf8), status, total)
+    }
+    private var duplicateJSONKey = false
+    func duplicateNextKey() { duplicateJSONKey = true }
+    private var replaceAfterList = false
+    func changeFileAfterList() { replaceAfterList = true }
     private var beforeReturn: (@MainActor @Sendable () -> Void)?
     func retireOnResponse(_ action: @escaping @MainActor @Sendable () -> Void) { beforeReturn = action }
+    var lastUnrestricted: Data?
     var creates = 0
     var links = 0
     var edits: [String] = []
@@ -92,8 +123,13 @@ actor FixtureTransport {
 
     func reset(_ mode: Mode) {
         self.mode = mode
+        inventory = nil
+        stop = Progress(totalUnitCount: 1)
+        replaceAfterList = false
+        duplicateJSONKey = false
         beforeReturn = nil
         isCurrent = true
+        lastUnrestricted = nil
         edits = []
         creates = 0
         links = 0
@@ -103,8 +139,70 @@ actor FixtureTransport {
 
     func count() -> (creates: Int, links: Int, reads: Int) { (creates, links, reads) }
 
+    // Yield one byte at a time without queuing an entire boundary-sized fixture in AsyncStream.
+    struct ResponseBytes: AsyncSequence, Sendable {
+        struct Iterator: AsyncIteratorProtocol {
+            let data: Data
+            var index = 0
+            mutating func next() async -> UInt8? {
+                guard index < data.count else { return nil }
+                defer { index += 1 }
+                return data[index]
+            }
+        }
+        let data: Data
+        let task: Progress
+        func makeAsyncIterator() -> Iterator { Iterator(data: data) }
+    }
+    private var stop = Progress(totalUnitCount: 1)
+    var streamCancelled: Bool { stop.isCancelled }
+
+    func bytes(for request: URLRequest, delegate: URLSessionTaskDelegate?) async throws -> (ResponseBytes, URLResponse) {
+        let (data, response) = try await self.data(for: request)
+        return (ResponseBytes(data: data, task: stop), response)
+    }
+
+    func bytes(for request: URLRequest) async throws -> (AsyncStream<UInt8>, URLResponse) {
+        guard request.httpMethod == "GET", request.url?.host == "api.torbox.app",
+              request.url?.path == "/v1/api/torrents/mylist",
+              request.url?.query?.range(of: #"^(id=[0-9]+&)?bypass_cache=true$"#, options: .regularExpression) != nil,
+              request.httpBody == nil else { fatalError("unexpected comparison request") }
+        let (raw, response) = try await self.data(for: request)
+        let data = duplicateJSONKey ? Data(#"{"success":true,"#.utf8) + raw.dropFirst() : raw
+        duplicateJSONKey = false
+        return (AsyncStream { continuation in
+            for byte in data { continuation.yield(byte) }
+            continuation.finish()
+        }, response)
+    }
+
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url!
+        if let test = inventory {
+            inventory = nil
+            reads += 1
+            precondition(request.httpMethod == "GET" && request.httpBody == nil)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+            if let offset = test.offset {
+                precondition(url.host == "api.real-debrid.com" && url.path == "/rest/1.0/torrents")
+                precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
+                precondition(query.contains(.init(name: "limit", value: "200")))
+                precondition(query.contains(.init(name: "offset", value: String(offset))) || (query.count == 1 && offset == 0))
+            } else if url.host == "api.alldebrid.com" {
+                precondition(url.path == "/v4/magnet/status")
+            } else {
+                precondition(url.host == "www.premiumize.me" && url.path == "/api/folder/list")
+                precondition(query.contains(.init(name: "apikey", value: "fixture")))
+                precondition(query.count == (test.folder == nil ? 1 : 2))
+                precondition(query.first { $0.name == "id" }?.value == test.folder && url.query?.contains("+") != true)
+            }
+            if let action = beforeReturn {
+                beforeReturn = nil
+                await action()
+            }
+            let headers = test.total.map { ["X-Total-Count": String($0)] }
+            return (test.body, HTTPURLResponse(url: url, statusCode: test.status, httpVersion: nil, headerFields: headers)!)
+        }
         var status = 200
         var data: Any
         if url.host != "api.torbox.app" {
@@ -117,6 +215,24 @@ actor FixtureTransport {
                 data = [String: String]()
             case "job":
                 reads += 1
+                if let action = beforeReturn {
+                    beforeReturn = nil
+                    await action()
+                }
+                if [.combinedFiles, .alignedFiles, .moreLinks, .repeatedLink, .replacedListing].contains(mode) {
+                    let selections: [[String: Any]] = [
+                        ["id": 2, "path": "notes.txt", "bytes": 30, "selected": 0],
+                        ["id": 4, "path": "Film.mkv", "bytes": 900, "selected": 1],
+                        ["id": 9, "path": "Film.Sample.mkv", "bytes": 1000, "selected": 1]
+                    ]
+                    var links = ["feature", "sample"]
+                    if mode == .combinedFiles { links = ["archive"] }
+                    if mode == .moreLinks { links.append("other") }
+                    if mode == .repeatedLink { links = ["feature", "feature"] }
+                    data = ["id": mode == .replacedListing ? "other" : "job", "hash": "chosen",
+                            "status": "downloaded", "files": selections, "links": links]
+                    break
+                }
                 if mode == .staleBeforeSelect || (mode == .staleBeforeLink && reads == 2) { isCurrent = false }
                 let file: [String: Any] = ["id": mode == .zeroID ? 0 : 4, "path": "Show.S01E02.mkv", "bytes": 900,
                                            "selected": reads == 2 && mode != .mismatchedSelection ? 1 : 0]
@@ -125,6 +241,7 @@ actor FixtureTransport {
                         "files": [file], "links": ["opaque-link"]]
             case "link":
                 edits.append("link")
+                lastUnrestricted = request.httpBody
                 data = ["download": "https://fixture.invalid/movie"]
             case "upload":
                 edits.append("add")
@@ -216,6 +333,14 @@ actor FixtureTransport {
                 item["files"] = [["id": 4, "name": "Film.mkv", "size": 900],
                     ["id": 5, "name": mode == .featureSample ? "Film.sample.mkv" : "Film.cut.mkv", "size": 20]]
             }
+            if mode == .countBeforeDecode {
+                // The count must be refused before examining even the first invalid member.
+                item["files"] = Array(repeating: ["id": "invalid"], count: 16_385)
+            }
+            if mode == .lengthBeforeTail {
+                item["files"] = [["id": 4, "name": "Show.S01E02.mkv", "short_name": String(repeating: "é", count: 2049)],
+                                 ["id": "invalid"]]
+            }
             if mode == .ambiguous {
                 item["files"] = [["id": 4, "name": "Show.S01E02.mkv", "size": 900],
                                  ["id": 5, "name": "Other.S01E02.mkv", "size": 850]]
@@ -229,14 +354,49 @@ actor FixtureTransport {
             data = "https://fixture.invalid/chosen.mkv"
         default: fatalError("unexpected provider operation")
         }
+        if replaceAfterList { mode = .cloudRemoved }
         if let action = beforeReturn {
             beforeReturn = nil
             await action()
         }
         if mode == .auth { status = 401 }
         if mode == .throttle { status = 429 }
-        let result = try JSONSerialization.data(withJSONObject: ["success": status == 200 && mode != .cloudRejected, "data": data])
-        return (result, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        var result = try JSONSerialization.data(withJSONObject: ["success": status == 200 && mode != .cloudRejected, "data": data])
+        var headers: [String: String]?
+        if url.lastPathComponent == "mylist" {
+            let ceiling = 16 * 1024 * 1024
+            switch mode {
+            case .declaredBelow, .declaredLimit, .declaredOver:
+                let delta = mode == .declaredLimit ? 0 : (mode == .declaredBelow ? -1 : 1)
+                headers = ["Content-Length": String(ceiling + delta)]
+            case .bytesBelow, .bytesLimit, .bytesOver:
+                let delta = mode == .bytesLimit ? 0 : (mode == .bytesBelow ? -1 : 1)
+                result.append(Data(repeating: 32, count: ceiling + delta - result.count))
+            default: break
+            }
+        }
+        return (result, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!)
+    }
+}
+
+@MainActor enum FixtureSettings {
+    static var slots = [String: Any]()
+}
+
+actor ProbeResolver: DebridResolving {
+    nonisolated let service: DebridService
+    private(set) var probes: [Set<String>] = []
+    private(set) var origins: Set<UUID> = []
+    init(_ service: DebridService) { self.service = service }
+    func checkCache(hashes: [String]) async throws -> [String: [DebridFile]] {
+        origins = InstalledServiceRequest.origins
+        probes.append(Set(hashes))
+        let file = DebridFile(id: 1, name: "A.mkv", shortName: "A.mkv", size: 1_000, mimetype: nil)
+        // A surplus response for another provider's file must never acquire a badge.
+        return Dictionary(uniqueKeysWithValues: Set(hashes + ["surplus"]).map { ($0, [file]) })
+    }
+    func resolve(infoHash: String, magnet: String, fileIdx: Int?, episode: DebridEpisode?) async throws -> URL {
+        throw URLError(.unsupportedURL)
     }
 }
 
@@ -252,10 +412,17 @@ actor DefaultResolver: DebridResolving {
 
 enum DebridUsenetRoute { case torBoxCloud }
 struct CoreStream: Sendable, Equatable {
+    var installedServiceID: UUID? = nil
     let infoHash: String?
     var url: String? = nil
     var usenetURLs: [String] = []
     var rank = 1080
+    struct Hints: Sendable, Equatable { let filename: String?; let videoSize: Int64? }
+    var behaviorHints: Hints?
+    var externalUrl: String?, ytId: String?, vortxProvider: String?, nzbUrl: String?
+    var mediaServerSelectionID: UUID?, mediaServerPlaybackURL: URL?, mediaServerLinkedFile: Bool?
+    var nzbUrls: [String]?, servers: [String]?, fileMustInclude: String?, fileIdx: Int?
+    var isTorrent: Bool { infoHash != nil && url == nil }
 }
 struct FixtureLease: Sendable {
     @MainActor func close() { UsenetLocalResolver.releases += 1 }
@@ -266,7 +433,8 @@ enum LastStreamStore {
         let type = "series"
         let videoId = "show:1:2"
         let debridService: String? = "torBox"
-        let infoHash: String? = "chosen"
+        var debridOrigin: String? = nil
+        var infoHash: String? = "chosen"
         let season: Int? = 1
         let episode: Int? = 2
         var fileIdx: Int? = nil
@@ -289,6 +457,7 @@ struct DebridPlaybackRef: Sendable {
     static var releases = 0
     static func retire() { valid = false }
     struct NativeOwner: Sendable {
+        let credential = CredentialScopeRegistry.shared.capture()
         func forUsenet() -> Self { self }
         func isCurrent() async -> Bool { await UsenetLocalResolver.valid }
     }
@@ -296,12 +465,67 @@ struct DebridPlaybackRef: Sendable {
 }
 enum StreamRanking { static func resolutionRank(_ stream: CoreStream) -> Int { stream.rank } }
 
+struct PlaybackMeta {
+    let type = "series", libraryId = "show", videoId = "show:1:2"
+    let season: Int? = 1, episode: Int? = 2
+}
+@MainActor final class DebridCacheAwareness {
+    var cachedHashes = Set<String>()
+    var cachedProviderByHash = [String: String]()
+    var tagsCurrent = true
+    var providerSnapshot: DebridProviderSnapshot {
+        .init(hashes: cachedHashes, tags: tagsCurrent ? cachedProviderByHash : [:],
+              revision: DebridKeys.shared.revision, owner: UsenetLocalResolver.captureNativeOwner())
+    }
+}
+@MainActor final class SourceListModel {
+    struct Context {
+        let metaId = "show", streamId: String? = "show:1:2", pin: String? = nil
+        let directLinksOnly = false, isKids = false
+    }
+    struct Row { let id: UUID; let stream: CoreStream }
+    struct Group { let id: String; let rows: [Row] }
+    struct PlaybackReceipt { let generation: Int, signature: Int }
+    let context = Context()
+    var generation = 1, quickFilters = 0, liveSignature = 1
+    var publishedSignature: Int? = 1, pendingSignature: Int?
+    var isSettled = true
+    var quickFilterProfileID = ProfileStore.shared.activeID
+    var quickFilterGroups: [Group] = []
+    var debridCache: DebridCacheAwareness? = DebridCacheAwareness()
+    func playbackReceipt(pin: String?) -> PlaybackReceipt? {
+        guard isSettled, pendingSignature == nil, liveSignature == publishedSignature else { return nil }
+        return .init(generation: generation, signature: liveSignature)
+    }
+    func playbackReceiptIsCurrent(_ receipt: PlaybackReceipt, pin: String?) -> Bool {
+        receipt.generation == generation && playbackReceipt(pin: pin)?.signature == receipt.signature
+    }
+}
+
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
 
     var latestCredentialRevision: UInt64 = 7
     var generation: UInt64 = 1
-    let resolvers: [DebridService: any DebridResolving] = [.torBox: TorBoxResolver(apiKey: "fixture")]
+    var resolvers: [DebridService: any DebridResolving] = [.torBox: TorBoxResolver(apiKey: "fixture")]
+    func use(_ providers: [ProbeResolver]) {
+        resolvers = Dictionary(uniqueKeysWithValues: providers.map { ($0.service, $0) })
+    }
+    func browse(_ service: DebridService) {
+        if service == .realDebrid {
+            resolvers = [service: RealDebridResolver(apiKey: "fixture")]
+        } else if service == .allDebrid {
+            resolvers = [service: AllDebridResolver(apiKey: "fixture")]
+        } else {
+            resolvers = [service: PremiumizeResolver(apiKey: "fixture")]
+        }
+    }
+    func nominateTorBoxElsewhere(_ hash: String) {
+        resolvers[.realDebrid] = RealDebridResolver(apiKey: "fixture")
+        confirmedProviders[hash] = .torBox
+    }
+    var confirmedProviders: [String: DebridService] = [:]
+    func selectOtherService(_ hash: String) { confirmedProviders[hash] = .realDebrid }
     func changeOwner() { generation += 1 }
     func changeKey() { latestCredentialRevision += 1 }
     func warmIfNeeded() async {}
@@ -312,18 +536,12 @@ actor DebridCoordinator {
     func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool {
         currentAuthorityCapture() == capture && latestCredentialRevision == revision
     }
-    func runProvider<Value: Sendable>(
-        capture: CredentialScopeRegistry.Capture, revision: UInt64,
-        operation: @escaping @Sendable () async throws -> Value
-    ) async throws -> Value {
-        guard isCurrent(capture, revision: revision) else { throw DebridError.sessionChanged }
-        return try await operation()
-    }
+    let taskRegistry = DebridProviderTaskRegistry()
     func reresolveOwned(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
                         episode: DebridEpisode?, requiresSemanticSelection: Bool,
                         inheritedOwner owner: UsenetLocalResolver.NativeOwner,
-                        expectedRevision: UInt64) async throws -> DebridPlaybackRef {
-        guard service == .torBox, await owner.isCurrent(), await DebridKeys.shared.revision == expectedRevision else {
+                        expectedRevision: UInt64, installedServiceID: UUID? = nil) async throws -> DebridPlaybackRef {
+        guard service == .torBox, await InstalledDebridAccess.shared.permits(installedServiceID, service), await owner.isCurrent(), await DebridKeys.shared.revision == expectedRevision else {
             throw DebridError.sessionChanged
         }
         return try await TorBoxResolver(apiKey: "fixture").reresolveLink(
@@ -389,7 +607,309 @@ enum DebridPlayAuthorityTests {
         if let next { await registry.finishTransition(next) }
     }
 
+    static func testLibraryOrder() async {
+        let first = UUID(), second = UUID(), cached = UUID(), sibling = UUID()
+        let session = CloudSourceSession()
+        let active = CloudSourceSession.Check(isCurrent: { DebridKeys.shared.revision == 7 },
+            verify: { CloudSourceOrder(ids: [first]) })
+        session.start(active)
+        for _ in 0..<100 where session.state == .checking { try? await Task.sleep(for: .milliseconds(2)) }
+        check(session.activeOrder?.ids == [first], "a manual check can promote verified source occurrences")
+        DebridKeys.shared.revision += 1
+        check(session.activeOrder == nil, "retired keys hide the order immediately")
+        DebridKeys.shared.revision = 7
+        session.start(active)
+        session.clear()
+        try? await Task.sleep(for: .milliseconds(10))
+        check(session.state == .idle && session.activeOrder == nil, "a dismissed check cannot restore the order")
+        let ranked = [cached, sibling, second, first, sibling, first]
+        let order = CloudSourceOrder(ids: [first, second])
+        check(order.promoted(ranked, id: { $0 }) == [second, first, first, cached, sibling, sibling],
+              "library first keeps every occurrence and existing order within tiers")
+        check(CloudSourceOrder(ids: []).promoted(ranked, id: { $0 }) == ranked && ranked.first == cached,
+              "no proof leaves input untouched")
+        let hash = String(repeating: "a", count: 40)
+        var unverified = CoreStream(infoHash: hash)
+        unverified.installedServiceID = UUID()
+        let claim = DebridProviderEvidence(hash: hash, service: .torBox, revision: 7,
+                                         owner: UsenetLocalResolver.captureNativeOwner())
+        check(!claim.admits(unverified, revision: 7),
+              "a hash badge cannot authorise an unknown installation")
+        let filename = "Show.S01E02.mkv"
+        let proof = CloudSourceFile(hash: hash.uppercased(), filename: filename, bytes: 900)!
+        let other = CloudSourceFile(hash: hash, filename: filename, bytes: 901)!
+        let siblingFile = CloudSourceFile(hash: hash, filename: "Show.S01E03.mkv", bytes: 900)!
+        check(CloudSourceFile(hash: "bad", filename: filename, bytes: 900) == nil &&
+              CloudSourceFile(hash: hash, filename: "show/film.mkv", bytes: 900) == nil &&
+              CloudSourceFile(hash: hash, filename: "Movie.mkv", bytes: 0) == nil,
+              "unverifiable source fields cannot qualify")
+        var stream = CoreStream(infoHash: hash, behaviorHints: .init(filename: filename, videoSize: 900))
+        check(CloudSourceFile(stream: stream) == proof, "source identity uses structured fields")
+        stream.fileIdx = -1
+        check(CloudSourceFile(stream: stream) == nil, "invalid torrent index is never a match")
+        stream.fileIdx = 2
+        stream.externalUrl = "https://fixture.invalid/film"
+        check(CloudSourceFile(stream: stream) == nil, "a competing external route is not a cloud file")
+        let provider = TorBoxResolver(apiKey: "fixture")
+        let episode = DebridEpisode(season: 1, episode: 2)
+        let transport = FixtureTransport.shared
+        let model = SourceListModel()
+        model.quickFilterGroups = [.init(id: "first", rows: [.init(id: first, stream: .init(infoHash: hash,
+            behaviorHints: .init(filename: filename, videoSize: 900)))])]
+        model.debridCache?.cachedHashes = [hash]
+        model.debridCache?.cachedProviderByHash = [hash: DebridService.torBox.rawValue]
+        await transport.reset(.cloud)
+        let checkOrder = model.libraryCheck(meta: PlaybackMeta(), isEpisode: true, filter: nil)
+        session.start(checkOrder)
+        for _ in 0..<100 where session.state == .checking { try? await Task.sleep(for: .milliseconds(2)) }
+        check(session.activeOrder?.ids == [first], "the displayed source list supplies a verified order")
+        model.liveSignature += 1
+        check(checkOrder?.isCurrent() == false && session.activeOrder == nil,
+              "a live contributor or preference change hides order before coalesced republication")
+        model.liveSignature -= 1
+        model.debridCache?.tagsCurrent = false
+        check(checkOrder?.isCurrent() == false && session.activeOrder == nil,
+              "stale provider ownership hides order even when raw tags remain")
+        session.clear()
+        for mode in [FixtureTransport.Mode.cloud, .cloudReordered, .cloudEdited, .cloudCachedPartial,
+                     .cloudDuplicateID, .cloudMissingFlag, .cloudDuplicateRow, .cloudArchive, .cloudQueued] {
+            await transport.reset(mode)
+            let matches = try? await provider.matchingLibraryFiles([proof, other, siblingFile],
+                episode: episode, current: { true })
+            let stats = await transport.count()
+            let positive = mode == .cloud || mode == .cloudReordered
+            check(matches == (positive ? [proof] : []) && stats.links == 0 && stats.creates == 0 &&
+                  stats.reads == (positive ? 2 : 1), "compare verified file without linking or creating \(mode)")
+        }
+        await transport.reset(.cloud)
+        await transport.retireOnResponse { DebridKeys.shared.revision += 1 }
+        let expired = try? await provider.matchingLibraryFiles([proof], episode: episode,
+            current: { await DebridKeys.shared.revision == 7 })
+        let retiredReads = await transport.count()
+        check(expired == nil && retiredReads.reads == 1, "a retired comparison cannot verify another file")
+        DebridKeys.shared.revision = 7
+        await transport.reset(.cloud)
+        await transport.changeFileAfterList()
+        let changed = try? await provider.matchingLibraryFiles([proof], episode: episode, current: { true })
+        check(changed?.isEmpty == true, "a replaced transfer file cannot be promoted")
+        await transport.reset(.cloud)
+        let coordinator = DebridCoordinator()
+        let listing = DebridLibraryItem.Listing.capture()
+        let overflow = try? await provider.matchingLibraryFiles(Array(repeating: proof, count: 101),
+            episode: episode, current: { true })
+        let otherRoute = DebridCoordinator()
+        await otherRoute.selectOtherService(proof.hash)
+        let skipped = try? await otherRoute.compareLibraryFiles([proof], attributed: [], episode: episode,
+            listing: listing, current: { true })
+        let skippedStats = await transport.count()
+        check(overflow == nil && skipped?.isEmpty == true && skippedStats.reads == 0,
+              "oversized and differently routed batches cannot query the library")
+        let multiple = DebridCoordinator()
+        await multiple.nominateTorBoxElsewhere(proof.hash)
+        let unrelated = try? await multiple.compareLibraryFiles([proof], attributed: [], episode: episode,
+            listing: listing, current: { true })
+        let unbound = await transport.count()
+        check(unrelated?.isEmpty == true && unbound.reads == 0,
+              "another screen's provider nomination cannot authorize a library order")
+        await transport.reset(.cloud)
+        let bound = try? await multiple.compareLibraryFiles([proof], attributed: [proof.hash], episode: episode,
+            listing: listing, current: { true })
+        check(bound == [proof], "the source list's own TorBox attribution still permits comparison")
+        await transport.reset(.cloud)
+        await transport.duplicateNextKey()
+        let malformed = try? await provider.matchingLibraryFiles([proof], episode: episode, current: { true })
+        let badStats = await transport.count()
+        check(malformed == nil && badStats.reads == 1, "ambiguous library JSON prevents file requests")
+        await transport.reset(.cloud)
+        let retired = try? await coordinator.compareLibraryFiles([proof], attributed: [], episode: episode,
+            listing: listing, current: { false })
+        let before = await transport.count()
+        check(retired == nil && before.reads == 0, "retired source scope cannot start a comparison")
+        let verified = try? await coordinator.compareLibraryFiles([proof], attributed: [], episode: episode,
+            listing: listing, current: { true })
+        let after = await transport.count()
+        check(verified == [proof] && after.reads == 2 && after.links == 0 && after.creates == 0,
+              "coordinator checks library membership independently of the cache")
+        await transport.reset(.cloud)
+        await transport.retireOnResponse { DebridKeys.shared.revision += 1 }
+        let rotated = try? await coordinator.compareLibraryFiles([proof], attributed: [], episode: episode,
+            listing: listing, current: { true })
+        let final = await transport.count()
+        check(rotated == nil && final.reads == 1, "rotating a key during a comparison prevents the file request")
+        DebridKeys.shared.revision = 7
+    }
+
+    static func testInventory() async {
+        let transport = FixtureTransport.shared
+        let coordinator = DebridCoordinator()
+        await coordinator.browse(.allDebrid)
+        await transport.page(body: """
+        {"status":"success","data":{"magnets":[{"id":3,"statusCode":4,"links":[
+            {"link":"one","filename":"Film.mkv","size":9223372036854775807},
+            {"link":"two","filename":"Notes.txt","size":100}
+        ]}]}}
+        """)
+        let unknownSize = await coordinator.cloudLibrary()[.allDebrid]
+        check(unknownSize?.items.first?.size == 0, "an unrepresentable aggregate file size does not trap")
+        await transport.page(body: """
+        {"status":"success","data":{"magnets":[
+            {"statusCode":4,"links":[{"link":"first","filename":"First.mkv","size":20}]},
+            {"statusCode":4,"links":[{"link":"second","filename":"Second.mkv","size":30}]},
+            {"id":4,"statusCode":4,"links":[{"link":"third","filename":"Third.mkv","size":40}]}
+        ]}}
+        """)
+        let unnamed = await coordinator.cloudLibrary()[.allDebrid]
+        check(unnamed?.items.map(\.name) == ["First.mkv", "Second.mkv", "Third.mkv"],
+              "distinct restricted links without magnet ids do not collide")
+        await transport.page(body: #"{"status":"error"}"#)
+        let adError = await coordinator.cloudLibrary()[.allDebrid]
+        check(adError?.items.isEmpty == true && adError?.problem == .interrupted, "a rejected list is not an empty library")
+        await coordinator.browse(.realDebrid)
+        await transport.reset(.cloud)
+        await transport.page(offset: 0, body: #"[{"id":"job","status":"downloading"}]"#, total: 2)
+        let filtered = await coordinator.cloudLibrary()
+        check(filtered[.realDebrid] != nil, "a filtered first page still offers the remaining transfers")
+        guard let first = filtered[.realDebrid], first.items.isEmpty, first.rawCount == 1, first.more else {
+            check(false, "advance past an unfinished transfer")
+            return
+        }
+        func jobs(_ ids: Range<Int>, status: String = "downloaded") -> String {
+            "[" + ids.map { #"{"id":"t\#($0)","filename":"\#($0).mkv","status":"\#(status)"}"# }.joined(separator: ",") + "]"
+        }
+        await transport.page(offset: 1, body: jobs(2..<3), total: 2)
+        let complete = await coordinator.browseCloud(first, .next)
+        check(complete?.items.first?.providerId == "t2" && complete?.more == false, "page offset counts all jobs")
+
+        await transport.page(offset: 0, body: jobs(0..<200))
+        guard let page1 = await coordinator.cloudLibrary()[.realDebrid] else { check(false, "first 200"); return }
+        await transport.page(offset: 200, body: jobs(0..<200))
+        let repeated = await coordinator.browseCloud(page1, .next)
+        check(repeated?.items.count == 200 && repeated?.problem == .incomplete && repeated?.more == false,
+              "a repeated page cannot loop or erase known rows")
+        await transport.page(offset: 200, body: "", status: 401)
+        let expired = await coordinator.browseCloud(page1, .next)
+        check(expired?.items.count == 200 && expired?.problem == .signIn && expired?.retry == nil && expired?.more == false,
+              "a later 401 keeps the files and flags the provider")
+        await transport.page(offset: 200, body: "", status: 503)
+        guard let partial = await coordinator.browseCloud(page1, .next), let retry = partial.retry else {
+            check(false, "offer retry")
+            return
+        }
+        check(partial.items.count == 200 && partial.rawCount == 200 && partial.problem == .interrupted,
+              "interruption leaves a retryable cursor and the previous rows")
+        await transport.page(offset: 200, body: jobs(199..<399), total: 402)
+        guard let page2 = await coordinator.browseCloud(partial, retry) else { check(false, "retry"); return }
+        await transport.page(offset: 400, body: jobs(399..<401), total: 402)
+        let last = await coordinator.browseCloud(page2, .next)
+        check(last?.items.map(\.providerId) == (0..<401).map { "t\($0)" } && last?.rawCount == 402 &&
+              last?.items.allSatisfy { $0.listing == page1.listing } == true && last?.more == false &&
+              last?.problem == nil, "401 eligible transfers in order across three overlapping pages")
+        await transport.page(offset: 200, body: "", status: 204)
+        let end = await coordinator.browseCloud(page1, .next)
+        check(end?.items.count == 200 && end?.problem == nil && end?.more == false, "204 ends an exact-sized list")
+        await transport.page(offset: 200, body: jobs(200..<401))
+        let oversized = await coordinator.browseCloud(page1, .next)
+        check(oversized?.items.count == 200 && oversized?.problem == .interrupted, "reject oversized replies")
+        let before = await transport.count()
+        DebridKeys.shared.revision += 1
+        let retired = await coordinator.browseCloud(page1, .next)
+        DebridKeys.shared.revision -= 1
+        let after = await transport.count()
+        check(retired == nil && before.reads == after.reads, "no read through an expired cloud selection")
+        await transport.page(offset: 200, body: jobs(200..<201))
+        await transport.retireOnResponse { ProfileStore.shared.activeID = UUID() }
+        let stale = await coordinator.browseCloud(page1, .next)
+        check(stale == nil, "never append after switching viewer in flight")
+
+        await transport.reset(.alignedFiles)
+        await transport.page(offset: 0, body: #"[{"id":"job","status":"downloaded"}]"#)
+        guard let item = await coordinator.cloudLibrary()[.realDebrid]?.items.first else {
+            check(false, "select a ready item")
+            return
+        }
+        await transport.retireOnResponse { DebridKeys.shared.revision += 1 }
+        let result = try? await coordinator.resolveLibraryItem(item)
+        let mutations = await transport.edits
+        check(result == nil && mutations.isEmpty, "a key change during info prevents the next link request")
+        DebridKeys.shared.revision = 7
+        await transport.reset(.cloud)
+        await coordinator.browse(.premiumize)
+        await transport.page(body: #"{"status":"success","folder_id":"root","content":[{"type":"folder","id":"tv+&","name":"TV"}]}"#)
+        let root = await coordinator.cloudLibrary()
+        check(root[.premiumize] != nil, "a folder-only root is browsable")
+        guard let directory = root[.premiumize], let folder = directory.folders.first else {
+            check(false, "find a child folder")
+            return
+        }
+        let pending = await transport.count()
+        let outside = await coordinator.browseCloud(directory, .enter(.init(id: "other", name: "TV")))
+        let invalidParent = await coordinator.browseCloud(directory, .parent)
+        let unchanged = await transport.count()
+        check(outside == nil && invalidParent == nil && pending.reads == unchanged.reads, "navigation stays inside this reply")
+        await transport.page(folder: folder.id, body: #"{"status":"success","folder_id":"wrong","content":[]}"#)
+        let wrong = await coordinator.browseCloud(directory, .enter(folder))
+        check(wrong?.problem == .interrupted && wrong?.folders == directory.folders && wrong?.path == [],
+              "a mismatched folder reply leaves the current folder intact")
+        let nested = """
+        {"status":"success","folder_id":"tv+&","content":[
+          {"type":"folder","id":"root","name":"root"},
+          {"type":"folder","id":"tv+&","name":"current"},
+          {"type":"folder","id":"next","name":"Season 2"},
+          {"type":"file","id":"v","name":"Feature.mkv","link":"https://fixture.invalid/v"},
+          {"type":"file","id":"n","name":"One.mkv","link":"https://fixture.invalid/a"},
+          {"type":"file","id":"m","name":"Two.mkv","stream_link":"https://fixture.invalid/a"}
+        ]}
+        """
+        await transport.page(folder: folder.id, body: nested)
+        guard let inside = await coordinator.browseCloud(directory, .enter(folder)), let next = inside.folders.first else {
+            check(false, "enter a child")
+            return
+        }
+        check(inside.path == [folder] && inside.items.map(\.providerId) == ["v"] &&
+              inside.folders.map(\.id) == ["next"] && inside.problem == .incomplete,
+              "folder navigation hides cycles and ambiguous links and keeps the valid siblings")
+        await transport.page(folder: next.id, body: #"{"status":"success","folder_id":"next","content":[]}"#)
+        guard let empty = await coordinator.browseCloud(inside, .enter(next)) else { check(false, "empty folder"); return }
+        await transport.page(folder: folder.id, body: nested)
+        let back = await coordinator.browseCloud(empty, .parent)
+        check(empty.items.isEmpty && empty.path.count == 2 && back?.path == [folder] && back?.items == inside.items,
+              "navigate back through an empty folder")
+        await transport.page(body: #"{"status":"success","folder_id":"root","content":[]}"#)
+        let atRoot = await coordinator.browseCloud(inside, .parent)
+        check(expired?.landing(from: page1, after: .next) == .file(page1.items[199].id),
+              "sign-in replaces the footer, so focus the final retained file")
+        check(partial.landing(from: page1, after: .next) == .footer(.realDebrid),
+              "remote stays on retry after an interruption")
+        check(page2.items.count == 399 && page2.landing(from: partial, after: retry) == .file(page2.items[200].id) &&
+              last.map { $0.items.count == 401 && $0.landing(from: page2, after: .next) == .file($0.items[399].id) } == true,
+              "page overlap lands on the first new file, including the last batch")
+        check(end?.landing(from: page1, after: .next) == .file(page1.items[199].id),
+              "an empty final batch keeps the remote at the last visible file")
+        check(inside.landing(from: directory, after: .enter(folder)) == .folder(next.id) &&
+              empty.landing(from: inside, after: .enter(next)) == .parent &&
+              back?.landing(from: empty, after: .parent) == .folder(next.id),
+              "folder navigation keeps Back reachable and returns to the selected child")
+        check(atRoot?.landing(from: inside, after: .parent) == .reload,
+              "empty root returns the remote to Refresh")
+        let reads = await transport.count()
+        await transport.page(body: """
+        {"status":"success","content":[
+            {"type":"file","id":"","name":"First.mkv","link":"https://fixture.invalid/a"},
+            {"type":"file","id":"","name":"Second.mkv","link":"https://fixture.invalid/b"},
+            {"type":"file","id":"https://fixture.invalid/a","name":"Third.mkv","link":"https://fixture.invalid/c"},
+            {"type":"file","id":"four","name":"Fourth.mkv","link":"https://fixture.invalid/d#begin"},
+            {"type":"file","id":"five","name":"Fifth.mkv","stream_link":"https://fixture.invalid/d#end"}
+        ]}
+        """)
+        let independent = await coordinator.cloudLibrary()[.premiumize]
+        check(independent?.items.map(\.name) == ["First.mkv", "Second.mkv", "Third.mkv"],
+              "blank ids use distinct keys and links differing only by fragment remain ambiguous")
+        check(atRoot?.path == [] && reads.creates == 0 && reads.links == 0, "return to root without a link or upload request")
+    }
+
     static func testCloudLibrary() async {
+        await testInventory()
+        await testLibraryOrder()
         await testPublishedRevision()
         defer { DebridKeys.shared.revision = 7 }
         let transport = FixtureTransport.shared
@@ -400,15 +920,18 @@ enum DebridPlayAuthorityTests {
             await transport.reset(mode)
             let rows = await coordinator.cloudLibrary()
             let stats = await transport.count()
-            check(rows.isEmpty && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
+            let hidden = mode == .cloudRejected
+                ? rows[.torBox]?.items.isEmpty == true && rows[.torBox]?.problem == .interrupted
+                : rows.isEmpty
+            check(hidden && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
                   "cloud hides unusable entries and never redeems during browse \(mode)")
         }
         await transport.reset(.cloudOversize)
-        let large = await coordinator.cloudLibrary()[.torBox]?.first
+        let large = await coordinator.cloudLibrary()[.torBox]?.items.first
         check(large?.size == 0, "cloud omits an unrepresentable transfer total")
         for mode in [FixtureTransport.Mode.cloud, .cloudNoState, .cloudZeroFile] {
             await transport.reset(mode)
-            guard let item = await coordinator.cloudLibrary()[.torBox]?.first else {
+            guard let item = await coordinator.cloudLibrary()[.torBox]?.items.first else {
                 check(false, "missing ready cloud row \(mode)")
                 continue
             }
@@ -418,7 +941,7 @@ enum DebridPlayAuthorityTests {
                   "cloud confirms the selected transfer at play \(mode)")
         }
         await transport.reset(.cloud)
-        guard let item = await coordinator.cloudLibrary()[.torBox]?.first else {
+        guard let item = await coordinator.cloudLibrary()[.torBox]?.items.first else {
             check(false, "missing selected cloud row")
             return
         }
@@ -438,7 +961,7 @@ enum DebridPlayAuthorityTests {
         for change in ["viewer", "session", "key", "viewer during lookup", "key during lookup"] {
             await transport.reset(.cloud)
             let context = DebridCoordinator()
-            guard let active = await context.cloudLibrary()[.torBox]?.first else {
+            guard let active = await context.cloudLibrary()[.torBox]?.items.first else {
                 check(false, "missing listing before change")
                 continue
             }
@@ -463,10 +986,10 @@ enum DebridPlayAuthorityTests {
         let lagging = DebridCoordinator()
         DebridKeys.shared.revision += 1
         let fresh = await lagging.cloudLibrary()
-        check(fresh[.torBox]?.count == 1, "an immediate reload after changing keys does not cache an empty cloud")
+        check(fresh[.torBox]?.items.count == 1, "an immediate reload after changing keys does not cache an empty cloud")
         DebridKeys.shared.revision = 7
         await transport.reset(.cloud)
-        guard let current = await coordinator.cloudLibrary()[.torBox]?.first else {
+        guard let current = await coordinator.cloudLibrary()[.torBox]?.items.first else {
             check(false, "missing cloud row before cancellation")
             return
         }
@@ -479,7 +1002,7 @@ enum DebridPlayAuthorityTests {
               "dismissal before selection does not make another request")
         for keyChange in [true, false] {
             await transport.reset(.cloud)
-            guard let active = await coordinator.cloudLibrary()[.torBox]?.first else {
+            guard let active = await coordinator.cloudLibrary()[.torBox]?.items.first else {
                 check(false, "missing cloud row before change")
                 continue
             }
@@ -492,8 +1015,248 @@ enum DebridPlayAuthorityTests {
         }
     }
 
+    static func testInstalledServices() async {
+        let preferences = InstalledDebridAccess.shared
+        let viewer = UUID()
+        let anonymous = UUID()
+        func key(_ address: String, _ profile: UUID, _ account: String = "one") -> String {
+            InstalledDebridAccess.slot(namespace: account, profile: profile, transport: address)
+        }
+        let one = key("https://fixture.invalid/Key/manifest.json", viewer)
+        let two = key("https://fixture.invalid/key/manifest.json", viewer)
+        check(one != two && !one.contains("fixture.invalid") && !one.contains("Key") &&
+              one != key("https://fixture.invalid/Key/manifest.json", anonymous) &&
+              one != key("https://fixture.invalid/Key/manifest.json", viewer, "two"),
+              "settings distinguish exact configuration, account and profile without storing transports")
+        let first = preferences.bind(slot: one, current: { true })
+        check(first.services == Set(DebridService.allCases) && preferences.save([.torBox], replacing: first),
+              "unconfigured installations retain prior behavior until restricted")
+        check(!preferences.save([.premiumize], replacing: first) && preferences.playbackSlot(for: first.id) == "",
+              "a stale editor or playback record cannot recreate an unrestricted grant")
+        let attached = FixtureViewer()
+        let tor = preferences.bind(slot: one, current: { attached.isActive })
+        let second = preferences.bind(slot: two, current: { true })
+        check(tor.services == [.torBox] && second.services == Set(DebridService.allCases) &&
+              preferences.save([.premiumize], replacing: second) && !preferences.permitsLegacy(one, service: .realDebrid),
+              "changing one installation preserves the other and prevents an unattributed legacy override")
+        let premium = preferences.bind(slot: two, current: { true })
+        FixtureSettings.slots["damaged"] = ["torBox", "unknown"]
+        let damaged = preferences.bind(slot: "damaged", current: { true })
+        check(damaged.services.isEmpty && !preferences.permits(damaged.id, .torBox),
+              "unknown saved services never broaden a restriction")
+        var batch = InstalledServiceBatch()
+        batch.insert("first", origin: tor.id)
+        batch.insert("second", origin: premium.id)
+        batch.insert("unknown", origin: UUID())
+        batch.insert("damaged", origin: damaged.id)
+        batch.insert("both", origin: tor.id)
+        batch.insert("both", origin: premium.id)
+        let relay = DebridCoordinator()
+        let torBox = ProbeResolver(.torBox), premiumize = ProbeResolver(.premiumize)
+        let denied = ProbeResolver(.realDebrid)
+        await relay.use([torBox, premiumize, denied])
+        let result = await relay.cacheCheck(permissions: batch)
+        let torReads = await torBox.probes, premiumReads = await premiumize.probes, otherReads = await denied.probes
+        let receipts = await torBox.origins
+        check(!receipts.isEmpty && receipts == batch.origins,
+              "an installation check survives the detached provider worker")
+        check(torReads == [["first"]] && premiumReads == [["second"]] && otherReads.isEmpty,
+              "cache probes disclose only permitted hashes and intersect duplicate installations")
+        if case .success(let rows) = result {
+            check(rows.mapValues(\.service) == ["first": .torBox, "second": .premiumize],
+                  "cache replies cannot nominate an unrequested provider or hash")
+        } else { check(false, "provider checks complete for restricted rows") }
+        let bridge = CoreBridge.shared
+        let profiles = ProfileStore.shared
+        let profileID = profiles.activeID!
+        let transport = "https://fixture.invalid/manifest.json"
+        bridge.nativeFacade = .init(registryBinding: .init(profileID: profileID.uuidString))
+        bridge.addonsForManagement = [.init(transportUrl: transport)]
+        defer { bridge.addonsForManagement = [] }
+        let installed = bridge.installedDebridChoice(for: transport)!
+        let saved = LastStreamStore.Entry(debridOrigin: installed.slot, linkSavedAt: Date())
+        check(saved.installedServiceID == installed.id && bridge.installedDebridChoice(for: "same name") == nil,
+              "a saved source rebinds to the exact live transport and never to a manifest label")
+        bridge.nativeFacade?.isCurrent = false
+        check(bridge.installedDebridChoice(for: transport) == nil &&
+              !preferences.permits(saved.installedServiceID, .torBox),
+              "an outdated inventory cannot issue a new playback grant")
+        bridge.nativeFacade?.isCurrent = true
+        bridge.addonsForManagement.append(.init(transportUrl: transport))
+        check(bridge.installedDebridChoice(for: transport) == nil &&
+              !preferences.permits(saved.installedServiceID, .torBox), "ambiguous installation IDs cannot authorize playback")
+        bridge.addonsForManagement.removeLast()
+        profiles.activeID = UUID()
+        check(!preferences.permits(saved.installedServiceID, .torBox), "another profile cannot inherit a service choice")
+        profiles.activeID = profileID
+        profiles.disabled.insert(transport)
+        check(!preferences.permits(saved.installedServiceID, .torBox), "a disabled add-on cannot resurrect a saved link")
+        profiles.disabled.removeAll()
+        bridge.nativeFacade?.registryBinding?.generation = UUID()
+        check(!preferences.permits(installed.id, .torBox) && saved.installedServiceID != installed.id,
+              "a new registry retires the old process-local playback grant")
+        let current = bridge.installedDebridChoice(for: transport)!
+        check(preferences.save([.premiumize], replacing: current), "a replacement generation can tighten playback")
+        let stale = await CWResume.resolvedURL(for: saved)
+        let noHash = await CWResume.resolvedURL(for: .init(debridOrigin: current.slot, infoHash: "", linkSavedAt: Date()))
+        let legacy = await CWResume.resolvedURL(for: .init(linkSavedAt: Date()))
+        check(stale.url.isFileURL && !stale.refreshed && noHash.url.isFileURL && legacy.url.isFileURL,
+              "a fresh, hashless or legacy link cannot bypass a changed permission")
+        attached.isActive = false
+        let cancelled = await InstalledServiceRequest.$origins.withValue([tor.id]) {
+            do { try await InstalledServiceRequest.check(); return false }
+            catch is CancellationError { return true }
+            catch { return false }
+        }
+        let retired = await relay.cacheCheck(permissions: batch)
+        let reads = await torBox.probes
+        if case .failure = retired {
+            check(cancelled && reads == torReads, "retiring an installation blocks both pending and later reads")
+        } else { check(false, "an old batch cannot run under a replacement account") }
+    }
+
+    @MainActor final class FixtureViewer { var isActive = true }
+
+    static func testProviderInventory() {
+        let target = DebridEpisode(season: 1, episode: 2)
+        func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
+            DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
+        }
+        let real = row(1, "Sample Pack/Show.S01E02.mkv", "Show.S01E02.mkv")
+        for name in ["Show.S01E02/opaque.mkv", "Show.S01E01-E40/opaque.mkv", "Season 2/Show.S01E02.mkv",
+                     "Show.S01E02.sAmPlE.mkv", "Show.S01E02.sample02.mkv", "Show.S01E02.01sample.mkv",
+                     "Show.S01E02.Samples.mkv", "Show.S01E02.SampleClip.mkv", "Show.S01E02.sample720p.mkv",
+                     "Show.S01E02.4KSample.mkv", "Show.S01E02.Sample4K.mkv", "Show.S01E02.SampleClip01.mkv",
+                     "Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv", "Show.S01E02.720iSaMpLe.mkv",
+                     "Show.S01E02.%73ample.mkv", "Show.S01E02\\opaque.mkv", "opaque.mkv"] {
+            let candidate = row(2, name)
+            check(DebridResolve.verifiedFile([candidate], episode: target) == nil &&
+                  DebridResolve.verifiedFile([candidate], episode: target, fileID: 2) == nil,
+                  "an unproven leaf cannot authorize either automatic selection or ID renewal \(name)")
+        }
+        for name in ["Sample Pack/Show.S01E02.mkv", "Show.Resampled.S01E02.mkv", "The.Sampler.S01E02.mkv",
+                     "Season 1/Show.S01E02.mkv", "Show.S01E01-E40\\Show.S01E02.mkv"] {
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,
+                  "a complete episode remains selectable \(name)")
+        }
+        let alias = row(3, "Show.S01E02.mkv", "Show.S01E02.SAMPLE.mkv")
+        check(DebridResolve.verifiedFile([alias], episode: target) == nil &&
+              DebridResolve.verifiedFile([alias], episode: nil, deliberatePlay: true) == nil,
+              "a sample in the provider alias cannot become an episode or a movie")
+        for name in ["Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv", "Film.4KSample.mkv",
+                     "Film.Sample4K.mkv", "Film.SampleClip01.mkv"] {
+            check(DebridResolve.verifiedFile([row(1, name)], episode: nil, deliberatePlay: true) == nil,
+                  "an attached sample suffix is not a movie \(name)")
+        }
+        let otherCut = row(4, "Other/Show.S01E02.mkv")
+        let specified = DebridEpisode(season: 1, episode: 2, sourceFilename: real.name)
+        check(DebridResolve.verifiedFile([real, otherCut], episode: target) == nil &&
+              DebridResolve.verifiedFile([otherCut, real], episode: specified)?.id == real.id &&
+              DebridResolve.verifiedFile([otherCut, real], episode: target, fileID: 4)?.id == 4,
+              "two valid cuts require precise path or saved ID evidence")
+        for prefix in ["2024", "1080", "720", "27"] {
+            let hint = DebridEpisode(season: 1, episode: 2, sourceFilename: "\(prefix).Show.S01E02.mkv")
+            let wrong = [row(1, "\(prefix).Bonus.mkv"), row(2, "Show.S01E03.mkv")]
+            check(DebridResolve.verifiedFile(wrong, episode: hint) == nil &&
+                  DebridResolve.verifiedFile(wrong, episode: hint, fileID: 1) == nil,
+                  "a shared prefix cannot turn a bonus into a numbered episode \(prefix)")
+        }
+        for (source, bonus) in [
+            ("Show - 1080.S01E02.mkv", "Bonus - 1080.Behind.The.Scenes.mkv"),
+            ("Show.S01E02 - 2024.mkv", "Bonus - 2024.mkv"),
+            ("Show - 2160.mkv", "Bonus - 2160.mkv"),
+            ("Show - 27.Title.mkv", "Bonus - 27.mkv"),
+            ("Show - 27.mkv", "Bonus - 27.Behind.The.Scenes.mkv")
+        ] {
+            let hint = DebridEpisode(season: 1, episode: 2, sourceFilename: source)
+            let wrong = [row(1, bonus), row(2, "Show.S01E03.mkv")]
+            check(DebridResolve.verifiedFile(wrong, episode: hint) == nil &&
+                  DebridResolve.verifiedFile(wrong, episode: hint, fileID: 1) == nil,
+                  "a dash year, resolution or title fragment cannot prove an episode \(source) / \(bonus)")
+        }
+        let numbered = DebridEpisode(season: 1, episode: 1080)
+        check(DebridResolve.verifiedFile([row(4, "Show.S01E1080.mkv")], episode: numbered, fileID: 4)?.id == 4,
+              "explicit episode and file IDs remain valid even when the number resembles a resolution")
+        let tagged = DebridEpisode(season: 2, episode: 3, sourceFilename: "[Group] Show - 027v2 [2160p].mkv")
+        check(DebridResolve.verifiedFile([row(4, "Show - 27.mkv")], episode: tagged)?.id == 4,
+              "a revision and bracketed release tags preserve an independent absolute episode")
+        let cut = DebridEpisode(season: 1, episode: 2, sourceFilename: "CutA/Show.S01E02.mkv")
+        let cutB = row(3, "CutB/Show.S01E02.mkv")
+        let cutC = row(2, "CutC/Alternate.S01E02.mkv")
+        check(DebridResolve.verifiedFile([cutB, cutC], episode: cut) == nil &&
+              DebridResolve.verifiedFile([cutB], episode: cut) == nil,
+              "a different named folder cannot impersonate the requested cut")
+        check(DebridResolve.verifiedFile([row(1, "Show.S01E02.mkv"), cutC], episode: cut)?.id == 1 &&
+              DebridResolve.verifiedFile([row(1, "CutA\\Show.S01E02.mkv"), cutB], episode: cut)?.id == 1,
+              "an exact normalized path or an unqualified provider name still identifies the cut")
+        let qualified = EpisodePlaybackIdentity.FileCandidate(offset: 0, name: cutB.name, size: cutB.size, isVideo: true)
+        check(EpisodePlaybackIdentity.pickFileOffset([qualified], season: 1, episode: 2, sourceFilename: cut.sourceFilename) == nil,
+              "the generic episode scorer cannot override conflicting qualified paths")
+        let absolute = DebridEpisode(season: 2, episode: 3, sourceFilename: "Show - 27.mkv")
+        check(DebridResolve.verifiedFile([row(1, "027.mkv"), row(2, "Show - 28.mkv")], episode: absolute)?.id == 1,
+              "a bare numeric episode can corroborate a separately supplied absolute number")
+        for bytes in [4095, 4096, 4097] {
+            let name = String(repeating: "é", count: 2000) + String(repeating: "a", count: bytes - 4001 - "Show.S01E02.mkv".utf8.count)
+                + "/Show.S01E02.mkv"
+            let hint = DebridEpisode(season: 1, episode: 2, sourceFilename: name)
+            let plain = row(1, "Show.S01E02.mkv")
+            check((DebridResolve.verifiedFile([plain], episode: hint) != nil) == (bytes <= 4096) &&
+                  (DebridResolve.verifiedFile([plain], episode: hint, fileID: 1) != nil) == (bytes <= 4096),
+                  "bound a supplied file hint to UTF-8 bytes \(bytes)")
+        }
+        let raw = ["Show.S01E02/opaque.mkv", "Show.S01E03.mkv"].enumerated().map {
+            EpisodePlaybackIdentity.FileCandidate(offset: $0.offset, name: $0.element, size: 500, isVideo: true)
+        }
+        check(EpisodePlaybackIdentity.pickFileOffset(raw, season: 1, episode: 2) == nil,
+              "semantic scoring does not read an episode from a directory")
+
+        var files = [real, row(2, "Show.S01E02/opaque.mkv"), alias, row(5, "Show.S01E03.mkv"),
+                     row(6, "Show.S01E02.sample01.mkv"), row(7, "Show.S01E02.srt"), row(8, "Show.S01E02-E03.mkv")]
+        var seed: UInt64 = 1
+        var orders = Set<[Int]>()
+        var correct = 0, ambiguous = 0
+        while orders.count < 100 {
+            for i in stride(from: files.count - 1, through: 1, by: -1) {
+                seed = seed &* 6364136223846793005 &+ 1
+                files.swapAt(i, Int((seed >> 32) % UInt64(i + 1)))
+            }
+            guard orders.insert(files.map(\.id)).inserted else { continue }
+            if DebridResolve.verifiedFile(files, episode: target)?.id == real.id { correct += 1 }
+            if DebridResolve.verifiedFile(files + [otherCut], episode: target) == nil { ambiguous += 1 }
+        }
+        check(correct == 100, "the same verified file wins in 100 distinct permutations (\(correct)/100)")
+
+        check(ambiguous == 100, "two verified editions never fall through to the largest in 100 orders (\(ambiguous)/100)")
+        let leaf = "Show.S01E02.mkv"
+        let sidecar = String(repeating: "x", count: 4092) + ".txt"
+        for delta in -1...1 {
+            let count = 16_384 + delta
+            let many = [real] + (2...count).map { row($0, "notes.txt") }
+            check((DebridResolve.verifiedFile(many, episode: target) != nil) == (delta <= 0),
+                  "total provider file count \(count), including sidecars")
+            let bytes = 4096 + delta
+            let name = String(repeating: "é", count: 2000) + String(repeating: "a", count: bytes - 4001 - leaf.utf8.count) + "/" + leaf
+            check(name.utf8.count == bytes &&
+                  (DebridResolve.verifiedFile([row(1, name)], episode: target) != nil) == (delta <= 0),
+                  "provider path UTF-8 byte count \(bytes)")
+            let tail = String(sidecar.suffix(4096 + delta - leaf.utf8.count))
+            let inventory = [row(1, leaf), row(2, tail)] + (3...2049).map { row($0, sidecar) }
+            let total = inventory.reduce(0) { $0 + $1.name.utf8.count }
+            check(total == 8 * 1024 * 1024 + delta &&
+                  (DebridResolve.verifiedFile(inventory, episode: target) != nil) == (delta <= 0),
+                  "aggregate provider path bytes \(total)")
+            let prefix = String(sidecar.suffix(4096 + delta - leaf.utf8.count - 2))
+            let aliases = [row(1, prefix + "\\" + leaf, leaf), row(2, sidecar, "a")] + (3...2048).map { row($0, sidecar) }
+            check(DebridFile.withinBudget(aliases) == (delta <= 0),
+                  "an independent alias is charged, a repeated basename is counted once at \(total) bytes")
+        }
+    }
+
     static func run() async {
+        testProviderInventory()
         await testCloudLibrary()
+        // The library tests deliberately switch viewers. Establish the replacement viewer's registry.
+        await testInstalledServices()
         let ordinary = DefaultResolver()
         for _ in 0..<10 {
             _ = try? await ordinary.reresolveLink(infoHash: "chosen", torrentId: nil, fileId: nil,
@@ -505,6 +1268,38 @@ enum DebridPlayAuthorityTests {
         let transport = FixtureTransport.shared
         let resolver = TorBoxResolver(apiKey: "fixture")
         let episode = DebridEpisode(season: 1, episode: 2)
+        let libraryItem = DebridLibraryItem(id: "fixture", service: .realDebrid, name: "Film", size: 0,
+            added: nil, providerId: "job", torrent: nil, restrictedLink: nil, directLink: nil)
+        for mode: FixtureTransport.Mode in [.combinedFiles, .alignedFiles, .moreLinks, .repeatedLink, .replacedListing] {
+            await transport.reset(mode)
+            let rd = RealDebridResolver(apiKey: "fixture")
+            let resolved = try? await DebridResolve.$continuingOwner.withValue({ true }) {
+                try await rd.resolveLibraryItem(libraryItem)
+            }
+            let edits = await transport.edits
+            let unrestrict = await transport.lastUnrestricted
+            let allowed = mode == .alignedFiles
+            let reads = await transport.reads
+            check(reads == 1 && (resolved != nil) == allowed && edits == (allowed ? ["link"] : []) &&
+                  unrestrict == (allowed ? Data("link=feature".utf8) : nil),
+                  "library redemption requires one unique aligned link per selected file \(mode)")
+        }
+        for mode: FixtureTransport.Mode in [.declaredBelow, .declaredLimit, .declaredOver, .bytesBelow, .bytesLimit,
+                                            .bytesOver, .countBeforeDecode, .lengthBeforeTail] {
+            await transport.reset(mode)
+            let oversized = mode == .declaredOver || mode == .bytesOver
+            let deny = oversized || mode == .countBeforeDecode || mode == .lengthBeforeTail
+            var valid = false
+            do {
+                let ref = try await resolver.reresolveLink(infoHash: "chosen", torrentId: 31, fileId: 4,
+                    fileIdx: nil, episode: episode, requiresSemanticSelection: true)
+                valid = !deny && ref.fileId == 4
+            } catch { valid = deny && error as? DebridError == .noMatchingFile }
+            let count = await transport.count()
+            let stopped = await transport.streamCancelled
+            check(valid && count.reads == 1 && count.creates == 0 && count.links == (deny ? 0 : 1) && stopped == oversized,
+                  "bounded renewal refuses an invalid inventory before link creation \(mode)")
+        }
         for (file, allow) in [(nil as String?, true), ("Show.S01E02.mkv", true), ("Other.S01E02.mkv", false)] {
             await transport.reset(.ambiguous)
             let requested = DebridEpisode(season: 1, episode: 2, sourceFilename: file)
@@ -761,6 +1556,12 @@ enum DebridPlayAuthorityTests {
         }
         let ios = source("app/SourcesiOS/iOSDetailView.swift")
         let tv = source("app/SourcesTV/DetailView.swift")
+        let libraryControl = source("app/SourcesShared/CloudSourceOrderControl.swift")
+        check(ios.components(separatedBy: "libraryModel: sourceList,").count == 3 &&
+              [ios, tv].allSatisfy { $0.contains("CloudSourceOrderControl(session: cloudSession") } &&
+              libraryControl.components(separatedBy: "session.start(sourceList.libraryCheck(").count == 2 &&
+              libraryControl.contains(".onDisappear { session.clear() }") && !libraryControl.contains(".onAppear"),
+              "only the movie and episode source controls start a manual library comparison")
         let player = source("app/SourcesTV/TVPlayerView.swift")
         let sharedPlayer = source("app/Sources/PlayerScreen.swift")
         let picker = source("app/SourcesiOS/DownloadQualityPickerView.swift")
@@ -792,16 +1593,18 @@ enum DebridPlayAuthorityTests {
             player.contains("providerEvidence: evidence"),
             "TV retains provider facts from selection through episode and source changes")
         check(ios.components(separatedBy: "providers: debridCache.providerSnapshot").count >= 4 &&
-            picker.contains("providers: request.providers") && picker.contains("providers: chain.providers") &&
-            picker.contains("let evidence = providers.evidence(for: head)") &&
-            picker.contains("providerEvidence: evidence") &&
-            picker.contains("guard ref != nil || evidence == nil else { continue }"),
-            "picker and its retry chain keep provider facts and refuse peer downgrade")
-        check(batch.contains("downloadCandidates, episode: ep, providers: job.providers") &&
-            batch.contains("evidence: job.providers.evidence(for: alternate)") &&
-            batch.contains("providerEvidence: plan.evidence") &&
-            batch.contains("guard ref != nil || plan.evidence == nil else { return }"),
-            "batch and one-shot replacement retain matching provider facts")
+            picker.contains("providers: request.providers") &&
+            picker.contains("let evidence = providers.evidence(for: chosen)") &&
+            picker.contains("for: chosen, episode: episode, providerEvidence: evidence, permitsProviderCreate: true") &&
+            picker.contains("guard ref != nil || evidence == nil else { return false }") &&
+            !picker.contains("replacingDownloadID:") && !picker.contains("DownloadStore.shared.$records"),
+            "a single picker selection keeps its provider facts and never arms a replacement")
+        let retry = batch.components(separatedBy: "private func performRetrySwap(").last ?? ""
+        check(batch.contains("[first], episode: ep, providers: job.providers") &&
+            batch.contains("BatchDownloadMirror.find(for: best") &&
+            retry.contains("let fallback = BatchDownloadMirror.directURL(plan.alternate)") &&
+            !retry.contains("resolvedPlaybackRef(") && !retry.contains("prepareTorrentStream("),
+            "only the first batch row reaches the resolver and no retry can start new provider or peer work")
         for (surface, count) in [(ios, 3), (tv, 1)] {
             check(surface.components(separatedBy: "providerEvidence: evidence").count > count &&
                   surface.components(separatedBy: "ref != nil || evidence == nil").count > count,
@@ -825,7 +1628,7 @@ enum DebridPlayAuthorityTests {
         let admit = "guard !Task.isCancelled, admitsSourcePanelRow(row, claimedGeneration: generation) else"
         let resolve = "let ref = await resolvedEpisodeRef(for: stream, userInitiated: true, meta: target)"
         check(lines.contains("\(admit) { return } \(resolve) \(admit) { ref?.nativeUsenetLease?.close() return }") &&
-              lines.contains("sourceGenerationAlreadyClaimed: true, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
+              lines.contains("sourceGenerationAlreadyClaimed: true, preparedMovie: prepared, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
               "late source changes cancel earlier tasks and release rejected leases")
         check(player.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0") &&
               player.contains("play(episode: target, origin: .retry)") &&

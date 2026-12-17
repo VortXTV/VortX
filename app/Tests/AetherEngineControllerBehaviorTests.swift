@@ -60,6 +60,7 @@ enum SubtitleFileFetcher {
 @MainActor class FakeAetherBridge: NSObject, VortXAetherBridging {
     struct Load { let start: Double?; let autoplay: Bool; let live: Bool; let keepsPlayingInBackground: Bool }
     var loads: [Load] = []
+    var loadCompletions: [(NSError?) -> Void] = []
     var sidecars: [URL] = []
     var selections: [Int] = []
     var publishDuringStop = false
@@ -80,12 +81,15 @@ enum SubtitleFileFetcher {
     var rates: [Double] = []
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: NSNumber?, autoplay: Bool,
               completion: @escaping (NSError?) -> Void) {
+        requestedAudioDelaySeconds = nextDelay?() ?? 0
+        nextDelay = nil
         loads.append(Load(start: startPosition?.doubleValue, autoplay: autoplay, live: live,
                           keepsPlayingInBackground: keepsPlayingInBackground))
         isPaused = !autoplay
+        loadCompletions.append(completion)
         completion(nil)
     }
-    func cancelLoad() {}
+    func cancelLoad() { nextDelay = nil }
     func play() { plays += 1; isPaused = false }
     func pause() { isPaused = true }
     func stop() {
@@ -102,7 +106,14 @@ enum SubtitleFileFetcher {
     func setRate(_ rate: Double) { rates.append(rate) }
     var sizeModes: [String] = []
     func setVideoSize(_ mode: String) { sizeModes.append(mode) }
-    func setAudioDelay(_ seconds: Double) {}
+    var requestedAudioDelays = [Double]()
+    var requestedAudioDelaySeconds = 0.0
+    private var nextDelay: (() -> Double)?
+    func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double) { nextDelay = read }
+    func setAudioDelay(_ seconds: Double) {
+        requestedAudioDelays.append(seconds)
+        requestedAudioDelaySeconds = min(2, max(-2, seconds))
+    }
     var volume = 1.0
     var currentTime = 0.0
     var duration = 600.0
@@ -154,6 +165,14 @@ enum SubtitleFileFetcher {
 @MainActor final class AdmittedBridge: FakeAetherBridge {
     @objc func authoriseNextLoad(_ current: @escaping () -> Bool) { precondition(current()) }
 }
+@MainActor final class ReportingBridge: FakeAetherBridge {
+    var observations: [(VortXAetherSeekPhase, Double, Double) -> Void] = []
+    @objc func seekReporting(to seconds: Double, exact: Bool,
+        outcome: @escaping (VortXAetherSeekPhase, Double, Double) -> Void, completion: (() -> Void)?) {
+        observations.append(outcome)
+        seek(to: seconds, exact: exact, completion: completion)
+    }
+}
 @MainActor final class Delegate: MPVPlayerDelegate {
     var properties: [String] = []
     var positions: [PlayerTimePositionEvent] = []
@@ -192,6 +211,111 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        do {
+            VXProbe.enabled = true
+            var ms: UInt64 = 0
+            let trace = AetherPlaybackTrace(atLoad: true, now: { ms * 1_000_000 })
+            ms = 10
+            trace.firstFrame(route: "software")
+            ms = 64
+            trace.issue(1, input: .init(start: 60_000_000, reason: "skip-intro"), exact: true, target: 20, frontier: 16)
+            ms = 76
+            trace.observe(.began, target: 20, rendered: .nan)
+            ms = 109
+            trace.observe(.landed, target: 20, rendered: 19.75)
+            trace.advancing(19.75)
+            ms = 110
+            trace.advancing(19.8); trace.advancing(20)
+            ms = 117
+            trace.buffering(true)
+            ms = 119
+            trace.buffering(false)
+            let lines = VXProbe.records
+            check(lines.count == 7 && lines[0].contains("mount_ms=10")
+                && lines[1].contains("kind=skip exact=true frontier=beyond handler_ms=4")
+                && lines[2].contains("queue_ms=12") && lines[3].contains("elapsed_ms=49 engine_ms=33 offset_ms=-250")
+                && lines[4].contains("after_land_ms=1") && lines[5].contains("after_land_ms=8")
+                && lines[6].contains("stage=post-land-buffer-end buffer_ms=2"),
+                  "monotonic skip splits handler, queue, rendered, moving clock and later buffering")
+            trace.issue(2, input: .init(start: 1, reason: "private-format"), exact: false, target: 35, frontier: .nan)
+            trace.observe(.began, target: 35, rendered: .nan)
+            trace.observe(.landed, target: 35, rendered: .infinity)
+            trace.observe(.landed, target: 35, rendered: 35)
+            ms += 20_001
+            trace.buffering(true)
+            check(VXProbe.records.last?.contains("stage=rendered") == true
+                && VXProbe.records.filter { $0.contains("stage=rendered") }.count == 2
+                && !VXProbe.records.contains(where: { $0.contains("private-format") }),
+                  "invalid observations, late stalls and untrusted reasons never contaminate a skip trace")
+            trace.issue(3, input: nil, exact: true, target: 10, frontier: 6)
+            trace.observe(.began, target: 10, rendered: .nan)
+            trace.observe(.landed, target: 10, rendered: 10)
+            ms += 2
+            trace.buffering(true)
+            ms += 5
+            trace.buffering(false); trace.buffering(true); trace.buffering(false)
+            ms += 3
+            trace.advancing(10.1); trace.advancing(10.2)
+            let recovery = VXProbe.records.filter { $0.contains("seek=3 ") }
+            check(recovery.count == 6 && recovery.last?.contains("stage=advancing after_land_ms=10") == true,
+                  "buffer completion before a moving clock keeps the first advance and only one buffer pair")
+            VXProbe.enabled = false; VXProbe.records.removeAll()
+        }
+        do {
+            let fake = ReportingBridge(); AetherEngineLoader.next = fake
+            let controller = AetherEngineController()
+            let token = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            controller.seekExactly(to: 10)
+            check(fake.observations.isEmpty && VXProbe.records.isEmpty, "disabled diagnostics do not install seek observers")
+            VXProbe.enabled = true
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
+            fake.onBuffering?(true); fake.onBuffering?(false); fake.onFirstFrame?(); fake.onFirstFrame?()
+            check(VXProbe.records.filter { $0.contains("stage=first-frame ") }.count == 1
+                && !VXProbe.records.contains { $0.contains("stage=post-land") },
+                "startup gets one first frame and cannot be counted as a post-landing stall")
+            controller.seek(to: 25); controller.seekExactly(to: 25)
+            check(fake.observations.count == 2, "enabled diagnostics request real outcomes")
+            fake.observations[0](.began, 25, .nan); fake.observations[0](.landed, 25, 25)
+            fake.observations[1](.began, 25, .nan)
+            fake.onBuffering?(true); fake.onBuffering?(false)
+            fake.observations[1](.stalled, 25, .nan)
+            for _ in 0..<5 { await Task.yield() }
+            check(!VXProbe.records.contains { $0.contains("stage=rendered") || $0.contains("stage=post-land") },
+                  "completion, predecessor receipt and seek buffering do not imply landing or later stall")
+            fake.observations[1](.landed, 25, 25.125)
+            fake.onBuffering?(true); fake.onBuffering?(true); fake.onBuffering?(false)
+            for stage in ["stage=seek-stalled ", "stage=rendered ", "stage=post-land-buffer ", "stage=post-land-buffer-end "] {
+                check(VXProbe.records.filter { $0.contains(stage) }.count == 1, "independent bounded recording of \(stage)")
+            }
+            check(VXProbe.records.contains { $0.contains("offset_ms=125") }
+                && VXProbe.records.allSatisfy { !$0.contains("example.invalid") && !$0.contains("synthetic") },
+                "rendered offset measured without source data or untrusted route text")
+            controller.seek(to: 11)
+            let late = fake.observations.last
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
+            let count = VXProbe.records.count
+            late?(.began, 11, .nan); late?(.landed, 11, 11)
+            check(VXProbe.records.count == count, "delayed outcome after same-token replacement emits no timing")
+            VXProbe.enabled = false; VXProbe.records.removeAll()
+        }
+        do {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            controller.playDelegate = delegate
+            let token = controller.activeLoadToken
+            let frame = fake.onFirstFrame, time = fake.onTime, state = fake.onState
+            let buffer = fake.onBuffering, duration = fake.onDuration, range = fake.onBufferedPosition
+            let tracks = fake.onTracksChanged, text = fake.onSubtitleText
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
+            let initial = delegate.properties
+            frame?(); time?(111); state?(.ended, nil); buffer?(true); duration?(222); range?(150); tracks?()
+            text?("stale"); fake.loadCompletions[0](NSError(domain: "old", code: 5))
+            check(delegate.properties == initial && controller.subtitleOverlay.text == nil,
+                  "captured runtime callbacks cannot cross a same-token retry after it starts")
+            fake.onTime?(1)
+            check(delegate.positions.last?.positionSettled == false, "retired frame cannot settle a reused token")
+            fake.onFirstFrame?(); fake.onTime?(2)
+            check(controller.admittedProgressPosition(2, owner: token) == 2, "replacement owns its own progress")
+        }
         for protected in [false, true] {
             let fake = AdmittedBridge(); AetherEngineLoader.next = fake
             let controller = AetherEngineController(), delegate = Delegate()
@@ -445,6 +569,78 @@ enum SubtitleFileFetcher {
             check(controller.playbackMetadataFacts().pills.isEmpty, "retired metadata cannot describe a successor surface")
             check(controller.chapters().isEmpty && controller.mediaSummary().width == 0 && !controller.hdrAvailable,
                   "retired chapters, summary and HDR capabilities fail closed")
+        }
+        do {
+            let (controller, fake) = fresh()
+            let load = controller.activeLoadToken!
+            fake.activeAudioTrackID = 0
+            check(controller.audioDelayReading(for: load) == nil, "audio sync waits for a presented frame")
+            fake.onFirstFrame?()
+            let first = controller.audioDelayReading(for: load)
+            check(first?.track == 0 && first?.seconds == 0, "the first audio track can use a zero-based index")
+            check(controller.requestAudioDelay(0.4, whileCurrent: { true }), "current viewer can adjust audio")
+            controller.setAudioDelay(.nan)
+            check(fake.requestedAudioDelays == [0.4] && controller.audioDelayReading(for: load)?.seconds == 0.4,
+                  "the menu uses the last finite request for this load")
+            fake.activeAudioTrackID = nil
+            check(controller.audioDelayReading(for: load) == nil, "no selected audio has no sync controls")
+            fake.activeAudioTrackID = 1
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: load)
+            fake.onFirstFrame?()
+            let retry = controller.audioDelayReading(for: load)
+            check(retry?.entry != first?.entry && retry?.seconds == 0.4 && retry?.track == 1,
+                  "a retry keeps the request and retires the old control")
+            check(fake.requestedAudioDelaySeconds == 0.4 && fake.requestedAudioDelays == [0.4],
+                  "the retry opens with the requested delay without a second live adjustment")
+            let next = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            fake.onFirstFrame?()
+            check(controller.audioDelayReading(for: load) == nil && controller.audioDelayReading(for: next)?.seconds == 0,
+                  "another load does not display the previous request")
+            controller.invalidateLoadToken()
+            controller.setAudioDelay(0.9)
+            check(controller.audioDelayReading(for: next) == nil && fake.requestedAudioDelays == [0.4],
+                  "a retired player cannot accept delay changes")
+        }
+        do {
+            let (controller, fake) = fresh()
+            let load = controller.activeLoadToken!
+            final class Owner { var current = true }
+            let owner = Owner()
+            fake.activeAudioTrackID = 1
+            fake.onFirstFrame?()
+            check(controller.requestAudioDelay(-2.1, whileCurrent: { owner.current }) &&
+                  fake.requestedAudioDelays == [-2], "live requests respect the engine limit")
+            fake.requestedAudioDelaySeconds = -1.5
+            check(controller.audioDelayReading(for: load)?.seconds == -1.5,
+                  "the reported session option takes precedence over the previously issued request")
+            owner.current = false
+            check(!controller.requestAudioDelay(1, whileCurrent: { owner.current }),
+                  "a retired viewer cannot issue a live change")
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: load)
+            fake.onFirstFrame?()
+            check(fake.requestedAudioDelaySeconds == 0 && fake.requestedAudioDelays == [-2],
+                  "a retired viewer cannot carry audio delay into a retry")
+            _ = controller.requestAudioDelay(0.7, whileCurrent: { true })
+            _ = controller.requestAudioDelay(0, whileCurrent: { true })
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: load)
+            fake.onFirstFrame?()
+            check(fake.requestedAudioDelaySeconds == 0 && fake.requestedAudioDelays == [-2, 0.7, 0],
+                  "reset discards the pending offset without an extra seek on retry")
+            _ = controller.requestAudioDelay(0.2, whileCurrent: { true })
+            controller.prepareAudioDelayRecovery(from: load)
+            controller.nextNativeMediaAdmission = { false }
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(controller.activeLoadToken == load && fake.requestedAudioDelaySeconds == 0.2,
+                  "a refused recovery leaves the playing session alone")
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            fake.onFirstFrame?()
+            check(fake.requestedAudioDelaySeconds == 0,
+                  "a refused recovery consumes its one-use request before another media load")
+            _ = controller.requestAudioDelay(0.3, whileCurrent: { true })
+            controller.prepareAudioDelayRecovery(from: load)
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.requestedAudioDelaySeconds == 0,
+                  "a stale owner cannot authorise delay recovery from a different load")
         }
         do {
             let (controller, fake) = fresh()

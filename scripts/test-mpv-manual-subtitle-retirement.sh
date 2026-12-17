@@ -162,7 +162,15 @@ if (supportsAlignment) {
     throw new Error('Historical external intent must reserve the independent revisions in one update');
   }
   for (const marker of ['    func invalidateLoadToken()', '    func loadFile(\n', '    private func loadFile(\n']) {
-    if (!declaration(controller, marker).includes('retireSubtitleAlignment()')) throw new Error('Missing load retirement: ' + marker);
+    const load = declaration(controller, marker);
+    if (!load.includes('retireSubtitleAlignment()')) throw new Error('Missing load retirement: ' + marker);
+    if (ref === 'current') {
+      const statements = load.slice(load.indexOf('{') + 1).split('\n')
+        .map(line => line.trim()).filter(line => line && !line.startsWith('//'));
+      if (statements[0] !== 'native.retireContributionLoad()' || statements[1] !== 'retireSubtitleAlignment()') {
+        throw new Error('Retire captions before resetting presentation or redirecting a multipart load: ' + marker);
+      }
+    }
   }
 }
 // Off keeps the track selected and hides it. mpv keeps `sid` across `loadfile` while the track layout is unchanged,

@@ -7,6 +7,26 @@ import Foundation
         func check(_ name: String, _ condition: @autoclosure () -> Bool) {
             if !condition() { failures += 1; print("FAIL: \(name)") }
         }
+        func title(_ value: String?) -> String {
+            GoogleCastPlaybackPolicy.catalogueTitle(value, libraryID: "series-id", videoID: "episode-id")
+        }
+        check("show the catalogue name", title(" Show ") == "Show")
+        for hidden: String? in [nil, "", "series-id", "episode-id", "https://host/link", "Magnet:link",
+                                "Header\nValue", "A\u{202E}B", String(repeating: "x", count: 121)] {
+            check("omit identifiers and links from receiver titles", title(hidden) == "VortX")
+        }
+        let show = GoogleCastEpisode(isSeries: true, season: 0, episode: 6)
+        check("Cast preserves specials", show?.season == 0 && show?.episode == 6)
+        check("a series without numbers still casts as television",
+              GoogleCastEpisode(isSeries: true, season: nil, episode: nil) != nil)
+        check("a movie cannot inherit episode numbers",
+              GoogleCastEpisode(isSeries: false, season: 2, episode: 3) == nil)
+        let malformed = GoogleCastEpisode(isSeries: true, season: -1, episode: 0)
+        check("omit invalid numbers", malformed != nil && malformed?.season == nil && malformed?.episode == nil)
+        let oversized = GoogleCastEpisode(isSeries: true, season: Int.max, episode: Int.max)
+        check("omit numbers outside the receiver integer range", oversized?.season == nil && oversized?.episode == nil)
+        let absolute = GoogleCastEpisode(isSeries: true, season: nil, episode: 173)
+        check("keep an explicit absolute number", absolute?.season == nil && absolute?.episode == 173)
         let server = URL(string: "http://192.168.1.20:11470")!
         let hash = String(repeating: "a", count: 40)
         let torrent = server.appendingPathComponent("\(hash)/3")
@@ -62,6 +82,10 @@ import Foundation
                   url: url, isTorrent: false, isUsenet: false, requestHeaders: nil))
         }
         check("credentials cannot leave as URL userinfo", !ReceiverURLPolicy.permits(URL(string:"https://user:secret@cdn.example/a.mp4")!))
+        for (audio, video, allowed) in [(true, false, false), (true, true, true), (false, true, true), (false, false, true)] {
+            check("receiver offering audio \(audio) and video \(video)",
+                  GoogleCastFormatPolicy.canSendVideo(audioOut: audio, videoOut: video) == allowed)
+        }
         check("Matroska MIME beats misleading extension", GoogleCastFormatPolicy.contentType(responseType:"video/x-matroska", url:URL(string:"https://cdn.example/movie.mp4")!) == nil)
         check("HLS MIME accepted", GoogleCastFormatPolicy.contentType(responseType:"application/vnd.apple.mpegurl", url:URL(string:"https://cdn.example/stream")!) != nil)
         var state = GoogleCastPlaybackPolicy()
@@ -79,6 +103,20 @@ import Foundation
               echoedOwner: owner.uuidString, onCurrentSession: true, onBoundClient: false))
         check("unrelated session cannot publish", !state.sample(owner: other, position: 100, duration: 600))
         check("owned position observed", state.sample(owner: owner, position: 52, duration: 600))
+        var taps = state
+        check("first press starts from the receiver", taps.relativeTarget(by: 10) == 62)
+        check("first pending jump", taps.seek(62))
+        check("next press starts at the requested time", taps.relativeTarget(by: 10) == 72)
+        check("second pending jump", taps.seek(72))
+        check("earlier response cannot acknowledge the later jump",
+              !taps.sample(owner: owner, position: 62, duration: 600) && taps.confirmedPosition == 52)
+        check("reverse while waiting", taps.relativeTarget(by: -10) == 62)
+        check("position limits", taps.relativeTarget(by: -500) == 0 && taps.relativeTarget(by: 600) == 600)
+        check("reject non-finite steps", taps.relativeTarget(by: .nan) == nil && taps.relativeTarget(by: .infinity) == nil)
+        check("next step moves from the actual landing", taps.sample(owner: owner, position: 73, duration: 600)
+              && taps.relativeTarget(by: 10) == 83)
+        taps.retire()
+        check("no target for retired load", taps.relativeTarget(by: 10) == nil)
         check("explicit seek accepted", state.seek(200))
         check("stale pre-seek sample ignored", !state.sample(owner: owner, position: 53, duration: 600))
         check("disconnect preserves requested seek", state.resumePosition == 200 && state.confirmedPosition == 52)
@@ -205,6 +243,25 @@ import Foundation
 
         typealias Captions = GoogleCastCaptionPolicy
         let chosen = Captions.Selection.primary(id: 2, revision: 4, language: "en", title: "English")
+        let route = UUID(), preview = UUID()
+        let permission = GoogleCastLoadApproval(owner: owner, binding: route, preview: preview)
+        func allows(owner current: UUID, binding: UUID, selected: UUID?, sameSession: Bool = true,
+                    sameClient: Bool = true, sharing: Bool = true) -> Bool {
+            permission.permits(owner: current, binding: binding, currentSession: sameSession, currentClient: sameClient,
+                               selected: selected, sharing: sharing)
+        }
+        check("only this selected receiver and viewer preview can receive both addresses",
+              allows(owner: owner, binding: route, selected: preview) &&
+              !allows(owner: other, binding: route, selected: preview) &&
+              !allows(owner: owner, binding: UUID(), selected: preview) &&
+              !allows(owner: owner, binding: route, selected: preview, sameSession: false) &&
+              !allows(owner: owner, binding: route, selected: preview, sameClient: false) &&
+              !allows(owner: owner, binding: route, selected: UUID()) &&
+              !allows(owner: owner, binding: route, selected: nil) &&
+              allows(owner: owner, binding: route, selected: nil, sharing: false))
+        check("a video-only approval cannot be upgraded later",
+              !GoogleCastLoadApproval(owner: owner, binding: route, preview: nil).permits(owner: owner, binding: route,
+                  currentSession: true, currentClient: true, selected: nil, sharing: true))
         let english = Captions.Track(id: 11, kind: .caption, language: "EN", title: "English")
         let audio = Captions.Track(id: 13, kind: .other)
         let otherText = Captions.Track(id: 15, kind: .text)
@@ -215,6 +272,63 @@ import Foundation
                                    tracks: tracks ?? [english, audio], active: active)
         }
         let french = Captions.Selection.primary(id: 8, revision: 5, language: "fr", title: "French")
+        let publicTrack = Captions.Track(id: 16, kind: .shared)
+        let approved = Captions.Selection.shared(preview)
+        check("only a current, active, echoed public caption is confirmed",
+              offer(approved, tracks: [audio, publicTrack], active: [13, 16]) == .active &&
+              offer(approved, tracks: [audio, publicTrack], active: [13]) == .unavailable &&
+              offer(approved, tracks: [audio, otherText], active: [13, 15]) == .unavailable &&
+              offer(approved, tracks: [audio, publicTrack], active: [13, 16], current: .shared(UUID())) == .unavailable &&
+              offer(approved, tracks: [audio, publicTrack], active: [13, 16], current: .off) == .off)
+        var handoff = GoogleCastPlaybackPolicy()
+        let waiting = offer(approved, tracks: [audio, publicTrack], active: [13])
+        let confirmed = offer(approved, tracks: [audio, publicTrack], active: [13, 16])
+        func step(_ action: Captions.Action, at uptime: Double, local: Double = 1, remote: Double = 1,
+                  paused: Bool = true, receiverPaused: Bool = true) -> GoogleCastPlaybackPolicy.InitialCaptionStep {
+            handoff.initialCaptionStep(action, localPosition: local, localPaused: paused,
+                receiverPosition: remote, receiverPaused: receiverPaused, at: uptime)
+        }
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a staged video without the requested track keeps playback local",
+              step(waiting, at: 104) == .wait && handoff.initialCaptionDeadline == 114)
+        check("a receiver that starts unapproved audio is stopped",
+              step(waiting, at: 104, paused: false, receiverPaused: false) == .reject)
+        handoff.suspend(at: 105)
+        check("a suspended receiver cannot release Play", step(confirmed, at: 106, paused: false) == .reject)
+        handoff.resume()
+        check("reconnect and repeated incomplete statuses cannot extend the first confirmation window",
+              step(.off, at: 111) == .wait && step(offer(), at: 113) == .wait &&
+              handoff.initialCaptionDeadline == 114 && step(confirmed, at: 114) == .reject)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a late first status cannot extend the load timeout",
+              step(waiting, at: 159) == .wait && handoff.initialCaptionDeadline == 160 &&
+              step(confirmed, at: 160) == .reject)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("an exact track echo completes handoff once and allows later receiver changes",
+              step(waiting, at: 101) == .wait && step(confirmed, at: 110.99) == .transfer &&
+              handoff.initialCaptionDeadline == nil && step(.off, at: 180) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("play once from the viewer's current point, then require aligned playing evidence",
+              step(confirmed, at: 106, local: 7, paused: false) == .align(position: 7, paused: false) &&
+              step(confirmed, at: 107, local: 8, paused: false) == .wait &&
+              step(confirmed, at: 108, local: 9, remote: 9, paused: false, receiverPaused: false) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a moved paused playhead is aligned without starting audio",
+              step(confirmed, at: 103, local: 4) == .align(position: 4, paused: true) &&
+              step(confirmed, at: 104, local: 4) == .wait && step(confirmed, at: 105, local: 4, remote: 4) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a late Play cannot override pause, wrong progress or lost captions",
+              step(confirmed, at: 103, paused: false) == .align(position: 1, paused: false) &&
+              step(confirmed, at: 104) == .reject &&
+              step(confirmed, at: 104, remote: 9, paused: false, receiverPaused: false) == .reject &&
+              step(waiting, at: 104, paused: false, receiverPaused: false) == .reject)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 180)
+        handoff.retire()
+        check("retirement discards the pending caption", handoff.initialCaptionDeadline == nil &&
+              step(confirmed, at: 181, paused: false) == .reject)
+        handoff.begin(owner: other, position: 1, duration: 50)
+        check("video-only approval and manual receiver offers do not require track confirmation",
+              step(waiting, at: 200) == .transfer && step(offer(), at: 200) == .transfer)
         for active in [[13], [13, 11]] {
             check("a selection changed during connection cannot publish an old offer or active claim",
                   offer(active: active, current: .off) == .off &&
@@ -225,6 +339,8 @@ import Foundation
         check("only the receiver's own matching caption ID joins the active audio",
               offer() == .offer(owner: owner, ids: [13, 11]))
         check("an already active caption stays untouched", offer(active: [11, 13]) == .active)
+        check("a receiver reporting several active text tracks cannot confirm a single choice",
+              offer(tracks: [english, otherText, audio], active: [11, 13, 15]) == .unavailable)
         check("a different active text track is never replaced silently",
               offer(tracks: [english, otherText, audio], active: [13, 15]) == .unavailable)
         check("explicit Off and local-only subtitles never offer a remote change",

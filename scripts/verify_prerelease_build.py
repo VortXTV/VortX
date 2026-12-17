@@ -29,10 +29,10 @@ def load_tool(name):
 
 direct = load_tool("verify-ci-direct-beta")
 aether = load_tool("verify-protected-apple-aether")
-# Only reuse the frozen test rosters, native revision and receipt schemas from the last
-# reviewed engine. Never pass this baseline to any tag, ref, release or run lookup.
+# Only the job step names come from the previous release. All evidence belongs to this tag.
 BASELINE = direct.NATIVE_058_BETA2_TAG
-ENGINE = direct.expected_engine(BASELINE)
+CURRENT = direct.NATIVE_058_BETA3_TAG
+ENGINE = direct.receipt_engine(CURRENT)
 
 
 def expected_inputs(lane, tag, rid):
@@ -50,7 +50,7 @@ def validate_inputs(lane, tag, rid, actual):
 
 def reviewed_tag(tag):
     assets.version(tag)
-    require(aether.PACKAGES_BY_REF.get("refs/tags/" + tag) == aether.AETHER_7_82,
+    require(tag == CURRENT and aether.PACKAGES_BY_REF.get("refs/tags/" + tag) == aether.AETHER_7_82,
             "missing or unsupported reviewed Aether package map for this exact future tag")
 
 
@@ -62,8 +62,8 @@ def source_build(tag, project, gradle):
     targets = sections[1].split("\nschemes:\n", 1)[0]
     blocks = re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", targets, re.M | re.S)
     builds = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([1-9][0-9]*)"?\s*$', project, re.M)
-    require(len(builds) == len(names) and len(set(builds)) == 1 and int(builds[0]) > 306,
-            "all Apple targets require the same future build")
+    require(len(builds) == len(names) and len(set(builds)) == 1 and int(builds[0]) == 307,
+            "all Apple targets require build 307")
     for name in names:
         block = [body for target, body in blocks if target == name]
         require(len(block) == 1 and re.findall(r'^\s*MARKETING_VERSION:\s*"?([0-9.]+)"?\s*$', block[0], re.M) == [version]
@@ -94,6 +94,9 @@ def source_contract(tag, source):
                      "scripts/verify-ci-direct-beta.py", "scripts/verify-protected-apple-aether.py",
                      "scripts/verify-native-apple-package.py", "scripts/verify-apple-direct-test-release.py",
                      "scripts/run-protected-account-backup-abi.py",
+                     "scripts/verify-native-engine-abi.sh", "scripts/verify-native-android-artifacts.sh",
+                     "scripts/test-native-android-artifact-content.py", "scripts/test-android-native-sync-host.sh",
+                     "android/native-sync-hosted.init.gradle", "android/owner-history-hosted.init.gradle",
                      "scripts/verify-android-release-signing.sh", "scripts/verify-android-release-version.sh"):
             require(git("show", f"{source}:{path}") == (ROOT / path).read_bytes(),
                     f"tag differs from trusted release tooling at {path}")
@@ -191,15 +194,15 @@ def verify_android(plan, files, directory, gate, steps, log):
                               direct.BETA12_ANDROID_GATE, direct.BETA12_ANDROID_EVIDENCE,
                               direct.BETA13_ANDROID_BACKUP_CAS, direct.BETA14_ANDROID_REGRESSIONS,
                               "Build release APKs and Play bundle"))
-    classes, _, executed, real = direct.jni_tables(BASELINE)
+    classes, _, executed, real = direct.jni_tables(CURRENT)
     marker = (f"Verified exact JUnit XML: {executed} executed, {real} real-JNI-required cases; "
               "zero skips/failures/errors")
     direct.unique_step_marker(log, steps[direct.BETA12_ANDROID_GATE], "Verified exact JUnit XML:", re.escape(marker))
     names = {f"test-results/testPlayDebugUnitTest/TEST-{key}.xml" for key in classes}
     names |= {"reports/native-sync-host/host-jni.json", "reports/native-sync-host/host-jni-accepted.json"}
     evidence = gate("VortX-Android-native-sync-host-tests", names, direct.BETA12_ANDROID_EVIDENCE)
-    direct.protected_android_gate(evidence, BASELINE, plan["source"])
-    direct.android_regression_proof(log, steps[direct.BETA14_ANDROID_REGRESSIONS], BASELINE)
+    direct.protected_android_gate(evidence, CURRENT, plan["source"])
+    direct.android_regression_proof(log, steps[direct.BETA14_ANDROID_REGRESSIONS], CURRENT)
     direct.unique_step_marker(log, steps[direct.BETA13_ANDROID_BACKUP_CAS], "Verified protected Android backup CAS:",
                               r"Verified protected Android backup CAS: 16 cases; XML SHA256 [0-9a-f]{64}")
     direct.checksums(directory / "SHA256SUMS-android.txt", files)
@@ -310,7 +313,7 @@ def verify_apple(plan, files, directory, gate, steps, log):
     abi = gate(f"VortX-account-backup-abi-evidence-{plan['run']}-{plan['attempt']}",
                {"gate.json", "eligibility.json", "workflow-step.json", "converter.json", "service.json", "restore.json"},
                direct.BETA12_APPLE_EVIDENCE)
-    proof = direct.protected_apple_gate(abi, pointer, BASELINE, source)
+    proof = direct.protected_apple_gate(abi, pointer, CURRENT, source)
     inputs = direct.read_json(directory / "native-build-inputs.json")
     index = {(row["kind"], row.get("slice"), row.get("target")): direct.sha(row["sha256"]) for row in inputs["inputs"]}
     required = {(kind, arch, None) for kind in ("header", "engine") for arch in helper.NATIVE.ENGINE_SLICES.values()}

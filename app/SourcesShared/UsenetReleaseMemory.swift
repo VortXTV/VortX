@@ -1,20 +1,10 @@
 import CryptoKit
 import Foundation
 
-/// What this device remembers about usenet releases it tried: a release whose articles were missing on every
-/// provider (dead, for 30 days) and a release that played (for 14 days). The ranker sorts known-dead rows last
-/// and labels both kinds; nothing is ever hidden.
-///
-/// A release is one post, however many NZB links reach it. An engine that advertises release outcomes returns
-/// the post's hash with every create, so a second indexer's link to the same post shares a played mark once the
-/// engine has read it. Without a hash a verdict is kept for the link alone.
-///
-/// Such an engine keeps its own book of dead and played releases (`POST /nzb/outcomes`). Its answers for the
-/// links of an open source list are held here in memory only, never saved. A row lists every mirror of its
-/// release: it reads played when the engine holds a played verdict for any of them, and dead only when every
-/// mirror the engine answered for is dead, from the engine's answer for that very link (a dead hint, another NZB
-/// of the post was dead, is never read as dead). A play this device saw after the engine's dead verdict (through
-/// TorBox) still reads played. Without an engine verdict, this device's own marks decide.
+/// A direct missing verdict can retire a playback mark. A hint about another listing never does.
+/// The legacy memory shares marks by post. When releaseOutcomes is enabled, the engine can only say
+/// that a listing opened. Playback started requires a rendered frame for the exact indexed native create.
+/// Only a matching row can read the proof. Every mirror must be missing to sink that row.
 ///
 /// Per device, never synced. Only digests are saved: an NZB link can carry an indexer API key, so neither a
 /// link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed
@@ -25,10 +15,19 @@ import Foundation
 /// never block on disk, and no thread ever waits on a save while holding the memory's lock (see `scheduleSave`).
 final class UsenetReleaseMemory: @unchecked Sendable {
     enum Verdict: String, Codable, Sendable {
-        case dead, played
+        case dead, played, opened
     }
 
-    static let shared = UsenetReleaseMemory(defaults: .standard)
+    static let shared: UsenetReleaseMemory = {
+        #if canImport(VortxEngine) && !VORTX_NO_EMBEDDED_SERVER && (VORTX_ENGINE_SERVER || os(macOS))
+        // The package marker establishes local support. Each create still negotiates its own wire format.
+        let features = ProtectedNzbControl.linked() == nil ? 0 : ProtectedNzbControl.protectedFeatures
+        return UsenetReleaseMemory(defaults: .standard, nativeFeatures: features,
+                                   enabled: RemoteConfig.serverSnapshot.isFeatureOn("releaseOutcomes", default: true))
+        #else
+        return UsenetReleaseMemory(defaults: .standard, nativeFeatures: 0)
+        #endif
+    }()
     static let storeKey = "vortx.usenetReleaseMemory.v1"
     /// The engine forget owed since the last account boundary: that boundary's token, saved before the engine is
     /// asked. Owed while it differs from `engineForgetPaidKey`. Neither key is ever purged with the memory.
@@ -55,6 +54,15 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     fileprivate struct Record: Codable, Equatable, Sendable {
         var verdict: Verdict
         var at: TimeInterval
+        // Only frame records have these link digest -> post digest pairs. Empty means unidentified.
+        var bindings: [String: String]?
+
+        func contradicted(by posts: [String: String], gaps: [String: TimeInterval] = [:]) -> Bool {
+            bindings?.contains { key, post in
+                if let named = posts[key], named != post { return true }
+                return (gaps[key] ?? -.infinity) >= at.rounded(.down)
+            } == true
+        }
     }
 
     fileprivate struct Link: Codable, Equatable, Sendable {
@@ -117,11 +125,29 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         fileprivate let engine: [String: EngineVerdict?]
         let revision: Int
         fileprivate weak var lifetime: Lifetime?
+        fileprivate(set) var releaseOutcomes = false
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        fileprivate var owner: ProtectedNzbSession.History?
+        #endif
 
-        var isEmpty: Bool { lifetime == nil || (state.releases.isEmpty && !engine.values.contains { $0 != nil }) }
+        var isEmpty: Bool {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            if let owner, !owner.isCurrent() { return true }
+            #endif
+            return lifetime == nil || (state.releases.isEmpty && !engine.values.contains { $0 != nil })
+        }
 
-        func verdict(forNZBURLs urls: [String], now: Date = Date(), includesMissing: Bool = true) -> Verdict? {
+        func verdict(forNZBURLs urls: [String], now: Date = Date(), includesMissing: Bool = true,
+                     fileIdx: Int? = nil) -> Verdict? {
             guard !isEmpty else { return nil }
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            // A shared link is not evidence for a row with its own add-on route.
+            if owner != nil && !includesMissing { return nil }
+            #endif
+            if releaseOutcomes {
+                return UsenetReleaseMemory.scopedVerdict(in: state, engine: engine, keys: Set(urls.map(UsenetReleaseMemory.linkKey)),
+                                                         fileIdx: fileIdx, at: now.timeIntervalSince1970, includesMissing: includesMissing)
+            }
             return UsenetReleaseMemory.verdict(in: state, engine: engine, keys: urls.map(UsenetReleaseMemory.linkKey),
                                                now: now, includesMissing: includesMissing)
         }
@@ -137,23 +163,186 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Entries live until the request finishes, the link is opened, or a reset.
     private var pending: [String: UUID] = [:]
     private var changes = 0
+    private let canScope: Bool
+    private var scoped: Bool
+    // A short-lived admission binds an actual indexed native create to the player's exact mount.
+    // Keep the digest only. An automatic or relaxed selector cannot prove the original file index.
+    private struct FrameAdmission {
+        let key: String
+        let bindings: [String: String]
+    }
+    private var frameAdmissions: [SHA256.Digest: FrameAdmission] = [:]
+
+    #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+    /// The local control's owner memory and the legacy disk store have
+    /// independent erase receipts. Never merge their marks, posts or frames.
+    private struct OwnerBook {
+        let proof: ProtectedNzbSession.History
+        var answers: [String: EngineVerdict?] = [:]
+        var posts: [String: String] = [:]
+        var frames = State()
+        var admissions: [SHA256.Digest: FrameAdmission] = [:]
+
+        mutating func reconcile(posts: [String: String], gaps: [String: TimeInterval] = [:]) {
+            admissions = admissions.filter { _, admission in
+                !admission.bindings.contains { key, old in posts[key].map { $0 != old } == true }
+            }
+            frames.releases = frames.releases.filter { !$0.value.contradicted(by: posts, gaps: gaps) }
+        }
+    }
+    private var book: OwnerBook?
+
+    // A provider save can retire the session even when the saved endpoints
+    // are identical. Advance the revision used to publish detached rankings.
+    // Never enter profile, credential or remote settings locks under `lock`.
+    private func dropRetiredBook() -> Bool {
+        guard let proof = lock.withLock({ book?.proof }), !proof.isCurrent() else { return false }
+        return lock.withLock {
+            guard book?.proof == proof else { return false }
+            book = nil
+            engine.lifetime = Lifetime()
+            changes &+= 1
+            return true
+        }
+    }
+
+    func acceptsOwnerLookup(keys: [String], generation: Int, id: UUID) -> Bool {
+        lock.withLock { scoped && engine.generation == generation && keys.allSatisfy { pending[$0] == id } }
+    }
+
+    func applyOwnerAnswers(_ answers: [EngineAnswer], proof: ProtectedNzbSession.History,
+                           generation: Int, lookup: UUID) -> Bool {
+        guard proof.isCurrent(), answers.count <= Self.engineCapacity else { return false }
+        let keyed = answers.map { (Self.linkKey($0.nzbURL), $0) }
+        let changed: Bool? = lock.withLock {
+            guard scoped, generation == engine.generation, proof.attached, !keyed.isEmpty,
+                  keyed.allSatisfy({ pending[$0.0] == lookup }) else { return nil }
+            if book?.proof != proof { book = OwnerBook(proof: proof) }
+            guard var next = book else { return nil }
+            if max(next.answers.count, next.posts.count) + keyed.count > Self.engineCapacity {
+                next.answers.removeAll()
+                next.posts.removeAll()
+            }
+            var gaps: [String: TimeInterval] = [:]
+            var posts: [String: String] = [:]
+            for (key, answer) in keyed {
+                pending[key] = nil
+                engine.stale.remove(key)
+                let post = answer.postHash.flatMap(Self.postKey)
+                if let old = next.answers[key] ?? nil, old.verdict == .dead,
+                   next.posts[key] == post, answer.verdict != nil, answer.at <= old.at { continue }
+                if let post { posts[key] = post }
+                next.posts[key] = post
+                if answer.verdict == .dead { gaps[key] = answer.at }
+                if let verdict = answer.verdict {
+                    next.answers[key] = EngineVerdict(verdict: verdict, at: answer.at, expires: answer.expires)
+                } else { next.answers[key] = nil }
+            }
+            next.reconcile(posts: posts, gaps: gaps)
+            let changed = book?.answers != next.answers || book?.frames != next.frames
+            book = next
+            if changed { engine.lifetime = Lifetime(); changes &+= 1 }
+            return changed
+        }
+        if changed == true { NotificationCenter.default.post(name: Self.didChange, object: nil) }
+        return changed != nil && proof.isCurrent()
+    }
+
+    /// A create is a reason to check the saved book again, never an outcome.
+    func ownerAttempt(_ proof: ProtectedNzbSession.History, generation: Int, nzbURLs: [String],
+                      playbackURL: String? = nil, fileIdx: Int? = nil, postHash: String? = nil) {
+        guard proof.isCurrent() else { return }
+        let keys = Set(nzbURLs.map(Self.linkKey))
+        let changed = lock.withLock {
+            guard scoped, generation == engine.generation, proof.attached else { return false }
+            if book?.proof != proof { book = OwnerBook(proof: proof) }
+            // A single returned identity cannot identify every submitted mirror.
+            // It only binds a mount. A lookup still has to supply any verdict.
+            if playbackURL != nil, keys.count == 1, let link = keys.first,
+               let post = postHash.flatMap(Self.postKey), book?.posts[link] != post {
+                book?.reconcile(posts: [link: post])
+                book?.answers[link] = nil
+                book?.posts[link] = post
+            }
+            for key in keys {
+                pending[key] = nil
+                engine.stale.insert(key)
+                if (book?.answers[key] ?? nil)?.verdict != .dead { book?.answers[key] = nil }
+            }
+            if let playbackURL, let key = Self.frameKey(keys: keys, fileIdx: fileIdx) {
+                let bindings = Dictionary(uniqueKeysWithValues: keys.map { ($0, book?.posts[$0] ?? "") })
+                if (book?.admissions.count ?? 0) >= 32 { book?.admissions.removeAll() }
+                book?.admissions[SHA256.hash(data: Data(playbackURL.utf8))] = FrameAdmission(key: key, bindings: bindings)
+            }
+            engine.lifetime = Lifetime()
+            changes &+= 1
+            return true
+        }
+        if changed { NotificationCenter.default.post(name: Self.didChange, object: nil) }
+    }
+    #endif
+
+    var releaseOutcomes: Bool { lock.withLock { scoped } }
+
+    func setReleaseOutcomes(_ requested: Bool) {
+        let enabled = requested && canScope
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        // RemoteConfig can close the protected gate without changing this flag.
+        if dropRetiredBook() { NotificationCenter.default.post(name: Self.didChange, object: nil) }
+        #endif
+        let changed = lock.withLock {
+            guard scoped != enabled else { return false }
+            scoped = enabled
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            book = nil
+            #endif
+            pending.removeAll()
+            frameAdmissions.removeAll()
+            engine.answers.removeAll()
+            engine.stale.removeAll()
+            engine.generation &+= 1
+            engine.lifetime = Lifetime()
+            changes &+= 1
+            return true
+        }
+        if changed { NotificationCenter.default.post(name: Self.didChange, object: nil) }
+    }
     /// Saves run here, one at a time and in order, outside `lock`.
     private let saver = DispatchQueue(label: "vortx.usenetReleaseMemory.save", qos: .utility)
     /// The revision the last save wrote. Read and written only on `saver`.
     private var savedRevision = 0
 
-    init(defaults: UserDefaults) {
+    init(defaults: UserDefaults, nativeFeatures: UInt32? = nil, enabled: Bool = true) {
+        // Standalone memories have no installed package. They opt into the stricter policy explicitly.
+        canScope = nativeFeatures.map { $0 <= 7 && $0 & 1 == 1 } ?? true
+        scoped = nativeFeatures != nil && canScope && enabled
         self.defaults = defaults
         state = Self.load(defaults)
         engine = Engine(forgetOwed: Self.loadForgetOwed(defaults))
     }
 
-    var revision: Int { lock.withLock { changes } }
+    var revision: Int {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        _ = dropRetiredBook()
+        #endif
+        return lock.withLock { changes }
+    }
     /// This device's own marks plus the engine verdicts the open lists were told about.
-    var recordCount: Int { lock.withLock { state.releases.count + engine.answers.values.filter { $0 != nil }.count } }
+    var recordCount: Int {
+        let view = snapshot()
+        return view.isEmpty ? 0 : view.state.releases.count + view.engine.values.filter { $0 != nil }.count
+    }
 
     func snapshot() -> Snapshot {
-        lock.withLock { Snapshot(state: state, engine: engine.answers, revision: changes, lifetime: engine.lifetime) }
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if VortxNativeServer.protectedSession != nil {
+            return lock.withLock {
+                Snapshot(state: book?.frames ?? State(), engine: book?.answers ?? [:], revision: changes,
+                         lifetime: engine.lifetime, releaseOutcomes: scoped, owner: book?.proof)
+            }
+        }
+        #endif
+        return lock.withLock { Snapshot(state: state, engine: engine.answers, revision: changes, lifetime: engine.lifetime, releaseOutcomes: scoped) }
     }
 
     func verdict(forNZBURLs urls: [String], now: Date = Date()) -> Verdict? {
@@ -165,8 +354,73 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         record(.dead, nzbURLs: nzbURLs, postHash: postHash, now: now)
     }
 
-    /// The release played on this device.
+    private func frameBindings(_ keys: Set<String>, in state: State) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: keys.map { key in
+            (key, engine.posts[key].flatMap(Self.postKey) ?? state.links[key]?.post ?? "")
+        })
+    }
+
+    func admitFirstFrame(playbackURL: String, nzbURLs: [String], fileIdx: Int?, generation: Int) {
+        guard !playbackURL.isEmpty, releaseOutcomes else { return }
+        let mount = SHA256.hash(data: Data(playbackURL.utf8))
+        let keys = Set(nzbURLs.map(Self.linkKey))
+        lock.withLock {
+            guard scoped, generation == engine.generation else { return }
+            if frameAdmissions.count >= 32 { frameAdmissions.removeAll() }
+            frameAdmissions[mount] = Self.frameKey(keys: keys, fileIdx: fileIdx).map {
+                FrameAdmission(key: $0, bindings: frameBindings(keys, in: state))
+            }
+        }
+    }
+
+    func recordFirstFrame(playbackURL: String, nzbURLs: [String], fileIdx: Int?, now: Date = Date()) {
+        let mount = SHA256.hash(data: Data(playbackURL.utf8))
+        let keys = Set(nzbURLs.map(Self.linkKey))
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if VortxNativeServer.protectedSession != nil {
+            guard let proof = lock.withLock({ book?.proof }), proof.isCurrent() else { return }
+            let changed = lock.withLock {
+                guard scoped, book?.proof == proof, proof.attached, let admission = book?.admissions.removeValue(forKey: mount),
+                      admission.key == Self.frameKey(keys: keys, fileIdx: fileIdx) else { return false }
+                let at = now.timeIntervalSince1970
+                for key in keys {
+                    guard admission.bindings[key] == (book?.posts[key] ?? "") else { return false }
+                    if let entry = book?.answers[key] ?? nil, entry.verdict == .dead,
+                       at < entry.expires, entry.at >= at.rounded(.down) { return false }
+                }
+                guard var frames = book?.frames else { return false }
+                frames.releases[admission.key] = Record(verdict: .played, at: at, bindings: admission.bindings)
+                book?.frames = Self.pruned(frames, now: at)
+                engine.lifetime = Lifetime()
+                changes &+= 1
+                return true
+            }
+            if changed { NotificationCenter.default.post(name: Self.didChange, object: nil) }
+            return
+        }
+        #endif
+        mutate { state in
+            guard scoped, let admission = frameAdmissions.removeValue(forKey: mount),
+                  admission.key == Self.frameKey(keys: keys, fileIdx: fileIdx),
+                  admission.bindings == frameBindings(keys, in: state) else { return }
+            let at = now.timeIntervalSince1970
+            // Engine timestamps have second precision. A gap in that second wins in either delivery order.
+            for key in keys {
+                if let entry = engine.answers[key] ?? nil, entry.verdict == .dead,
+                   at < entry.expires, entry.at >= at.rounded(.down) { return }
+            }
+            state.releases[admission.key] = Record(verdict: .played, at: at,
+                                                   bindings: admission.bindings)
+        }
+    }
+
+    /// Legacy playback evidence has no selected-file or first-frame guarantee.
     func recordPlayed(nzbURLs: [String], postHash: String?, now: Date = Date()) {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        // Disabling file-scoped history must not downgrade a protected player
+        // to the device-wide persistence path.
+        if VortxNativeServer.protectedSession != nil { return }
+        #endif
         record(.played, nzbURLs: nzbURLs, postHash: postHash, now: now)
     }
 
@@ -174,7 +428,9 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     func recordOpened(nzbURLs: [String], postHash: String?, now: Date = Date(), generation: Int? = nil) {
         learnPost(nzbURLs: nzbURLs, postHash: postHash, generation: generation)
         mutate(generation: generation) { state in
+            if scoped && Set(nzbURLs).count != 1 { return }
             let keys = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
+            guard !scoped else { return }
             for key in keys where state.releases[key]?.verdict == .dead { state.releases[key] = nil }
         }
     }
@@ -182,7 +438,10 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Tie the links to the post the engine read, without an outcome of their own.
     func link(nzbURLs: [String], postHash: String, now: Date = Date(), generation: Int? = nil) {
         learnPost(nzbURLs: nzbURLs, postHash: postHash, generation: generation)
-        mutate(generation: generation) { state in _ = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now) }
+        mutate(generation: generation) { state in
+            guard !scoped || Set(nzbURLs).count == 1 else { return }
+            _ = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
+        }
     }
 
     /// A usenet provider was added or changed: what was missing everywhere may be found now. The engine judges
@@ -307,8 +566,8 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// marks them; Lite (TorBox only) and an engine without release outcomes remember played releases only.
     static func rememberedReleasesNote(marksMissing: Bool) -> String {
         marksMissing
-            ? "This device remembers releases that played for 14 days and marks them Played fine. Releases missing on all your providers are listed last and marked Unavailable for 30 days, while your providers stay the same."
-            : "This device remembers releases that played for 14 days and marks them Played fine."
+            ? "This device remembers openings for 14 days. Playback started means a first frame was shown. Releases missing on all your providers are listed last and marked Unavailable for 30 days, while your providers stay the same."
+            : "This device remembers openings for 14 days. Playback started means a first frame was shown."
     }
 
     /// Whether the local engine last asked marks releases missing on every provider.
@@ -353,21 +612,36 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             guard !current.isEmpty else { return (false, false) }
             let before = engine.answers
             var unlinked = false
+            var posts: [String: String] = [:]
+            var gaps: [String: TimeInterval] = [:]
             if engine.answers.count + current.count > Self.engineCapacity { engine.answers.removeAll() }
             for (key, answer) in current {
                 pending[key] = nil
                 engine.stale.remove(key)
-                if let hash = answer.postHash.flatMap(Self.fullPostHash) { engine.posts[key] = hash }
-                if let post = answer.postHash.flatMap(Self.postKey), let old = state.links[key], old.post != post {
-                    state.links[key] = nil
-                    unlinked = true
+                let hash = answer.postHash.flatMap(Self.fullPostHash)
+                if scoped, let old = engine.answers[key] ?? nil, old.verdict == .dead,
+                   hash == engine.posts[key], answer.at <= old.at, answer.verdict != nil { continue }
+                if let hash { engine.posts[key] = hash }
+                if let post = hash.flatMap(Self.postKey) {
+                    posts[key] = post
+                    if let old = state.links[key], old.post != post {
+                        state.links[key] = nil
+                        unlinked = true
+                    }
                 }
+                if answer.verdict == .dead { gaps[key] = answer.at }
                 // Even nil is an answer: the engine holds no current verdict.
                 let verdict = answer.verdict.map {
                     EngineVerdict(verdict: $0, at: answer.at, expires: answer.expires)
                 }
                 engine.answers.updateValue(verdict, forKey: key)
             }
+            frameAdmissions = frameAdmissions.filter { _, admission in
+                !admission.bindings.contains { key, old in posts[key].map { $0 != old } == true }
+            }
+            let count = state.releases.count
+            state.releases = state.releases.filter { !$0.value.contradicted(by: posts, gaps: gaps) }
+            if state.releases.count != count { unlinked = true }
             if engine.posts.count > Self.engineCapacity { engine.posts.removeAll() }
             guard unlinked || before != engine.answers else { return (false, false) }
             changes &+= 1
@@ -386,7 +660,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             for key in keys {
                 if pending.removeValue(forKey: key) != nil { notify = true }
                 if engine.stale.insert(key).inserted { notify = true }
-                engine.answers[key] = nil
+                if !scoped || (engine.answers[key] ?? nil)?.verdict != .dead { engine.answers[key] = nil }
             }
             if notify { changes &+= 1 }
             return notify
@@ -420,6 +694,10 @@ final class UsenetReleaseMemory: @unchecked Sendable {
                 engine.posts.removeAll()
             }
             if let owed { engine.forgetOwed = owed }
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            book = nil
+            #endif
+            frameAdmissions.removeAll()
             pending.removeAll()
             engine.answers.removeAll()
             engine.stale.removeAll()
@@ -436,11 +714,20 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     private func learnPost(nzbURLs: [String], postHash: String?, generation: Int? = nil) {
         guard let hash = postHash.flatMap(Self.fullPostHash) else { return }
         let keys = nzbURLs.map(Self.linkKey)
-        lock.withLock {
-            if let generation, engine.generation != generation || engine.forgetOwed != nil { return }
+        let changed = lock.withLock {
+            if let generation, engine.generation != generation || engine.forgetOwed != nil { return false }
+            guard !scoped || Set(keys).count == 1 else { return false }
+            let previous = engine.answers.count
             if engine.posts.count + keys.count > Self.engineCapacity { engine.posts.removeAll() }
-            for key in keys { engine.posts[key] = hash }
+            for key in keys {
+                if scoped && engine.posts[key] != hash { engine.answers[key] = nil }
+                engine.posts[key] = hash
+            }
+            guard previous != engine.answers.count else { return false }
+            changes &+= 1
+            return true
         }
+        if changed { NotificationCenter.default.post(name: Self.didChange, object: nil) }
     }
 
     /// Returns once every change made before the call is saved. It suspends instead of blocking a thread, so it
@@ -492,7 +779,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     private static let digestCache = DigestCache()
     /// How many engine answers and post hashes are held in memory before they are dropped and asked again.
-    private static let engineCapacity = 4_096
+    static let engineCapacity = 4_096
 
     private static func fullPostHash(_ hash: String) -> String? {
         guard hash.utf8.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
@@ -509,6 +796,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     private func record(_ verdict: Verdict, nzbURLs: [String], postHash: String?, now: Date) {
         mutate { state in
+            guard !scoped || verdict != .played else { return }
             let keys = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
             for key in keys { state.releases[key] = Record(verdict: verdict, at: now.timeIntervalSince1970) }
         }
@@ -519,6 +807,10 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     private static func attach(_ state: inout State, links: [String], postHash: String?, now: Date) -> Set<String> {
         let post = postHash.flatMap(postKey)
         var keys = Set<String>()
+        if let post {
+            let named = Dictionary(uniqueKeysWithValues: Set(links).map { ($0, post) })
+            state.releases = state.releases.filter { !$0.value.contradicted(by: named) }
+        }
         for link in links {
             if let post {
                 state.links[link] = Link(post: post, at: now.timeIntervalSince1970)
@@ -541,6 +833,33 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// not judged yet, never asked or asked again, does not count): another mirror may still play. A played mark
     /// this device made after the engine's newest dead verdict wins over it (the release played through TorBox).
     /// Without an engine verdict, this device's own newest mark decides.
+    // A create with multiple mirrors does not identify the successful mirror. A frame belongs to the
+    // exact row and file, never to its siblings, its post or every link in the submitted list.
+    private static func frameKey(keys: Set<String>, fileIdx: Int?) -> String? {
+        guard let fileIdx, fileIdx >= 0, (1...32).contains(keys.count) else { return nil }
+        return "f" + linkKey(String(fileIdx) + "|" + keys.sorted().joined(separator: ","))
+    }
+
+    private static func scopedVerdict(in state: State, engine: [String: EngineVerdict?], keys: Set<String>,
+                                      fileIdx: Int?, at: TimeInterval, includesMissing: Bool) -> Verdict? {
+        guard !keys.isEmpty else { return nil }
+        var missing = 0
+        var lastGap = -TimeInterval.infinity
+        var opened = false
+        for key in keys {
+            guard let entry = engine[key] ?? nil, entry.at <= at, at < entry.expires else { continue }
+            if entry.verdict == .dead {
+                if includesMissing { missing += 1; lastGap = max(lastGap, entry.at) }
+            } else { opened = true }
+        }
+        if !state.releases.isEmpty, let key = frameKey(keys: keys, fileIdx: fileIdx),
+           let frame = state.releases[key], frame.verdict == .played, let bindings = frame.bindings,
+           keys == Set(bindings.keys), frame.at <= at, isLive(frame, now: at),
+           frame.at.rounded(.down) > lastGap { return .played }
+        if missing == keys.count { return .dead }
+        return missing == 0 && opened ? .opened : nil
+    }
+
     private static func verdict(in state: State, engine: [String: EngineVerdict?], keys: [String], now: Date,
                                 includesMissing: Bool) -> Verdict? {
         let seconds = now.timeIntervalSince1970
@@ -552,13 +871,13 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             answered += 1
             guard let answer = entry, seconds < answer.expires else { continue }
             switch answer.verdict {
-            case .played: return .played
+            case .played, .opened: return .played
             case .dead:
                 dead += 1
                 newestDead = max(newestDead, answer.at)
             }
         }
-        let own = state.releases.isEmpty ? nil : newestRecord(in: state, keys: keys, now: now)
+        let own = state.releases.isEmpty ? nil : newestRecord(in: state, engine: engine, keys: keys, now: now)
         if !includesMissing { return own?.verdict == .played ? .played : nil }
         if answered > 0, dead == answered {
             if let own, own.verdict == .played, own.at > newestDead { return .played }
@@ -567,11 +886,13 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         return own?.verdict
     }
 
-    private static func newestRecord(in state: State, keys: [String], now: Date) -> Record? {
+    private static func newestRecord(in state: State, engine: [String: EngineVerdict?], keys: [String], now: Date) -> Record? {
         var newest: Record?
         for link in keys {
             for key in [state.links[link]?.post, "l" + link].compactMap({ $0 }) {
                 guard let record = state.releases[key], isLive(record, now: now.timeIntervalSince1970) else { continue }
+                // A direct neutral answer is stronger than a legacy sibling's post-only positive.
+                if key.hasPrefix("p"), record.verdict == .played, case .some(.none) = engine[link] { continue }
                 if record.at > (newest?.at ?? -.infinity) { newest = record }
             }
         }

@@ -5,6 +5,16 @@ import org.junit.Test
 import java.security.MessageDigest
 
 class RecoveryInputTest {
+    @Test fun requirementsDescribeTheActualPerFileLimitAndUnsupportedSources() {
+        val size = RecoveryInput.LIMIT / (1024 * 1024)
+        assertEquals(8, size)
+        for (term in listOf("raw MP4 or MKV", "original length", "Archive entries cannot", "verified start",
+                            "missing parts", "matching PAR2", "SHA-256", "Each local file", "$size MiB")) {
+            assertTrue(term, RecoveryInput.requirements.contains(term))
+        }
+        assertTrue(RepairOptIn.PROTECTED_NOTE.contains("unavailable while protected playback is active"))
+    }
+
     private val media = byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte()).copyOf(40)
     private val packets = "PAR2\u0000PKT".toByteArray().copyOf(64)
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -27,6 +37,29 @@ class RecoveryInputTest {
         assertFalse(input.toString().contains(input.digest))
         input.close()
         assertTrue(input.original.all { it == 0.toByte() } && input.parity.all { it == 0.toByte() })
+    }
+
+    @Test fun documentsRequireAnApprovedExactLengthAndAConfirmedDamagedOriginalBeforeParity() {
+        for (mode in listOf("denied", "revoked", "healthy", "damaged", "changed", "readFailure")) {
+            var permit = mode != "denied"
+            var parityReads = 0
+            val raw = media.copyOf().also { if (mode != "healthy") it[7] = 1 }
+            val result = runCatching {
+                RecoveryInput.open(hash(media), { it == media.size.toLong() && permit }, {
+                    if (mode == "denied") error("read without disk allowance")
+                    if (mode == "revoked") permit = false
+                    if (mode == "changed") raw.copyOf(30) else raw
+                }, {
+                    parityReads++
+                    if (mode == "readFailure") error("document revoked")
+                    packets.copyOf()
+                }, media.size.toLong())
+            }.getOrNull()
+            assertEquals(mode, mode == "damaged", result != null)
+            assertEquals(mode, if (mode == "damaged" || mode == "readFailure") 1 else 0, parityReads)
+            result?.close()
+            if (mode !in listOf("changed", "denied")) assertTrue(raw.all { it == 0.toByte() })
+        }
     }
 
     @Test fun noDigestInferenceFromParityOrFilename() {

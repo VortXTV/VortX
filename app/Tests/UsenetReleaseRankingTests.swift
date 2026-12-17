@@ -1,5 +1,5 @@
 // Remembered usenet releases in the actual ranker: a known-dead release is sorted last and labelled
-// "Unavailable", never hidden; a release that played is labelled "Played fine"; a release the local engine only
+// "Unavailable", never hidden; a release that played is labelled "Opened"; a release the local engine only
 // hints about, and every other row, ranks exactly as before. Compiled with the actual StreamRanking and value types (see scripts/test-usenet-release-memory.sh);
 // no app, store, network or saved data.
 
@@ -90,7 +90,7 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
                       live(remembered) { StreamRanking.rankedGroups(order).flatMap(\.streams).count } == 2,
                       "shared links preserve add-on eligibility, explicit pin priority and both rows")
             }
-            check(live(remembered) { StreamRanking.releaseLabel(known) } == "Played fine"
+            check(live(remembered) { StreamRanking.releaseLabel(known) } == "Opened"
                   && StreamRanking.releaseVerdict(known, in: laterAbsence) == .played
                   && StreamRanking.releaseVerdict(played, in: laterAbsence) == .dead,
                   "a later saved-only absence cannot hide an add-on's confirmed play")
@@ -110,14 +110,14 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         check(live(remembered) { StreamRanking.rankedCandidates(groups, continuity: nil).last } == dead,
               "failover tries a known-dead release last")
         check(live(remembered) { StreamRanking.releaseLabel(dead) } == "Unavailable", "a known-dead release reads Unavailable")
-        check(live(remembered) { StreamRanking.releaseLabel(played) } == "Played fine", "a release that played reads Played fine")
+        check(live(remembered) { StreamRanking.releaseLabel(played) } == "Opened", "a release that played reads Opened")
         check(live(remembered) { StreamRanking.releaseLabel(other) } == nil && live(remembered) { StreamRanking.releaseLabel(web) } == nil,
               "other rows carry no release label")
         check(live(remembered) { !StreamRanking.sourceDetail(dead).tags.contains("Unavailable")
-                                 && !StreamRanking.sourceDetail(played).tags.contains("Played fine") },
+                                 && !StreamRanking.sourceDetail(played).tags.contains("Opened") },
               "the Watch button and the download picker never carry a release label")
         check(live(remembered) { StreamRanking.sourceRowDetail(dead).tags.hasPrefix("Unavailable · ")
-                                 && !StreamRanking.sourceRowDetail(played, showsRelease: false).tags.contains("Played fine") },
+                                 && !StreamRanking.sourceRowDetail(played, showsRelease: false).tags.contains("Opened") },
               "a compact source row leads with the label, unless the row already says it played")
 
         let addonOrder = live(remembered, addonOrder: true) { StreamRanking.rankedGroups(groups) }
@@ -171,6 +171,24 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         hintOnly.applyEngineAnswers([.init(nzbURL: deadLink, postHash: postHash, verdict: nil, at: 0, expires: 0)])
         check(live(hintOnly.snapshot()) { StreamRanking.rankedGroups(groups) } == before,
               "a dead hint never moves a row")
+        let scoped = UsenetReleaseMemory(defaults: defaults)
+        scoped.forgetAll()
+        scoped.setReleaseOutcomes(true)
+        let indexed = try JSONDecoder().decode(CoreStream.self,
+            from: Data(#"{"nzbUrl":"\#(playedLink)","name":"selected","fileIdx":2}"#.utf8))
+        scoped.applyEngineAnswers([.init(nzbURL: playedLink, postHash: postHash, verdict: .played,
+                                          at: now, expires: now + 3600)])
+        check(StreamRanking.releaseLabel(indexed, in: scoped.snapshot()) == "Opened",
+              "the engine's legacy played wire means opened")
+        scoped.admitFirstFrame(playbackURL: "local mount", nzbURLs: [playedLink], fileIdx: 2, generation: scoped.engineGeneration)
+        scoped.recordFirstFrame(playbackURL: "local mount", nzbURLs: [playedLink], fileIdx: 2)
+        check(StreamRanking.releaseLabel(indexed, in: scoped.snapshot()) == "Playback started"
+              && StreamRanking.releaseLabel(played, in: scoped.snapshot()) == "Opened",
+              "only the exact file with local proof is labelled playback started")
+        scoped.setReleaseOutcomes(false)
+        check(StreamRanking.releaseLabel(indexed, in: scoped.snapshot()) != "Playback started",
+              "disabling scoped evidence retires the stronger label")
+
         let expired = UsenetReleaseMemory(defaults: defaults)
         expired.forgetAll()
         expired.applyEngineAnswers([.init(nzbURL: deadLink, postHash: postHash, verdict: .dead, at: now - 100, expires: now - 1)])

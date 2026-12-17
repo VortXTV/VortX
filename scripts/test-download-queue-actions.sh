@@ -12,9 +12,10 @@ trap 'rm -rf "$out"' EXIT
   sed -n '/^    func groupedDownloads(/,/^    }/p; /^    func readyDownloads(/,/^    }/p; /^    func isAvailableInReady(/,/^    }/p' app/SourcesShared/DownloadStore.swift | sed 's/#if os(iOS)/#if TEST_IOS/g'
   echo '}'
   echo 'enum NativeDownloadOwner {'
-  sed -n '/^    nonisolated static func isPersonalFile(/,/^    }/p' app/SourcesShared/DownloadManager.swift
+  sed -n '/^    nonisolated static func isPersonalFile(/,/^    }/p; /^    nonisolated static func isLocalPeer(/,/^    }/p' app/SourcesShared/DownloadManager.swift
   echo '}'
   echo 'extension ButtonHost {'
+  sed -n '/^    private func sourceExpired(for /,/^    }/p' app/SourcesShared/DownloadManager.swift
   sed -n '/^    func retryAction(for /,/^    }/p; /^    func perform(_ action: DownloadRetryAction/,/^    }/p' app/SourcesShared/DownloadManager.swift | sed 's/#if os(iOS)/#if TEST_IOS/g'
   echo '}'
 } > "$out/model.swift"

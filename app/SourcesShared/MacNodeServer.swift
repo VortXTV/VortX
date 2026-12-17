@@ -91,7 +91,7 @@ enum NodeServer {
         var exitCode: Int32?
         var process: Process?
         var nativePortReceipt: String?
-        var nativePublication: (process: Process, receipt: String)?
+        var nativePublication: (process: Process, receipt: String, id: UUID)?
         var nativeBoundPort: Int?
         var nativeReceiptReadAt: TimeInterval = -1
         var shutdownRequested = false
@@ -229,10 +229,15 @@ enum NodeServer {
         return "http://127.0.0.1:\(port)"
     }
 
+    /// Even if a child binds its predecessor's port, it cannot own the old download queue.
+    static var nativeDownloadPublication: UUID? {
+        runtime.withLock { $0.shutdownRequested ? nil : $0.nativePublication?.id }
+    }
+
     private static func publishNativeProcess(_ process: Process?, receipt: String? = nil) {
         let previous = runtime.withLock { state in
             let previous = state.nativePublication
-            if let process, let receipt { state.nativePublication = (process, receipt) }
+            if let process, let receipt { state.nativePublication = (process, receipt, UUID()) }
             else { state.nativePublication = nil }
             state.nativeBoundPort = nil
             state.nativeReceiptReadAt = -1
@@ -320,7 +325,8 @@ enum NodeServer {
             func reapCurrent() -> Bool {
                 publishNativeProcess(nil)
                 if let proc = process {
-                    proc.terminationHandler = nil   // expected stop; don't surface it as a crash
+                    // Keep observing a late exit after TERM grace. The serial callback
+                    // filters a replaced child or recorded restart failure below.
                     guard MacNodeRestartPolicy.requestTermination(
                         grace: terminateGrace,
                         isRunning: { proc.isRunning },
@@ -332,6 +338,7 @@ enum NodeServer {
                         DiagnosticsLog.log("server", "restart did not complete within TERM grace; existing child retained")
                         return false
                     }
+                    NativeTransportPolicy.MacAdmission.shared.childExited(proc)
                 }
                 process = nil
                 exitCode = nil
@@ -390,12 +397,14 @@ enum NodeServer {
                     proc.terminate()
                 }
             )
+            if stopped { NativeTransportPolicy.MacAdmission.shared.childExited(proc) }
             let resolved = completeQuitAttempt(id, stopped: stopped, owner: proc)
             // A cancelled attempt may already have issued TERM. Restore observation for the
             // retained child; a late exit is recorded without acknowledging an old quit request.
             if (!resolved || !stopped), process === proc {
                 proc.terminationHandler = previousHandler
                 if !proc.isRunning {
+                    NativeTransportPolicy.MacAdmission.shared.childExited(proc)
                     exitCode = proc.terminationStatus
                     retireNativePortReceipt()
                     DiagnosticsLog.log("server", "child exited after quit was cancelled; retry Quit or Restart streaming server")
@@ -590,10 +599,10 @@ enum NodeServer {
             proc.standardError = fh
         }
 
-        // Fires only for an UNEXPECTED exit (stop()/restart() detach it first), routed through
-        // the serial queue so the state write is race-free, and ignored once shutdown began.
+        // The serial queue observes late exits but only reports unexpected ones.
         proc.terminationHandler = { p in
             queue.async {
+                NativeTransportPolicy.MacAdmission.shared.childExited(p)
                 guard !shutdownRequested, process === p,
                       !restartStatus.matches(owner: p) else { return }
                 exitCode = p.terminationStatus
@@ -611,6 +620,11 @@ enum NodeServer {
                 return
             }
             try proc.run()
+            // A failed restart can leave a live child with its endpoint withdrawn.
+            // Reject old controls immediately, but keep its quota until it exits.
+            NativeTransportPolicy.MacAdmission.shared.childStarted(proc) {
+                runtime.withLock { !$0.shutdownRequested && $0.nativePublication?.process === proc }
+            }
             publishNativeProcess(proc, receipt: nativePortReceipt)
         } catch {
             if process === proc { process = nil }

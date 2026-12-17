@@ -66,6 +66,7 @@ protocol SourcePrefsReading {
     var excludeRegex: NSRegularExpression? { get }
     var includeRegex: NSRegularExpression? { get }
     var excludeTerms: [String] { get }
+    var patternTerms: [String] { get }
     var includeTerms: [String] { get }
     /// Smart Source Selection (Lane A): parsed Prefer terms (a ranking BOOST, never a filter), the Avoid
     /// behavior ("hide" = today's exact drop, "rank" = sink but keep visible), and the auto-pick-my-best
@@ -316,7 +317,7 @@ final class SourcePreferences: ObservableObject {
     /// "rank" mode still register through `keywordFilterActive` (they are exclude terms), so they too keep
     /// the fast path off, which is what the rank-mode scoring needs.
     var noFiltersActive: Bool {
-        !keywordFilterActive && preferTerms.isEmpty && safetyMode == "off"
+        patternTerms.isEmpty && !keywordFilterActive && preferTerms.isEmpty && safetyMode == "off"
             && !hideDeadTorrents && !instantOnly && !hdrOnly && !excludeAV1 && maxResolution == 0
             && minResolution == 0 && !hideUnknownResolution && !preferredAudioOnly && maxFileSizeGB == 0
     }
@@ -333,6 +334,22 @@ final class SourcePreferences: ObservableObject {
     /// even when the stream set itself is unchanged. Keep in sync with what `applyUserFilters` / `rankedGroups`
     /// / `best` actually read.
     var rankingSignature: String {
+        playbackSignature + "|patterns=" + String(patternRevision)
+    }
+
+    // The account register is separate from the flat playback preferences. Loading a peer's
+    // patterns must refresh ranking without manufacturing a playback edit for that profile.
+    private var patternRevision: UInt64 = 0
+    @Published private(set) var patternTerms: [String] = []
+    func publishPatternTerms(_ terms: [String]) {
+        guard patternTerms != terms else { return }
+        patternRevision &+= 1
+        patternTerms = terms
+        publishReadingSnapshot()
+        StreamRanking.invalidateCaches()
+    }
+
+    var playbackSignature: String {
         [typeOrder.map(\.rawValue).joined(separator: ","),
          useAddonOrder ? "1" : "0",
          defaultSourceSort,
@@ -550,6 +567,7 @@ extension SourcePreferences {
         let hideUnknownResolution: Bool
         let preferredAudioOnly: Bool
         let maxFileSizeGB: Double
+        var patternTerms: [String] = []
 
         /// Same logic as `SourcePreferences.tierWeight`, over the snapshotted `typeOrder`.
         func tierWeight(for type: SourceType) -> Int {
@@ -572,7 +590,7 @@ extension SourcePreferences {
                  instantOnly: instantOnly, hideDeadTorrents: hideDeadTorrents, excludeAV1: excludeAV1,
                  hdrOnly: hdrOnly, maxResolution: maxResolution, minResolution: minResolution,
                  hideUnknownResolution: hideUnknownResolution, preferredAudioOnly: preferredAudioOnly,
-                 maxFileSizeGB: maxFileSizeGB)
+                 maxFileSizeGB: maxFileSizeGB, patternTerms: patternTerms)
     }
 
     private nonisolated static let readingState = OSAllocatedUnfairLock<Snapshot?>(initialState: nil)

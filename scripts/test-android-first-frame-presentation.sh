@@ -174,7 +174,7 @@ else
     printf 'OPEN: Exo actual SDK lane not requested. Four actual Exo tests are NOT executed or counted as passing.\n' > "$receipt/exo-sdk-gate.txt"
 fi
 {
-    printf 'Actual complete startup policy, 14 actual JUnit cases, actual caller source contracts. SDK requested=%s\n' "$with_exo"
+    printf 'Actual complete startup policy, 17 actual JUnit cases, actual caller source contracts. SDK requested=%s\n' "$with_exo"
     printf 'repo=%s\nhead=' "$repo"
     git -C "$repo" rev-parse HEAD
     git -C "$repo" status --short -- android/app/src/main/kotlin/com/vortx/android/player \
@@ -211,7 +211,7 @@ shasum -a 256 -c "$receipt/generated.sha256" | tee "$receipt/generated-after-tes
 if test -f "$receipt/sdk-generated.sha256"; then shasum -a 256 -c "$receipt/sdk-generated.sha256" | tee "$receipt/sdk-after-test.log"; fi
 if "$with_exo"; then
     printf 'PASS: whole actual ExoMetadataInputs plus 4 actual SDK-admission cases. No Android rendering/device claim.\n' > "$receipt/exo-sdk-gate.txt"
-    printf 'Actual JUnit lane passed: 14 pure policy + 4 real-library Exo admission tests; see source-contracts.json separately.\n'
+    printf 'Actual JUnit lane passed: 17 pure policy + 4 real-library Exo admission tests; see source-contracts.json separately.\n'
 else
-    printf 'Actual JUnit lane passed: 14 pure policy tests; Exo SDK gate remains OPEN (not run). See source-contracts.json separately.\n'
+    printf 'Actual JUnit lane passed: 17 pure policy tests; Exo SDK gate remains OPEN (not run). See source-contracts.json separately.\n'
 fi

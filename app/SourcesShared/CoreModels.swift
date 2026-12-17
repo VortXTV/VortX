@@ -139,6 +139,13 @@ struct CoreLibState: Decodable, Sendable {
 
 // MARK: Continue-Watching exact-source resume
 
+extension LastStreamStore.Entry {
+    @MainActor var installedServiceID: UUID? {
+        guard let service = debridService.flatMap(DebridService.init(rawValue:)) else { return nil }
+        return CoreBridge.shared.restoredDebridID(slot: debridOrigin, service: service)
+    }
+}
+
 /// The URL a Continue-Watching resume should hand the player for the EXACT source this title last played,
 /// PLUS whether that URL was freshly minted for that same source. Owner requirement: resume plays THAT
 /// source (source #3 the user chose), not a re-run of source selection across all add-ons.
@@ -170,10 +177,16 @@ enum CWResume {
     static func resolvedURL(for entry: LastStreamStore.Entry) async
         -> (url: URL, refreshed: Bool, torrentId: Int?, fileId: Int?) {
         let stored = URL(string: entry.url)
-        // No debrid provenance (plain-direct / torrent / usenet with no reresolve id): the stored link is
-        // all we have. Return it unchanged so these paths behave exactly as before.
-        guard let serviceRaw = entry.debridService, let service = DebridService(rawValue: serviceRaw),
-              let infoHash = entry.infoHash, !infoHash.isEmpty else {
+        // A plain direct or peer link does not ask a debrid account for playback.
+        guard let serviceRaw = entry.debridService, let service = DebridService(rawValue: serviceRaw) else {
+            return (stored ?? URL(fileURLWithPath: "/"), false, nil, nil)
+        }
+        let origin = entry.installedServiceID
+        guard InstalledDebridAccess.shared.permits(origin, service) else {
+            return (URL(fileURLWithPath: "/"), false, nil, nil)
+        }
+        // NZB cloud links also need permission even though they have no torrent hash to renew.
+        guard let infoHash = entry.infoHash, !infoHash.isEmpty else {
             return (stored ?? URL(fileURLWithPath: "/"), false, nil, nil)
         }
         // An episodic provider-array fallback needs a positive S/E hint. The original Stremio fileIdx is
@@ -213,8 +226,11 @@ enum CWResume {
         if let fresh = try? await DebridCoordinator.shared.reresolve(
             service: service, infoHash: infoHash,
             torrentId: entry.debridTorrentId, fileId: entry.debridFileId, fileIdx: entry.fileIdx,
-            episode: episodeHint, requiresSemanticSelection: isEpisode) {
+            episode: episodeHint, requiresSemanticSelection: isEpisode, installedServiceID: origin) {
             return (fresh.url, true, fresh.torrentId, fresh.fileId)
+        }
+        guard InstalledDebridAccess.shared.permits(origin, service) else {
+            return (URL(fileURLWithPath: "/"), false, nil, nil)
         }
         // Same source is genuinely unavailable (evicted / no key): fall back to the stored link, letting the
         // player's existing load-failure failover take over only now.
@@ -253,6 +269,7 @@ struct CoreSearchSelected: Decodable {
 }
 
 struct CoreCatalogPage: Decodable {
+    let pageGeneration: String?
     let request: CoreResourceRequest
     let content: CoreLoadable<[CoreMeta]>?
 }
@@ -310,6 +327,7 @@ enum CoreLoadable<T: Decodable>: Decodable {
 extension CoreLoadable: Sendable where T: Sendable {}
 
 struct CoreMeta: Decodable, Identifiable, Sendable {
+    var catalogIdentity: [String] { [type, id] }
     let id: String
     let type: String
     let name: String
@@ -527,6 +545,8 @@ struct CoreManifestCatalog: Decodable {
 /// catalog's content type (the per-row `request.path.type`, e.g. "movie" / "series" / "tv"), so a
 /// caller can pick out the Live rows (`LiveTypes`) without re-decoding the board state.
 struct CoreBoardRow: Identifiable {
+    var pageGeneration: String? = nil
+    var pageFailed = false
     let id: String
     let title: String
     let type: String
@@ -559,6 +579,8 @@ enum LiveTypes {
 /// title B's fallback while the shared bridge slot is changing pages.
 struct CoreMetaSelection: Decodable, Sendable {
     let metaPath: CoreResourcePath
+    /// Opaque only for a station with more than one catalogue provider.
+    var liveProvider: String? = nil
     /// The exact episode stream request selected by the engine. Optional for movie/meta-only loads.
     let streamPath: CoreResourcePath?
 }
@@ -625,6 +647,19 @@ struct CoreMetaDetails: Decodable, Sendable {
     }
 
     var selectedMetaID: String? { selected?.metaPath.id }
+
+    /// A direct resume can time out while the shared slot still displays a different request.
+    /// Keep duplicate rows intact so the editor can decline ambiguous episodes.
+    func appleCWLaunchEpisodes(for requestedID: String) -> [CoreVideo] {
+        guard !requestedID.isEmpty, let selectedPath = selected?.metaPath,
+              let entry = preferredMetadata?.entry,
+              [selectedPath, entry.request.path].allSatisfy({
+                  $0.resource == "meta" && $0.type.lowercased() == "series" && $0.id == requestedID
+              }),
+              let item = entry.content?.ready, item.id == requestedID,
+              item.type.lowercased() == "series" else { return [] }
+        return item.videos ?? []
+    }
 
     /// Navigation only: an episode list does not depend on unrelated stream searches completing.
     /// Callers must also own the bridge refresh generation. This is never proof of series finality.
@@ -1499,11 +1534,17 @@ enum EpisodePlaybackIdentity {
         return rawFileIdx == selectedFileIdx
     }
 
-    /// Movies preserve the embedded server's legacy file-zero fallback. An episode must carry a selector:
-    /// silently turning a hash-only season-pack row into `/hash/0` can play a different episode.
+    /// A hash names a transfer, never the first media file. Either kind of playback needs a selector.
     static func playableTorrentFileIndex(fileIdx: Int?, isEpisode: Bool) -> Int? {
-        if let fileIdx { return fileIdx >= 0 ? fileIdx : nil }
-        return isEpisode ? nil : 0
+        guard let fileIdx, fileIdx >= 0 else { return nil }
+        return fileIdx
+    }
+
+    /// A legacy movie URL can end in /0 even when no file was selected. Only replay an explicit
+    /// peer selector or the provider's separately confirmed direct link.
+    static func needsMovieFileSelection(torrent: Bool?, fileIdx: Int?, isEpisode: Bool, refreshed: Bool) -> Bool {
+        !isEpisode && torrent == true && !refreshed &&
+            playableTorrentFileIndex(fileIdx: fileIdx, isEpisode: false) == nil
     }
 
     /// Own-provider resolution is distinct from a P2P URL. Movies need an own configured resolver;
@@ -1587,6 +1628,9 @@ enum EpisodePlaybackIdentity {
     /// by an exact normalized source path/name when available, then a sole effective file; ambiguity closes.
     static func pickFileOffset(_ files: [FileCandidate], season: Int?, episode: Int?,
                                sourceFilename: String? = nil) -> Int? {
+        guard (sourceFilename?.utf8.count ?? 0) <= 4096 else { return nil }
+        let semanticFilename = sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = semanticFilename.flatMap { $0.isEmpty ? nil : normalizedFileIdentity($0) }
         let videos = files.filter(\.isVideo)
         let pool = videos.isEmpty ? files : videos
         if let numbers = provenEpisodeNumbers(season: season, episode: episode) {
@@ -1596,17 +1640,27 @@ enum EpisodePlaybackIdentity {
                 ))
             }
             let matches = scored.filter { $0.1 > 0 }
-            if matches.count == 1 { return matches[0].0.offset }
+            if matches.count == 1 {
+                let match = matches[0].0
+                if let source, source.path != source.name {
+                    let candidate = normalizedFileIdentity(match.name)
+                    guard candidate.path == source.path || candidate.path == source.name else { return nil }
+                }
+                return match.offset
+            }
         }
-        let semanticFilename = sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let semanticFilename, !semanticFilename.isEmpty {
-            let source = normalizedFileIdentity(semanticFilename)
+        if let source {
             let exactPath = pool.filter { normalizedFileIdentity($0.name).path == source.path }
             if exactPath.count == 1 { return exactPath[0].offset }
             let exactName = pool.filter { normalizedFileIdentity($0.name).name == source.name }
-            if exactName.count == 1 { return exactName[0].offset }
+            if exactName.count == 1 {
+                let candidate = normalizedFileIdentity(exactName[0].name)
+                guard source.path == source.name || candidate.path == candidate.name else { return nil }
+                return exactName[0].offset
+            }
+            if source.path != source.name { return nil }
         }
-        let attemptedSemanticSelection = season != nil || episode != nil || semanticFilename?.isEmpty == false
+        let attemptedSemanticSelection = season != nil || episode != nil || source != nil
         if !attemptedSemanticSelection {
             return pool.max(by: { $0.size < $1.size })?.offset
         }
@@ -1622,7 +1676,7 @@ enum EpisodePlaybackIdentity {
     }
 
     private static func episodeMatchScore(filename: String, season: Int, episode: Int) -> Int {
-        let lower = filename.lowercased()
+        let lower = normalizedFileIdentity(filename).name
         let sxe = "(?<![0-9])s0*\(season)e0*\(episode)(?![0-9])"
         if lower.range(of: sxe, options: .regularExpression) != nil { return 3 }
         let oneX = "(?<![0-9])\(season)x0*\(episode)(?![0-9])"
@@ -1639,12 +1693,12 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     let url: String?
     let ytId: String?
     let infoHash: String?
-    let fileIdx: Int?
+    private(set) var fileIdx: Int?
     let sources: [String]?
     let externalUrl: String?
-    let name: String?
-    let description: String?
-    let behaviorHints: CoreStreamBehaviorHints?
+    private(set) var name: String?
+    private(set) var description: String?
+    private(set) var behaviorHints: CoreStreamBehaviorHints?
     /// Native Stremio USENET source fields (part of the stream spec, alongside url / ytId / infoHash):
     /// `nzbUrl` is an http(s) link to an `.nzb`, and `fileMustInclude` is an optional regex that picks the
     /// video inside the (potentially multi-file) usenet download. A stream with a non-nil `nzbUrl` is a
@@ -1658,6 +1712,72 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     let servers: [String]?
     let fileMustInclude: String?
 
+    /// Display evidence only. No locator or pattern survives decoding or grants playback.
+    struct Archive: Equatable, Sendable {
+        let ordinal: Int
+        let name: String
+        let description: String
+        let member: Int?
+        let lengths: [Int64?]
+    }
+    private(set) var archive: Archive? = nil
+
+    /// Menu choices only. Never add these files to the player's network inputs when opening a stream.
+    struct StreamSubtitle: Equatable, Sendable {
+        let id: String
+        let url: String
+        let lang: String
+        let label: String?
+        let forced: Bool
+
+        private enum Key: String, CodingKey {
+            case id, url, lang, label, name, subtitleFileName, forced, headers, requestHeaders, proxyHeaders
+        }
+
+        private static func directURL(_ raw: String) -> URL? {
+            guard raw.utf8.count <= 4096, !raw.contains("\\"), !raw.contains(where: \.isWhitespace),
+                  let url = URL(string: raw), url.scheme?.lowercased() == "https",
+                  url.user == nil, url.password == nil, url.port == nil,
+                  url.query == nil, url.fragment == nil,
+                  let host = url.host?.lowercased(), host.contains("."), host.last?.isLetter == true,
+                  ![".local", ".localhost", ".internal", ".lan", ".home.arpa"].contains(where: host.hasSuffix)
+            else { return nil }
+            return url
+        }
+
+        static func read(from decoder: Decoder, stream: String) -> [Self] {
+            guard let media = directURL(stream),
+                  ["mp4", "m4v", "mov", "mkv", "webm"].contains(media.pathExtension.lowercased()),
+                  var rows = try? decoder.unkeyedContainer() else { return [] }
+            var ids = Set<String>(), urls = Set<String>(), result = [Self]()
+            while !rows.isAtEnd && rows.currentIndex < 512 && result.count < 48 {
+                guard let next = try? rows.superDecoder() else { break }
+                guard let row = try? next.container(keyedBy: Key.self),
+                      !row.contains(.headers), !row.contains(.requestHeaders), !row.contains(.proxyHeaders),
+                      let raw = try? row.decode(String.self, forKey: .url),
+                      let url = directURL(raw), url.host?.lowercased() == media.host?.lowercased(),
+                      url.path != media.path, !url.lastPathComponent.isEmpty,
+                      let lang = try? row.decode(String.self, forKey: .lang), lang.utf8.count <= 35,
+                      lang.range(of: #"^[a-zA-Z]{2,3}([-_][a-zA-Z0-9]{2,8}){0,3}$"#, options: .regularExpression) != nil
+                else { continue }
+                let id = (try? row.decode(String.self, forKey: .id)) ?? raw
+                guard !id.isEmpty, id.utf8.count <= 4096, !ids.contains(id), !urls.contains(raw) else { continue }
+                let label = [Key.label, .name, .subtitleFileName].lazy.compactMap {
+                    try? row.decode(String.self, forKey: $0)
+                }.first {
+                    $0.utf8.count <= 128 && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                        $0.rangeOfCharacter(from: .controlCharacters) == nil &&
+                        $0.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\?@=")) == nil
+                }
+                ids.insert(id); urls.insert(raw)
+                result.append(Self(id: id, url: raw, lang: lang, label: label,
+                                   forced: (try? row.decode(Bool.self, forKey: .forced)) == true))
+            }
+            return result
+        }
+    }
+    var streamSubtitles: [StreamSubtitle] = []
+
     /// VortX provenance marker: the server UUID string on a synthetic MEDIA-SERVER stream (Plex/Jellyfin/Emby),
     /// nil on every engine-decoded stream. This is the STRUCTURAL, text-independent classification hook the
     /// ranker keys on (a media-server stream ranks in its own tier, is exempt from the instant-only filter, and
@@ -1669,12 +1789,31 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var mediaServerPlaybackURL: URL?
     var mediaServerSelectionID: UUID?
     var mediaServerLinkedFile: Bool?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+    var mediaServerResumeID: UUID?
+    /// Direct search observations are never decoded from a remote add-on or exported to playback.
+    var waitingObservedAt: Date?
+    var waitingSeeders: Int?
+    var waitingAgeSeconds: Int?
+    /// Only the local script source can issue this. Never decode it from a stream or persist it.
+    var communityPlaybackGrant: UUID?
+    /// Process-local proof of the exact installed source. Add-on JSON cannot set this.
+    var installedServiceID: UUID?
+    /// Issued only for a native Newznab search result. Deliberately absent from CodingKeys.
+    struct IndexerEvidence: Equatable, Sendable, Decodable {
+        let scope: Data
+        let provider: Data
+        let link: Data
+    }
+    var indexerEvidence: IndexerEvidence?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.
     var isCommunityJavaScriptProvider: Bool { vortxProvider?.hasPrefix("jsplugin:") == true }
 
     var id: String {
+        if let archive { return "archive:\(archive.ordinal):\(archive.name)" }
         if mediaServerSelectionID != nil, let url { return url }
         return UsenetStreamValidation.streamIdentity(url: url, externalURL: externalUrl, infoHash: infoHash, singular: nzbUrl, plural: nzbUrls) + "#" + (name ?? "") + (description ?? "")
     }
@@ -1716,9 +1855,40 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     /// Without this, every Streailer stream rendered as an inert lock-icon row.
     var playableURL: URL? { playableURL(isEpisode: false) }
 
+    /// A candidate for an explicit movie lookup, never an episode fallback or a playback URL.
+    var needsMovieFile: Bool {
+        guard isTorrent, fileIdx == nil, !PlaybackSettings.torrentsDisabled, !isCommunityJavaScriptProvider,
+              ytId?.isEmpty != false, externalUrl?.isEmpty != false,
+              let hash = infoHash, hash.utf8.count == 40 else { return false }
+        return hash.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Keep the old candidate set for ranking only. A playable URL still requires a proven index.
+    var isPlaybackCandidate: Bool { playableURL != nil || needsMovieFile }
+
+    /// Removing an invented URL must not change when an explicit tap can create a provider transfer.
+    var hasMoviePeerRoute: Bool {
+        needsMovieFile && URL(string: StremioServer.base).map { $0.port != 0 } == true
+    }
+
+    func selectingMovieFile(_ index: Int, filename: String, length: Int64, alternative: Bool) -> Self? {
+        guard needsMovieFile, index >= 0, !filename.isEmpty, length > 0 else { return nil }
+        var selected = self
+        selected.fileIdx = index
+        if alternative {
+            selected.name = filename
+            selected.description = nil
+        }
+        selected.behaviorHints = CoreStreamBehaviorHints(notWebReady: behaviorHints?.notWebReady,
+            bingeGroup: behaviorHints?.bingeGroup, filename: filename, proxyHeaders: behaviorHints?.proxyHeaders,
+            videoHash: nil, videoSize: length)
+        return selected
+    }
+
     /// Episode-aware playable URL. Direct, usenet, and YouTube sources keep their existing behavior. Raw
     /// episode torrents require an explicit file selector so a season-pack hash can never default to file 0.
     func playableURL(isEpisode: Bool) -> URL? {
+        guard archive == nil else { return nil }
         if let mediaServerPlaybackURL { return mediaServerPlaybackURL }
         if let url, let parsed = URL(string: url) {
             guard parsed.scheme?.lowercased() != "vortx-media" else { return nil }
@@ -1784,7 +1954,83 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
 extension CoreStream {
     private enum CodingKeys: String, CodingKey {
         case url, ytId, infoHash, fileIdx, sources, externalUrl, name, description, title, behaviorHints
-        case nzbUrl, nzbUrls, servers, fileMustInclude, vortxProvider
+        case nzbUrl, nzbUrls, servers, fileMustInclude, vortxProvider, vortx
+        case rarUrls, zipUrls, sevenZipUrls = "7zipUrls", tgzUrls, tarUrls
+        case subtitles, headers, requestHeaders, proxyHeaders, drm, drmInfo, license, licenseUrl
+    }
+
+    private static let archiveKeys: [(CodingKeys, String)] = [
+        (.rarUrls, "RAR"), (.zipUrls, "ZIP"), (.sevenZipUrls, "7z"), (.tgzUrls, "TGZ"), (.tarUrls, "TAR")
+    ]
+
+    /// Home previews read only these two fields. Unrelated release metadata may be malformed.
+    struct Trailer: Decodable, Sendable {
+        let ytId: String?
+        let url: String?
+
+        init(from decoder: Decoder) throws {
+            let row = try decoder.container(keyedBy: CodingKeys.self)
+            let blocked = archiveKeys.contains { row.contains($0.0) }
+            ytId = blocked ? nil : try? row.decode(String.self, forKey: .ytId)
+            url = blocked ? nil : try? row.decode(String.self, forKey: .url)
+        }
+    }
+
+    static func declaresArchive(_ raw: [String: Any]) -> Bool {
+        archiveKeys.contains { raw[$0.0.rawValue] != nil }
+    }
+
+    private static func volumeLengths(_ row: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) throws -> [Int64?]? {
+        var parts = try row.nestedUnkeyedContainer(forKey: key)
+        guard !parts.isAtEnd else { return nil }
+        var budget = 65536, total: Int64 = 0
+        var seen = Set<Data>(), lengths = [Int64?]()
+        while !parts.isAtEnd {
+            guard lengths.count < 128 else { return nil }
+            var part = try parts.nestedUnkeyedContainer()
+            let handle = try part.decode(String.self)
+            guard !handle.isEmpty, handle.utf8.count <= min(8192, budget),
+                  handle == handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                  handle.rangeOfCharacter(from: .controlCharacters) == nil,
+                  seen.insert(Data(handle.utf8)).inserted else { return nil }
+            budget -= handle.utf8.count
+            let length = part.isAtEnd ? nil : try part.decodeIfPresent(Int64.self)
+            guard part.isAtEnd else { return nil }
+            if let length {
+                guard length > 0, total <= Int64.max - length else { return nil }
+                total += length
+            }
+            lengths.append(length)
+        }
+        return lengths
+    }
+
+    private static func archiveNotice(_ row: KeyedDecodingContainer<CodingKeys>, ordinal: Int) -> Archive? {
+        // Key presence, including null or malformed values, takes priority over all other routes.
+        let kinds = archiveKeys.filter { row.contains($0.0) }
+        guard let (key, format) = kinds.first else { return nil }
+        func present(_ key: CodingKeys) -> Bool { row.contains(key) && (try? row.decodeNil(forKey: key)) != true }
+        let lengths = try? volumeLengths(row, key: key)
+        let member = (try? row.decode(UInt16.self, forKey: .fileIdx)).map(Int.init)
+        let hints = try? row.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
+        let provider = try? hints?.nestedContainer(keyedBy: CodingKeys.self, forKey: .vortx)
+        let conflictingIndex = provider?.contains(.fileIdx) == true && (try? provider?.decodeNil(forKey: .fileIdx)) != true &&
+            (member == nil || (try? provider?.decode(Int.self, forKey: .fileIdx)) != member)
+        let routes: [CodingKeys] = [.url, .ytId, .infoHash, .externalUrl, .nzbUrl, .nzbUrls]
+        let reason: String
+        if kinds.count > 1 || routes.contains(where: present) || conflictingIndex {
+            reason = "The source gives conflicting archive details."
+        } else if lengths == nil {
+            reason = "The archive parts are missing or invalid."
+        } else if (present(.fileIdx) && member == nil) || (present(.fileMustInclude) &&
+            (try? row.nestedUnkeyedContainer(forKey: .fileMustInclude).isAtEnd) != true) {
+            reason = "The requested archive filter or file number is unsupported."
+        } else {
+            reason = key == .rarUrls || key == .sevenZipUrls
+                ? "This player cannot open archive members." : "This archive format is unsupported."
+        }
+        return Archive(ordinal: ordinal, name: "\(format) archive", description: "Unavailable · \(reason)",
+                       member: member, lengths: lengths ?? [])
     }
 
     /// Many add-ons (Debridio, Torrentio-style debrid add-ons) still put the file name, size and seeders
@@ -1793,6 +2039,24 @@ extension CoreStream {
     /// source list showed only the add-on's short name, like "Debridio 1080p".
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let notice = Self.archiveNotice(container, ordinal: decoder.codingPath.last?.intValue ?? 0) {
+            archive = notice
+            name = notice.name
+            description = notice.description
+            url = nil
+            ytId = nil
+            infoHash = nil
+            fileIdx = nil
+            sources = nil
+            externalUrl = nil
+            behaviorHints = nil
+            nzbUrl = nil
+            nzbUrls = nil
+            servers = nil
+            fileMustInclude = nil
+            vortxProvider = nil
+            return
+        }
         url = try container.decodeIfPresent(String.self, forKey: .url)
         ytId = try container.decodeIfPresent(String.self, forKey: .ytId)
         infoHash = try container.decodeIfPresent(String.self, forKey: .infoHash)
@@ -1809,6 +2073,15 @@ extension CoreStream {
         servers = try container.decodeIfPresent([String].self, forKey: .servers)
         fileMustInclude = try container.decodeIfPresent(String.self, forKey: .fileMustInclude)
         vortxProvider = try container.decodeIfPresent(String.self, forKey: .vortxProvider)
+        if container.contains(.subtitles), let url, ytId == nil, externalUrl == nil, vortxProvider == nil,
+           infoHash == nil, nzbUrl == nil, nzbUrls == nil, servers == nil,
+           let rows = try? container.superDecoder(forKey: .subtitles) {
+            let hints = try? container.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
+            let unsupported: [CodingKeys] = [.headers, .requestHeaders, .proxyHeaders, .drm, .drmInfo, .license, .licenseUrl]
+            if !unsupported.contains(where: { container.contains($0) || hints?.contains($0) == true }) {
+                streamSubtitles = StreamSubtitle.read(from: rows, stream: url)
+            }
+        }
     }
 }
 
@@ -1891,6 +2164,41 @@ struct SourceOrigin: Equatable, Sendable {
 // MARK: discover (catalog_with_filters)
 
 struct CoreDiscover: Decodable {
+    var pageGeneration: String? { catalog.last?.pageGeneration }
+
+    /// The first settled page survives an append. A fresh selection, including A to B to A,
+    /// receives a new root receipt even when it contains a title with the same id.
+    struct ReturnTarget: Hashable {
+        let root: String
+        let type: String
+        let id: String
+    }
+
+    func returnTarget(for item: CoreMeta) -> ReturnTarget? {
+        guard let root = catalog.first?.pageGeneration else { return nil }
+        return ReturnTarget(root: root, type: item.type, id: item.id)
+    }
+
+    func restoredTitle(_ target: ReturnTarget?) -> CoreMeta? {
+        guard let target, target.root == catalog.first?.pageGeneration else { return nil }
+        return items.first { $0.type == target.type && $0.id == target.id }
+    }
+
+    /// A very selective filter can hide every incoming page. Limit speculative reads and
+    /// leave a manual continuation available even when no visible card can trigger one.
+    struct FilteredFill {
+        private var remaining = 4
+
+        mutating func claim(visibleCount: Int) -> Bool {
+            guard visibleCount < 18 else {
+                self = Self()
+                return false
+            }
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
     let selectable: CoreDiscoverSelectable
     let catalog: [CoreCatalogPage]          // Vec<ResourceLoadable<Vec<MetaItemPreview>>> (pages)
     /// Native failed-page request, preserved verbatim so retry retains catalog, genre and offset.
@@ -1898,9 +2206,7 @@ struct CoreDiscover: Decodable {
     let retryRequest: CoreRequest?
     var hasFailedPage: Bool { catalog.contains { if case .err = $0.content { return true }; return false } }
     var items: [CoreMeta] { catalog.compactMap { $0.content?.ready }.flatMap { $0 } }
-    /// True while any catalog page is still loading (e.g. a just-dispatched next-page request). Lets the
-    /// bridge tell a mid-load emit (same item count, more coming) apart from a settled end-of-catalog
-    /// (load finished with no new items), so cursorless-pagination end-detection never latches early.
+    /// A pending page must settle before the next cursor is used.
     var isLoadingPage: Bool { catalog.contains { $0.content?.isLoading == true } }
 }
 

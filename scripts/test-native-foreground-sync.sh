@@ -35,8 +35,9 @@ for input in "${inputs[@]}"; do
   for kept in "${unique[@]+"${unique[@]}"}"; do [[ "$input" == "$kept" ]] && { seen=1; break; }; done
   [[ $seen -eq 0 ]] && unique+=("$input")
 done
-nice -n 15 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
-    "${unique[@]}" -o "$foreground_dir/foreground-sync"
+engine=app/Vendor/VortxEngine.xcframework/macos-arm64
+nice -n 15 xcrun swiftc -I "$engine/Headers/vortx" -parse-as-library -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
+    "${unique[@]}" "$engine/libvortx_ffi.a" -framework Security -framework SystemConfiguration -o "$foreground_dir/foreground-sync"
 "$foreground_dir/foreground-sync"
 shasum -a 256 --check "$proof_dir/subtitle-proof-inputs.sha256"
 printf 'retained subtitle proof source and receipt: %s\n' "$proof_dir"

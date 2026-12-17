@@ -36,13 +36,17 @@ enum SkipDBClient {
             .init(communityKey: ApiKeys.skipDBKey(), customBase: CustomSkipProvider.baseURL(), customKey: ApiKeys.customSkipKey())
         }
 
+        var customIsCommunity: Bool {
+            guard let customBase, let url = URL(string: customBase)?.standardized else { return false }
+            return url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == "api.skipdb.tv"
+                && (url.port == nil || url.port == 443) && url.path.allSatisfy { $0 == "/" }
+        }
+
         var enabled: [Destination] {
             var result: [Destination] = [.primary]
             if communityKey != nil { result.append(.community) }
-            if let customBase, let url = URL(string: customBase)?.standardized {
-                let community = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == "api.skipdb.tv"
-                    && (url.port == nil || url.port == 443) && url.path.allSatisfy { $0 == "/" }
-                if communityKey == nil || !community { result.append(.custom) }
+            if let customBase, URL(string: customBase) != nil, communityKey == nil || !customIsCommunity {
+                result.append(.custom)
             }
             return result
         }
@@ -125,6 +129,7 @@ enum SkipDBClient {
 
     @MainActor static func submit(
         _ edit: SkipEditPolicy.Submission, to destinations: Destinations, current: @escaping @MainActor () -> Bool,
+        lookupDuration: Double? = nil,
         configured: @escaping @MainActor () -> Destinations = Destinations.configured,
         transport: @escaping @MainActor (URLRequest) async throws -> (Int, Data) = post
     ) async -> Report {
@@ -159,7 +164,13 @@ enum SkipDBClient {
                   current() else { return result(.cancelled) }
             do {
                 let (status, data) = try await transport(request)
-                return result(outcome(status, data))
+                let reply = outcome(status, data)
+                if reply == .submitted || reply == .approved || reply == .duplicate {
+                    // Retire each accepted cut even if the editor closed or a different provider failed.
+                    let seconds = lookupDuration ?? Double(edit.durationMs ?? 0) / 1000
+                    await invalidate(edit, duration: seconds, at: leg, destinations: destinations)
+                }
+                return result(reply)
             } catch {
                 // A timeout after sending is not proof that the server rejected the edit. Never replay it.
                 return result(.uncertain)
@@ -172,11 +183,23 @@ enum SkipDBClient {
         return await Report(receipts: [primary, community, custom].compactMap { $0 })
     }
 
-    /// Remove the cached VortX skip entry for an episode so the next fetch picks up the submission.
-    static func invalidateCache(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double) async {
-        guard durationSeconds.isFinite, durationSeconds >= 0, durationSeconds <= Double(Int32.max) else { return }
-        let key = SkipTimestampService.vortxCacheKey(imdbId: imdbId, season: season,
-                                                     episode: episode, durationSeconds: durationSeconds)
-        await SkipTimestampStore.shared.invalidate(for: key)
+    private static func invalidate(_ edit: SkipEditPolicy.Submission, duration: Double,
+                                   at leg: Destination, destinations: Destinations) async {
+        guard duration.isFinite, duration >= 0, duration <= Double(Int32.max) else { return }
+        if leg == .primary {
+            let key = SkipTimestampService.vortxCacheKey(imdbId: edit.imdbId, season: edit.season,
+                                                         episode: edit.episode, durationSeconds: duration)
+            await SkipTimestampStore.shared.invalidate(for: key)
+            return
+        }
+        // A public endpoint set as the custom provider has two read keys but one submission.
+        let bases: [String?] = destinations.customIsCommunity ? [nil, destinations.customBase]
+            : [leg == .community ? nil : destinations.customBase]
+        for base in bases {
+            if let lookup = SkipDBLookup(imdbId: edit.imdbId, season: edit.season, episode: edit.episode,
+                                         durationSeconds: duration, customBase: base) {
+                await SkipTimestampStore.shared.invalidate(for: lookup.cacheKey)
+            }
+        }
     }
 }

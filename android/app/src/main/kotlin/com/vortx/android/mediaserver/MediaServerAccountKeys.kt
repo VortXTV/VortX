@@ -21,6 +21,10 @@ internal class MediaServerAccountKeys private constructor(private val namespace:
         return "v1." + digest(identity.toString()) + "."
     }
 
+    val watchPrefix = "local.jellyfin.watch.$namespace."
+    fun watchKey(record: MediaServerRecord, profile: String) =
+        "$watchPrefix${record.id}." + digest(binding(record) + profile)
+
     fun boundCredential(record: MediaServerRecord, token: String) = binding(record) + token
 
     fun credentialFor(record: MediaServerRecord, stored: String?): String? {

@@ -32,6 +32,13 @@ private extension CoreStream {
     static var sourceWindowInitial = 100
     var sourceWindow = SourceResultWindow()
     var sourceRows: [SourceQuickFilterPolicy.Group]
+    var libraryOrder: CloudSourceOrder?
+    var sourceSort = SourceSortPolicy.Mode.best
+    let showAllSources = true
+    private struct Session { let activeOrder: CloudSourceOrder? }
+    private var cloudSession: Session { Session(activeOrder: libraryOrder) }
+    // PRODUCTION_TV_DISPLAY
+    func tvIDs() -> [UUID] { sourceDisplay(sourceRows).rows.map(\.id) }
     var renderLimit: Int {
         get { Self.sourceWindowInitial }
         set { Self.sourceWindowInitial = newValue }
@@ -143,6 +150,19 @@ private final class ProductionDiagnosticConsumers {
             var list = ProductionSourceList(groups: groups, sortMode: mode)
             #else
             var list = ProductionSourceList(sourceRows: index.groups, sortMode: mode)
+            let expectedRows = list.plan().groups[0].rows
+            let promotedID = expectedRows.last!.id
+            list.libraryOrder = CloudSourceOrder(ids: [promotedID])
+            check(list.plan().groups[0].rows.map(\.id) == [promotedID] + expectedRows.dropLast().map(\.id),
+                  "\(mode) library first preserves the existing order of all other rows")
+            list.libraryOrder = nil
+            list.sourceSort = SourceSortPolicy.Mode(key: String(describing: mode))
+            let original = list.tvIDs()
+            let selected = original[10]
+            list.libraryOrder = CloudSourceOrder(ids: [selected])
+            check(original.count == 100 && list.tvIDs() == [selected] + original.filter { $0 != selected },
+                  "\(mode) TV promotion preserves paging and the remaining order")
+            list.libraryOrder = nil
             #endif
             StreamRanking.reset()
             let plan = list.plan()

@@ -126,8 +126,10 @@ object DownloadManager {
      * this starts empty and is refilled by revived workers through [claimTransfer] or by [reconcileInFlight].
      */
     private val activeGenerations = mutableMapOf<String, String>()
+    private val recoveryBytes = mutableMapOf<String, Long>()
     private val serverPermits = mutableMapOf<String, ServerDownloadPermit>()
     private val peerTransfers = mutableMapOf<String, PeerDownload>()
+    private val peerPartials = PeerPartials()
 
     /**
      * A generation published to the local index but whose WorkManager enqueue operation has not completed yet.
@@ -199,6 +201,8 @@ object DownloadManager {
             awaitingUnlock.addAll(p.getStringSet(AWAITING_UNLOCK_KEY, emptySet()).orEmpty())
             PeerDownloadServer.sweepInterruptedHomes(context.applicationContext.cacheDir)
             // Only a live process holds the one-use consent. Never reserve or revive its old slot.
+            // Only a row already stopped on disk may offer a prefix after a restart.
+            DownloadStore.records.value.forEach(peerPartials::rememberStoppedAtLaunch)
             DownloadStore.records.value.filter { PeerDownload.requiresReselection(it) }.forEach { row ->
                 DownloadStore.updateIf(row.id, predicate = { it == row }) { PeerDownload.interrupted(it) }
             }
@@ -264,6 +268,20 @@ object DownloadManager {
                 !(it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED)
         }
             ?.let { existing ->
+                // A video can have multiple files. A new selection must never resume an unrelated
+                // representation, including the same URL with different request or owner credentials.
+                if (existing.contentId != contentId || existing.type != type || existing.season != season ||
+                    existing.episode != episode || existing.remoteURL != resolvedUrl ||
+                    existing.isTorrent != stream.isTorrent || existing.headers.orEmpty() != requestHeaders.orEmpty() ||
+                    existing.debridOwnerIdentity != debridOwnerIdentity ||
+                    existing.debridOwnerGeneration != debridOwnerGeneration
+                ) {
+                    return@synchronized DownloadRecord(
+                        contentId = contentId, videoId = videoId, type = type, name = name,
+                        remoteURL = "", localFilename = "", state = DownloadState.FAILED,
+                        errorText = "A different download already exists for this video. Check Downloads to manage it.",
+                    )
+                }
                 if (existing.state == DownloadState.COMPLETED) return@synchronized existing
                 val owner = debridOwnerStatus(existing)
                 when (owner) {
@@ -353,7 +371,7 @@ object DownloadManager {
 
     /** One foreground recovery occupies a real transfer slot. No WorkManager replay or retry. */
     internal suspend fun recoverCopy(
-        offer: RecoveryOffer, readInput: () -> com.vortx.android.usenet.RecoveryInput,
+        offer: RecoveryOffer, readInput: com.vortx.android.usenet.RecoveryDocuments,
     ): Boolean {
         val id = UUID.randomUUID().toString()
         val generation = newTransferGeneration()
@@ -384,7 +402,12 @@ object DownloadManager {
         current: () -> Boolean,
     ): Boolean {
         if (!ServerDownloads.recovered(row) || !current() || !ServerDownloads.visible(row) ||
-            storageShortfall(row.copy(bytesDone = 0)) || bytes.size.toLong() != row.bytesTotal) return false
+            bytes.size.toLong() != row.bytesTotal) return false
+        synchronized(lock) {
+            val generation = activeGenerations[row.id] ?: return false
+            if (storageShortfall(row.copy(bytesDone = 0))) return false
+            recoveryBytes[generation] = row.bytesTotal
+        }
         return DownloadStore.stageRecovery(row, bytes, current) { publish ->
             synchronized(lock) { admit { current() && ServerDownloads.visible(row) && publish() } }
         }
@@ -454,7 +477,10 @@ object DownloadManager {
             val visible = ServerDownloads.visibleRows(DownloadStore.records.value)
             if (visible.none(file::matches)) return
             DownloadStore.updateIf(expected.id, predicate = { live ->
+                // A paused peer can only be replaced by a fresh transfer. Even a lookup from
+                // before the pause must leave that exact chooser row in place.
                 file.matches(live) && live.state != DownloadState.FAILED &&
+                    !(live.state == DownloadState.PAUSED && live.remoteURL == PeerDownload.MARKER) &&
                     live.type == expected.type && live.contentId == expected.contentId &&
                     live.videoId == expected.videoId && live.season == expected.season && live.episode == expected.episode &&
                     live.seasonBoundary == expected.seasonBoundary &&
@@ -480,7 +506,12 @@ object DownloadManager {
                 return
             }
             cancelWork(id)
-            releaseSlotReservation(id, record.transferGeneration)
+            val generation = record.transferGeneration
+            if (record.remoteURL == PeerDownload.MARKER && generation != null && ownsTransferLocked(record, generation)) {
+                stopPeerLocked(record, generation, state = pausedState)
+                return
+            }
+            releaseSlotReservation(id, generation)
             DownloadStore.update(id) { it.copy(state = pausedState, transferGeneration = null,
                 errorText = when {
                     it.serverOriginal != null -> ServerDownloads.RESELECT
@@ -503,9 +534,14 @@ object DownloadManager {
         }
     }
 
-    /** A peer permission can neither wait in a durable queue nor resume a previous partial file. */
+    internal fun hasPeerProgress(id: String): Boolean = synchronized(lock) {
+        DownloadStore.record(id)?.let(peerPartials::has) == true
+    }
+
+    /** Always require a fresh confirmation. Only the original stopped selection may reuse any bytes. */
     internal fun startPeer(row: DownloadRecord, file: com.vortx.android.engine.PeerDownloadFile,
-                          selected: () -> Boolean): String = synchronized(lock) {
+                          selected: () -> Boolean, stoppedId: String? = null,
+                          witness: PeerCheckpoint? = null): String = synchronized(lock) {
         if (!restored || appContext == null || !selected() || !file.live()) return@synchronized PeerDownload.RESELECT
         if (!hasFreeSlot()) return@synchronized "All download slots are busy. Try again when one is free."
         if (DownloadStore.record(row.id) != null || DownloadStore.records.value.any {
@@ -513,16 +549,32 @@ object DownloadManager {
                     !(it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED)
             }) return@synchronized "This video is already in Downloads."
         val generation = newTransferGeneration()
-        val active = row.copy(state = DownloadState.DOWNLOADING, transferGeneration = generation)
-        val transfer = PeerDownload.bind(active, file) ?: return@synchronized PeerDownload.RESELECT
-        if (!selected() || !transfer.live()) return@synchronized PeerDownload.RESELECT
-        DownloadStore.upsert(active)
-        peerTransfers[generation] = transfer
-        if (startTransfer(active) != DownloadTransferStartResult.STARTED) {
-            peerTransfers.remove(generation)?.retire()
-            return@synchronized DownloadStore.record(row.id)?.errorText ?: PeerDownload.RESELECT
+        val stopped = stoppedId?.let(DownloadStore::record)
+        val proof = stopped?.let { peerPartials.match(it, row, file, witness) }
+        if (stoppedId != null && proof == null) {
+            return@synchronized appContext?.getString(com.vortx.android.R.string.download_peer_no_match) ?: PeerDownload.RESELECT
         }
-        "Starting peer download…"
+        val fresh = row.copy(state = DownloadState.DOWNLOADING, transferGeneration = generation, peerCheckpoint = null)
+        val active = if (stopped != null && proof != null) {
+            if (stopped.id in activeGenerations) return@synchronized PeerDownload.RESELECT
+            fresh.copy(id = stopped.id, localFilename = stopped.localFilename,
+                bytesDone = proof.done, bytesTotal = proof.total)
+        } else fresh
+        if (storageShortfall(active)) return@synchronized "Not enough storage to save this download. Free up space and try again."
+        val transfer = PeerDownload.bind(active, file, proof, witness) ?: return@synchronized PeerDownload.RESELECT
+        if (!selected() || !transfer.live()) return@synchronized PeerDownload.RESELECT
+        if (stopped != null && proof != null) {
+            if (DownloadStore.updateIf(stopped.id, predicate = { it === stopped }, requireDurable = true) {
+                    active
+                } == null) return@synchronized PeerDownload.RESELECT
+            peerPartials.remember(stopped, null)
+        } else DownloadStore.upsert(active)
+        peerTransfers[generation] = transfer
+        if (startTransfer(active) != DownloadTransferStartResult.STARTED || peerTransfers[generation] !== transfer) {
+            peerTransfers.remove(generation)?.retire()
+            return@synchronized DownloadStore.record(active.id)?.errorText ?: PeerDownload.RESELECT
+        }
+        if (proof == null) "Starting peer download…" else "Checking saved progress…"
     }
 
     internal fun claimPeer(row: DownloadRecord, generation: String,
@@ -534,13 +586,35 @@ object DownloadManager {
         }
     }
 
-    private fun stopPeerLocked(row: DownloadRecord, generation: String) {
+    private fun stopPeerLocked(row: DownloadRecord, generation: String, notice: String? = null,
+                               state: DownloadState = DownloadState.FAILED) {
         if (!ownsTransferLocked(row, generation)) return
-        releaseActive(row.id, generation)
-        DownloadStore.updateIf(row.id, predicate = { it.transferGeneration == generation }) {
-            PeerDownload.interrupted(it)
-        }
+        retirePeerLocked(row.id, generation, state, notice ?: PeerDownload.RESELECT)
         afterSlotFreed()
+    }
+
+    // A scheduling failure can precede the first worker claim, or even the slot reservation.
+    // Retire only this generation. With no writes, checkpoint() returns the original prefix.
+    private fun retirePeerLocked(id: String, generation: String, state: DownloadState, notice: String) {
+        val transfer = peerTransfers[generation]
+        releaseActive(id, generation)
+        val current = DownloadStore.record(id) ?: return
+        if (current.remoteURL != PeerDownload.MARKER || current.state != DownloadState.DOWNLOADING ||
+            current.transferGeneration != generation) return
+        val proof = transfer?.checkpoint()
+        val stopped = PeerDownload.interrupted(current).copy(state = state, errorText = notice,
+            bytesDone = proof?.done ?: current.bytesDone, bytesTotal = proof?.total ?: current.bytesTotal)
+        val tag = proof?.checkpoint
+        val saved = if (tag != null) try {
+            DownloadStore.updateIf(id, predicate = { it === current }, verifyResponse = true) {
+                stopped.copy(peerCheckpoint = tag)
+            }
+        } catch (_: DownloadWriteException) {
+            // A full device or index can still keep the smaller row and a process-only proof.
+            null
+        } else null
+        val published = saved ?: DownloadStore.updateIf(id, predicate = { it === current }) { stopped }
+        if (published != null) peerPartials.remember(published, proof)
     }
 
     /** A failed unsupported playlist must never be restarted as a single media file. */
@@ -803,33 +877,23 @@ object DownloadManager {
 
     // MARK: Transfer lifecycle
 
-    /**
-     * Fail EARLY with a clear message when the volume can't hold the expected file, instead of running a full
-     * multi-GB transfer that ends in an opaque write error. Only a HARD shortfall fails; an unknown size
-     * (`bytesTotal == 0`, which is every fresh download and every torrent) is allowed through -- the worker
-     * re-checks once the server declares a length.
-     *
-     * Only the REMAINING bytes still have to be written: a resumed partial already occupies its downloaded bytes on
-     * the volume, so comparing the FULL size would double-count them and fail a nearly-complete resume as "not enough
-     * storage" with ample free space (a bug Apple explicitly fixed; the same arithmetic applies here).
-     */
-    fun storageShortfall(record: DownloadRecord): Boolean {
-        // Fast path: an unknown or already-complete size can't short the volume, so skip the StatFs syscall entirely
-        // (this also preserves "a fresh download / torrent is allowed through" without touching the disk). The two
-        // guards together are exactly the policy's own early-outs (bytesTotal <= 0, and remaining == 0 i.e.
-        // bytesDone >= bytesTotal), so the delegated call below only ever runs the real free-space comparison.
-        if (record.bytesTotal <= 0 || record.bytesDone >= record.bytesTotal) return false
+    /** Caller holds the manager lock. An unknown source may start its request, then it must have
+     * room for at least one progress interval before reading the body and at each subsequent check. */
+    private fun storageShortfall(
+        record: DownloadRecord, checkingBody: Boolean = false, releasing: Long = 0,
+    ): Boolean {
+        if (record.bytesTotal <= 0 && !checkingBody) return false
+        if (record.bytesTotal > 0 && record.bytesDone >= record.bytesTotal) return false
         val free = runCatching {
-            val stat = StatFs(DownloadStore.downloadsDirectory().absolutePath)
-            stat.availableBlocksLong * stat.blockSizeLong
+            StatFs(DownloadStore.downloadsDirectory().absolutePath).availableBytes.coerceAtLeast(0L)
         }.getOrNull() ?: return false
         return DownloadQueuePolicy.hasStorageShortfall(
-            bytesTotal = record.bytesTotal, bytesDone = record.bytesDone,
-            freeBytes = free, marginBytes = STORAGE_MARGIN_BYTES,
+            candidate = record, records = DownloadStore.records.value,
+            generations = activeGenerations, restoring = legacyStartupReservations, recoveryBytes = recoveryBytes,
+            freeBytes = free + releasing.coerceIn(0, Long.MAX_VALUE - free), marginBytes = STORAGE_MARGIN_BYTES,
         )
     }
 
-    /** Apple's ~200 MB margin, kept: the OS wants headroom and a partial write should not wedge the volume. */
     private const val STORAGE_MARGIN_BYTES = 200L * 1024L * 1024L
 
     private fun newTransferGeneration(): String = UUID.randomUUID().toString()
@@ -841,6 +905,7 @@ object DownloadManager {
         if (pendingEnqueueGenerations[id] == generation) pendingEnqueueGenerations.remove(id)
         if (activeGenerations[id] != generation) return false
         activeGenerations.remove(id)
+        recoveryBytes.remove(generation)
         return true
     }
 
@@ -871,6 +936,11 @@ object DownloadManager {
             return DownloadTransferStartResult.NOT_STARTED
         }
         if (storageShortfall(record)) {
+            if (generation in peerTransfers) {
+                retirePeerLocked(record.id, generation, DownloadState.FAILED,
+                    "Not enough storage to save this download. Free up space and try again.")
+                return DownloadTransferStartResult.PREFLIGHT_FAILED
+            }
             val failed = DownloadStore.updateIf(
                 id = record.id,
                 predicate = { it == record },
@@ -936,6 +1006,10 @@ object DownloadManager {
             return DownloadTransferStartResult.NOT_STARTED
         }
         Log.w(TAG, "could not enqueue download ${record.id}", cause)
+        if (generation in peerTransfers) {
+            retirePeerLocked(record.id, generation, DownloadState.FAILED, "Could not schedule this download. Try again.")
+            return DownloadTransferStartResult.ENQUEUE_FAILED
+        }
         val released = releaseActive(record.id, generation)
         val failed = DownloadStore.updateIf(
             id = record.id,
@@ -1084,6 +1158,22 @@ object DownloadManager {
         admission
     }
 
+    internal fun detachProgressivePrefix(
+        id: String, generation: String, existing: Long, replacementTotal: Long, truncate: () -> Unit,
+    ): DownloadTransferAdmission = performTransferFileMutation(id, generation) {
+        val row = checkNotNull(DownloadStore.record(id))
+        val replacement = row.copy(bytesDone = 0L, bytesTotal = replacementTotal)
+        if (storageShortfall(replacement, checkingBody = true, releasing = existing)) {
+            throw DownloadOutOfSpaceException("Not enough storage to save this download. Free up space and try again.")
+        }
+        // Neither the new validator nor the new total may describe the old bytes, even across
+        // process death. Commit a neutral row before truncating, then admit the response normally.
+        DownloadStore.updateIf(id, predicate = { it === row }, verifyResponse = true) {
+            it.copy(bytesDone = 0L, bytesTotal = 0L, representationETag = null)
+        } ?: throw DownloadWriteException("Could not prepare the partial download", null)
+        truncate()
+    }
+
     /**
      * Publish transfer progress only while both the record and active slot still belong to this generation. The
      * mutation cannot change lifecycle ownership fields.
@@ -1092,6 +1182,7 @@ object DownloadManager {
         id: String,
         generation: String,
         persistIndex: Boolean = true,
+        checkStorage: Boolean = false,
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? {
         synchronized(lock) {
@@ -1102,16 +1193,27 @@ object DownloadManager {
             return DownloadStore.updateIf(
                 id = id,
                 persistIndex = persistIndex,
+                // Only direct response headers bind a new on-disk representation. Peer prefixes
+                // use fresh approval and a byte digest, and UI progress ticks must stay cheap.
+                verifyResponse = checkStorage && record.remoteURL != PeerDownload.MARKER,
                 predicate = {
                     it.state == DownloadState.DOWNLOADING &&
                         it.transferGeneration == generation
                 },
             ) { live ->
-                mutate(live).copy(
+                val next = mutate(live).copy(
                     state = live.state,
                     transferGeneration = live.transferGeneration,
                     transferRetryCount = live.transferRetryCount,
                 )
+                // Admit a new length before publishing it. Two simultaneous responses cannot
+                // both claim the same space, or reject each other after publishing oversized totals.
+                if ((checkStorage || next.bytesTotal > live.bytesTotal) &&
+                    storageShortfall(next, checkingBody = true)
+                ) {
+                    throw DownloadOutOfSpaceException("Not enough storage to save this download. Free up space and try again.")
+                }
+                next
             }
         }
     }
@@ -1157,6 +1259,15 @@ object DownloadManager {
         }
     }
 
+    internal fun interruptionNotice(error: Throwable, peer: Boolean): String {
+        val next = if (peer) PeerDownload.RESELECT else ServerDownloads.RESELECT
+        return when {
+            isOutOfSpace(error) -> "Free up space on this device. $next"
+            peer -> next
+            else -> "Couldn’t verify access or finish the file. $next"
+        }
+    }
+
     /**
      * The worker was STOPPED rather than failing: WorkManager reclaimed it (constraint lost, system pressure, the
      * user swiped the app away) or [pause]/[cancel] cancelled it. Park the record resumable -- never delete it, the
@@ -1165,11 +1276,11 @@ object DownloadManager {
      *
      * A record the caller already moved out of DOWNLOADING (pause/cancel got there first) is left alone.
      */
-    fun handleTransferStopped(id: String, generation: String, serverNotice: String? = null) {
+    fun handleTransferStopped(id: String, generation: String, notice: String? = null) {
         synchronized(lock) {
             val current = DownloadStore.record(id) ?: return
             // Revocation must not probe the expired viewer again. stopPeerLocked checks generation ownership.
-            if (current.remoteURL == PeerDownload.MARKER) return stopPeerLocked(current, generation)
+            if (current.remoteURL == PeerDownload.MARKER) return stopPeerLocked(current, generation, notice)
             if (checkTransferAccessLocked(current, generation) != DownloadTransferAdmission.AUTHORIZED) return
             releaseActive(id, generation)
             DownloadStore.updateIf(
@@ -1179,7 +1290,7 @@ object DownloadManager {
                         it.transferGeneration == generation
                 },
             ) { it.copy(state = DownloadState.PAUSED, transferGeneration = null,
-                errorText = if (it.serverOriginal != null) serverNotice ?: ServerDownloads.RESELECT else it.errorText) }
+                errorText = if (it.serverOriginal != null) notice ?: ServerDownloads.RESELECT else it.errorText) }
             afterSlotFreed()
         }
     }

@@ -1,77 +1,38 @@
 package com.vortx.android.integrations
 
-import android.util.Log
-import com.vortx.android.account.AccountSyncGate
-import com.vortx.android.model.MediaRef
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 
-/** WHY check-in audit row: advertise the active Trakt playback, then clear it on stop or title switch. */
+/** Only a fresh, explicit confirmation may remove the current account-wide check-in. */
 internal object TraktCheckIn {
-    private const val TAG = "TraktCheckIn"
-    private val lock = Mutex()
-    private var activeKey: String? = null
-    @Volatile private var desiredKey: String? = null
+    class Conflict private constructor(private val expiresAt: Instant) {
+        private val used = AtomicBoolean()
+        fun take() = used.compareAndSet(false, true)
+        fun valid(now: Instant) = now.isBefore(expiresAt)
 
-    fun prepareStart(ref: MediaRef) {
-        desiredKey = key(ref)
-    }
-
-    fun prepareStop(ref: MediaRef) {
-        if (desiredKey == key(ref)) desiredKey = null
-    }
-
-    suspend fun started(ref: MediaRef) = lock.withLock {
-        if (!AccountSyncGate.activeProfileSyncsAccount() || !TraktAuth.isSignedIn) return@withLock
-        if (ref.isSeries && (ref.season == null || ref.episode == null)) return@withLock
-        val enabled = ScrobbleService.isToggleOn(ScrobbleService.KEY_TRAKT_CHECKIN, false)
-        val key = key(ref)
-        if (desiredKey != key) return@withLock
-        if (!enabled) {
-            deleteLocked()
-            return@withLock
-        }
-        if (activeKey == key) return@withLock
-        deleteLocked()
-        val response = TraktSyncSupport.request("POST", "/checkin", payload(ref).toString())
-        if (response.isSuccess || response.status == 409) {
-            activeKey = key
-            if (desiredKey != key) deleteLocked()
-        } else Log.d(TAG, "trakt checkin skipped: HTTP ${response.status}")
-    }
-
-    suspend fun stopped(ref: MediaRef) = lock.withLock {
-        val key = key(ref)
-        if (activeKey == key && desiredKey != key) deleteLocked()
-    }
-
-    private suspend fun deleteLocked() {
-        if (activeKey == null) return
-        if (TraktAuth.isSignedIn) {
-            val response = TraktSyncSupport.request("POST", "/checkin/delete")
-            if (!response.isSuccess) {
-                Log.d(TAG, "trakt checkin/delete skipped: HTTP ${response.status}")
-                return
+        companion object {
+            fun from(body: String, received: Instant = Instant.now()): Conflict {
+                // Without a server deadline, an unattended prompt cannot authorise a later removal.
+                val expiry = runCatching { Instant.parse(JSONObject(body).getString("expires_at")) }.getOrNull()
+                return Conflict(expiry ?: received.plusSeconds(60))
             }
         }
-        activeKey = null
     }
 
-    private fun payload(ref: MediaRef): JSONObject = JSONObject().apply {
-        if (ref.isSeries) {
-            put("show", JSONObject().put("ids", ids(ref)))
-            put("episode", JSONObject().put("season", ref.season).put("number", ref.episode))
-        } else {
-            put("movie", JSONObject().put("ids", ids(ref)))
+    data class Result(val status: Int?, val previousRemoved: Boolean = false)
+
+    suspend fun submit(
+        route: TrackerRoute, body: String, replace: Conflict? = null, now: () -> Instant = Instant::now,
+    ): Result {
+        var removed = false
+        if (replace != null) {
+            if (!replace.take()) return Result(null)
+            val cleared = route.send(TrackerCall.DELETE, "") { replace.valid(now()) } ?: return Result(null)
+            if (cleared !in 200..299 && cleared != 404) return Result(null)
+            removed = cleared != 404
         }
+        // Another device can claim the slot between these requests. Preserve the first outcome.
+        return Result(route.send(TrackerCall.CHECK_IN, body), removed)
     }
-
-    private fun ids(ref: MediaRef) = JSONObject().apply {
-        ref.imdb?.takeIf { it.isNotBlank() }?.let { put("imdb", it) }
-        ref.tmdb?.let { put("tmdb", it) }
-    }
-
-    private fun key(ref: MediaRef): String =
-        "${if (ref.isSeries) "episode" else "movie"}:${ref.imdb ?: ref.tmdb}:${ref.season}:${ref.episode}"
 }

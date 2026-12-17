@@ -41,9 +41,32 @@ class DebridKeysScreenContractTest {
         assertTrue("An enabled restriction must warn even when a primary is present",
             list.contains("savedServerRestrictionNote(renderedServers, canRequestLimits)"))
         assertTrue(list.contains("VortxServer.protectedTrial") && list.contains("VortxServer.protectedRuntime != null") &&
-            list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", false)"))
+            list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", true)"))
+        assertTrue(list.contains("features and limits.requiredFlags == limits.requiredFlags") &&
+            list.contains("RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)") &&
+            list.contains("store.isCurrent(renderedOwner, renderedRead.revision)"))
         assertTrue(editor.contains("automaticUse != UsenetAutomaticUse.UNMETERED") &&
             editor.contains("R.string.usenet_usage_restricted_hint"))
+    }
+
+    @Test
+    fun launchAndFileRestrictionsAppearBeforeSelectingEitherRepairDocument() {
+        val settings = readSource("UsenetServersSettingsScreen.kt")
+            .substringAfter("if (showDownloadRepair && renderedOwner != null")
+        val beforeSwitch = settings.substringBefore("val label = \"Allow download repair for this session\"")
+        assertTrue(beforeSwitch.contains("VortxServer.protectedTrial") &&
+            beforeSwitch.contains("RepairOptIn.viewerCurrent(") && beforeSwitch.contains("RepairOptIn.enabled(") &&
+            beforeSwitch.contains("Text(RepairOptIn.PROTECTED_NOTE)"))
+        assertTrue(settings.contains("RepairOptIn.eligible(") && settings.contains("Text(RecoveryInput.requirements)"))
+        val picker = readSource("RecoveryDialog.kt")
+        assertTrue(picker.contains("key(offer) { RecoveryForm("))
+        assertTrue(picker.substringBefore("choose(true)").contains("Text(RecoveryInput.requirements)"))
+        val choose = picker.substringAfter("fun choose(original: Boolean)").substringBefore("chooseRaw.launch(")
+        assertTrue(choose.contains("offer.current") && choose.contains("Lifecycle.State.RESUMED"))
+        val dispatch = choose.substringAfter("withContext(Dispatchers.IO)").substringAfter("getOrDefault(false) }")
+        assertTrue(dispatch.contains("RepairOptIn.local.current(permission)") &&
+            dispatch.contains("permission.epoch !== offer.authority.epoch") &&
+            dispatch.contains("permission.account != offer.authority.account"))
     }
 
     @Test
@@ -52,9 +75,16 @@ class DebridKeysScreenContractTest {
         val tv = readSource("../tv/TvSettingsScreen.kt")
         val adapter = readSource("ConfiguredUsenetSettings.kt")
         assertTrue(phone.contains("ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false }, showDownloadRepair = true)"))
-        assertFalse(tv.contains("showDownloadRepair = true"))
+        assertTrue(tv.contains("showDownloadRepair = true"))
+        assertTrue(adapter.contains("showDownloadRepair &&"))
+        assertTrue(readSource("RecoveryDialog.kt").contains("resolveActivity("))
+        val tvList = readSource("../tv/TvSourceList.kt")
+        assertTrue(tvList.contains("offerRecovery("))
+        assertTrue(tvList.contains("RepairOptIn.local.current("))
+        val tvDetail = readSource("../tv/TvDetailScreen.kt")
+        assertTrue(tvDetail.contains("viewModel.confirmRecovery(prompt, original, parity, digest)"))
         assertTrue(adapter.contains("showDownloadRepair: Boolean = false"))
-        assertTrue(adapter.contains("showDownloadRepair = showDownloadRepair"))
+        assertTrue(adapter.contains("showDownloadRepair = showDownloadRepair &&"))
         assertTrue(readSource("UsenetServersSettingsScreen.kt").contains("if (showDownloadRepair && renderedOwner != null"))
         val detail = readSource("DetailScreen.kt")
         assertTrue(detail.contains("onRecover = libraryModel::offerRecovery"))

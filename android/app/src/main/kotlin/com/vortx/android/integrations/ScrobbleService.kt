@@ -3,10 +3,18 @@ package com.vortx.android.integrations
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
-import com.vortx.android.account.AccountSyncGate
+import com.vortx.android.VortXApplication
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.SourcePolicy
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
+import com.vortx.android.model.PlaybackContext
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.sources.TrackViewer
+import com.vortx.android.sync.VortXSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -15,34 +23,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicReference
 
-/// The single fan-out point for external progress sync (Trakt live scrobble, SIMKL watched-on-finish),
-/// the Android analogue of the Apple `ScrobbleCoordinator` + `ExternalScrobbleProvider`s. Player call sites
-/// call [start] / [pause] / [stop] with a [MediaRef] + progress percentage, and this fans out to every
-/// connected + enabled provider without the player knowing any provider's wire shape.
-///
-/// FIRE-AND-FORGET by design: the public methods are non-suspend and launch on an internal scope that
-/// OUTLIVES the composable that called them (so a scrobble STOP fired from the player's `onDispose` still
-/// completes after the player leaves composition). Every network op is wrapped `runCatching` so an outage
-/// or an auth error never blocks or crashes playback (the Apple "try?"-wrapped invariant).
-///
-/// DORMANCY: a provider whose credentials are absent ([TraktAuth.isConfigured] / [SIMKLAuth.isConfigured]
-/// false) or that the user has not connected makes zero network calls, so an unconfigured build is inert.
-///
-/// PROVIDER CAPABILITIES (mirroring the Apple `ExternalScrobbleCapabilities`):
-///   - Trakt: live start / pause / stop scrobble. A stop at >= [WATCHED_THRESHOLD] progress makes Trakt
-///     record the watch in history server-side.
-///   - SIMKL: NO live scrobble. It only records a definitive watch on [stop] when progress is high enough,
-///     via `POST /sync/history`.
+/** Account-scoped tracker permissions. Each admitted play captures its own provider operations.
+ * The process scope can finish the final stop after the player has left composition. */
 object ScrobbleService {
-
     private const val TAG = "ScrobbleService"
-
-    /// Progress (0..100) at/above which a stop counts as a definitive watch (Trakt's own history rule, and
-    /// the gate for the SIMKL history write). Matches the Apple 80% completion threshold.
-    private const val WATCHED_THRESHOLD = 80.0
+    private val lifecycle = TraktPlaybackQueue()
 
     // Per-provider scrobble toggles (plain prefs; these are preferences, not secrets). Default ON, matching
     // the Apple @AppStorage defaults for the scrobble switches.
@@ -52,8 +39,7 @@ object ScrobbleService {
 
     // Granular per-provider sync toggles (SET-4), on Apple's EXACT keys and defaults
     // (ExternalScrobbleProvider.swift:100-143, ExternalSyncToggle.isOn). Persisted here so the choices ride
-    // the same cross-device carriage the Apple apps use. Trakt history, ratings, and check-in are implemented
-    // below; the remaining toggles stay inert until their Android sync paths exist.
+    // the same cross-device carriage the Apple apps use. Check-in only offers a manual detail action.
     const val KEY_TRAKT_IMPORT_WATCHED = "vortx.trakt.importWatched"   // default OFF
     const val KEY_TRAKT_RATINGS = "vortx.trakt.ratings"               // default ON
     const val KEY_TRAKT_WATCHLIST = "vortx.trakt.watchlist"          // default ON
@@ -62,6 +48,9 @@ object ScrobbleService {
     const val KEY_SIMKL_IMPORT_WATCHED = "vortx.simkl.importWatched"   // default OFF
     const val KEY_SIMKL_RATINGS = "vortx.simkl.ratings"              // default ON
     const val KEY_SIMKL_WATCHLIST = "vortx.simkl.watchlist"         // default ON
+
+    private val permissions = listOf(KEY_TRAKT_SCROBBLE, KEY_SIMKL_SCROBBLE, KEY_TRAKT_CHECKIN)
+        .associateWith { AtomicReference(Any()) }
 
     /// Internal scope: a SupervisorJob so one provider's failure never cancels the others, on IO. Owned by
     /// the object (process-lifetime), which is exactly why a stop launched from a torn-down composable
@@ -139,11 +128,11 @@ object ScrobbleService {
         SIMKLAuth.isConfigured && (togglePrefs?.getBoolean(KEY_SIMKL_SCROBBLE, true) ?: true)
 
     fun setTraktScrobbleEnabled(enabled: Boolean) {
-        togglePrefs?.edit()?.putBoolean(KEY_TRAKT_SCROBBLE, enabled)?.apply()
+        setToggle(KEY_TRAKT_SCROBBLE, enabled)
     }
 
     fun setSimklScrobbleEnabled(enabled: Boolean) {
-        togglePrefs?.edit()?.putBoolean(KEY_SIMKL_SCROBBLE, enabled)?.apply()
+        setToggle(KEY_SIMKL_SCROBBLE, enabled)
     }
 
     /// A granular sync toggle's value, returning [default] when the user has never set it. [default] MUST
@@ -153,138 +142,72 @@ object ScrobbleService {
         togglePrefs?.getBoolean(key, default) ?: default
 
     fun setToggle(key: String, enabled: Boolean) {
+        if (!enabled) permissions[key]?.set(Any())
         togglePrefs?.edit()?.putBoolean(key, enabled)?.apply()
         _toggleChanges.value += 1
     }
 
-    // MARK: - Live transitions (fire-and-forget)
-
-    /// Playback started or resumed at [progress] (0..100). Trakt scrobble plus optional check-in.
-    fun start(ref: MediaRef, progress: Double) {
-        fanScrobble(ref, "start", progress)
-        if (!ref.hasUsableId) return
-        TraktCheckIn.prepareStart(ref)
-        scope.launch {
-            runCatching { TraktCheckIn.started(ref) }
-                .onFailure { Log.d(TAG, "trakt checkin skipped: ${it.message}") }
-        }
+    internal fun manualCheckInPermission(): (() -> Boolean)? {
+        val lifetime = permissions.getValue(KEY_TRAKT_CHECKIN)
+        val original = lifetime.get()
+        if (!isToggleOn(KEY_TRAKT_CHECKIN, false)) return null
+        return { lifetime.get() === original && isToggleOn(KEY_TRAKT_CHECKIN, false) }
     }
 
-    /// Playback paused at [progress]. Trakt only.
-    fun pause(ref: MediaRef, progress: Double) = fanScrobble(ref, "pause", progress)
-
-    /// Playback stopped at [progress]. Trakt stop (which records a watch server-side at >= threshold), plus
-    /// a SIMKL history write when [progress] clears the watched threshold.
-    fun stop(ref: MediaRef, progress: Double) {
-        if (!ref.hasUsableId) return
-        fanScrobble(ref, "stop", progress)
-        if (progress >= WATCHED_THRESHOLD) recordSimklWatched(ref)
-        TraktCheckIn.prepareStop(ref)
-        scope.launch {
-            runCatching { TraktCheckIn.stopped(ref) }
-                .onFailure { Log.d(TAG, "trakt checkin/delete skipped: ${it.message}") }
+    /** Capture only the original adult account profile. The global account provider vault
+     * must never supply an overlay, a child or a different profile's streaming account. */
+    internal fun playback(
+        app: VortXApplication, viewer: TrackViewer, ref: MediaRef, context: PlaybackContext?,
+    ): PlaybackScrobbler? {
+        if (!TraktAuth.isConfigured && !SIMKLAuth.isConfigured) return null
+        if (context != null && (context.owner.profileId != viewer.profileId || !context.owner.usesEngineHistory)) return null
+        val manager = app.syncManager ?: return null
+        val store = ProfileStore.sharedOrNull() ?: return null
+        val native = app.nativeStreamingAccounts()
+        val account = store.pickerRoster.value?.account ?: return null
+        fun current(): Boolean {
+            val roster = store.pickerRoster.value ?: return false
+            return PlaybackOwnerEpoch.isCurrent(viewer.epoch) && app.syncManager === manager &&
+                manager.sessionUiState.value is VortXSyncManager.SessionUiState.SignedIn &&
+                manager.sessionOwnerPresentation.value == account && roster.account == account &&
+                roster.activeID == viewer.profileId && store.preparedPlaybackAccess === viewer.access &&
+                native.isPickerMountCurrent(roster.mount, account) &&
+                TraktPersonal.viewerProof(roster, store.profiles, store.active, store.needsPicker) != null
         }
-    }
-
-    private fun fanScrobble(ref: MediaRef, action: String, progress: Double) {
-        // PER-PROFILE GATE: only the engine-backed MAIN profile scrobbles as the account. An overlay
-        // profile (guest / kids) plays against the local overlay and must NEVER push a watch into the
-        // owner's Trakt history. Mirrors Apple `ScrobbleCoordinator.passesOwnerGate` (activeUsesEngineHistory).
-        if (!AccountSyncGate.activeProfileSyncsAccount()) return
-        // Gate on connected + enabled so a configured-but-not-connected build makes zero calls (no
-        // coroutine launched just to fail auth). validToken() below is still the authoritative refresh.
-        if (!ref.hasUsableId || !TraktAuth.isSignedIn || !isTraktScrobbleEnabled()) return
-        scope.launch {
-            runCatching { scrobbleTrakt(ref, action, progress.coerceIn(0.0, 100.0)) }
-                .onFailure { Log.d(TAG, "trakt scrobble/$action skipped: ${it.message}") }
+        if (!current()) return null
+        init(app)
+        // Take permission before opening the provider. Turning it off, even briefly, retires old work.
+        fun permission(key: String, default: Boolean): (() -> Boolean)? {
+            val lifetime = permissions.getValue(key)
+            val original = lifetime.get()
+            if (!isToggleOn(key, default)) return null
+            return { lifetime.get() === original && isToggleOn(key, default) && current() }
         }
-    }
-
-    private fun recordSimklWatched(ref: MediaRef) {
-        // Same per-profile gate as [fanScrobble]: an overlay profile never records a SIMKL watch as the account.
-        if (!AccountSyncGate.activeProfileSyncsAccount()) return
-        if (!SIMKLAuth.isSignedIn || !isSimklScrobbleEnabled()) return
-        scope.launch {
-            runCatching { simklAddToHistory(ref) }
-                .onFailure { Log.d(TAG, "simkl history skipped: ${it.message}") }
-        }
-    }
-
-    // MARK: - Trakt wire
-
-    private suspend fun scrobbleTrakt(ref: MediaRef, action: String, progress: Double) {
-        val token = TraktAuth.validToken() // throws NotSignedIn when not connected -> caught by runCatching
-        val payload = JSONObject().put("progress", progress)
-        if (ref.isSeries) {
-            payload.put("show", JSONObject().put("ids", traktIds(ref)))
-            val season = ref.season
-            val number = ref.episode
-            if (season != null && number != null) {
-                payload.put("episode", JSONObject().put("season", season).put("number", number))
-            } else {
-                return // an episode scrobble needs S/E; without it Trakt cannot anchor the play
-            }
-        } else {
-            payload.put("movie", JSONObject().put("ids", traktIds(ref)))
-        }
-        val response = IntegrationsHttp.request(
-            method = "POST",
-            urlString = "${TraktAuth.API_BASE}/scrobble/$action",
-            headers = mapOf(
-                "Content-Type" to "application/json",
-                "trakt-api-version" to "2",
-                "trakt-api-key" to traktClientId(),
-                "Authorization" to "Bearer $token",
-            ),
-            body = payload.toString(),
+        val live = permission(KEY_TRAKT_SCROBBLE, true)
+        val history = permission(KEY_SIMKL_SCROBBLE, true)
+        val trakt = if (live != null) runCatching { TraktAuth.playbackPost(account) }.getOrNull() else null
+        val simkl = if (history != null) runCatching { SIMKLAuth.playbackPost(account) }.getOrNull() else null
+        if (!current()) return null
+        if (trakt == null && simkl == null) return null
+        return PlaybackScrobbler(scope, ref,
+            if (live != null && trakt != null) TrackerRoute(live, trakt) else null,
+            if (history != null && simkl != null) TrackerRoute(history, simkl) else null,
+            queue = lifecycle,
+            trial = { input ->
+                if (!RemoteConfig.isFeatureOn("trackerReceipts", true)) null
+                else SourcePolicy.resolve(action = "scrobble", input = input)?.obj("result")
+                    ?.takeIf { RemoteConfig.isFeatureOn("trackerReceipts", true) }
+            },
+            receipt = { action, status ->
+                if (status == null || status !in 200..299) Log.d(TAG, "tracker $action unconfirmed ($status)")
+                if (status != null && RemoteConfig.isFeatureOn("trackerReceipts", true)) {
+                    DiagnosticsLog.probe("tracker") {
+                        val service = if (action == TrackerCall.HISTORY) "simkl" else "trakt"
+                        "service=$service action=$action http=$status"
+                    }
+                }
+            },
         )
-        Log.d(TAG, "trakt scrobble/$action -> HTTP ${response.status}")
-    }
-
-    private fun traktIds(ref: MediaRef): JSONObject = JSONObject().apply {
-        ref.imdb?.takeIf { it.isNotEmpty() }?.let { put("imdb", it) }
-        ref.tmdb?.let { put("tmdb", it) }
-    }
-
-    /// The Trakt client id, re-read from BuildConfig (Trakt's own header). Kept private to this file so the
-    /// key stays out of the wider surface.
-    private fun traktClientId(): String = com.vortx.android.BuildConfig.TRAKT_CLIENT_ID.trim()
-
-    // MARK: - SIMKL wire
-
-    private suspend fun simklAddToHistory(ref: MediaRef) {
-        val token = SIMKLAuth.validToken() // throws NotSignedIn when not connected -> caught by runCatching
-        val body = JSONObject()
-        val ids = JSONObject().apply {
-            ref.imdb?.takeIf { it.isNotEmpty() }?.let { put("imdb", it) }
-            ref.tmdb?.let { put("tmdb", it) }
-        }
-        if (ref.isSeries) {
-            val show = JSONObject().put("ids", ids)
-            val season = ref.season
-            val number = ref.episode
-            if (season != null && number != null) {
-                show.put(
-                    "seasons",
-                    JSONArray().put(
-                        JSONObject().put("number", season).put(
-                            "episodes",
-                            JSONArray().put(JSONObject().put("number", number)),
-                        ),
-                    ),
-                )
-            }
-            body.put("shows", JSONArray().put(show))
-        } else {
-            body.put("movies", JSONArray().put(JSONObject().put("ids", ids)))
-        }
-        val response = IntegrationsHttp.request(
-            method = "POST",
-            urlString = "${SIMKLAuth.API_BASE}/sync/history?${SIMKLAuth.requiredQuery()}",
-            headers = SIMKLAuth.authHeaders(token),
-            body = body.toString(),
-        )
-        Log.d(TAG, "simkl sync/history -> HTTP ${response.status}")
     }
 }
 

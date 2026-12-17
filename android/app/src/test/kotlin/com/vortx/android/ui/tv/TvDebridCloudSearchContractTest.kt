@@ -8,6 +8,26 @@ import org.junit.Test
 class TvDebridCloudSearchContractTest {
 
     @Test
+    fun `TV cloud offers deliberate navigation without starting a transfer from focus`() {
+        val cloud = read("src/main/kotlin/com/vortx/android/ui/screens/DebridLibraryScreen.kt")
+        assertTrue(cloud.contains("LazyColumn("))
+        assertTrue(cloud.contains("stringResource(R.string.debrid_cloud_more)") && cloud.contains("CloudStep.Parent") && cloud.contains("CloudStep.Enter("))
+        assertTrue(cloud.contains("CloudIssue.INTERRUPTED") && cloud.contains("stringResource(R.string.debrid_cloud_retry)"))
+        assertTrue(cloud.contains("DebridKeys.credentialRevision.collectAsState"))
+        val strings = read("src/main/res/values/strings_debrid_cloud.xml")
+        for (action in listOf("more", "parent", "retry", "incomplete", "interrupted", "sign_in")) {
+            assertTrue(strings.contains("name=\"debrid_cloud_$action\""))
+            assertTrue(cloud.contains("R.string.debrid_cloud_$action"))
+        }
+        assertTrue(cloud.contains("coordinator.browseCloud("))
+        assertFalse(cloud.contains("loading -> CircularProgressIndicator("))
+        assertTrue(cloud.contains("enabled = tvMode || !busy"))
+        assertTrue(cloud.contains("listState.requestScrollToItem(") && cloud.contains("focusRequester(target)"))
+        assertTrue(cloud.contains("if (tvMode && stillFocused())"))
+        assertTrue(cloud.contains("coordinator.resolveLibraryItem(item"))
+    }
+
+    @Test
     fun `TV Search places debrid cloud directly after play link`() {
         val source = read("src/main/kotlin/com/vortx/android/ui/tv/TvSearchScreen.kt")
 

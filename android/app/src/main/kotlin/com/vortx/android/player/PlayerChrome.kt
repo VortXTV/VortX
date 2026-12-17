@@ -4,10 +4,11 @@ import android.app.Activity
 import com.vortx.android.iptv.LivePlayerChannel
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.Build
 import android.view.Display
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessMedium
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Replay30
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -82,16 +85,21 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -101,7 +109,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -116,8 +130,11 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.vortx.android.R
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
@@ -128,6 +145,7 @@ import com.vortx.android.player.extras.AutoLandscapeSetting
 import com.vortx.android.player.extras.HdrToneMapSetting
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
 import com.vortx.android.player.extras.HandoffSubtitle
+import com.vortx.android.player.extras.ExternalPlayerResults
 import com.vortx.android.player.extras.PlayerHandoff
 import com.vortx.android.player.extras.SeekBarStyle
 import com.vortx.android.player.extras.SkipBand
@@ -136,6 +154,7 @@ import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.SubtitleFileImport
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
 import com.vortx.android.model.LanguagePriority
@@ -143,6 +162,8 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.integrations.NativeProviderAccess
+import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
@@ -173,6 +194,7 @@ internal class ServerSkipAction(val label: Int, val onPick: () -> Unit)
 internal fun PlayerChrome(
     playable: Playable,
     scrubOwner: Any,
+    beginExternalHandoff: () -> (() -> Boolean)?,
     state: PlayerState,
     torrentStatus: String? = null,
     /// The relative-seek step (ms + whole seconds) for the transport +/- buttons, from the viewer's Skip
@@ -219,6 +241,7 @@ internal fun PlayerChrome(
     /// auto-hide tick, and an error must always be visible. The host owns the show/hide/auto-hide
     /// policy; defaults to always-visible so the chrome stays usable in isolation.
     controlsVisible: Boolean = true,
+    onCaptionTransportHeight: ((Int) -> Unit)? = null,
     /// Reported for chrome-internal continuous interactions (scrubber drags, sheet opens) so the host
     /// can re-arm its auto-hide timer. No-op by default.
     onInteraction: () -> Unit = {},
@@ -289,9 +312,12 @@ internal fun PlayerChrome(
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
     liveChannels: List<LivePlayerChannel> = emptyList(),
+    liveRestartLabel: String? = null,
+    onLiveRestart: (() -> Unit)? = null,
     onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
     jellyfinText: JellyfinTextChoice? = null,
+    jellyfinVideo: JellyfinVideoChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
     sourceSwitchError: String? = null,
@@ -321,6 +347,8 @@ internal fun PlayerChrome(
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
     /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
+    serverVideoChoices: List<ServerVideoChoice> = emptyList(),
+    serverStereoTrack: () -> PlayerTrack? = { null },
     /// Hardware / software decode toggle (mpv-only; hidden on the Dolby Vision player). Software is the
     /// escape hatch for green / garbled frames; Hardware (mediacodec) stays the default.
     hardwareDecodingAvailable: Boolean = false,
@@ -423,13 +451,10 @@ internal fun PlayerChrome(
     // chrome untouched. [trackPrefs] mirrors the persisted value so the sheets show the current pick and a
     // change round-trips to disk immediately.
     val context = LocalContext.current
-    // The other player reports where the viewer stopped; seek there so this session saves it (on the next
-    // progress tick or when the player closes) and resume picks up from it.
-    val externalPlayer = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        @Suppress("DEPRECATION")
-        PlayerHandoff.returnedPositionMs(result.resultCode == Activity.RESULT_OK, { key -> result.data?.extras?.get(key) },
-            state.durationMs)?.let(onSeek)
-    }
+    // Bind the callback to the engine, source and seek action that launched it.
+    val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
+    val externalResults = remember(scrubOwner, registry) { ExternalPlayerResults() }
+    DisposableEffect(externalResults) { onDispose { externalResults.retire() } }
     val trackStore = remember(context) {
         TrackPreferencesStore(context.applicationContext, PerformanceMode.isConstrainedDevice(context))
     }
@@ -519,7 +544,7 @@ internal fun PlayerChrome(
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
+                        contentDescription = stringResource(R.string.player_close_back),
                         tint = Color.White,
                     )
                 }
@@ -639,6 +664,7 @@ internal fun PlayerChrome(
             tvHeaderFocus = tvChromeFocus,
             modifier = Modifier
                 .fillMaxWidth()
+                .captionClearance(onCaptionTransportHeight)
                 .align(Alignment.BottomCenter),
         )
 
@@ -784,6 +810,12 @@ internal fun PlayerChrome(
             ControlSheet.QUALITY -> ControlSelectionSheet(
                 title = qualityTitle,
                 options = buildList {
+                    if (!sourceSwitching && !episodeSwitchPending && serverVideoChoices.isNotEmpty()) {
+                        add(SheetOption("Other video tracks in this file", false, enabled = false, isHeader = true))
+                        for (choice in serverVideoChoices) {
+                            add(SheetOption(choice.label, false, detail = choice.detail, onPick = choice.choose))
+                        }
+                    }
                     if (sourceSwitching) {
                         add(SheetOption(if (episodeSwitchPending) stringResource(R.string.player_episode_switching) else switchingSource,
                             false, enabled = false, isStatus = true))
@@ -864,15 +896,20 @@ internal fun PlayerChrome(
             ControlSheet.AUDIO -> ControlSelectionSheet(
                 title = "Audio",
                 options = buildList {
+                    val stereo = serverStereoTrack()
                     state.audioTracks.forEach { track ->
+                        val detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
+                            inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
                         add(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
-                                detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
-                                    inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION }),
+                                detail = if (track == stereo) listOf("Supported stereo", detail)
+                                    .filter(String::isNotBlank).joinToString(" · ") else detail,
                                 selected = track.selected,
                                 isChoice = true,
-                                onPick = { selectManualAudioTrack(track) },
+                                onPick = {
+                                    if (track != stereo || serverStereoTrack() == track) selectManualAudioTrack(track)
+                                },
                             ),
                         )
                     }
@@ -958,7 +995,7 @@ internal fun PlayerChrome(
                     // Their rows carry the timing state: selected while the subtitle is on screen and the
                     // "Fits this video" mark once its own check accepted it in this load (design S1, S4).
                     addonSubtitles.forEach { sub ->
-                        val key = SubtitleTimingMemory.addonSubtitleKey(sub.url)
+                        val key = StreamSubtitleChoices.timingKey(sub)
                         add(
                             SheetOption(
                                 label = "${sub.lang} · ${sub.displayTitle}",
@@ -994,11 +1031,12 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    if (!isTvPlayer && downloadCaptions != null) {
+                    if (downloadCaptions != null) {
                         addDownloadCaptions(context, downloadCaptions, subtitleTiming, controlSheet)
                     }
                     if (onAddSubtitleFile != null) {
-                        add(SheetOption(subtitleTimingStrings.addFile, false, onPick = onAddSubtitleFile))
+                        add(SheetOption(subtitleTimingStrings.addFile, false,
+                            detail = context.getString(R.string.subtitle_file_formats), onPick = onAddSubtitleFile))
                     } else if (isTvPlayer) {
                         add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
                     }
@@ -1156,6 +1194,32 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.JELLYFIN_VIDEO -> {
+                DisposableEffect(jellyfinVideo) { onDispose { jellyfinVideo?.dismiss() } }
+                val close = { jellyfinVideo?.dismiss(); openSheet = ControlSheet.NONE }
+                val offer = jellyfinVideo?.offered
+                val message = when {
+                    jellyfinVideo?.loading == true -> R.string.jf_video_loading
+                    offer == null || jellyfinVideo.failed -> R.string.jf_video_unavailable
+                    else -> R.string.jf_video_explanation
+                }
+                ControlSelectionSheet(
+                    title = stringResource(R.string.jf_video_title),
+                    options = buildList {
+                        add(SheetOption(context.getString(R.string.jf_video_keep), false, onPick = close))
+                        add(SheetOption(context.getString(message), false, enabled = false, isStatus = true))
+                        if (jellyfinVideo != null && offer != null && !jellyfinVideo.loading && !jellyfinVideo.failed) {
+                            add(SheetOption(context.getString(R.string.jf_video_confirm), false, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.JELLYFIN_VIDEO) {
+                                    jellyfinVideo.confirm(offer, progressScope) { openSheet = ControlSheet.NONE }
+                                }
+                            }))
+                        }
+                    },
+                    emberAccent = emberAccent,
+                    onDismiss = close,
+                )
+            }
             ControlSheet.JELLYFIN_TEXT -> {
                 DisposableEffect(jellyfinText) { onDispose { jellyfinText?.dismiss() } }
                 val tracks = jellyfinText?.preview().orEmpty()
@@ -1212,7 +1276,25 @@ internal fun PlayerChrome(
             ControlSheet.MORE -> {
                 val progressOffer = jellyfinProgress?.takeIf { it.available() }
                 val textOffer = jellyfinText?.takeIf { it.available() }
+                val conversion = jellyfinVideo?.current()
                 val moreOptions = buildList {
+                    if (jellyfinVideo != null && conversion != null) {
+                        add(SheetOption(context.getString(R.string.jf_video_restore), false,
+                            detail = context.getString(R.string.jf_video_stop),
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) {
+                                    jellyfinVideo.original(conversion)
+                                    openSheet = ControlSheet.NONE
+                                }
+                            }))
+                    } else if (jellyfinVideo?.available() == true) {
+                        add(SheetOption(stringResource(R.string.jf_video_title), false,
+                            detail = context.getString(R.string.jf_video_target), showChevron = true,
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE && jellyfinVideo.offer() != null)
+                                    openMoreSubsheet(ControlSheet.JELLYFIN_VIDEO)
+                            }))
+                    }
                     if (textOffer != null) {
                         add(SheetOption(stringResource(R.string.jf_text_title), false, showChevron = true,
                             detail = stringResource(R.string.jf_text_check), dismissOnPick = false, onPick = {
@@ -1224,6 +1306,12 @@ internal fun PlayerChrome(
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false,
                             onPick = jellyfinProgressPick(controlSheet, progressOffer, progressScope, ::openMoreSubsheet)))
+                    }
+                    if (playable.isLive) {
+                        add(SheetOption(liveRestartLabel ?: "Programme restart unavailable for this source", false,
+                            enabled = onLiveRestart != null, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) onLiveRestart?.invoke()
+                            }))
                     }
                     liveChannels.forEach { channel ->
                         val title = if (channel.forward) R.string.live_channel_up else R.string.live_channel_down
@@ -1524,15 +1612,33 @@ internal fun PlayerChrome(
                         label = "Open in another player",
                         selected = false,
                         detail = "Hand off to an installed video app",
-                        onPick = {
-                            if (!state.isPaused) onTogglePause()
+                        onPick = handoff@{
+                            val current = beginExternalHandoff() ?: return@handoff
                             // The add-on subtitle on screen goes along, named as its row here; the player only
                             // receives it in the extras its own documentation names.
                             val chosen = addonSubtitles
-                                .firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
+                                .firstOrNull { it.streamAttachment == null &&
+                                    subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
                                 ?.let { HandoffSubtitle(it.url, "${it.lang} · ${it.displayTitle}") }
-                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) {
-                                externalPlayer.launch(it)
+                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) { request ->
+                                externalResults.launch(state.durationMs, current, onSeek) { key, deliver ->
+                                    val launcher = checkNotNull(registry).register(key, ActivityResultContracts.StartActivityForResult()) { result ->
+                                        @Suppress("DEPRECATION")
+                                        deliver(result.resultCode == Activity.RESULT_OK) { field -> result.data?.extras?.get(field) }
+                                    }
+                                    try {
+                                        launcher.launch(request)
+                                    } catch (failure: RuntimeException) {
+                                        launcher.unregister()
+                                        throw failure
+                                    }
+                                    // ActivityResultRegistry removes its in-flight key after dispatch.
+                                    // Defer unregister until then so the mapping is also released.
+                                    val close: () -> Unit = {
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post { launcher.unregister() }
+                                    }
+                                    close
+                                }
                             }
                         },
                     ),
@@ -1573,6 +1679,7 @@ internal fun PlayerChrome(
                     options = buildList {
                         add(SheetOption("Close", false))
                         if (server != null && rows.isNotEmpty() && !sourceSwitching) {
+                            if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
                             if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
                             add(review("Subtitles", ControlSheet.SUBTITLE))
                             if (sourceOptions.any { !playerSourceIsCurrent(it, currentSource) })
@@ -1779,6 +1886,7 @@ internal enum class ControlSheet {
     MORE,
     JELLYFIN_PROGRESS,
     JELLYFIN_TEXT,
+    JELLYFIN_VIDEO,
     PLAYER_SETTINGS,
     SLEEP,
     SEEK_BAR_STYLE,
@@ -1935,6 +2043,9 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
         when {
             choice?.loading == true -> status(context.getString(R.string.jf_progress_loading))
             choice == null || preview == null -> status(context.getString(R.string.jf_progress_unavailable))
+            choice.changed -> status(context.getString(R.string.jf_saved_changed), context.getString(R.string.jf_saved_retry))
+            choice.comparisonState == JellyfinProgressChoice.Comparison.CHECKING ->
+                status(context.getString(R.string.jf_trakt_loading))
             else -> {
                 status(context.getString(if (preview.watched) R.string.jf_progress_watched else R.string.jf_progress_unwatched),
                     preview.lastPlayed?.let { context.getString(R.string.jf_progress_last_played, date(it)) }.orEmpty())
@@ -1970,29 +2081,57 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
                 }
                 fun direction(target: Long) = context.getString(if (target < positionMs) R.string.jf_progress_back
                     else R.string.jf_progress_forward)
-                if (choice.canSeek(preview, positionMs)) {
+                val memory = pause?.let { choice.resumeReview() }
+                val saved = memory?.choice
+                if (memory != null && saved != null) {
+                    val server = saved == ResumeDecision.Source.JELLYFIN
+                    val target = if (server) preview.positionMs else pause.positionMs
+                    val provider = if (server) "Jellyfin" else "Trakt"
+                    if (target != positionMs) {
+                        add(SheetOption(context.getString(R.string.jf_saved_resume, provider, formatTime(target)), true,
+                            detail = context.getString(R.string.jf_saved_cut, direction(target)),
+                            onPick = { choice.chooseSaved(memory, preview, pause, positionMs) }))
+                    } else status(context.getString(R.string.jf_saved_at, provider), formatTime(target))
+                }
+                if (saved != ResumeDecision.Source.JELLYFIN && choice.canSeek(preview, positionMs)) {
                     add(SheetOption(context.getString(R.string.jf_progress_use, formatTime(preview.positionMs)), false,
                         detail = direction(preview.positionMs), onPick = { choice.choose(preview, positionMs) }))
-                } else if (!preview.watched) {
+                } else if (saved != ResumeDecision.Source.JELLYFIN && !preview.watched) {
                     status(context.getString(if (preview.positionMs > 0 && preview.positionMs == positionMs)
                         R.string.jf_progress_same else R.string.jf_progress_no_position))
                 }
                 if (viewer != null) when (choice.comparisonState) {
                     JellyfinProgressChoice.Comparison.OFFER -> if (choice.importState == JellyfinProgressChoice.Import.OFFER) {
                         add(SheetOption(context.getString(R.string.jf_trakt_check), false,
-                            detail = context.getString(R.string.jf_trakt_read), dismissOnPick = false, onPick = {
-                                choice.compare(scope, preview, viewer.current, viewer::admitted) { request, current ->
+                            detail = context.getString(R.string.jf_saved_probe),
+                            dismissOnPick = false, onPick = {
+                                choice.compare(scope, preview, viewer.current, viewer::admitted,
+                                    NativeProviderAccess.resumeDecisions(viewer.account, viewer.epoch, viewer.profileId),
+                                    viewer::resumeAdmitted) { request, current ->
                                     TraktAuth.personalAction(viewer.account, viewer.epoch, request, current)
                                 }
                             }))
                     }
-                    JellyfinProgressChoice.Comparison.CHECKING -> status(context.getString(R.string.jf_trakt_loading))
+                    JellyfinProgressChoice.Comparison.CHECKING -> Unit
                     JellyfinProgressChoice.Comparison.CHECKED -> if (pause == null) {
                         status(context.getString(R.string.jf_trakt_unavailable))
-                    } else if (pause.positionMs != positionMs) {
+                    } else if (saved != ResumeDecision.Source.TRAKT && pause.positionMs != positionMs) {
                         add(SheetOption(context.getString(R.string.jf_trakt_use, formatTime(pause.positionMs)), false,
                             detail = direction(pause.positionMs), onPick = { choice.chooseTrakt(pause, positionMs) }))
                     }
+                }
+                if (memory != null) {
+                    status(context.getString(R.string.jf_saved_memory), context.getString(R.string.jf_saved_note))
+                    if (saved != ResumeDecision.Source.JELLYFIN) {
+                        add(SheetOption(context.getString(R.string.jf_saved_server, formatTime(preview.positionMs)), false,
+                            dismissOnPick = false, onPick = { choice.resolve(scope, memory, ResumeDecision.Source.JELLYFIN) }))
+                    }
+                    if (saved != ResumeDecision.Source.TRAKT) {
+                        add(SheetOption(context.getString(R.string.jf_saved_trakt, formatTime(pause.positionMs)), false,
+                            dismissOnPick = false, onPick = { choice.resolve(scope, memory, ResumeDecision.Source.TRAKT) }))
+                    }
+                    if (saved != null) add(SheetOption(context.getString(R.string.jf_saved_forget), false, dismissOnPick = false,
+                        onPick = { choice.resolve(scope, memory, null) }))
                 }
                 if (positionMs > 0) add(SheetOption(context.getString(R.string.jf_progress_restart), false,
                     detail = direction(0), onPick = { choice.restart(preview, positionMs) }))
@@ -2079,12 +2218,12 @@ private fun StreamLinkQrOverlay(link: String, title: String, onDismiss: () -> Un
                 ) {
                     Image(
                         bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "QR code for $title",
+                        contentDescription = stringResource(R.string.player_code_description, title),
                         modifier = Modifier.size(360.dp),
                     )
                 }
             } else {
-                Text("Could not build a code for this link.", color = Color.White, fontSize = 14.sp)
+                Text(stringResource(R.string.player_code_failed), color = Color.White, fontSize = 14.sp)
             }
             Text(
                 text = link,
@@ -2107,7 +2246,8 @@ private fun PlaybackInfoRows(rows: List<Pair<String, String>>, accent: Color) {
     val tv = LocalPlayerChromeIsTv.current
     Column {
         if (rows.isEmpty()) Text("Playback details unavailable", color = Color.White, fontSize = 15.sp)
-        rows.forEach { (label, value) ->
+        rows.forEach { (key, value) ->
+            val label = if (key == ACTIVE_ANDROID_ROUTE) stringResource(R.string.player_active_android_route) else key
             var focused by remember { mutableStateOf(false) }
             Text(
                 text = "$label · $value",
@@ -2267,8 +2407,8 @@ private fun sessionAudioPresetOptions(
 ): List<SheetOption> = buildList {
     add(SheetOption(stringResource(R.string.player_audio_preset_title), false, enabled = false, isHeader = true))
     val reason = when (state.availability) {
-        SessionAudioPresetAvailability.UNSUPPORTED -> R.string.player_audio_preset_media3_unavailable
-        SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
+        SessionAudioPresetAvailability.FILTER_UNAVAILABLE, SessionAudioPresetAvailability.PCM_UNAVAILABLE -> null
+        SessionAudioPresetAvailability.UNSUPPORTED, SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
         SessionAudioPresetAvailability.PASSTHROUGH -> R.string.player_audio_preset_passthrough
         SessionAudioPresetAvailability.SAFETY_UNAVAILABLE -> R.string.player_audio_preset_safety_unavailable
         SessionAudioPresetAvailability.UNKNOWN -> R.string.player_audio_preset_unknown
@@ -2280,7 +2420,13 @@ private fun sessionAudioPresetOptions(
         SessionAudioPresetNotice.UNAVAILABLE -> reason ?: R.string.player_audio_preset_safety_unavailable
         SessionAudioPresetNotice.NONE -> reason
     }
-    if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
+    if (state.availability == SessionAudioPresetAvailability.FILTER_UNAVAILABLE) {
+        add(SheetOption("Dialogue and Night filters are unavailable on VortX Player.", false, enabled = false, isHeader = true))
+    } else if (state.availability == SessionAudioPresetAvailability.PCM_UNAVAILABLE) {
+        add(SheetOption("Presets need mono or stereo PCM on the built-in speaker or HDMI.", false, enabled = false, isHeader = true))
+    } else if (state.outputScope != null) {
+        add(SheetOption("Presets reset when playback pauses or the output changes.", false, enabled = false, isHeader = true))
+    } else if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
     SessionAudioPreset.entries.forEach { preset ->
         val label = preset.labelResource()
         val detail = when (preset) {
@@ -2324,6 +2470,7 @@ private fun savedSoundPresetOptions(
     )
 }
 
+@Composable
 private fun audioSyncOptions(
     available: Boolean,
     facts: SoundPanelFacts,
@@ -2357,6 +2504,10 @@ private fun audioSyncOptions(
         detail = if (outputAvailable) "" else "Saved preference · ${outputMode.label}"))
     add(SheetOption("Player output · ${facts.outputLabel}", false, enabled = false, isStatus = true))
     add(SheetOption("Expected Android route · ${facts.routeLabel}", false, enabled = false, isStatus = true))
+    val routeTitle = stringResource(R.string.player_active_android_route)
+    add(SheetOption("$routeTitle · ${facts.activeRouteLabel}", false, enabled = false, isStatus = true,
+        detail = stringResource(if (facts.output?.activeRoute == null) R.string.player_active_route_unavailable
+            else R.string.player_active_route_scope)))
     if (outputModes.isNotEmpty()) {
         outputModes.forEach { mode ->
             add(
@@ -2545,6 +2696,46 @@ private fun SubtitleLinePickerSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/** The player's sheet is in its own focus window while a dropped or picked file is awaiting a choice. */
+@Composable
+internal fun rememberSubtitleFileImport(
+    session: PlayerPlaybackSessionKey,
+    engine: PlayerEngine,
+    isTvPlayer: Boolean,
+    emberAccent: Color,
+): SubtitleFileImport {
+    // Match the launcher’s lifetime. A restored activity must drain any old result without
+    // restoring the document, player ownership or pending choices.
+    val slot = rememberSaveable(saver = Saver<SubtitleFileImport.PickerSlot, Boolean>(
+        save = { it.busy }, restore = { SubtitleFileImport.PickerSlot(it) },
+    )) { SubtitleFileImport.PickerSlot() }
+    val imports = remember(session, engine) { SubtitleFileImport(slot) }
+    DisposableEffect(imports) { onDispose { imports.clear() } }
+    key(imports) { SubtitleFileTrackPicker(imports, isTvPlayer, emberAccent) }
+    return imports
+}
+
+@Composable
+private fun SubtitleFileTrackPicker(imports: SubtitleFileImport, isTvPlayer: Boolean, emberAccent: Color) {
+    val pending by imports.pending.collectAsState()
+    val prompt = pending ?: return
+    val dismiss = { imports.answer(prompt, null) }
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CompositionLocalProvider(LocalPlayerChromeIsTv provides isTvPlayer) {
+            val cancel = stringResource(android.R.string.cancel)
+            ControlSelectionSheet(
+                title = stringResource(R.string.subtitle_sami_choose_track),
+                options = prompt.tracks.map { track ->
+                    SheetOption(track.title, false, isChoice = true, dismissOnPick = false,
+                        onPick = { imports.answer(prompt, track) })
+                } + SheetOption(cancel, false, dismissOnPick = false, onPick = dismiss),
+                emberAccent = emberAccent,
+                onDismiss = dismiss,
+            )
         }
     }
 }
@@ -2787,6 +2978,7 @@ internal fun PlayerLevelControls(
     Text("Volume", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
     PlayerLevelSlider(
         label = "Player volume",
+        level = PlayerLevel.VOLUME,
         icon = if (muted || volume <= 0.0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
         fraction = (volume / 100.0).toFloat().coerceIn(0f, 1f),
         muted = muted,
@@ -2823,10 +3015,23 @@ internal fun PlayerLevelControls(
     }
     if (!isTvPlayer) {
         val activity = LocalContext.current.findActivity() ?: return
+        var unavailable by remember(activity) { mutableStateOf(false) }
+        TextButton(
+            onClick = {
+                val audio = runCatching { activity.getSystemService(AudioManager::class.java) }.getOrNull()
+                unavailable = audio == null || !showSystemMediaVolume({ audio.isVolumeFixed }, audio::adjustStreamVolume)
+            },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) { Text(stringResource(R.string.player_system_media_volume), color = Color.White) }
+        if (unavailable) {
+            Text(stringResource(R.string.player_system_media_unavailable), color = Color.White,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
         var brightness by remember(activity) { mutableStateOf(windowBrightnessFraction(activity)) }
         Text("Brightness", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         PlayerLevelSlider(
             label = "Screen brightness",
+            level = PlayerLevel.BRIGHTNESS,
             icon = Icons.Filled.BrightnessMedium,
             fraction = brightness,
             muted = false,
@@ -2852,6 +3057,7 @@ internal fun PlayerLevelControls(
 @Composable
 private fun PlayerLevelSlider(
     label: String,
+    level: PlayerLevel,
     icon: ImageVector,
     fraction: Float,
     muted: Boolean,
@@ -2859,9 +3065,22 @@ private fun PlayerLevelSlider(
     isTvPlayer: Boolean,
     onChange: (Float) -> Unit,
 ) {
+    if (!fraction.isFinite()) return
     val percentage = "${(fraction * 100).roundToInt()}%"
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val lower = level.step(fraction, increase = false)
+    val raise = level.step(fraction, increase = true)
+    val decrease = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_decrease
+        else R.string.player_brightness_decrease)
+    val increase = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_increase
+        else R.string.player_brightness_increase)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(imageVector = icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+        if (!isTvPlayer) {
+            IconButton(onClick = { lower?.let(onChange) }, enabled = lower != null, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Remove, contentDescription = decrease)
+            }
+        }
         Slider(
             value = fraction,
             onValueChange = { if (it.isFinite()) onChange(it.coerceIn(0f, 1f)) },
@@ -2873,9 +3092,33 @@ private fun PlayerLevelSlider(
                 .semantics {
                     contentDescription = label
                     stateDescription = if (muted) "Muted, $percentage" else percentage
+                    customActions = buildList {
+                        if (lower != null) add(CustomAccessibilityAction(decrease) {
+                            onChange(lower)
+                            true
+                        })
+                        if (raise != null) add(CustomAccessibilityAction(increase) {
+                            onChange(raise)
+                            true
+                        })
+                    }
+                }
+                .onPreviewKeyEvent { event ->
+                    if (!isTvPlayer || (event.key != Key.DirectionLeft && event.key != Key.DirectionRight)) {
+                        return@onPreviewKeyEvent false
+                    }
+                    if (event.type == KeyEventType.KeyDown) {
+                        level.remoteStep(fraction, right = event.key == Key.DirectionRight, rtl = rtl)?.let(onChange)
+                    }
+                    true
                 }
                 .then(tvOverlayFocusExitModifier(isTvPlayer)),
         )
+        if (!isTvPlayer) {
+            IconButton(onClick = { raise?.let(onChange) }, enabled = raise != null, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Add, contentDescription = increase)
+            }
+        }
         Text(
             text = percentage,
             color = Color.White,
@@ -3366,4 +3609,13 @@ fun displaySupportsDolbyVision(context: Context): Boolean {
     @Suppress("DEPRECATION")
     val hdr = display?.hdrCapabilities ?: return false
     return hdr.supportedHdrTypes.contains(Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION)
+}
+
+@Composable
+private fun Modifier.captionClearance(report: ((Int) -> Unit)?): Modifier {
+    if (report == null) return this
+    var measured by remember { mutableIntStateOf(0) }
+    DisposableEffect(report) { onDispose { report(0) } }
+    LaunchedEffect(report, measured) { report(measured) }
+    return onSizeChanged { measured = it.height }
 }

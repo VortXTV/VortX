@@ -6,6 +6,9 @@ import android.os.Build
 import com.vortx.android.BuildConfig
 import com.vortx.android.profile.ProfileStore
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -32,9 +35,10 @@ object DiagnosticsLog {
 
     private const val ALWAYS_ON_FILE = "diagnostics.log"
     private const val PROBE_FILE = "vortx-diag.log"
-    private const val ALWAYS_ON_LIMIT = 512L * 1024
-    private const val PROBE_MAX = 3L * 1024 * 1024
-    private const val PROBE_KEEP = 2L * 1024 * 1024
+    private const val ALWAYS_ON_LIMIT = 512 * 1024
+    private const val ALWAYS_ON_KEEP = 384 * 1024
+    private const val PROBE_MAX = 3 * 1024 * 1024
+    private const val PROBE_KEEP = 2 * 1024 * 1024
     /** Always-on lines included in one export, so a dense breadcrumb cannot crowd out the probe log. */
     private const val DIAGNOSTICS_TAIL_LINES = 400
 
@@ -50,7 +54,13 @@ object DiagnosticsLog {
     fun install(context: Context) {
         val app = context.applicationContext
         prefs = app.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
-        cacheDir = app.cacheDir
+        val cache = app.cacheDir
+        cacheDir = cache
+        writer.execute {
+            DiagnosticFiles.discardPending(File(cache, ALWAYS_ON_FILE))
+            DiagnosticFiles.discardPending(File(cache, PROBE_FILE))
+            DiagnosticFiles.expireExports(File(cache, EXPORT_DIR))
+        }
         log("app", "launch version=${BuildConfig.VERSION_NAME} build=${BuildConfig.VERSION_CODE} " +
             "edition=${BuildConfig.FLAVOR} android=${Build.VERSION.SDK_INT} logging=${if (probeEnabled) "on" else "off"}")
     }
@@ -100,8 +110,7 @@ object DiagnosticsLog {
 
     private fun stageExport(context: Context, body: String): File {
         val dir = File(context.applicationContext.cacheDir, EXPORT_DIR).apply { mkdirs() }
-        val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1)
-        dir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+        DiagnosticFiles.expireExports(dir)
         return File.createTempFile("VortX-diagnostics-", ".txt", dir).apply { writeText(body) }
     }
 
@@ -223,33 +232,85 @@ object DiagnosticsLog {
         val dir = cacheDir ?: return "" to ""
         return runCatching {
             writer.submit(Callable {
-                File(dir, PROBE_FILE).readTextOrEmpty() to File(dir, ALWAYS_ON_FILE).readTextOrEmpty()
+                DiagnosticFiles.snapshot(File(dir, PROBE_FILE), PROBE_MAX) to
+                    DiagnosticFiles.snapshot(File(dir, ALWAYS_ON_FILE), ALWAYS_ON_LIMIT)
             }).get(5, TimeUnit.SECONDS)
         }.getOrDefault("" to "")
     }
 
-    private fun File.readTextOrEmpty(): String = if (isFile) runCatching { readText() }.getOrDefault("") else ""
+    private fun appendAlwaysOn(dir: File, line: String) =
+        DiagnosticFiles.append(File(dir, ALWAYS_ON_FILE), line, ALWAYS_ON_LIMIT, ALWAYS_ON_KEEP)
 
-    private fun appendAlwaysOn(dir: File, line: String) {
+    private fun appendProbe(dir: File, line: String) =
+        DiagnosticFiles.append(File(dir, PROBE_FILE), line, PROBE_MAX, PROBE_KEEP)
+}
+
+/** The log writer serializes access. The byte window includes a one-byte lookbehind for a clean cut. */
+internal object DiagnosticFiles {
+    private const val LF: Byte = 10
+    private val stagedShare = Regex("""VortX-diagnostics-[0-9]{1,20}[.]txt""")
+
+    // The main process owns both writers. A crash before the atomic rename leaves the
+    // original log authoritative and at most one private scratch file per channel.
+    private fun pending(file: File) = File(file.parentFile, file.name + ".pending")
+
+    fun discardPending(file: File) {
+        runCatching { pending(file).delete() }
+    }
+
+    private fun tail(input: RandomAccessFile, limit: Int): ByteArray {
+        val size = input.length()
+        val count = minOf(size, limit.toLong() + 1).toInt()
+        input.seek(size - count)
+        val bytes = ByteArray(count)
+        input.readFully(bytes)
+        val first = if (count > limit) bytes.indexOf(LF) + 1 else 0
+        val end = bytes.lastIndexOf(LF) + 1
+        if (end <= first) return byteArrayOf()
+        return if (first == 0 && end == count) bytes else bytes.copyOfRange(first, end)
+    }
+
+    fun snapshot(file: File, limit: Int): String = runCatching {
+        RandomAccessFile(file, "r").use { tail(it, limit).toString(Charsets.UTF_8) }
+    }.getOrDefault("")
+
+    fun append(file: File, line: String, limit: Int, keep: Int) {
         runCatching {
-            val file = File(dir, ALWAYS_ON_FILE)
-            // Dumb rotation, as on Apple: start over rather than juggling partial truncation.
-            if (file.length() > ALWAYS_ON_LIMIT) file.writeText("")
-            file.appendText(line)
+            val bytes = line.toByteArray(Charsets.UTF_8)
+            if (bytes.size > limit || bytes.lastOrNull() != LF) return
+            val room = limit - bytes.size
+            val retained = RandomAccessFile(file, "rw").use { out ->
+                val size = out.length()
+                if (size <= room) {
+                    if (size > 0) out.seek(size - 1)
+                    if (size == 0L || out.read() == LF.toInt()) {
+                        out.write(bytes)
+                        return
+                    }
+                }
+                // A partial final record after an interrupted write must not absorb a new line.
+                tail(out, if (size > room) minOf(keep, room) else room)
+            }
+            val pending = pending(file)
+            if (!pending.createNewFile()) return
+            try {
+                pending.outputStream().use { it.write(retained); it.write(bytes) }
+                Files.move(pending.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                pending.delete()
+            }
         }
     }
 
-    private fun appendProbe(dir: File, line: String) {
+    /** Only the app's temporary copies expire. A shared destination belongs to its recipient. */
+    fun expireExports(directory: File, now: Long = System.currentTimeMillis()) {
         runCatching {
-            val file = File(dir, PROBE_FILE)
-            if (file.length() > PROBE_MAX) {
-                // Keep roughly the newest PROBE_KEEP bytes, starting at a whole line.
-                val text = file.readText()
-                val cut = text.length - PROBE_KEEP.toInt()
-                val start = text.indexOf('\n', cut.coerceAtLeast(0)).let { if (it < 0) text.length else it + 1 }
-                file.writeText(text.substring(start))
+            if (Files.isSymbolicLink(directory.toPath())) return
+            val cutoff = now - TimeUnit.DAYS.toMillis(1)
+            directory.listFiles()?.forEach { file ->
+                if (stagedShare.matches(file.name) &&
+                    !Files.isSymbolicLink(file.toPath()) && file.isFile && file.lastModified() < cutoff) file.delete()
             }
-            file.appendText(line)
         }
     }
 }

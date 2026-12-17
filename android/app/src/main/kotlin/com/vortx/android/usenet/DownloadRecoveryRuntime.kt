@@ -24,9 +24,21 @@ internal class DownloadRecoveryRuntime(
     private val busy = AtomicBoolean()
     @Volatile private var shutdownUnconfirmed = false
 
+    /** No source, login or file access. Probe only on an explicit enable action. */
+    suspend fun available(current: () -> Boolean): Boolean {
+        if (shutdownUnconfirmed || !busy.compareAndSet(false, true)) return false
+        return try {
+            val job = currentCoroutineContext()
+            val live = { job.isActive && current() }
+            !shutdownUnconfirmed && live() && isolated(live, probe = true) { _, _, _ -> true } && live()
+        } finally {
+            busy.set(false)
+        }
+    }
+
     suspend fun repair(
         authority: ProtectedNzbRuntime.Authority, url: String, selection: NativeNzbTransport.Selection,
-        read: () -> RecoveryInput, current: () -> Boolean,
+        read: RecoveryDocuments, current: () -> Boolean,
         publish: (ByteArray, String, String, () -> Boolean) -> Boolean,
     ): Boolean {
         if (shutdownUnconfirmed || !busy.compareAndSet(false, true)) return false
@@ -44,53 +56,52 @@ internal class DownloadRecoveryRuntime(
                 selection.fileMustInclude.isNullOrBlank() && selection.episode == null) return false
             val link = URI(NativeNzbInputs.mirrors(url, emptyList()).single())
             if (link.scheme != "https" || !NativeNzbInputs.permittedHost(link.host)) return false
-            return read().use { input ->
-                if (!live() || !input.valid() || input.allowance(authority.disk()) == null) return false
-                val servers = authority.saved()
-                if (servers.isEmpty() || servers.any { !it.startsWith("nntps://") } ||
-                    NativeNzbInputs.eligibleServers(servers) != servers || !live()) return false
-                val payload = selection.appendTo(JSONObject().put("servers", JSONArray(servers))
-                    .put("nzbUrl", url).put("segmentHealth", true)).toString().toByteArray()
-                val bytes = try {
-                    runOnce(payload, input, authority, ::live)
-                } finally {
-                    payload.fill(0)
-                } ?: return false
-                try {
-                    if (!live()) return false
-                    val container = input.verifiedContainer(bytes) ?: return false
-                    live() && publish(bytes, container, input.digest, ::live)
-                } finally {
-                    bytes.fill(0)
+            if (RecoveryInput.allowance(12, authority.disk()) == null) return false
+            val servers = authority.saved()
+            if (servers.isEmpty() || servers.any { !it.startsWith("nntps://") } ||
+                NativeNzbInputs.eligibleServers(servers) != servers || !live()) return false
+            val payload = selection.appendTo(JSONObject().put("servers", JSONArray(servers))
+                .put("nzbUrl", url).put("segmentHealth", true)).toString().toByteArray()
+            var copy: RecoveryInput.Verified? = null
+            try {
+                val released = isolated(::live) { commands, owner, bind ->
+                    copy = commands.recover(owner, payload, read, authority.disk, bind, ::live)
+                    copy != null
                 }
+                val verified = copy ?: return false
+                return released && live() && publish(verified.bytes, verified.container, verified.digest, ::live)
+            } finally {
+                payload.fill(0)
+                copy?.close()
             }
         } finally {
             busy.set(false)
         }
     }
 
-    private suspend fun runOnce(
-        payload: ByteArray, input: RecoveryInput, authority: ProtectedNzbRuntime.Authority, live: () -> Boolean,
-    ): ByteArray? {
+    private suspend fun isolated(
+        live: () -> Boolean, probe: Boolean = false,
+        work: suspend (ProtectedNzbCommands, ProtectedNzbCommands.Owner, (ProtectedNzbCommands.Lease?) -> Unit) -> Boolean,
+    ): Boolean {
         val commands = factory()
         var owner: ProtectedNzbCommands.Owner? = null
         var watcher: Job? = null
         var lease: ProtectedNzbCommands.Lease? = null
         var released = false
-        val bytes = try {
-            val attached = commands.startRecovery(live) ?: return null
+        val completed = try {
+            val attached = commands.startRecovery(live) ?: return false
             owner = attached
             // Independent of the cancelled caller so even a busy JNI conversion can be retired.
             watcher = CoroutineScope(Dispatchers.IO).launch {
                 while (isActive && live()) delay(100)
                 if (isActive) commands.retire(attached)
             }
-            commands.recover(attached, payload, input, authority.disk, { lease = it }, live)
+            work(commands, attached) { lease = it }
         } finally {
             withContext(NonCancellable) {
                 watcher?.cancelAndJoin()
                 owner?.let {
-                    val removed = lease?.remove() == true
+                    val removed = lease?.remove() ?: probe
                     val retired = commands.retire(it)
                     released = removed && retired
                     if (!commands.closed) commands.stop(it)
@@ -100,11 +111,7 @@ internal class DownloadRecoveryRuntime(
             }
         }
         // No staging file can outlive a still-running or unconfirmed engine.
-        if (!released || shutdownUnconfirmed) {
-            bytes?.fill(0)
-            return null
-        }
-        return bytes
+        return completed && released && !shutdownUnconfirmed
     }
 
     companion object {

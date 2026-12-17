@@ -14,6 +14,14 @@ import Foundation
 
 // MARK: - Minimal app dependency stubs (the only three symbols RemoteConfig.swift reaches for)
 
+enum UsenetReleaseMemory {
+    nonisolated(unsafe) static var lastInstalled: Bool?
+    struct Stub {
+        func setReleaseOutcomes(_ enabled: Bool) { UsenetReleaseMemory.lastInstalled = enabled }
+    }
+    static let shared = Stub()
+}
+
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 
 struct SourceIndexLifecycleSnapshot: Hashable, Sendable {
@@ -99,8 +107,9 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     ("bingePrefetchHandoff",      true,  "BingePrefetchHandoff.swift"),
     ("sourceOrderComparison",     false, "SourceListModel.swift"),
     ("sourceGradeComparison",     false, "SourceOrderComparison.swift"),
-    ("protectedUsenetControl",   false, "VortxNativeServer.swift"),
-    ("usenetSegmentHealth",       false, "UsenetProvider.swift"),
+    ("protectedUsenetControl",   true,  "VortxNativeServer.swift"),
+    ("releaseOutcomes",          true,  "UsenetReleaseMemory.swift"),
+    ("usenetSegmentHealth",       true,  "UsenetProvider.swift"),
 ]
 
 /// A LITERAL transcription of the set-vs-absent idiom in `PlayerEngineRouter.plainRemuxEnabled` /
@@ -185,6 +194,9 @@ func assertRange(
 @main
 struct RemoteConfigValidationTests {
     static func main() {
+        #if CONFIG_INSTALL_FIXTURE
+        RemoteConfig.checkLaunchAndRollback()
+        #endif
         // ---- The baked-equivalence contract, over EVERY readable field ----
         // The whole promise of this service is that deleting it changes nothing. `.baked` and an empty remote
         // config must therefore be byte-for-value identical. They were not: one field carried both the
@@ -233,8 +245,25 @@ struct RemoteConfigValidationTests {
                    "\(hatch.key): an explicit null is treated as ABSENT, not as false")
         }
 
+        let enabledPolicies = [
+            "sourceOrderPolicy", "directMediaWarm", "ownedResolution", "playbackRepair", "sourceSettlement",
+            "localFirstOpen", "serverSelection", "homeProjection", "subtitleChoice", "verifiedArchiveRepair",
+            "usenetSegmentHealth", "protectedUsenetControl", "releaseOutcomes", "torrentSession", "trackerReceipts",
+        ]
+        for key in enabledPolicies {
+            for value in ["true", "false", "null", "0", #""true""#, "[]", "{}"] {
+                let config = resolved(#"{"features":{"\#(key)":\#(value),"plainRemux":false}}"#)
+                expect(config.isFeatureOn(key, default: true) == (value != "false") &&
+                       config.isFeatureOn(key, default: false) == (value == "true") &&
+                       !config.isFeatureOn("plainRemux", default: true),
+                       "\(key) honors explicit overrides and preserves other switches (\(value))")
+            }
+            expect(!resolved(#"{"features":{"\#(key)":false}}"#).isFeatureOn(key, default: true) &&
+                       resolved("{}").isFeatureOn(key, default: true), "\(key) returns to its default after rollback")
+        }
+
         // A malformed experiment flag must not discard a valid update to another switch.
-        for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth", "protectedUsenetControl"] {
+        for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth", "protectedUsenetControl", "releaseOutcomes"] {
             let companion = key == "sourceOrderComparison" ? "usenetSegmentHealth" : "sourceOrderComparison"
             for bad in ["1", #""true""#, "[]", "{}"] {
                 let config = resolved(#"{"master":{"remoteConfigEnabled":false},"features":{"\#(key)":\#(bad),"\#(companion)":false,"plainRemux":false}}"#)
@@ -269,7 +298,7 @@ struct RemoteConfigValidationTests {
         "ambientScreen":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
-        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false,"protectedUsenetControl":false}}
+        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false,"protectedUsenetControl":false,"releaseOutcomes":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -284,7 +313,7 @@ struct RemoteConfigValidationTests {
         "ambientScreen":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
-        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true,"protectedUsenetControl":true}}
+        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true,"protectedUsenetControl":true,"releaseOutcomes":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,
@@ -529,3 +558,51 @@ struct RemoteConfigValidationTests {
         exit(failures == 0 ? 0 : 1)
     }
 }
+
+#if CONFIG_INSTALL_FIXTURE
+// Built in the same file as the production installer with an isolated store and no refresh.
+extension RemoteConfig {
+    static func checkLaunchAndRollback() {
+        let defaults = ConfigFixture.defaults
+        defer { defaults.removePersistentDomain(forName: ConfigFixture.suite) }
+        let cached = #"{"features":{"protectedUsenetControl":false,"releaseOutcomes":false}}"#
+        try! Data(cached.utf8).write(to: cacheFile()!)
+        defer { try? FileManager.default.removeItem(at: cacheFile()!) }
+        expect(protectedUsenetGate == nil && verifiedArchiveRepairGate == nil,
+               "cached revocation applies before the first server launch")
+        expect(!serverSnapshot.isFeatureOn("releaseOutcomes", default: true),
+               "the first release lookup sees the cached choice")
+        _ = install(launchConfig.config)
+        expect(defaults.integer(forKey: healthCounterKey) == 1 && UsenetReleaseMemory.lastInstalled == false,
+               "the early read and bootstrap count as one launch and initialise release memory")
+        _ = install(.baked)
+        let provider = protectedUsenetGate
+        let repair = verifiedArchiveRepairGate
+        expect(provider != nil && repair != nil && UsenetReleaseMemory.lastInstalled == true,
+               "omitted flags restore supported local defaults")
+        _ = install(resolved(#"{"features":{"verifiedArchiveRepair":false}}"#))
+        expect(provider == protectedUsenetGate && verifiedArchiveRepairGate == nil,
+               "revoking repair preserves unrelated provider permissions")
+        _ = install(.baked)
+        let renewed = verifiedArchiveRepairGate
+        expect(renewed != nil && renewed != repair && protectedUsenetGate == provider,
+               "restoring repair cannot reuse its old grant")
+        _ = install(resolved(#"{"features":{"subtitleChoice":false}}"#))
+        expect(protectedUsenetGate == provider && verifiedArchiveRepairGate == renewed,
+               "unrelated configuration leaves both grants untouched")
+        _ = install(resolved(cached))
+        expect(protectedUsenetGate == nil && verifiedArchiveRepairGate == nil &&
+               UsenetReleaseMemory.lastInstalled == false, "provider rollback closes both paths")
+        _ = install(.baked)
+        expect(protectedUsenetGate != nil && protectedUsenetGate != provider &&
+               verifiedArchiveRepairGate != nil && verifiedArchiveRepairGate != renewed,
+               "restoring the provider never revives either grant")
+    }
+}
+
+private enum ConfigFixture {
+    static let suite = "test.remote-config.\(UUID().uuidString)"
+    nonisolated(unsafe) static let defaults = UserDefaults(suiteName: suite)!
+    static let file = URL(fileURLWithPath: CommandLine.arguments[1])
+}
+#endif

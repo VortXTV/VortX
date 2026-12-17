@@ -56,6 +56,9 @@ extension Keychain {
 enum MobileProbe {
     struct State {
         var launches = 0, stops = 0, retires = 0, forgotten = 0
+        var lookups = 0, dropLookup = 0
+        var refuseForget = false
+        var postOnCreate: String?
         var routes: [String] = [], operations: [String] = [], cancels: [String] = []
         var replies: [Int] = []
         var capability: String?
@@ -70,11 +73,14 @@ enum MobileProbe {
         var linked = true, loseStop = false, held = "", active = false
         var pause = "", abandoned = 0, dropCancels = 0
     }
+    static let advertised = OSAllocatedUnfairLock<UInt32>(initialState: 7)
+    static var protectedFeatures: UInt32 { advertised.withLock { $0 } }
     static let enabled = OSAllocatedUnfairLock(initialState: false)
     static let gate = OSAllocatedUnfairLock(initialState: UUID())
     static func setEnabled(_ value: Bool) {
         enabled.withLock { $0 = value }
         gate.withLock { $0 = UUID() }
+        RemoteConfig.repair.withLock { if $0 != nil { $0 = UUID() } }
     }
     static let installed = OSAllocatedUnfairLock(initialState: true)
     static let state = OSAllocatedUnfairLock(initialState: State())
@@ -120,7 +126,29 @@ enum MobileProbe {
                 if lost { return nil }
             }
             if op == "retire" { state.withLock { $0.retires += 1 } }
-            if op == "forgetMemory" { state.withLock { $0.forgotten += 1 } }
+            if op == "lookup" {
+                let owner = abi.state.withLock { $0.attached }
+                precondition(owner > 1 && input["owner"] as? String == String(format: "%016x", owner))
+                precondition(input["route"] as? String == "saved")
+                let payload = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
+                precondition(Set(payload.keys) == ["nzbUrls", "postHashes", "servers"])
+                precondition(payload["servers"] as? [String] == ["nntps://two.invalid:563/1"])
+                precondition(payload["postHashes"] as? [String] == [])
+                let links = payload["nzbUrls"] as! [String]
+                precondition(!links.isEmpty && links.count <= 512)
+                let drop = state.withLock { s in s.lookups += 1; return s.dropLookup == s.lookups }
+                if drop { return nil }
+                let now = Int(Date().timeIntervalSince1970)
+                let answers = links.map { link -> [String: Any] in
+                    ["postHash": String(repeating: "b", count: 64), "at": now - 1, "expires": now + 600,
+                     "outcome": link.hasSuffix("dead") ? "dead" : "played"]
+                }
+                return json(["kind": "reply", "status": 200, "body": ["links": answers, "posts": []]])
+            }
+            if op == "forgetMemory" {
+                state.withLock { $0.forgotten += 1 }
+                if snapshot.refuseForget { return json(["kind": "forgotten", "scope": "device"]) }
+            }
             if op == "submit" || op == "cancel" || op == "poll" || op == "abandon" {
                 let owner = abi.state.withLock { $0.attached }
                 precondition(owner > 1 && input["owner"] as? String == String(format: "%016x", owner))
@@ -151,7 +179,10 @@ enum MobileProbe {
                     precondition(payload["preparationBudgetMs"] == nil, "unsupported launches retain the original create body")
                 }
                 let first = snapshot.routes.count
-                if first < 2 {
+                let ordinaryLaunch = ProcessInfo.processInfo.arguments.contains("--fixture-limits-consume")
+                if ordinaryLaunch || ProcessInfo.processInfo.arguments.contains("--fixture-refusal") {
+                    precondition(payload["fileIdx"] == nil && payload["episode"] == nil && payload["fileMustInclude"] == nil)
+                } else if first < 2 {
                     precondition((payload["fileIdx"] != nil) == (first == 0))
                     precondition((payload["episode"] != nil) == (first == 0))
                     precondition(payload["fileMustInclude"] as? String == "sample")
@@ -168,8 +199,9 @@ enum MobileProbe {
                 if ordinals?.contains("backup") == true {
                     precondition(snapshot.capability == "1" && snapshot.backupCapability == "1")
                     let urls = payload["servers"] as! [String]
-                    precondition(urls.compactMap { URL(string: $0)?.host } ==
-                        ["backup-one.invalid", "blocked.invalid", "first.invalid", "metered.invalid", "backup-two.invalid", "second.invalid"],
+                    let expected = ordinaryLaunch ? ["backup.invalid", "primary.invalid"] :
+                        ["backup-one.invalid", "blocked.invalid", "first.invalid", "metered.invalid", "backup-two.invalid", "second.invalid"]
+                    precondition(urls.compactMap { URL(string: $0)?.host } == expected,
                         "provider order must stay aligned with the eligibility ordinals")
                 }
                 let health = payload["segmentHealth"] as? Bool == true
@@ -184,7 +216,14 @@ enum MobileProbe {
                 }
                 if status == 0 { return nil }
                 if status == 202 { return json(["kind": "pending", "ticket": Fixture.ticket]) }
+                if status == 502 {
+                    return json(["kind": "reply", "status": status,
+                                 "body": ["error": "nzb_indexer_error", "indexerCode": 501]])
+                }
                 if status == 200 {
+                    if let hash = snapshot.postOnCreate {
+                        return json(["kind": "reply", "status": 200, "body": ["key": Fixture.key, "postHash": hash]])
+                    }
                     if let gap = snapshot.gap {
                         return Data(#"{"kind":"reply","status":200,"body":{"key":"\#(Fixture.key)","segmentHealth":\#(snapshot.structural),"selectedGapBytes":\#(gap)}}"#.utf8)
                     }
@@ -195,6 +234,43 @@ enum MobileProbe {
             }
             return abi.answer(data, body)
         }
+    }
+}
+
+/// The harness supplies the two real Info guards and the coordinator's load-token check.
+@MainActor final class GapHostFixture {
+    enum Phase { case active, inactive }
+    enum Panel { case info }
+    struct Advance { let issued: Bool }
+    var panel: Panel? = .info
+    var watchPartyScenePhase: Phase = .active
+    var showStats = true, playbackExited = false, leftPlayback = false
+    var loadFailed = false, castOwnsPlayback = false
+    var pendingAdvance: Advance?
+    var committedLoadToken: PlayerLoadToken? = 1
+    let coordinator = SurfaceFixture()
+    var curURL: URL?
+    var curDebridRef: DebridPlaybackRef?
+
+    func verify(_ ref: DebridPlaybackRef) {
+        curURL = ref.url
+        curDebridRef = ref
+        coordinator.player = TestEngine()
+        coordinator.nativePlaybackLease = ref.nativeUsenetLease
+        func expect(_ count: Int?) {
+            precondition(handheldMissingParts == count && tvMissingParts == count)
+        }
+        expect(3)
+        committedLoadToken = 2; expect(nil); committedLoadToken = 1
+        pendingAdvance = .init(issued: true); expect(nil); pendingAdvance = nil
+        curURL = ref.url.appendingPathComponent("different"); expect(nil); curURL = ref.url
+        coordinator.nativePlaybackLease = nil; expect(nil); coordinator.nativePlaybackLease = ref.nativeUsenetLease
+        watchPartyScenePhase = .inactive; expect(nil); watchPartyScenePhase = .active
+        showStats = false; panel = nil; expect(nil); showStats = true; panel = .info
+        castOwnsPlayback = true; precondition(handheldMissingParts == nil); castOwnsPlayback = false
+        loadFailed = true; expect(nil); loadFailed = false
+        expect(3)
+        leftPlayback = true; playbackExited = true; expect(nil)
     }
 }
 
@@ -255,7 +331,20 @@ enum EmbeddedNzbIntegration {
             if version == "1" { precondition(MobileProbe.snapshot.budgets.last == 30_000) }
             precondition(MobileProbe.snapshot.requestedHealth && warnings().count == 1)
             precondition(warnings()[0].contains(bytes) == (version == "1"), "gap requires exact v1")
-            normal?.nativeUsenetLease?.close()
+            guard let normal, let mounted = normal.nativeUsenetLease,
+                  mounted.selectedMissingParts(for: normal.url) == 3 else {
+                print("FAIL selected gaps did not reach the mounted playback source")
+                exit(1)
+            }
+            let commands = MobileProbe.snapshot.routes.count
+            GapHostFixture().verify(normal)
+            precondition(mounted.selectedMissingParts(for: normal.url.appendingPathComponent("other")) == nil)
+            RemoteConfig.segment.withLock { $0 = false }
+            precondition(mounted.selectedMissingParts(for: normal.url) == nil)
+            RemoteConfig.segment.withLock { $0 = true }
+            precondition(MobileProbe.snapshot.routes.count == commands)
+            mounted.close()
+            precondition(mounted.selectedMissingParts(for: normal.url) == nil)
             let before = MobileProbe.snapshot.routes.count
             resetWarnings()
             let opened = await mixed.resolvedPlaybackRef(for: local, permitsUsenetFallbackCreate: true)
@@ -289,19 +378,31 @@ enum EmbeddedNzbIntegration {
                     MobileProbe.state.withLock { $0.gap = "8"; $0.structural = report }
                     let held = await ordinary.resolvedPlaybackRef(for: local)
                     precondition(held != nil && warnings().isEmpty, "nested health contract remains exact")
+                    precondition(held.flatMap { $0.nativeUsenetLease?.selectedMissingParts(for: $0.url) } == nil)
                     held?.nativeUsenetLease?.close()
                 }
                 RemoteConfig.segment.withLock { $0 = false }
                 MobileProbe.state.withLock { $0.structural = #"{"missingParts":3}"# }
                 let off = await ordinary.resolvedPlaybackRef(for: local)
                 precondition(off != nil && !MobileProbe.snapshot.requestedHealth && warnings().isEmpty)
+                precondition(off.flatMap { $0.nativeUsenetLease?.selectedMissingParts(for: $0.url) } == nil)
                 off?.nativeUsenetLease?.close()
                 RemoteConfig.segment.withLock { $0 = true }
                 await UsenetNodeClient.OperationLease.settleCancels()
+                let beforeEdit = await ordinary.resolvedPlaybackRef(for: local)!
+                precondition(beforeEdit.nativeUsenetLease?.selectedMissingParts(for: beforeEdit.url) == 3)
+                UsenetLocalResolver.providersChanged()
+                precondition(beforeEdit.nativeUsenetLease?.selectedMissingParts(for: beforeEdit.url) == nil)
+                beforeEdit.nativeUsenetLease?.close()
+                let beforeViewer = await ordinary.resolvedPlaybackRef(for: local)!
+                precondition(beforeViewer.nativeUsenetLease?.selectedMissingParts(for: beforeViewer.url) == 3)
+                resetWarnings()
                 MobileProbe.state.withLock { $0.held = ""; $0.pause = "submit" }
                 let late = Task { await ordinary.resolvedPlaybackRef(for: local) }
                 try await waitFor { MobileProbe.snapshot.held == "submit" }
                 LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
+                precondition(beforeViewer.nativeUsenetLease?.selectedMissingParts(for: beforeViewer.url) == nil)
+                beforeViewer.nativeUsenetLease?.close()
                 MobileProbe.resume.signal()
                 let retired = await late.value
                 precondition(retired == nil && warnings().isEmpty, "retired owner published segment evidence")
@@ -315,6 +416,8 @@ enum EmbeddedNzbIntegration {
         }
         RemoteConfig.segment.withLock { $0 = false }
         print("PASS saved account restrictions, protected capability versions and selected gap evidence")
+        print("PASS selected gaps follow only the admitted URL, feature, live viewer and provider without another create")
+        print("PASS both Info hosts reject a replaced load, advance, wrong lease, hidden panel, background, failure and exit")
     }
 
     static func backupChecks(saved: UsenetProviderServer, addon: FixtureStream) async throws {
@@ -450,7 +553,337 @@ enum EmbeddedNzbIntegration {
         print("PASS protected preparation budget, exact capability, selector retries and independent saved route")
     }
 
+    // Each invocation is a new process. The only shared state is an isolated cache directory.
+    static func localLaunch(_ mode: String) async throws {
+        let profile = UUID(uuidString: "20000000-0000-0000-0000-000000000000")!
+        ProfileStore.shared.activeID = profile
+        var primary = UsenetProviderServer(id: "a", name: "A", host: "primary.invalid", port: 563,
+                                           username: "fixture", password: "sample", maxConnections: 2, useSSL: true)
+        var backup = primary
+        backup.id = "b"
+        backup.host = "backup.invalid"
+        backup.usage = .backup
+        let servers = [backup, primary]
+        let capture = CredentialScopeRegistry.shared.capture()
+        func request() -> Bool { VortxNativeServer.requestLimits(capture, servers: servers) }
+        if mode == "--fixture-limits-request" {
+            precondition(VortxNativeServer.protectedSession == nil && !request())
+            MobileProbe.setEnabled(true)
+            MobileProbe.state.withLock { $0.linked = false }
+            precondition(!request())
+            MobileProbe.state.withLock { $0.linked = true }
+            for insufficient: UInt32 in [0, 1, 2, 4] {
+                MobileProbe.advertised.withLock { $0 = insufficient }
+                precondition(!request(), "missing backup capability")
+            }
+            MobileProbe.advertised.withLock { $0 = 7 }
+            ProfileStore.shared.active?.isKids = true
+            precondition(!request())
+            ProfileStore.shared.active?.isKids = false
+            ProfileStore.shared.needsPicker = true
+            precondition(!request())
+            ProfileStore.shared.needsPicker = false
+            var other = capture
+            other.scope = .signedOutDevice
+            precondition(!VortxNativeServer.requestLimits(other, servers: servers))
+            precondition(!VortxNativeServer.requestLimits(capture, servers: [backup]))
+            precondition(!VortxNativeServer.requestLimits(capture, servers: [primary]))
+            primary.useSSL = false
+            precondition(!VortxNativeServer.requestLimits(capture, servers: [backup, primary]))
+            precondition(request() && VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            precondition(VortxNativeServer.cancelLimits(capture, servers: servers))
+            precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            precondition(request() && VortxNativeServer.protectedSession == nil && MobileProbe.snapshot.launches == 0)
+            let path = ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]!
+            let marker = URL(fileURLWithPath: path).appendingPathComponent("usenet-next-launch")
+            let original = try Data(contentsOf: marker)
+            var payload = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+            precondition(Set(payload.keys) == ["created", "required", "fingerprint"] && payload["required"] as? Int == 3)
+            for offset in [-43201.0, 3600.0] {
+                payload["created"] = Date.timeIntervalSinceReferenceDate + offset
+                try JSONSerialization.data(withJSONObject: payload).write(to: marker)
+                precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            }
+            try original.write(to: marker)
+            print("PASS explicit local request, expiry and cancellation without an in-process listener change")
+            return
+        }
+        if mode == "--fixture-limits-revoked" {
+            MobileProbe.setEnabled(false)
+            precondition(VortxNativeServer.protectedSession == nil, "a revoked request cannot replace the ordinary listener")
+            MobileProbe.setEnabled(true)
+            precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            print("PASS an intervening off switch consumes the request and keeps the ordinary listener")
+            return
+        }
+        MobileProbe.setEnabled(true)
+        if mode == "--fixture-limits-spent" {
+            precondition(VortxNativeServer.protectedSession == nil)
+            print("PASS the launch authorisation cannot be replayed")
+            return
+        }
+        precondition(VortxNativeServer.protectedSession != nil)
+        precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+        MobileProbe.state.withLock { $0.capability = "1"; $0.backupCapability = "1" }
+        VortxNativeServer.startIfNeeded()
+        try await waitFor { VortxNativeServer.publishedPort == 4123 }
+        let local = FixtureStream(usenetURLs: ["https://fixture.invalid/example"], usenetServers: [],
+                                  fileIdx: nil, fileMustInclude: nil)
+        func attempt(_ rows: [UsenetProviderServer]) async -> DebridPlaybackRef? {
+            await CoordinatorFixture(savedServers: rows).resolvedPlaybackRef(for: local)
+        }
+        ProfileStore.shared.activeID = UUID()
+        let wrongViewer = await attempt(servers)
+        ProfileStore.shared.activeID = profile
+        let reordered = await attempt([primary, backup])
+        let approvedOwner = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        ProfileStore.shared.active?.isKids = true
+        let stale = await approvedOwner.isCurrent()
+        precondition(!stale, "a child profile inherited a previously captured approval")
+        let child = await attempt(servers)
+        ProfileStore.shared.active?.isKids = false
+        precondition(wrongViewer == nil && reordered == nil && child == nil && MobileProbe.snapshot.routes.isEmpty)
+        let revived = await approvedOwner.isCurrent()
+        precondition(!revived, "child to adult must not revive a pending request")
+        let beforePicker = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        ProfileStore.shared.needsPicker = true
+        ProfileStore.shared.needsPicker = false
+        let replay = await beforePicker.isCurrent()
+        precondition(!replay, "the picker retires a request even for the same viewer")
+        let opened = await attempt(servers)
+        precondition(opened?.usenetRoute == .savedNNTP && MobileProbe.snapshot.eligibility == ["backup", "unmetered"])
+        opened?.nativeUsenetLease?.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        MobileProbe.setEnabled(false)
+        let killed = await attempt(servers)
+        precondition(killed == nil && MobileProbe.snapshot.routes.count == 1)
+        VortxNativeServer.stopOnBackground()
+        try await waitFor { !MobileProbe.snapshot.active }
+        print("PASS single-launch restricted routing, exact list and profile, child and kill switch")
+    }
+
+    static func history(_ http: URLSession) async throws {
+        let suite = "test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let memory = UsenetReleaseMemory(defaults: defaults, nativeFeatures: 1)
+        let session = VortxNativeServer.protectedSession!
+        let saved = UsenetProviderServer(name: "Fixture", host: "two.invalid", port: 563, username: "fixture",
+                                         password: "example", maxConnections: 2, useSSL: true)
+        let lookups = UsenetReleaseLookups(memory: memory, endpoint: { fatalError("legacy endpoint") },
+            captureServers: {
+                let credential = CredentialScopeRegistry.shared.capture()
+                return {
+                    precondition(CredentialScopeRegistry.shared.isCurrent(credential))
+                    return UsenetProviderServerList.lookupURLs([saved])
+                }
+            }, session: http)
+        let started = MobileProbe.snapshot
+        let opened = "https://fixture.invalid/opened", dead = "https://fixture.invalid/dead"
+        let links = [opened, dead, opened]
+        memory.setReleaseOutcomes(false)
+        lookups.ask(nzbURLs: links, list: "disabled")
+        await lookups.settled()
+        memory.recordPlayed(nzbURLs: links, postHash: nil)
+        await memory.savesWritten()
+        guard defaults.data(forKey: UsenetReleaseMemory.storeKey) == nil,
+              MobileProbe.snapshot.lookups == started.lookups else {
+            FileHandle.standardError.write(Data("FAIL disabled protected history wrote a legacy playback mark or issued a lookup\n".utf8))
+            exit(1)
+        }
+        memory.setReleaseOutcomes(true)
+        lookups.ask(nzbURLs: links, list: "first")
+        await lookups.settled()
+        guard memory.verdict(forNZBURLs: [opened]) == .opened, memory.verdict(forNZBURLs: [dead]) == .dead else {
+            FileHandle.standardError.write(Data("FAIL protected source list ignored direct saved outcomes\n".utf8))
+            exit(1)
+        }
+        precondition(memory.verdict(forNZBURLs: [opened, dead]) != .dead)
+        precondition(memory.snapshot().verdict(forNZBURLs: [opened], includesMissing: false) == nil)
+        lookups.ask(nzbURLs: links, list: "first")
+        await lookups.settled()
+        let after = MobileProbe.snapshot
+        precondition(after.lookups == started.lookups + 1 && after.operations == started.operations &&
+                     after.launches == started.launches && after.retires == started.retires)
+        precondition(RejectingHTTP.requests.withLock { $0 } == 0)
+        print("PASS protected saved source history on the existing binding without HTTP, create or new listener")
+
+        var restricted = saved
+        restricted.usage = .metered
+        for servers in [[], UsenetProviderServerList.lookupURLs([saved, restricted]),
+                        [saved.nntpServerURL, "nntp://invalid"], Array(repeating: saved.nntpServerURL, count: 17)] {
+            let blocked = UsenetReleaseLookups(memory: memory, endpoint: { fatalError("fallback") },
+                                               servers: { servers }, session: http)
+            blocked.ask(nzbURLs: links, list: "incomplete")
+            await blocked.settled()
+        }
+        precondition(MobileProbe.snapshot.lookups == after.lookups)
+        let request = UsenetNodeClient.outcomeLookup(nzbURLs: [opened], postHashes: [], servers: [saved.nntpServerURL])
+        let hash = String(repeating: "7", count: 64), now = Int(Date().timeIntervalSince1970)
+        for entry in [
+            #""outcome":"dead","outcome":"played","at":\#(now),"expires":\#(now+30)"#,
+            #""outcome":"dead","at":true,"expires":\#(now+30)"#,
+            #""outcome":"dead","at":\#(now+60),"expires":\#(now+80)"#,
+            #""outcome":"played","at":\#(now),"expires":\#(now+90*86400)"#,
+            #""outcome":"dead","at":\#(now),"expires":\#(now+30),"deadHint":{"at":1,"expires":2}"#
+        ] {
+            let body = Data(#"{"links":[{"postHash":"\#(hash)",\#(entry)}],"posts":[]}"#.utf8)
+            precondition(UsenetNodeClient.ownerOutcomes(.init(status: 200, body: body), for: request) == nil)
+        }
+        print("PASS incomplete saved providers and ambiguous, contradictory or unbounded evidence rejected")
+
+        let batch = (0...512).map { "https://fixture.invalid/batch/\($0)" }
+        MobileProbe.state.withLock { $0.dropLookup = $0.lookups + 2 }
+        lookups.ask(nzbURLs: batch, list: "many")
+        await lookups.settled()
+        precondition(MobileProbe.snapshot.lookups == after.lookups + 2 && memory.verdict(forNZBURLs: [batch[0]]) == nil)
+        lookups.ask(nzbURLs: batch, list: "many")
+        await lookups.settled()
+        precondition(memory.verdict(forNZBURLs: [batch[0]]) == .opened &&
+                     memory.verdict(forNZBURLs: [batch[512]]) == .opened)
+        let long = (0..<300).map { "https://fixture.invalid/\($0)/" + String(repeating: "x", count: 7900) }
+        let count = MobileProbe.snapshot.lookups
+        lookups.ask(nzbURLs: long, list: "long")
+        await lookups.settled()
+        precondition(MobileProbe.snapshot.lookups == count + 2 && memory.verdict(forNZBURLs: [long[299]]) == .opened)
+        print("PASS no partial batch publication, retry, 512-entry and 2 MiB wire limits")
+
+        let owner = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        let mount = try await UsenetLocalResolver.resolveRouted(nzbURLs: [opened], servers: [], savedServers: [saved],
+            selection: .init(fileIdx: 7), releaseMemory: memory, owner: owner, ownerIsCurrent: owner.isCurrent)!
+        precondition(memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(opened)))
+        precondition(memory.snapshot().verdict(forNZBURLs: [opened], fileIdx: 7) == nil)
+        memory.recordFirstFrame(playbackURL: mount.url.absoluteString, nzbURLs: [opened], fileIdx: 7)
+        precondition(memory.snapshot().verdict(forNZBURLs: [opened], fileIdx: 7) == .played)
+        precondition(memory.snapshot().verdict(forNZBURLs: [opened], fileIdx: 8) == nil)
+        lookups.ask(nzbURLs: links, list: "again")
+        await lookups.settled()
+        precondition(memory.snapshot().verdict(forNZBURLs: [opened], fileIdx: 7) == .played)
+        mount.nativeLease?.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        await memory.savesWritten()
+        precondition(defaults.data(forKey: UsenetReleaseMemory.storeKey) == nil)
+        precondition(memory.knownPostHashes(forNZBURLs: links) == [nil, nil, nil])
+        print("PASS protected exact first frame stays in memory, never enters defaults or reusable legacy posts")
+
+        for (caseID, hash) in ["b", "b", "a", ""].enumerated() {
+            let first = "https://fixture.invalid/first/\(caseID)"
+            MobileProbe.state.withLock { $0.postOnCreate = hash.isEmpty ? nil : String(repeating: hash, count: 64) }
+            let selected = try await UsenetLocalResolver.resolveRouted(nzbURLs: [first], servers: [], savedServers: [saved],
+                selection: .init(fileIdx: 8), releaseMemory: memory, owner: owner, ownerIsCurrent: owner.isCurrent)!
+            func frame() { memory.recordFirstFrame(playbackURL: selected.url.absoluteString, nzbURLs: [first], fileIdx: 8) }
+            if caseID == 0 { frame() }
+            lookups.ask(nzbURLs: [first], list: caseID)
+            await lookups.settled()
+            if caseID != 0 { frame() }
+            let verdict = memory.snapshot().verdict(forNZBURLs: [first], fileIdx: 8)
+            guard verdict == (hash == "b" ? .played : .opened) else {
+                FileHandle.standardError.write(Data("FAIL first play lost the direct post identity or followed a redirect\n".utf8))
+                exit(1)
+            }
+            selected.nativeLease?.close()
+            await UsenetNodeClient.OperationLease.settleCancels()
+        }
+        MobileProbe.state.withLock { $0.postOnCreate = nil }
+        precondition(memory.knownPostHashes(forNZBURLs: links) == [nil, nil, nil])
+        await memory.savesWritten()
+        precondition(defaults.data(forKey: UsenetReleaseMemory.storeKey) == nil)
+        print("PASS first-play direct hash survives either frame order, unidentified and changed mappings cannot claim a frame")
+
+        let previous = memory.snapshot()
+        let action = session.captureForget(when: { true })
+        let receipt = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        MobileProbe.state.withLock { $0.pause = "lookup"; $0.held = ""; $0.refuseForget = true }
+        lookups.ask(nzbURLs: links, list: "racing")
+        try await waitFor { MobileProbe.snapshot.held == "lookup" }
+        precondition(action { result in receipt.withLock { $0 = result } })
+        precondition(previous.isEmpty && session.readableHistory == nil)
+        memory.forgetPendingDiskConfirmation()
+        let debt = memory.owedEngineForget
+        precondition(debt != nil)
+        MobileProbe.resume.signal()
+        await lookups.settled()
+        try await waitFor { receipt.withLock { $0 != nil } }
+        precondition(receipt.withLock { $0 == false } && session.readableHistory == nil)
+        let beforeRetry = MobileProbe.snapshot.lookups
+        lookups.ask(nzbURLs: links, list: "blocked")
+        await lookups.settled()
+        precondition(memory.snapshot().isEmpty && MobileProbe.snapshot.lookups == beforeRetry)
+        MobileProbe.state.withLock { $0.refuseForget = false }
+        precondition(action { result in receipt.withLock { $0 = result } })
+        try await waitFor { receipt.withLock { $0 == true } }
+        precondition(session.readableHistory != nil && previous.isEmpty)
+        lookups.ask(nzbURLs: links, list: "blocked")
+        await lookups.settled()
+        precondition(memory.verdict(forNZBURLs: [opened]) == .opened &&
+                     memory.owedEngineForget == debt && UsenetReleaseMemory(defaults: defaults).owedEngineForget == debt)
+        print("PASS erase revokes reads immediately, failed acknowledgement quarantines, explicit retry settles memory only")
+
+        let oldBook = memory.snapshot(), oldProof = session.readableHistory!
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(forName: UsenetReleaseMemory.didChange, object: nil,
+                                                               queue: nil) { _ in
+            _ = memory.revision
+            _ = session.readableHistory
+            changes.withLock { $0 += 1 }
+        }
+        MobileProbe.state.withLock { $0.pause = "lookup"; $0.held = "" }
+        lookups.ask(nzbURLs: links, list: "unchanged")
+        try await waitFor { MobileProbe.snapshot.held == "lookup" }
+        UsenetLocalResolver.providersChanged()
+        NotificationCenter.default.removeObserver(observer)
+        precondition(changes.withLock { $0 > 0 } && oldBook.isEmpty && memory.revision != oldBook.revision)
+        MobileProbe.resume.signal()
+        await lookups.settled()
+        precondition(memory.snapshot().isEmpty && !action { _ in fatalError("old settings owner") })
+        let reentered = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        let fresh = try await UsenetLocalResolver.resolveRouted(nzbURLs: [opened], servers: [], savedServers: [saved],
+            releaseMemory: memory, owner: reentered, ownerIsCurrent: reentered.isCurrent)!
+        fresh.nativeLease?.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        lookups.ask(nzbURLs: links, list: "unchanged")
+        await lookups.settled()
+        let newRevision = memory.revision
+        memory.ownerAttempt(oldProof, generation: memory.engineGeneration, nzbURLs: links)
+        precondition(memory.revision == newRevision && memory.verdict(forNZBURLs: [dead]) == .dead)
+        print("PASS equivalent provider save notifies outside locks, retires detached ranking and rejects superseded writes")
+
+        let valid = "https://fixture.invalid/valid"
+        lookups.ask(nzbURLs: [valid, valid + String(repeating: "x", count: 8200)], list: "mixed")
+        await lookups.settled()
+        guard memory.verdict(forNZBURLs: [valid]) == .opened else {
+            FileHandle.standardError.write(Data("FAIL oversized unrelated link disabled eligible history\n".utf8))
+            exit(1)
+        }
+
+        let beforeChange = memory.snapshot()
+        let viewerAction = session.captureForget(when: { true })
+        MobileProbe.state.withLock { $0.pause = "lookup"; $0.held = "" }
+        lookups.ask(nzbURLs: links, list: "last")
+        try await waitFor { MobileProbe.snapshot.held == "lookup" }
+        ProfileStore.shared.needsPicker = true
+        ProfileStore.shared.needsPicker = false
+        MobileProbe.resume.signal()
+        await lookups.settled()
+        precondition(beforeChange.isEmpty && memory.snapshot().isEmpty && session.readableHistory == nil)
+        guard memory.revision != beforeChange.revision else {
+            FileHandle.standardError.write(Data("FAIL detached source ranking accepted the retired history revision\n".utf8))
+            exit(1)
+        }
+        precondition(!viewerAction { _ in fatalError("old viewer erased new history") })
+        precondition(RejectingHTTP.requests.withLock { $0 } == 0)
+        print("PASS picker round trip rejects late outcomes and stale settings taps")
+    }
+
     static func main() async throws {
+        if ProcessInfo.processInfo.arguments.contains("--fixture-recovery") {
+            try await AppleDownloadRepairTests.run()
+            return
+        }
+        if let mode = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--fixture-limits-") }) {
+            try await localLaunch(mode)
+            return
+        }
         if !ProcessInfo.processInfo.arguments.contains("--vortx-protected-usenet-control") {
             MobileProbe.setEnabled(true)
             precondition(VortxNativeServer.protectedSession == nil)
@@ -474,6 +907,19 @@ enum EmbeddedNzbIntegration {
             precondition(after == before, "a legacy tap outlived its provider list")
             let unguarded = UsenetLocalResolver.captureNativeOwner()
             let guarded = unguarded.forUsenet()
+            precondition(guarded.displayCurrent?() == true)
+            ProfileStore.shared.needsPicker = true
+            ProfileStore.shared.needsPicker = false
+            let next = UsenetLocalResolver.captureNativeOwner().forUsenet()
+            precondition(next.displayCurrent?() == true)
+            ProfileStore.shared.active?.isKids = true
+            ProfileStore.shared.active?.isKids = false
+            let stillPlayable = await guarded.isCurrent()
+            guard stillPlayable, guarded.displayCurrent?() == false, next.displayCurrent?() == false else {
+                FileHandle.standardError.write(Data("FAIL legacy advisory survived a picker or child transition\n".utf8))
+                exit(1)
+            }
+            print("PASS picker and same-ID child changes retire legacy advisories without changing playback")
             precondition(UsenetProviderStore.save(.init(servers: [saved]), ownerCapture: capture))
             let unaffected = await unguarded.isCurrent()
             let revoked = await guarded.isCurrent()
@@ -506,6 +952,17 @@ enum EmbeddedNzbIntegration {
         rejecting.protocolClasses = [RejectingHTTP.self]
         let http = URLSession(configuration: rejecting)
         defer { http.invalidateAndCancel() }
+        if ProcessInfo.processInfo.arguments.contains("--fixture-history") {
+            let suite = "test.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let memory = UsenetReleaseMemory(defaults: defaults, nativeFeatures: 1)
+            let unbound = UsenetReleaseLookups(memory: memory, endpoint: { fatalError("legacy bootstrap") },
+                                               servers: { fatalError("bootstrap read") }, session: http)
+            unbound.ask(nzbURLs: stream.usenetURLs, list: "bootstrap")
+            await unbound.settled()
+            precondition(MobileProbe.snapshot.lookups == 0 && MobileProbe.snapshot.retires == 0)
+        }
         let base = VortxNativeServer.publishedBaseURL!
         let lookup = UsenetNodeClient.outcomeLookup(nzbURLs: stream.usenetURLs, postHashes: [], servers: [])
         _ = await UsenetNodeClient.releaseOutcomesLookup(base: base, lookup: lookup, session: http)
@@ -516,6 +973,41 @@ enum EmbeddedNzbIntegration {
         let disabled = await attempt()
         precondition(disabled == nil && MobileProbe.snapshot.routes.isEmpty)
         MobileProbe.setEnabled(true)
+        if ProcessInfo.processInfo.arguments.contains("--fixture-refusal") {
+            let title = "tt-fixture"
+            let scope = CoreBridge.shared.indexerRefusalScope(for: title)!
+            let addon = FixtureStream(usenetURLs: stream.usenetURLs, usenetServers: stream.usenetServers,
+                                      fileIdx: nil, fileMustInclude: nil)
+            var native = addon
+            native.indexerEvidence = UsenetIndexerRefusals.evidence(scope: scope,
+                provider: UsenetIndexerRefusals.provider(scope: scope, id: "local"), link: stream.usenetURLs[0])
+            let issued = native, history = UsenetIndexerRefusals.shared
+            MobileProbe.state.withLock { $0.replies = [502, 502, 502] }
+            let message = UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501")!
+            let first = await coordinator.resolveExplicitUsenetPlayback(for: addon, titleID: title)
+            guard first == .failed(message), history.revision == 0 else {
+                print("FAIL unverified add-on refusal"); exit(1)
+            }
+            print("PASS an unverified add-on keeps the refusal message without recording a penalty")
+            let second = await coordinator.resolveExplicitUsenetPlayback(for: issued, titleID: title)
+            guard second == .failed(message), history.snapshot(for: scope).penalizes(issued) else {
+                print("FAIL protected indexer refusal"); exit(1)
+            }
+            print("PASS explicit protected refusal reaches only the issued indexer")
+            let gate = FixtureWarmGate(), held = CoordinatorFixture(warmGate: gate)
+            let pending = Task { await held.resolveExplicitUsenetPlayback(for: issued, titleID: title) }
+            while !(await gate.entered) { await Task.yield() }
+            CoreBridge.shared.indexerRevision += 1
+            await gate.release()
+            let late = await pending.value
+            guard late == .failed(message), history.revision == 1, MobileProbe.snapshot.routes.count == 3,
+                  RejectingHTTP.requests.withLock({ $0 }) == 0 else {
+                print("FAIL late or repeated indexer refusal"); exit(1)
+            }
+            print("PASS indexer revision changed while a tap was pending, no extra attempts or inherited refusal")
+            VortxNativeServer.stop()
+            return
+        }
         MobileProbe.state.withLock { $0.replies = [422, 200] }
         let ref = await attempt()
         guard let ref, let lease = ref.nativeUsenetLease else { fatalError("no protected stream") }
@@ -578,6 +1070,13 @@ enum EmbeddedNzbIntegration {
         MobileProbe.state.withLock { $0.replies = [504, 422, 200] }
         let savedRef = await own.resolvedPlaybackRef(for: stream, episode: .init(season: 1, episode: 3))
         precondition(savedRef?.usenetRoute == .savedNNTP && MobileProbe.snapshot.routes.suffix(3) == ["addon", "saved", "saved"])
+        if ProcessInfo.processInfo.arguments.contains("--fixture-history") {
+            try await history(http)
+            savedRef?.nativeUsenetLease?.close()
+            await UsenetNodeClient.OperationLease.settleCancels()
+            VortxNativeServer.stop()
+            return
+        }
         surface.nativePlaybackLease = savedRef?.nativeUsenetLease
         for engine in engines {
             surface.player = engine
@@ -614,8 +1113,10 @@ enum EmbeddedNzbIntegration {
         memory.link(nzbURLs: stream.usenetURLs, postHash: String(repeating: "c", count: 64))
         memory.forgetPendingDiskConfirmation()
         let forget = VortxNativeServer.protectedSession!.captureForget(when: { true })
-        precondition(forget())
-        try await waitFor { MobileProbe.snapshot.forgotten == 1 }
+        let confirmation = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        precondition(forget { confirmed in confirmation.withLock { $0 = confirmed } })
+        try await waitFor { confirmation.withLock { $0 == true } }
+        precondition(MobileProbe.snapshot.forgotten == 1)
         precondition(memory.knownPostHashes(forNZBURLs: stream.usenetURLs) == [nil])
         precondition(memory.owedEngineForget != nil && UsenetReleaseMemory(defaults: defaults).owedEngineForget == memory.owedEngineForget)
         let lookups = UsenetReleaseLookups(memory: memory, endpoint: { StremioServer.usenetEndpoint?.base },
@@ -654,9 +1155,9 @@ enum EmbeddedNzbIntegration {
         UsenetLocalResolver.installAccountBoundaryForget()
         let oldDebt = memory.owedEngineForget
         memory.forgetAtAccountBoundary()
-        precondition(beforeBoundary?.nativeUsenetLease?.isClosed == true && !forget())
+        precondition(beforeBoundary?.nativeUsenetLease?.isClosed == true && !forget { _ in fatalError("stale erase") })
         precondition(memory.owedEngineForget != oldDebt && memory.engineForgetOwed)
-        for mode in ["gate", "gateABA", "account", "profile", "installation", "providers", "clear", "cancel"] {
+        for mode in ["gate", "gateABA", "account", "profile", "picker", "child", "installation", "providers", "clear", "cancel"] {
             MobileProbe.state.withLock { s in
                 s.held = ""
                 s.pause = mode == "cancel" ? "poll" : "submit"
@@ -670,6 +1171,12 @@ enum EmbeddedNzbIntegration {
             case "gateABA": MobileProbe.setEnabled(false); MobileProbe.setEnabled(true)
             case "account": CredentialScopeRegistry.shared.retire()
             case "profile": LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
+            case "picker":
+                ProfileStore.shared.needsPicker = true
+                ProfileStore.shared.needsPicker = false
+            case "child":
+                ProfileStore.shared.active?.isKids = true
+                ProfileStore.shared.active?.isKids = false
             case "installation": MobileProbe.installed.withLock { $0 = false }
             case "providers":
                 precondition(UsenetProviderStore.save(revised, ownerCapture: CredentialScopeRegistry.shared.capture()))

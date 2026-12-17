@@ -26,6 +26,7 @@ internal class ServerPage(
     val rows: List<ServerRow>,
     val next: Int?,
     val emptyMessage: String = "No available titles or folders on this page.",
+    val notice: String? = null,
 )
 internal class ServerRow(
     val title: String,
@@ -34,6 +35,7 @@ internal class ServerRow(
     val shelves: List<ServerShelf> = emptyList(),
     val endsAt: Instant? = null,
     val replay: RecordingReplay? = null,
+    val openLabel: String = "Open",
 )
 
 internal class ServerLibrary(
@@ -82,7 +84,10 @@ internal class ServerLibrary(
     }
 
     val shelves = when (config.kind) {
-        MediaServerKind.PLEX -> listOf(shelf("Libraries") { offset -> plexSections(offset) })
+        MediaServerKind.PLEX -> listOf(
+            shelf("Libraries") { offset -> plexSections(offset) },
+            shelf("DVR schedule", read = ::plexSchedule),
+        )
         MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> buildList {
             add(shelf("Movies") { offset -> items(offset, "Movie") })
             add(shelf("Series") { offset -> items(offset, "Series") })
@@ -352,23 +357,93 @@ internal class ServerLibrary(
         }
     }
 
-    private suspend fun plex(path: String, offset: Int): JSONObject {
+    private suspend fun plex(path: String, offset: Int, schedule: Boolean = false): JSONObject {
         check(validServerField(plexClientId))
-        return get(path, mapOf(
+        val headers = mutableMapOf(
             "X-Plex-Token" to config.apiKey,
             "X-Plex-Client-Identifier" to plexClientId,
             "X-Plex-Product" to PlexClient.PRODUCT,
             "X-Plex-Container-Start" to offset.toString(),
             "X-Plex-Container-Size" to PAGE_SIZE.toString(),
             "Accept" to "application/json",
-        )).getJSONObject("MediaContainer")
+        )
+        if (schedule) headers["Cache-Control"] = "no-cache"
+        return get(path, headers, television = schedule, optional = schedule).getJSONObject("MediaContainer")
     }
 
-    private suspend fun plexSections(offset: Int): ServerPage {
+    /** The schedule contains requests, not completed files. Never follow guide keys or Part links. */
+    private suspend fun plexSchedule(offset: Int): ServerPage {
+        val data = try {
+            plex("/media/subscriptions/scheduled", offset, schedule = true)
+        } catch (_: MediaServerProviderException.Denied) {
+            return ServerPage(emptyList(), null, "This account does not have access to the Plex DVR schedule.")
+        }
+        val items = plexArray(data, "MediaGrabOperation")
+        // Some servers return the complete schedule without pagination metadata. Keep each view
+        // bounded and recheck the authenticated listing when the viewer requests another page.
+        val complete = !data.has("offset") && !data.has("totalSize")
+        val first = if (complete) offset else 0
+        val limit = minOf(first + PAGE_SIZE, items.length())
+        val next = if (complete) limit.takeIf { it < items.length() }
+            else nextOffset(items, offset, data, "offset", "totalSize")
+        val zone = ZoneId.systemDefault()
+        val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(zone)
+        val rows = (first until limit).mapNotNull { index ->
+            val request = items.optJSONObject(index) ?: return@mapNotNull null
+            if (request.opt("status") != "scheduled") return@mapNotNull null
+            val subscription = number(request, "mediaSubscriptionID") ?: return@mapNotNull null
+            val item = request.optJSONObject("Metadata") ?: return@mapNotNull null
+            val title = text(item, "title") ?: return@mapNotNull null
+            val media = item.optJSONArray("Media")?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: return@mapNotNull null
+            if (media.opt("protocol") != "livetv") return@mapNotNull null
+            // PMS uses epoch seconds, sometimes encoded as a string. Reject millisecond values.
+            fun time(key: String) = number(media, key)?.takeIf { it <= 253_402_300_799L }?.let(Instant::ofEpochSecond)
+            val start = time("beginsAt") ?: return@mapNotNull null
+            val end = time("endsAt") ?: return@mapNotNull null
+            if (end <= start || start <= now()) return@mapNotNull null
+            val channel = text(media, "channelIdentifier")?.serverText(config.apiKey)
+            val interval = listOf(start, end).joinToString(" to ") { "${format.format(it)} ${zone.rules.getOffset(it)}" }
+            val kind = when (item.opt("type")) {
+                "episode" -> "show"
+                "movie" -> "movie"
+                else -> null
+            }
+            val folders = if (kind == null) emptyList() else listOf(shelf("Recording library") { page ->
+                plexRecordingLibrary(subscription, start, kind, page)
+            })
+            ServerRow(listOfNotNull(text(item, "grandparentTitle"), title).joinToString(" · "),
+                listOfNotNull("Scheduled", channel, interval).joinToString(" · "), shelves = folders,
+                endsAt = start, openLabel = "Open recording library")
+        }
+        return ServerPage(rows, next, "No upcoming recordings confirmed on this page.",
+            "Upcoming recordings only. Each recording library also contains ordinary titles.")
+    }
+
+    /** Resolve the destination only on tap. A rule cannot grant access to a library by itself. */
+    private suspend fun plexRecordingLibrary(subscription: Long, start: Instant, kind: String, offset: Int): ServerPage {
+        val unavailable = ServerPage(emptyList(), null, "Plex did not confirm this recording library.")
+        if (now() >= start) return unavailable
+        val data = try {
+            plex("/media/subscriptions/$subscription", 0, schedule = true)
+        } catch (_: MediaServerProviderException.Denied) {
+            return unavailable
+        }
+        val rule = plexArray(data, "MediaSubscription").takeIf { it.length() == 1 }?.optJSONObject(0)
+            ?: return unavailable
+        if (number(rule, "key") != subscription || now() >= start) return unavailable
+        val section = number(rule, "targetLibrarySectionID") ?: return unavailable
+        val page = plexSections(offset, section, kind)
+        return if (now() >= start) unavailable else page
+    }
+
+    private suspend fun plexSections(offset: Int, destination: Long? = null, expectedKind: String? = null): ServerPage {
         val data = plex("/library/sections", offset)
         val sections = plexArray(data, "Directory")
         val next = nextOffset(sections, offset, data, "offset", "totalSize")
+        val target = if (destination == null) null else (0 until sections.length()).mapNotNull { sections.optJSONObject(it) }
+            .singleOrNull { number(it, "key") == destination }
         val rows = entries(sections) { item ->
+            if (destination != null && (item !== target || item.opt("type") != expectedKind)) return@entries null
             val section = number(item, "key") ?: return@entries null
             val kind = item.opt("type") as? String ?: return@entries null
             if (kind != "movie" && kind != "show") return@entries null
@@ -378,7 +453,8 @@ internal class ServerLibrary(
                 shelf("Collections") { start -> plexCollections(section, kind, start) },
             ))
         }
-        return ServerPage(rows, next)
+        return if (destination == null) ServerPage(rows, next)
+            else ServerPage(rows, next, "No matching recording library on this page.")
     }
 
     private suspend fun plexCollections(section: Long, kind: String, offset: Int): ServerPage {
@@ -406,11 +482,34 @@ internal class ServerLibrary(
             if (item.opt("type") != kind || !matchesSection(item, section)) return@entries null
             // The collection route has no section in its path. Require a positive membership witness.
             if (collection != null && !data.has("librarySectionID") && !item.has("librarySectionID")) return@entries null
-            if (number(item, "ratingKey") == null) return@entries null
+            val ratingKey = number(item, "ratingKey") ?: return@entries null
             val title = text(item, "title") ?: return@entries null
-            ServerRow(title, details(if (kind == "movie") "Movie" else "Series", item, "year"), text(item, "summary", 600))
+            val shelves = if (kind == "show") listOf(
+                shelf("Episodes") { start -> plexEpisodes(section, ratingKey, start) }
+            ) else emptyList()
+            ServerRow(title, details(if (kind == "movie") "Movie" else "Series", item, "year"), text(item, "summary", 600), shelves)
         }
         return ServerPage(rows, next)
+    }
+
+    /** Saved DVR programmes live alongside ordinary episodes. A library title is no proof of DVR provenance. */
+    private suspend fun plexEpisodes(section: Long, show: Long, offset: Int): ServerPage {
+        val data = plex("/library/metadata/$show/allLeaves", offset)
+        check(matchesSection(data, section))
+        val items = plexArray(data, "Metadata")
+        val next = nextOffset(items, offset, data, "offset", "totalSize")
+        val rows = entries(items) { item ->
+            if (item.opt("type") != "episode" || number(item, "ratingKey") == null ||
+                number(item, "grandparentRatingKey") != show || !matchesSection(item, section) ||
+                (!data.has("librarySectionID") && !item.has("librarySectionID"))) return@entries null
+            val title = text(item, "title") ?: return@entries null
+            // Season zero is valid for specials. Section, show and episode keys stay strictly positive.
+            val season = if (item.opt("parentIndex")?.toString() == "0") 0L else number(item, "parentIndex")
+            val episode = number(item, "index")
+            val label = if (season != null && episode != null) "S$season · E$episode" else "Episode"
+            ServerRow(title, details(label, item, "year"), text(item, "summary", 600))
+        }
+        return ServerPage(rows, next, "No matching episodes on this page.")
     }
 
     private fun plexArray(data: JSONObject, field: String): JSONArray {

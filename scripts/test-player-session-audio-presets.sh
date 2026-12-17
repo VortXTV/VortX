@@ -97,7 +97,10 @@ const availability = declaration(mpv, 'func sessionAudioPresetUnavailableReason(
 const adapter = declaration(mpv, 'func setSessionAudioPreset(_ preset: PlayerSessionAudioPreset)');
 assert(availability.length < 2000 && adapter.length < 3200, 'bounded actual native adapter');
 assert(availability.includes('guard let spdif = getString("audio-spdif")') &&
-  availability.includes('spdif.isEmpty ? nil') && availability.includes('requiresLoadedFile: true'), 'fail closed on missing/nonempty native bitstream state and unloaded file');
+  availability.includes('guard spdif.isEmpty else') && availability.includes('requiresLoadedFile: true'), 'fail closed on missing/nonempty native bitstream state and unloaded file');
+assert(availability.includes('preset.hasRequiredFilters') &&
+  declaration(mpv, 'private func hasSessionAudioFilter(').includes('avfilter_get_by_name($0) != nil'),
+  'preset admission checks the linked filter catalogue');
 assert(adapter.includes('MPVPlaybackProfileOption(handle: handle, name: "af")') &&
   adapter.includes('snapshot.restore(handle: handle, name: "af")'), 'typed exact custom-chain rollback, not string rebuilding');
 assert(adapter.includes('var status: Int32 = -1') &&
@@ -124,8 +127,12 @@ for (const path of paths.slice(2, 4)) {
       '(isAVPlayerActive ? .avPlayer : .vortxPlayer))') &&
     !rows.includes('avPlayerUnavailable') &&
     rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, the note names the player in use');
-  assert(rows.includes('(coordinator.player as? MPVMetalViewController)?.setSessionAudioPreset(preset)'),
-    'activation resolves current controller rather than a captured retired engine');
+  for (const marker of ['coordinator.player as? MPVMetalViewController', 'current === engine',
+      'current.activeLoadToken == load', 'playbackSessionID == session', 'playbackMutationTarget == viewer',
+      'viewer.stillOwnsCurrentContext(core: core)', 'current.setSessionAudioPreset(preset)',
+      'sessionAudioPresetDetail(for: preset)']) {
+    assert(rows.includes(marker), 'session preset activation must recheck ' + marker);
+  }
   assert(rows.includes('rows.append(contentsOf: savedAudioPresetRows)'), 'explicit saved choices in both live sound menus');
   const savedRows = declaration(source, 'private var savedAudioPresetRows:');
   for (const marker of ['SavedPlayerAudioPreset.choices(', 'playbackSessionID == session', 'playbackMutationTarget == viewer',
@@ -181,6 +188,8 @@ ${slot}
     var activeLoadToken: Int? = 1
     var loaded = true
     var spdif: String? = ""
+    var missingFilters = Set<String>()
+    func hasSessionAudioFilter(_ name: String) -> Bool { !missingFilters.contains(name) }
     private(set) var sessionAudioPreset = PlayerSessionAudioPresetState()
     var statuses: [Int32] = []
     var calls: [[String]] = []

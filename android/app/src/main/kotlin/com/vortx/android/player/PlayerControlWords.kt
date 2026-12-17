@@ -40,6 +40,7 @@ internal fun playerTimeWords(): PlayerTimeLabel.Words {
 
 // Only app-owned template keys enter this mapping. Formatted values are never interpreted as keys.
 internal fun playerTimeWords(resources: Resources) = PlayerTimeLabel.Words(
+    decimalSeparator = java.text.DecimalFormatSymbols.getInstance(resources.configuration.locales[0]).decimalSeparator,
     template = { key ->
         resources.getString(when (key) {
             "TOTAL_A11Y" -> R.string.player_time_total_a11y

@@ -142,7 +142,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: VortXTV/vortx-core
-          ref: e398eb352b9396ae02e86557a9edd191d51065e9
+          ref: 7cc2401c9c7921ae89fb19cef4d61c20abfca594
           token: ${{ secrets.ENGINE_REPO_TOKEN }}
           path: _vortx_core_src
           persist-credentials: false
@@ -151,7 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           vortx_sha="$(git -C _vortx_core_src rev-parse HEAD^{commit})"
-          test "$vortx_sha" = "e398eb352b9396ae02e86557a9edd191d51065e9" \
+          test "$vortx_sha" = "7cc2401c9c7921ae89fb19cef4d61c20abfca594" \
             || { echo "::error::vortx-core checkout does not match the reviewed private pin"; exit 1; }
           echo "VORTX_ENGINE_SOURCE_SHA=$vortx_sha" >> "$GITHUB_ENV"
           rm -rf vortx-core
@@ -214,7 +214,7 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          test "$VORTX_ENGINE_SOURCE_SHA" = e398eb352b9396ae02e86557a9edd191d51065e9
+          test "$VORTX_ENGINE_SOURCE_SHA" = 7cc2401c9c7921ae89fb19cef4d61c20abfca594
           test "$(git rev-parse HEAD^{commit})" = "$SOURCE_COMMIT"
           target="$(mktemp -d "$RUNNER_TEMP/native-sync-host.XXXXXXXX")"
           proof="$GITHUB_WORKSPACE/android/app/build/reports/native-sync-host"
@@ -234,7 +234,7 @@ jobs:
           test -s "$library" && test ! -L "$library"
           # Host architecture + the production JNI call surface, without printing private inputs.
           readelf -h "$library" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
-          READELF=readelf bash scripts/verify-native-engine-abi.sh android "$library" protected-server
+          READELF=readelf bash scripts/verify-native-engine-abi.sh android "$library" protected-recovery
           library_sha="$(sha256sum "$library" | cut -d' ' -f1)"
           source_sha="$(sha256sum "$source_manifest" | cut -d' ' -f1)"
           jq -n --arg app "$SOURCE_COMMIT" --arg source "$VORTX_ENGINE_SOURCE_SHA" \

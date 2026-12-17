@@ -86,7 +86,7 @@ class TvBingePreloadContractTest {
         assertFalse(app.contains("LaunchedEffect(advancingEpisode, retryPlayback)"))
         val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
         assertTrue(advance.contains("launchedPlayerPrincipal == currentPlayerPrincipal"))
-        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)"))
+        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)"))
         assertFalse(advance.contains("exitPlayer()"))
     }
 
@@ -110,7 +110,11 @@ class TvBingePreloadContractTest {
         val commit = resolver.substringAfter("commitAccepted = {")
         assertTrue(commit.contains("invalidateWarmNextSource()"))
         assertTrue(commit.indexOf("invalidateWarmNextSource()") < commit.indexOf("lastPlayedSource = source"))
-        assertTrue(commit.contains("sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))"))
+        assertFalse(commit.contains("sourceSticky.record("))
+        assertTrue(commit.substringAfter("commitPublished = {").contains("stageSourcePresentation(source, resolution.playable"))
+        val accepted = vm.substringAfter("fun confirmPresentedSource(").substringBefore("fun recordBingeDimensions(")
+        assertTrue(accepted.contains("if (presentation.explicit)"))
+        assertTrue(accepted.contains("sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))"))
     }
 
     @Test

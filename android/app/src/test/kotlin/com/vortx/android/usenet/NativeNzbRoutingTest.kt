@@ -37,9 +37,10 @@ class NativeNzbRoutingTest {
                 release(report)
                 throw NativeNzbTransport.SelectionUnmatched()
             }
-            NativeNzbPlayback("ok", AutoCloseable {})
+            NativeNzbPlayback("ok", AutoCloseable {}, selectedFileIdx = selection.fileIdx)
         }
         assertEquals("ok", result.url)
+        assertEquals(null, result.selectedFileIdx)
         assertTrue(heard.isEmpty())
         assertEquals(listOf(strict to 35_000L, strict.addonPatternOnly to 13_444L), attempts)
         assertEquals(35_000L, NativeNzbRouting.LocalBudget { nanos }.remainingMs())

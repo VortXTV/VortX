@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_gesture_seeking_forward">Перемотка вперёд</string>
+    <string name="player_gesture_seeking_back">Перемотка назад</string>
+    <string name="player_gesture_brightness">Яркость</string>
+    <string name="player_gesture_volume">Громкость</string>
+    <string name="player_gesture_seconds">%1$s%2$d с</string>
+    <string name="player_close_back">Назад</string>
+    <string name="player_code_description">QR-код для %1$s</string>
+    <string name="player_code_failed">Не удалось создать код для этой ссылки.</string>
+    <string name="player_skip_intro">Пропустить заставку</string>
+    <string name="player_skip_intro_timer">Пропустить заставку через %1$d с</string>
+    <plurals name="player_skip_intro_spoken">
+        <item quantity="one">Пропустить заставку сейчас. Автопропуск через %1$d секунду.</item>
+        <item quantity="few">Пропустить заставку сейчас. Автопропуск через %1$d секунды.</item>
+        <item quantity="many">Пропустить заставку сейчас. Автопропуск через %1$d секунд.</item>
+        <item quantity="other">Пропустить заставку сейчас. Автопропуск через %1$d секунд.</item>
+    </plurals>
+    <string name="player_skip_intro_cancel">Отменить автопропуск заставки</string>
+    <string name="player_skip_recap">Пропустить пересказ</string>
+    <string name="player_skip_recap_timer">Пропустить пересказ через %1$d с</string>
+    <plurals name="player_skip_recap_spoken">
+        <item quantity="one">Пропустить пересказ сейчас. Автопропуск через %1$d секунду.</item>
+        <item quantity="few">Пропустить пересказ сейчас. Автопропуск через %1$d секунды.</item>
+        <item quantity="many">Пропустить пересказ сейчас. Автопропуск через %1$d секунд.</item>
+        <item quantity="other">Пропустить пересказ сейчас. Автопропуск через %1$d секунд.</item>
+    </plurals>
+    <string name="player_skip_recap_cancel">Отменить автопропуск пересказа</string>
+    <string name="player_skip_credits">Пропустить титры</string>
+    <string name="player_skip_credits_timer">Пропустить титры через %1$d с</string>
+    <plurals name="player_skip_credits_spoken">
+        <item quantity="one">Пропустить титры сейчас. Автопропуск через %1$d секунду.</item>
+        <item quantity="few">Пропустить титры сейчас. Автопропуск через %1$d секунды.</item>
+        <item quantity="many">Пропустить титры сейчас. Автопропуск через %1$d секунд.</item>
+        <item quantity="other">Пропустить титры сейчас. Автопропуск через %1$d секунд.</item>
+    </plurals>
+    <string name="player_skip_credits_cancel">Отменить автопропуск титров</string>
+    <string name="player_skip_preview">Пропустить анонс</string>
+    <string name="player_skip_preview_timer">Пропустить анонс через %1$d с</string>
+    <plurals name="player_skip_preview_spoken">
+        <item quantity="one">Пропустить анонс сейчас. Автопропуск через %1$d секунду.</item>
+        <item quantity="few">Пропустить анонс сейчас. Автопропуск через %1$d секунды.</item>
+        <item quantity="many">Пропустить анонс сейчас. Автопропуск через %1$d секунд.</item>
+        <item quantity="other">Пропустить анонс сейчас. Автопропуск через %1$d секунд.</item>
+    </plurals>
+    <string name="player_skip_preview_cancel">Отменить автопропуск анонса</string>
+    <string name="player_transport_toggle">Воспроизвести или приостановить</string>
+    <string name="player_transport_play">Воспроизвести</string>
+    <string name="player_transport_pause">Пауза</string>
+    <string name="player_transport_playing">Воспроизводится</string>
+    <string name="player_transport_paused">На паузе</string>
+    <string name="player_previous_chapter">Предыдущая глава</string>
+    <string name="player_next_chapter">Следующая глава</string>
+    <string name="player_auto_retry">Повторять попытку автоматически</string>
+    <string name="player_auto_retry_detail">Сначала повторить попытку, затем выбрать другой подходящий источник. Отключите для ручного выбора.</string>
+    <string name="player_sleep_timer">Таймер сна</string>
+    <string name="player_sleep_off">Выкл.</string>
+    <string name="player_sleep_episode_end">В конце серии</string>
+    <string name="player_queue_title">Очередь воспроизведения</string>
+    <string name="player_quality_unavailable">Недоступно</string>
+    <string name="player_quality_only">Только %1$s</string>
+    <string name="player_episodes">Серии</string>
+    <string name="player_episode_switching">Переход к другой серии…</string>
+    <string name="player_episode_failed">Не удалось переключить серию</string>
+    <string name="player_episode_retry">Повторить С%1$d · Э%2$d</string>
+    <string name="player_episode_retry_spoken">Повторить загрузку. Сезон %1$d, серия %2$d</string>
+    <string name="player_episode_label">С%1$d Э%2$d · %3$s</string>
+    <string name="player_episode_spoken">Сезон %1$d, серия %2$d. %3$s</string>
+    <string name="player_sources">Источники</string>
+    <string name="player_sources_action_description">Выбрать источник воспроизведения</string>
+    <string name="player_quality">Качество</string>
+    <string name="player_quality_action_description">Выбрать качество воспроизведения</string>
+    <string name="player_switching_source">Смена источника…</string>
+    <string name="player_source_switch_failed">Не удалось открыть источник. Воспроизведение продолжается.</string>
+    <string name="player_current_selection">Текущий выбор</string>
+    <string name="player_chapters">Главы</string>
+    <string name="player_chapters_action_description">Открыть главы</string>
+    <string name="player_time_mode_total">Всего</string>
+    <string name="player_time_mode_remaining">Осталось</string>
+    <string name="player_time_mode_ends_at">Окончание</string>
+    <string name="player_time_label_action">изменить режим показа времени</string>
+    <string name="player_time_section_title">Время и скорость</string>
+    <string name="player_time_setting_label">Показ времени</string>
+    <string name="player_time_setting_label_description">Что показывать рядом со шкалой воспроизведения. Нажмите на время в плеере, чтобы изменить режим.</string>
+    <string name="player_time_setting_clock">Показывать часы</string>
+    <string name="player_time_setting_clock_description">Показывать текущее время в плеере.</string>
+    <string name="player_time_setting_hold_speed">Ускорять при удержании</string>
+    <string name="player_time_setting_hold_speed_description">Нажмите и удерживайте видео для ускорения. Отпустите, чтобы вернуться к обычной скорости.</string>
+    <string name="player_time_total_a11y">Всего {d}</string>
+    <string name="player_time_remaining_a11y">Осталось {d}</string>
+    <string name="player_time_ends">Конец в {t}</string>
+    <string name="player_time_ends_a11y">Закончится в {t}</string>
+    <string name="player_time_credits">Титры в {t}</string>
+    <string name="player_time_credits_a11y">Титры начнутся в {t}</string>
+    <string name="player_time_clock_a11y">Сейчас {t}</string>
+    <string name="player_time_hold_pill">{s}×</string>
+    <string name="player_time_hold_pill_a11y">Скорость воспроизведения {s}</string>
+    <string name="player_gesture_unlock_action">Разблокировать управление</string>
+    <string name="player_gesture_unlock_hint">Нажмите для разблокировки</string>
+    <plurals name="player_seek_back">
+        <item quantity="one">Назад на %1$d секунду</item>
+        <item quantity="few">Назад на %1$d секунды</item>
+        <item quantity="many">Назад на %1$d секунд</item>
+        <item quantity="other">Назад на %1$d секунд</item>
+    </plurals>
+    <plurals name="player_seek_forward">
+        <item quantity="one">Вперёд на %1$d секунду</item>
+        <item quantity="few">Вперёд на %1$d секунды</item>
+        <item quantity="many">Вперёд на %1$d секунд</item>
+        <item quantity="other">Вперёд на %1$d секунд</item>
+    </plurals>
+    <plurals name="player_episode_count">
+        <item quantity="one">%1$d серия</item>
+        <item quantity="few">%1$d серии</item>
+        <item quantity="many">%1$d серий</item>
+        <item quantity="other">%1$d серий</item>
+    </plurals>
+    <plurals name="player_source_count">
+        <item quantity="one">%1$d источник</item>
+        <item quantity="few">%1$d источника</item>
+        <item quantity="many">%1$d источников</item>
+        <item quantity="other">%1$d источников</item>
+    </plurals>
+    <plurals name="player_quality_count">
+        <item quantity="one">%1$d вариант</item>
+        <item quantity="few">%1$d варианта</item>
+        <item quantity="many">%1$d вариантов</item>
+        <item quantity="other">%1$d вариантов</item>
+    </plurals>
+    <plurals name="player_queue_count">
+        <item quantity="one">%1$d видео</item>
+        <item quantity="few">%1$d видео</item>
+        <item quantity="many">%1$d видео</item>
+        <item quantity="other">%1$d видео</item>
+    </plurals>
+    <plurals name="player_chapter_count">
+        <item quantity="one">%1$d глава</item>
+        <item quantity="few">%1$d главы</item>
+        <item quantity="many">%1$d глав</item>
+        <item quantity="other">%1$d глав</item>
+    </plurals>
+    <plurals name="player_time_duration_hour">
+        <item quantity="one">%1$d час</item>
+        <item quantity="few">%1$d часа</item>
+        <item quantity="many">%1$d часов</item>
+        <item quantity="other">%1$d часов</item>
+    </plurals>
+    <plurals name="player_time_duration_minute">
+        <item quantity="one">%1$d минута</item>
+        <item quantity="few">%1$d минуты</item>
+        <item quantity="many">%1$d минут</item>
+        <item quantity="other">%1$d минут</item>
+    </plurals>
+    <plurals name="player_time_duration_second">
+        <item quantity="one">%1$d секунда</item>
+        <item quantity="few">%1$d секунды</item>
+        <item quantity="many">%1$d секунд</item>
+        <item quantity="other">%1$d секунд</item>
+    </plurals>
+</resources>

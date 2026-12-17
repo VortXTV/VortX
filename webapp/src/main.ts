@@ -7,8 +7,9 @@ import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
 import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
-import { isDesktop, primeTorrentServer } from "./lib/desktop";
+import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
 import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
@@ -19,17 +20,17 @@ import {
   renderDiscoverShell,
   selectDiscoverCatalog,
 } from "./views/discover";
-import { loadMoreSearch, loadSearch, renderSearchShell, updateSearchSuggestions, hideSuggestions } from "./views/search";
+import { bindSearchForm, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
 import { liveChannelLookup, loadLive, renderLive } from "./views/live";
-import { closeDetail, handleDetailClick, openDetail } from "./views/detail";
+import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
 import { handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
 import { initLocalTheme } from "./lib/localTheme";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
-import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
+import { onSessionAuthority, sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
 import { initControllerInput } from "./lib/controllerInput";
 import { activeScope } from "./lib/profiles";
@@ -207,42 +208,9 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
   await renderRoute(route);
 }
 
-/** Wire the search box: Enter commits to the shareable route; typing runs a debounced live search that
- *  streams results in (no route churn), so it feels instant like the apps. */
-let searchDebounce = 0;
+/** Wire the search box: let the form recheck the current installations before a delayed lookup. */
 function wireSearchForm(): void {
-  const form = document.getElementById("search-form") as HTMLFormElement | null;
-  const input = document.getElementById("search-input") as HTMLInputElement | null;
-  form?.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    window.clearTimeout(searchDebounce);
-    hideSuggestions();
-    navigate({ name: "search", query: input?.value.trim() ?? "" });
-  });
-  // As-you-type: debounced, results stream into the grid as each catalog responds; the URL is kept in
-  // sync via replaceState (shareable on the spot) without a full route re-render, and it is not recorded
-  // as a recent search on every keystroke. The typeahead panel updates in the same debounce: recents
-  // paint instantly, title suggestions append once the quick lookup resolves.
-  input?.addEventListener("input", () => {
-    window.clearTimeout(searchDebounce);
-    const q = input.value.trim();
-    searchDebounce = window.setTimeout(() => {
-      try {
-        history.replaceState(null, "", q ? `#/search/${encodeURIComponent(q)}` : "#/search/");
-      } catch {
-        /* hash routing still works without replaceState */
-      }
-      void updateSearchSuggestions(addons, q);
-      if (q) void loadSearch(addons, q, false);
-    }, 220);
-  });
-  // Show recent-search suggestions the moment the box is focused (before any typing).
-  input?.addEventListener("focus", () => void updateSearchSuggestions(addons, input.value.trim()));
-  // Escape closes the panel; a delayed blur lets a click on a suggestion land before it hides.
-  input?.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") hideSuggestions();
-  });
-  input?.addEventListener("blur", () => window.setTimeout(hideSuggestions, 150));
+  bindSearchForm(() => addons, query => navigate({ name: "search", query }));
 }
 
 /** Global click delegation: Detail overlay clicks, player close, Escape-like back affordances. */
@@ -297,7 +265,7 @@ function wireGlobalClicks(): void {
     if (hit?.action === "discover-more") {
       // The Discover "Load more" control: append the selected catalog's next page.
       ev.preventDefault();
-      void loadMoreDiscover();
+      void loadMoreDiscover(hit.node);
       return;
     }
     if (hit?.action === "discover-catalog") {
@@ -307,10 +275,9 @@ function wireGlobalClicks(): void {
       if (key) void selectDiscoverCatalog(key);
       return;
     }
-    if (hit?.action === "search-more") {
-      // The Search "Load more" control: append the next page across the active query's catalogs.
+    if (hit?.action === "search-more" || hit?.action === "search-retry") {
       ev.preventDefault();
-      void loadMoreSearch();
+      void loadMoreSearch(hit.action === "search-retry", hit.node);
       return;
     }
     if (hit?.action === "nav-home") {
@@ -338,8 +305,9 @@ function wireGlobalClicks(): void {
 
   // Escape closes the player, then the detail overlay.
   document.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape") return;
+    if (ev.key !== "Escape" || ev.defaultPrevented) return;
     if (isPlayerOpen()) {
+      if (editingKey(ev)) return;
       closePlayer();
       return;
     }
@@ -428,12 +396,31 @@ async function start(): Promise<void> {
   // user's add-ons, library, and Continue Watching refresh on load - not only on a fresh sign-in. Never
   // blocks first paint; applySyncDoc fires vortx:addons-changed to re-render when something merges.
   void ensureValidSession().then(() => startAccountSync(), () => startAccountSync());
-  // Desktop shell: learn the embedded streaming server's address while add-ons load, so torrent sources
-  // are playable on the first render. A browser skips this entirely.
-  const torrentServer = isDesktop() ? primeTorrentServer() : Promise.resolve(false);
+  // A slow desktop shell must never hold the first route. A resolved capability belongs
+  // to this bridge, while a pending discovery can repaint only the viewer who started it.
+  if (isDesktop()) {
+    let pending: AbortController | undefined;
+    let suspended = false;
+    const discover = () => {
+      pending?.abort();
+      if (suspended || torrentsAvailable()) return;
+      const request = pending = new AbortController();
+      void primeTorrentServer(request.signal).then(ready => {
+        if (ready && !request.signal.aborted && torrentsAvailable()) refreshDesktopSources();
+      });
+    };
+    window.addEventListener("pagehide", () => { suspended = true; pending?.abort(); });
+    window.addEventListener("pageshow", event => {
+      if (!suspended || !event.persisted) return;
+      suspended = false;
+      discover();
+    });
+    window.addEventListener("vortx:profile-changed", discover);
+    onSessionAuthority(discover);
+    discover();
+  }
   const generation = ++addonReloadGeneration;
   const initialAddons = await loadInstalledAddons();
-  await torrentServer;
   if (generation === addonReloadGeneration) addons = initialAddons;
   // Registering routing immediately emits the current route. A newer sync reload may already
   // have rendered it and started playback while the original boot load was pending.

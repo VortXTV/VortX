@@ -6,6 +6,7 @@ import SwiftUI
 extension Theme.Radius { static let control: CGFloat = 12 }
 
 extension View {
+    func vortxDialogSurface() -> some View { self }
     func vortxGlassField<S: InsettableShape>(in shape: S) -> some View { background(shape.fill(Color.gray)) }
 }
 
@@ -17,10 +18,12 @@ enum CredentialMutationResult: Equatable, Sendable { case success, failure }
 
 enum CredentialDurableReadResult: Equatable, Sendable { case value(String), missing, failure }
 
+#if !NEXTCLOUD_TV_SHARE_VIEWS
 enum Keychain {
     static func confirmedString(_ account: String) -> CredentialDurableReadResult { .missing }
     @discardableResult static func set(_ value: String?, for account: String) -> CredentialMutationResult { .success }
 }
+#endif
 
 #if os(tvOS)
 struct PlaybackRequest: Identifiable {
@@ -45,7 +48,17 @@ struct iOSPlayerLaunch: Identifiable {
 }
 #endif
 
+#if NEXTCLOUD_TV_SHARE_VIEWS
+extension CoreBridge.NativePlaybackReadCapability {
+    struct Facade {
+        struct Scope { let ownerProfileID: String = "" }
+        let scope = Scope()
+    }
+    var facadeBinding: Facade { Facade() }
+}
+#endif
 extension UserProfile {
+    var isOwner: Bool { false }
     var id: UUID { UUID() }
     var pin: String? { nil }
 }
@@ -59,7 +72,14 @@ enum PreparedEpisodePickPolicy {
         let isKids: Bool
     }
 }
-struct PlaybackMutationTarget: Equatable, Sendable {
-    static func capture(core: CoreBridge) -> Self { Self() }
+enum PlaybackMutationTarget: Equatable, Sendable {
+    struct Binding: Equatable, Sendable {
+        struct Credential: Equatable, Sendable { let namespace: String }
+        let profileID: UUID
+        let credential: Credential
+        let accountGeneration: UUID?
+    }
+    case native(Binding?)
+    static func capture(core: CoreBridge) -> Self { .native(nil) }
     func stillOwnsCurrentContext(core: CoreBridge) -> Bool { true }
 }

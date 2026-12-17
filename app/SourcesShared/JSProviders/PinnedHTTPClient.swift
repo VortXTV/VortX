@@ -179,20 +179,24 @@ enum PinnedHTTPClient {
 
     /// A personal server may live on the LAN. Freeze its numeric peers once for this
     /// exact original file. Neither a playlist nor an add-on URL can enter this path.
-    struct JellyfinFile: Sendable {
+    typealias JellyfinFile = LinkedServerFile
+    struct LinkedServerFile: Sendable {
         let url: URL
         fileprivate let peers: [Endpoint]
+        private let plexPart: Bool
 
-        fileprivate init(url: URL, peers: [Endpoint]) {
+        fileprivate init(url: URL, peers: [Endpoint], plexPart: Bool = false) {
             self.url = url
             self.peers = peers
+            self.plexPart = plexPart
         }
 
         func request(method: String, range: String?, authorization: String) throws -> Request {
             guard method == "GET" || method == "HEAD",
-                  authorization.hasPrefix("MediaBrowser "), isValidFieldValue(authorization)
+                  !authorization.isEmpty, isValidFieldValue(authorization),
+                  plexPart || authorization.hasPrefix("MediaBrowser ")
             else { throw Failure.unsafeHeader }
-            var headers = ["Authorization": authorization]
+            var headers = [plexPart ? "X-Plex-Token" : "Authorization": authorization]
             if let range {
                 guard range.utf8.count <= 128, range.range(of: #"^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$"#,
                                                           options: .regularExpression) != nil,
@@ -230,6 +234,25 @@ enum PinnedHTTPClient {
         else { throw Failure.invalidURL }
         parts.query = nil
         guard parts.url?.absoluteString == "\(base)/Videos/\(itemID)/stream" else { throw Failure.invalidURL }
+        return JellyfinFile(url: url, peers: try await linkedPeers(host: host, url: url))
+    }
+
+    /// Pin the selected server once for the entire edition. Part paths cannot change the origin.
+    static func plexFiles(base: String, keys: [String]) async throws -> [LinkedServerFile] {
+        guard let root = URL(string: base), let host = root.host, !host.isEmpty, root.user == nil, root.password == nil,
+              root.query == nil, root.fragment == nil, (2...32).contains(keys.count), Set(keys).count == keys.count,
+              ["https", "http"].contains(root.scheme?.lowercased() ?? "") else { throw Failure.invalidURL }
+        let urls = try keys.map { key -> URL in
+            guard key.range(of: #"\A/library/parts/[1-9][0-9]*/[1-9][0-9]*/[A-Za-z0-9_-]+\.[A-Za-z0-9]+\z"#,
+                            options: .regularExpression) != nil,
+                  let url = URL(string: base + key), url.absoluteString == base + key else { throw Failure.invalidURL }
+            return url
+        }
+        let peers = try await linkedPeers(host: host, url: root)
+        return urls.map { LinkedServerFile(url: $0, peers: peers, plexPart: true) }
+    }
+
+    private static func linkedPeers(host: String, url: URL) async throws -> [Endpoint] {
         let limits = Limits()
         let addresses = try await withTimeout(limits.timeout) {
             #if MEDIA_SERVER_FIXTURES
@@ -240,7 +263,7 @@ enum PinnedHTTPClient {
         }
         guard addresses.allSatisfy({ $0.isPublic || $0.isPrivateLAN }),
               Set(addresses.map(\.isPublic)).count == 1 else { throw Failure.unsafeResolution }
-        return JellyfinFile(url: url, peers: try endpoints(for: url, addresses: addresses, limits: limits, allowsInsecureHTTP: true))
+        return try endpoints(for: url, addresses: addresses, limits: limits, allowsInsecureHTTP: true)
     }
 
     private static func stream(peers: [Endpoint], bytes: Data, method: String, deadline: TimeInterval, limits: Limits,

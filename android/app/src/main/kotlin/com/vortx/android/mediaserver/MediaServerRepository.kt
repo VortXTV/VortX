@@ -1,6 +1,7 @@
 package com.vortx.android.mediaserver
 
 import android.content.Context
+import com.vortx.android.engine.ServerEditionHistory
 import android.content.SharedPreferences
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
@@ -13,16 +14,14 @@ import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 /** Same-profile changes to PIN, Kids or picker access can revoke settings without retiring playback. */
@@ -45,7 +44,7 @@ internal class ServerSettingsViewer(val owner: PlaybackOwnerToken, private val p
 /// therefore never enter a settings backup and never leave the device except straight to the user's own
 /// server / plex.tv.
 ///
-/// DORMANT BY DEFAULT: with no server recorded, [hasServers] is false, [selections] returns `[]` synchronously
+/// DORMANT BY DEFAULT: with no server recorded, [hasServers] is false, [lookup] returns `null` synchronously
 /// before any provider work, and nothing here touches the network. The store is the single gate the detail
 /// source contributor checks (`hasServers == false` -> zero media-server network anywhere in the app).
 object MediaServerRepository {
@@ -92,6 +91,20 @@ object MediaServerRepository {
     private val _configurationBoundary = MutableStateFlow(0L)
     internal val configurationBoundary: StateFlow<Long> = _configurationBoundary.asStateFlow()
 
+    internal data class HomePosters(val enabled: Boolean, val revision: Long)
+    private val _homePosters = MutableStateFlow(HomePosters(false, 0))
+    internal val homePosters: StateFlow<HomePosters> = _homePosters.asStateFlow()
+
+    // A Home-only preference must not invalidate a playback grant or alter server credentials.
+    internal fun setHomePosters(viewer: ServerSettingsViewer, boundary: Long, enabled: Boolean) = synchronized(this) {
+        val keys = accountKeys ?: return@synchronized
+        val prefs = metaPrefs ?: return@synchronized
+        val previous = _homePosters.value
+        if (boundary != configurationBoundary.value || !viewer.current() || previous.enabled == enabled) return@synchronized
+        prefs.edit().putBoolean(keys.metadata + "homePosters", enabled).apply()
+        _homePosters.value = HomePosters(enabled, previous.revision + 1)
+    }
+
     internal fun catalogSnapshot(): CatalogSnapshot {
         val captured = catalogState
         if (viewer() == null || captured !== catalogState) return CatalogSnapshot(captured.generation, emptyList())
@@ -100,9 +113,15 @@ object MediaServerRepository {
     private val _refused = MutableStateFlow<Map<UUID, Int>>(emptyMap())
     internal val refused = _refused.asStateFlow()
 
+    @Volatile internal var editionHistory: ServerEditionHistory? = null
+        private set
+
     // Installation identity is independent of the server grants. Never adopt a legacy grant
     // merely because the next person opening this device has a valid VortX session.
     fun init(context: Context) = synchronized(this) {
+        if (editionHistory == null) {
+            editionHistory = ServerEditionHistory(java.io.File(context.applicationContext.noBackupFilesDir, "server-editions"))
+        }
         application = context.applicationContext as? com.vortx.android.VortXApplication
         if (metaPrefs == null) metaPrefs = context.applicationContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
         if (tokenStore == null) {
@@ -129,10 +148,19 @@ object MediaServerRepository {
     internal fun activateAccount(owner: SessionOwnerSnapshot?) = synchronized(this) {
         val next = owner as? SessionOwnerSnapshot.Account
         if (mountedAccount == next) return@synchronized
+        if (mountedAccount != null) forgetWatchedPermissions()
         mountedAccount = null
         records = emptyList()
         metadataState = null
         accountKeys = MediaServerAccountKeys.forOwner(next)
+        val allow = accountKeys?.let { keys ->
+            try {
+                metaPrefs?.getBoolean(keys.metadata + "homePosters", true)
+            } catch (_: ClassCastException) {
+                false
+            }
+        } == true
+        _homePosters.value = HomePosters(allow, _homePosters.value.revision + 1)
         _refused.value = emptyMap()
         // Storage corruption cannot tear down the shared account/Watch Next observer
         // or publish the previous account's providers under a replacement account.
@@ -189,6 +217,47 @@ object MediaServerRepository {
     internal fun servers(expected: PlaybackOwnerToken?): List<MediaServerRecord> = synchronized(this) {
         if (expected == null || viewer() !== expected) return@synchronized emptyList()
         records.map { if (it.id in providerState.activeIds) it else it.copy(needsReauth = true) }
+    }
+
+    internal fun watchPreference(id: UUID, expectedViewer: ServerSettingsViewer, boundary: Long,
+                                 profileId: String? = null): JellyfinWatchPreference? = synchronized(this) {
+        val viewer = ProfileStore.sharedOrNull()?.active ?: return@synchronized null
+        if (!watchProfileEligible(viewer, pending = false)) return@synchronized null
+        val profile = viewer.id
+        if (profileId != null && profileId != profile) return@synchronized null
+        val record = records.singleOrNull { it.id == id && it.kind == MediaServerKind.JELLYFIN && !it.needsReauth }
+            ?: return@synchronized null
+        val base = MediaServerResolve.normalizedBase(record.urls.firstOrNull()) ?: return@synchronized null
+        if (!base.startsWith("https://", ignoreCase = true)) return@synchronized null
+        val prefs = metaPrefs ?: return@synchronized null
+        val key = accountKeys?.watchKey(record, profile) ?: return@synchronized null
+        val app = application ?: return@synchronized null
+        val mount = WeakReference(ProfileStore.sharedOrNull()?.pickerRoster?.value?.mount ?: return@synchronized null)
+        val generation = providerState.generation
+        if (boundary != configurationBoundary.value || id !in providerState.activeIds) return@synchronized null
+        // This gate also runs under the native history monitor. Never take the account manager
+        // lock there or retain a session or a credential-bearing provider in the playback task.
+        JellyfinWatchPreference(prefs, key) proof@{
+            val store = ProfileStore.sharedOrNull() ?: return@proof false
+            val roster = store.pickerRoster.value ?: return@proof false
+            val active = store.active ?: return@proof false
+            generation == providerState.generation && boundary == configurationBoundary.value &&
+                id !in refused.value && profile == active.id && roster.account == mountedAccount &&
+                watchProfileEligible(active, store.needsPicker || roster.needsSelection) &&
+                store.profiles === roster.profiles && active.id == roster.activeID && roster.mount === mount.get() &&
+                app.nativeStreamingAccounts().isPickerMountCurrent(roster.mount, roster.account) &&
+                app.syncManager?.sessionOwnerPresentation?.value == roster.account &&
+                expectedViewer.matches(PlaybackOwnerEpoch.capture(), store.preparedPlaybackAccess) &&
+                store.pickerRoster.value === roster
+        }
+    }
+
+    private fun forgetWatchedPermissions(id: UUID? = null) {
+        val prefs = metaPrefs ?: return
+        val prefix = (accountKeys?.watchPrefix ?: return) + if (id == null) "" else "$id."
+        val edit = prefs.edit()
+        prefs.all.keys.filter { it.startsWith(prefix) }.forEach { edit.remove(it) }
+        edit.apply()
     }
 
     /// A stable per-install id used as the Jellyfin/Emby `DeviceId` and (separately) the Plex client id.
@@ -282,6 +351,7 @@ object MediaServerRepository {
                 return@synchronized MediaServerAddResult.RECOVERY_PENDING
             }
 
+            forgetWatchedPermissions(record.id)
             records = nextRecords
             _refused.value -= record.id
             rebuildProviders()
@@ -308,6 +378,7 @@ object MediaServerRepository {
                 ) {
                     false
                 } else {
+                    forgetWatchedPermissions(id)
                     records = nextRecords
                     _refused.value -= id
                     rebuildProviders()
@@ -409,6 +480,7 @@ object MediaServerRepository {
         // copy-on-write against a second server failing at the same instant.
         val idx = records.indexOfFirst { it.id == id }
         if (idx < 0 || records[idx].needsReauth) return
+        if (records[idx].kind == MediaServerKind.JELLYFIN) forgetWatchedPermissions(id)
         val next = records.toMutableList().also { it[idx] = it[idx].copy(needsReauth = true) }
         val current = confirmedMetadata() ?: return
         if (persistRepositoryState(current.copy(records = next))) {
@@ -418,64 +490,58 @@ object MediaServerRepository {
 
     // MARK: - Lookup (coordinator)
 
-    /// Query every connected server CONCURRENTLY for a title and collect the direct-play hits. Tries the
-    /// detail id first per provider, then the title+year fallback on a clean no-match. Returns `[]` with no
-    /// providers (the dormancy path). Each provider fails soft: a thrown error from one server is dropped
-    /// (an AuthFailed additionally badges that server needs-reauth), so one bad server never sinks the rest.
-    /// Mirrors the Apple `MediaServerCoordinator.find`.
-    internal suspend fun selections(detailId: String, season: Int?, episode: Int?, title: String, year: Int?): List<MediaServerSelection> {
-        val viewer = viewer() ?: return emptyList()
-        val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return emptyList()
+    /** Capture viewer, profile permission and exact provider objects once for this title and its retries. */
+    internal fun lookup(detailId: String, season: Int?, episode: Int?, title: String, year: Int?): MediaServerLookup? {
+        val viewer = viewer() ?: return null
+        val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return null
         val snapshot = providerState
         val configs = catalogState
+        val servers = servers(viewer)
+        // Used under the native session monitor as well as in the player. Keep the recheck scalar.
         fun current() = viewer.isActive && ProfileStore.sharedOrNull()?.preparedPlaybackAccess === profile &&
             configs.generation == snapshot.generation && providerState === snapshot
-        if (snapshot.providers.isEmpty()) return emptyList()
-        // Off the main thread: library-sized `/Items` and `/allLeaves` responses are parsed here (the Apple
-        // flowOn discipline: never decode a library-sized response on the main thread). Network itself
-        // already hops to Dispatchers.IO inside IntegrationsHttp.
-        return withContext(Dispatchers.Default) {
-            val hits = coroutineScope {
-                snapshot.providers.map { sp ->
-                    async {
-                        try {
-                            if (!current() || sp.id in refused.value) return@async null
-                            sp.provider.editionsByImdb(detailId, season, episode) {
-                                if (title.isNotEmpty() && current() && sp.id !in refused.value)
-                                    sp.provider.editionsByTitle(title, year, season, episode, detailId)
-                                else emptyList()
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: MediaServerProviderException.AuthFailed) {
-                            refused(sp.id, snapshot.generation, viewer, 401)
-                            null
-                        } catch (e: MediaServerProviderException.Denied) {
-                            refused(sp.id, snapshot.generation, viewer, 403)
-                            null
-                        } catch (e: Exception) {
-                            null // fail soft: a flaky/unreachable server never breaks the others
-                        }
-                    }
-                }.awaitAll().filterNotNull().flatten()
+        if (!current() || servers.isEmpty()) return null
+        val targets = servers.mapIndexed { index, record ->
+            val provider = snapshot.providers.singleOrNull { it.id == record.id }?.provider
+            val config = configs.configs.singleOrNull { it.id == record.id && it.kind == record.kind }
+            val label = if (servers.count { it.kind == record.kind } == 1) record.kind.label
+                else "${record.kind.label} · ${index + 1}"
+            fun blocked() = when {
+                refused.value[record.id] == 403 -> MediaServerLookup.Stage.DENIED
+                record.needsReauth || record.id in refused.value || provider == null || config == null ->
+                    MediaServerLookup.Stage.RECONNECT
+                else -> null
             }
-            if (!current()) return@withContext emptyList()
-            val latest = providerState
-            fenceMediaServerHits(
-                startGeneration = snapshot.generation,
-                currentGeneration = latest.generation,
-                activeIds = latest.activeIds,
-                hits = hits,
-            ).mapNotNull { hit ->
-                val config = configs.configs.singleOrNull { it.id == hit.serverId && it.kind == hit.kind }
-                    ?: return@mapNotNull null
-                if (hit.serverId in refused.value) return@mapNotNull null
-                val version = if (hits.size > 1) hit.copy(hasAlternateCuts = true) else hit
-                MediaServerSelection(config, version,
-                    current = { current() && hit.serverId !in refused.value },
-                    refusal = { refused(hit.serverId, snapshot.generation, viewer, it) })
+            fun refuse(status: Int) {
+                if (current()) refused(record.id, snapshot.generation, viewer, status)
+            }
+            MediaServerLookup.Target(label, ::blocked, ::refuse) {
+                checkNotNull(provider)
+                checkNotNull(config)
+                var missed = false
+                val hits = provider.editionsByImdb(detailId, season, episode) {
+                    currentCoroutineContext().ensureActive()
+                    missed = true
+                    if (title.isNotEmpty() && current() && blocked() == null)
+                        provider.editionsByTitle(title, year, season, episode, detailId)
+                    else emptyList()
+                }
+                currentCoroutineContext().ensureActive()
+                if (hits.isEmpty() && !missed) throw MediaServerProviderException.Unsupported
+                val latest = providerState
+                fenceMediaServerHits(snapshot.generation, latest.generation, latest.activeIds, hits)
+                    .filter { it.serverId == record.id && it.kind == config.kind && current() && blocked() == null }
+                    .map { hit ->
+                        MediaServerSelection(config, hit, current = { current() && blocked() == null },
+                            refusal = ::refuse, conversionOwner = {
+                                val store = ProfileStore.sharedOrNull()
+                                store != null && store.preparedPlaybackAccess === profile &&
+                                    watchProfileEligible(store.active, store.needsPicker || store.pickerRoster.value?.needsSelection != false)
+                            })
+                    }
             }
         }
+        return MediaServerLookup(targets, ::current)
     }
 
     /// Public source rows carry opaque identities only. The resolver retains each transport privately.
@@ -493,13 +559,15 @@ object MediaServerRepository {
         }
         return order.mapNotNull { id ->
             val (name, streams) = byServer[id] ?: return@mapNotNull null
-            if (streams.isEmpty()) null else StreamGroup(addon = name, streams = streams)
+            if (streams.isEmpty()) null else StreamGroup(addon = name, streams = streams,
+                pinOrigin = com.vortx.android.sources.SourcePinOrigin.local("mediaserver:" + id))
         }
     }
 
     internal fun synthetic(hit: MediaServerHit): StreamSource {
         val descParts = buildList {
             add("Direct Play")
+            hit.plexStack?.let { add(it.count.toString() + " parts") }
             add("Media3 only · private server login")
             hit.container?.takeIf { it.isNotEmpty() }?.let { add(it) }
             hit.sizeBytes?.takeIf { it > 0 }?.let { add(byteSize(it)) }
@@ -514,7 +582,7 @@ object MediaServerRepository {
         val legacyId = "${hit.serverId}\u0000${hit.itemId}\u0000${hit.mediaSourceId.orEmpty()}"
         // Jellyfin and Emby already included the media-source id. Plex needs both Media and Part.
         val identity = if (hit.kind == MediaServerKind.PLEX && hit.editionId != null)
-            "$legacyId\u0000${hit.editionId}\u0000${hit.partId}" else legacyId
+            "$legacyId\u0000${hit.editionId}\u0000${hit.plexStack?.rowKey ?: hit.partId}" else legacyId
         val quality = hit.resolution?.let { "${it}p" }
         val rowId = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(identity.toByteArray())
         val source = StreamSource(
@@ -728,6 +796,10 @@ object MediaServerRepository {
 /** Existing logins belong to the primary account. An independent profile cannot inherit them. */
 internal fun serverProfileEligible(active: UserProfile?, pending: Boolean): Boolean =
     !pending && active != null && !active.isKids && (active.isOwner || !active.usesOwnAccount)
+
+/** Shared profiles can play a server file, but must never export their own history to its owner. */
+internal fun watchProfileEligible(active: UserProfile?, pending: Boolean): Boolean =
+    active?.isOwner == true && serverProfileEligible(active, pending)
 
 internal fun fenceMediaServerHits(
     startGeneration: Long,

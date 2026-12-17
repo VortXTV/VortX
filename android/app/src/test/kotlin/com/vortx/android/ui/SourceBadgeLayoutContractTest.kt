@@ -41,6 +41,21 @@ class SourceBadgeLayoutContractTest {
         assertFalse("No accent text on clear glass", badge.contains("color = if (prominent) accent"))
     }
 
+    @Test fun checkedCountMemoizationResumesWithLiveCredentialsOnBothListsAndTheTvPreview() {
+        val phone = read(ui + "screens/DetailScreen.kt")
+        val tv = read(ui + "tv/TvSourceList.kt")
+        for (surface in listOf(phone, tv)) {
+            assertTrue(surface.contains("val countRevision = rememberSourceCountRevision(currentCacheRevision)"))
+            assertTrue(surface.contains("remember(source, reading, countRevision)"))
+        }
+        assertTrue(tv.contains("remember(firstRow, reading, countRevision)"))
+        assertTrue(tv.contains("countRevision = countRevision"))
+        val helper = read(ui + "components/SourceRow.kt").substringAfter("fun rememberSourceCountRevision(").substringBefore("\n}")
+        assertTrue(helper.contains("LifecycleEventEffect(Lifecycle.Event.ON_RESUME)"))
+        assertTrue(helper.contains("remember(cacheRevision"))
+        assertTrue(helper.contains("preparedPlaybackChanges?.collectAsStateWithLifecycle()"))
+    }
+
     @Test
     fun `android TV row puts quality on the meta line and keeps pill shape on a focused row`() {
         val list = read(ui + "tv/TvSourceList.kt")
@@ -77,6 +92,8 @@ class SourceBadgeLayoutContractTest {
         )
         assertFalse("No light ink on the bright accent fill", row.contains("text = \"Instant\", tint = colors.accentBright"))
         val phone = read(ui + "components/SourceRow.kt")
-        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)"))
+        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)"))
+        assertTrue(phone.substringAfter("text = sourceAuthoredText(title, description)").contains("clearAndSetSemantics {}"))
+        assertTrue(row.substringAfter("text = releaseText").contains("clearAndSetSemantics {}"))
     }
 }

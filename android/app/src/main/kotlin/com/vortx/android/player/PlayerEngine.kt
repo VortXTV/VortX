@@ -133,21 +133,18 @@ interface PlayerEngine {
     fun togglePause()
     fun seekTo(positionMs: Long)
 
-    /// RELATIVE seek: jump [deltaMs] milliseconds from the current position (negative = back), clamped
-    /// to [0, duration]. This is the seam the +/-10s controls and the double-tap gesture drive. The
-    /// default derives the target from the last published [state] snapshot + [seekTo], so any engine is
-    /// correct by construction; both concrete engines override with their native relative seek (mpv
-    /// `seek <s> relative`, ExoPlayer `currentPosition`) because the sampled state can lag the true
-    /// position by up to a poll tick.
+    /// Base a repeated press on the requested position until the engine confirms the landing.
+    /// Concrete engines use the native clock for the first press, since the snapshot can be a poll behind.
     fun seekBy(deltaMs: Long) {
         val s = state.value
-        val upper = if (s.durationMs > 0L) s.durationMs else Long.MAX_VALUE
-        seekTo((s.positionMs + deltaMs).coerceIn(0L, upper))
+        seekTo(s.followUpSeekMs(deltaMs) ?: boundedSeekBy(s.positionMs, deltaMs, s.durationMs))
     }
 
     /// Set the playback speed multiplier (1.0 = normal). Both engines support this natively (ExoPlayer's
     /// `setPlaybackSpeed`, mpv's `speed` property); the chrome offers a small set of presets.
     fun setPlaybackSpeed(speed: Float)
+    /** Temporary magnification of the video plane, independent of the saved aspect ratio. */
+    fun setPictureZoom(scale: Float) {}
 
     /// Select a track by its engine-native id (from [PlayerState.audioTracks] / [subtitleTracks]).
     /// `null` disables the track (subtitles off). No-op for an unknown id.
@@ -281,11 +278,6 @@ interface PlayerEngine {
     fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = false
     fun invalidateVolumeBoost() {}
 
-    /// Re-read the persisted [LoudnessNormalizationSetting] and apply it to the live engine. The
-    /// libmpv implementation refreshes its `af` property and re-runs the existing session-audio
-    /// reconciliation; unsupported engines (including stock Media3) deliberately no-op.
-    fun applyLoudnessNormalization() {}
-
     /// Re-read the persisted HDR tone-map policy (`stremiox.hdrToneMapMode`) and apply it to the live engine
     /// (libmpv `target-trc` / `target-prim`). A documented no-op on ExoPlayer, whose HDR/DV passthrough is
     /// hardware. Mirrors Apple applying the tone-map decision on the mpv lane.
@@ -303,7 +295,8 @@ interface PlayerEngine {
         return true
     }
 
-    /** Unsupported engines (including stock Media3) deliberately do not pretend to apply DSP. */
+    /** Recheck the current output while the sound panel is open. */
+    fun refreshAudioPresets() {}
     fun setSessionAudioPreset(preset: SessionAudioPreset): Boolean = false
 
     /// Live audio volume, 0..100, and mute without losing the level. Both engines override (mpv `volume`/
@@ -446,6 +439,14 @@ data class PlayerState(
     val sessionAudioPreset: SessionAudioPresetState = SessionAudioPresetState(),
     /** Load-owned evidence; UNAVAILABLE is fail-open for unsupported/fake engines, never a first frame. */
     val startupEvidence: PlaybackStartupEvidence = PlaybackStartupEvidence.UNAVAILABLE,
+    /** A seek can expose the old clock or its requested destination before presenting either. */
+    val seekLoad: Long = 0L,
+    val seekRevision: Long = 0L,
+    val seekPending: Boolean = false,
+    /** Absolute request while pending. After settlement only a command-matched Media3 proof retains it. */
+    val seekTargetMs: Long? = null,
+    /** First clock of the confirmed seek. The collector can wake after the next several ticks. */
+    val seekLandingMs: Long? = null,
 )
 
 enum class EngineFallbackReason {

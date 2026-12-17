@@ -1137,6 +1137,7 @@ input:focus-visible {
 /* ---- Player ---- */
 
 .player-overlay {
+  overflow: hidden;
   background: #000;
 }
 .player-video {
@@ -1641,6 +1642,7 @@ input:focus-visible {
   overflow: hidden;
   isolation: isolate;
 }
+.featured.featured-swipe { touch-action: pan-y pinch-zoom; }
 .featured[hidden] {
   display: none;
 }
@@ -2576,8 +2578,11 @@ video::cue {
   -webkit-user-select: none;
   font-size: 0.95rem;
 }
+.pl-touch-seek { position: absolute; inset: 0; z-index: -1; touch-action: none; }
 /* Claim vertical drags only over the right half of the picture. Menus keep native scrolling. */
 .pl-touch-volume { position: absolute; inset: 0 0 0 50%; z-index: -1; touch-action: pan-x pinch-zoom; }
+/* Two contacts on an admitted picture zoom the video, including across the volume surface. */
+.pl-touch-seek:not([hidden]) + .pl-touch-volume { touch-action: none; }
 .pl-toptint, .pl-bottomtint {
   position: absolute;
   left: 0;
@@ -2690,6 +2695,7 @@ video::cue {
 .pl-seek-tip {
   position: absolute;
   bottom: 1.6rem;
+  text-align: center;
   transform: translateX(-50%);
   padding: 0.15rem 0.45rem;
   border-radius: 6px;
@@ -2699,6 +2705,13 @@ video::cue {
   opacity: 0;
   pointer-events: none;
   white-space: nowrap;
+}
+.pl-seek-tip canvas {
+  display: block;
+  width: min(10rem, 36vw, 36vh);
+  height: auto;
+  margin: 0.25rem auto;
+  border-radius: 4px;
 }
 .pl-seek:hover .pl-seek-tip { opacity: 1; }
 

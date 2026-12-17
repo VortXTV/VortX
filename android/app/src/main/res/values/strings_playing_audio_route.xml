@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_active_android_route">Active Android audio route</string>
+    <string name="player_active_route_unavailable">Media3 can show this during playback when Android reports one active output.</string>
+    <string name="player_active_route_scope">Android reports this destination. Processing on the receiver is unknown.</string>
+</resources>

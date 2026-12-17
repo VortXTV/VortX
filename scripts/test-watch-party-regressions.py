@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ COMMON = [SOURCE / name for name in (
 HELPERS = [TESTS / "PlaybackFacades.swift", TESTS / "ControlledTransport.swift"]
 CHAT_TESTS = Path("app/Tests/WatchPartyChatTests.swift")
 PHONE_TESTS = Path("app/Tests/WatchPartyPhoneTests.swift")
-WATCHED = COMMON + HELPERS + [CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
+WATCHED = COMMON + HELPERS + [Path("app/project.yml"), CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
     SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift", SOURCE / "WatchPartyLobby.swift",
     SOURCE / "EpisodeSourceCollection.swift", Path("app/Tests/EpisodeSourceCollectionTests.swift"),
     Path("app/SourcesiOS/iOSRootView.swift"), Path("app/SourcesTV/RootTabView.swift"),
@@ -70,6 +71,19 @@ def prefix(data, start, end, declarations):
     return data[:stop], {"byteRangeHalfOpen": [0, stop], "sha256": digest(data[:stop]),
                          "beforeFenceSHA256": digest(data[max(0, stop - 128):stop]),
                          "afterFenceSHA256": digest(data[stop:stop + 128])}
+
+
+def app_release(project):
+    targets = project.decode().split("\ntargets:\n", 1)[1].split("\nschemes:\n", 1)[0]
+    versions = set()
+    for name in ("VortXiOSNative", "VortXMac", "VortXTV", "VortXTVLite"):
+        block, = re.findall(rf"^  {name}:\n((?:    .*\n|\n|  #.*\n)*)", targets, re.M)
+        version, = re.findall(r'^ +MARKETING_VERSION: "([0-9.]+)"$', block, re.M)
+        build, = re.findall(r'^ +CURRENT_PROJECT_VERSION: "([0-9]+)"$', block, re.M)
+        versions.add((version, build))
+    if len(versions) != 1:
+        raise RuntimeError("Watch Party app targets disagree on the release version")
+    return versions.pop()
 
 
 def verify_player_entries(sources):
@@ -274,12 +288,12 @@ def verify_player_entries(sources):
         unique(panel, marker)
     if b'Pasteboard.general' in panel or b'Text(invite.absoluteString)' in panel:
         raise RuntimeError("only explicit system paste and private sharing are allowed")
-    for marker in (b'controlButton("person.2.fill", "Watch Party") { beginWatchParty() }',
+    for marker in (b'controlButton("person.2.fill", PlayerTimeChrome.control("Watch Party")) { beginWatchParty() }',
                    b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
                    b'guard room.owns(watchPartyOwnerGeneration) else { return }'):
         unique(player, marker)
     for marker in (b'if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }',
-                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return "Watch Party"',
+                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return PlayerTimeChrome.control("Watch Party")',
                    b'if canOpenWatchParty { c.append(.watchParty) }', b'case .watchParty: return "watch-party"',
                    b'controls.append(contentsOf: buttonRow)', b'let phone = model.phoneCodeURL'):
         unique(tv, marker)
@@ -356,6 +370,8 @@ def main():
                   "steps": [], "exit": 1}
         try:
             verify_player_entries(before)
+            version, build = app_release(before["app/project.yml"])
+            environment.update(PARTY_TEST_APP_VERSION=version, PARTY_TEST_APP_BUILD=build)
             auth, auth_record = prefix(before[str(SOURCE / "VortXSyncManager.swift")],
                 b"import Foundation\nimport CoreFoundation\n#if !CREDENTIAL_RETRY_COORDINATOR_STANDALONE\n",
                 b"#if !CREDENTIAL_RETRY_COORDINATOR_STANDALONE\n\n/// Bridges the thread-agnostic",

@@ -212,4 +212,43 @@ class DolbyVisionInputTest {
         assertEquals("Unknown", rows(null)["Dolby Vision layer"])
         assertEquals("Unknown", rows(dual, 0)["Dolby Vision layer"])
     }
+
+    @Test fun compatibilityAndCompressionRequireAnExactConfigurationAndNeverMeasureDisplayOutput() {
+        fun read(config: Int, flags: Int = 5, profile: Int = 8, id: String = "3"): Map<String, String> {
+            val entry = track(profile = profile, flags = flags).also { it.last()[106] = config.toByte() }
+            val measured = observe(prefix + box("moov", entry)).match(id, DolbyVisionInput(profile, 6))
+            val state = PlayerState(metadata = PlaybackMetadata(1920, 1080, PlaybackDynamicRange.DOLBY_VISION,
+                dolbyVision = measured))
+            return samplePlaybackInfo({ true }, state, { state }, null, SoundPanelFacts(), { null }, { emptyList() }).toMap()
+        }
+        val pq = read(0x14)
+        assertEquals("HDR10 compatible · declared", pq["Dolby Vision base layer"])
+        assertEquals("Limited · declared", pq["RPU compression"])
+        assertEquals("Unknown", pq["Display HDR output"])
+        assertEquals("Unknown", pq["Dolby Vision content mapping"])
+        assertEquals("HLG compatible · declared", read(0x4c)["Dolby Vision base layer"])
+        assertEquals("Extended · declared", read(0x4c)["RPU compression"])
+        for (incomplete in listOf(read(0x14, id = "9"), read(0x14, flags = 2), read(0x15), read(0x14, profile = 5))) {
+            assertNull(incomplete["Dolby Vision base layer"])
+        }
+        assertNull(read(0x14, flags = 1)["RPU compression"])
+        assertNull(read(0x18)["RPU compression"])
+        assertNull(read(0xf0)["Dolby Vision base layer"])
+    }
+
+    @Test fun aReportedDisplayRatioIsNotProofOfVideoHdrOutputOrMapping() {
+        val state = PlayerState(metadata = PlaybackMetadata(1920, 1080, PlaybackDynamicRange.DOLBY_VISION,
+            dolbyVision = dual))
+        var active = true
+        fun rows(ratio: Float?, change: () -> Unit = {}) =
+            samplePlaybackInfo({ active }, state, { state }, null, SoundPanelFacts(), { "Mode" }, { emptyList() },
+                { change(); ratio }).toMap()
+        for (missing in listOf(null, Float.NaN, Float.POSITIVE_INFINITY, -1f, 0.99f))
+            assertNull(rows(missing)["Display HDR/SDR ratio"])
+        assertEquals("1.00×", rows(1f)["Display HDR/SDR ratio"])
+        assertEquals("2.50×", rows(2.5f)["Display HDR/SDR ratio"])
+        assertEquals("Unknown", rows(2.5f)["Display HDR output"])
+        assertEquals("Unknown", rows(2.5f)["Dolby Vision content mapping"])
+        assertTrue(rows(2.5f) { active = false }.isEmpty())
+    }
 }

@@ -1,8 +1,9 @@
 import type { Addon, MetaItem } from "../lib/types";
-import { fetchTopPicks, type CatalogRef, type TopPick } from "../lib/addon";
+import { fetchTopPicks, recommendationKey, type CatalogRef, type TopPick } from "../lib/addon";
 import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { catalogKey, featuredPool, openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
+import { hashFor } from "../lib/router";
 import { libraryText } from "../lib/store";
 import { onSessionAuthority } from "../lib/vault";
 
@@ -14,7 +15,7 @@ function sources(profile: Profile): Map<string, { item: MetaItem; origin: string
   for (const [origin, rows] of [["Continue Watching", profile.history()], ["Library", profile.saves()]] as const) {
     for (const item of rows) {
       if ((item.type === "movie" || item.type === "series") && libraryText(item.id) && libraryText(item.name)
-          && !result.has(item.id)) result.set(item.id, { item, origin });
+          && !result.has(recommendationKey(item))) result.set(recommendationKey(item), { item, origin });
     }
   }
   return result;
@@ -26,7 +27,8 @@ export function personaliseBoard(
   poster: (item: MetaItem) => string, feature: (pool: MetaItem[]) => void, retire: () => void,
 ) {
   const viewer = openHomeChoices();
-  const metadata = new AbortController();
+  let metadata = new AbortController();
+  const taste = document.getElementById("home-taste");
   const current = () => currentBoard() && viewer?.current();
   const section = document.getElementById("top-picks");
   const picks = document.getElementById("top-picks-body");
@@ -59,11 +61,15 @@ export function personaliseBoard(
     status.textContent = featured.length ? `${featured.length} of 3 selected` : "Choose up to 3 rows for this profile on this device";
     auto.hidden = false;
     auto.setAttribute("aria-pressed", String(!featured.length));
-    restore.hidden = !dismissed.length;
+    if (taste) {
+      taste.hidden = !addons.length;
+      taste.setAttribute("aria-pressed", String(viewer.choices.tasteEnabled === true));
+    }
+    restore.hidden = !viewer.choices.tasteEnabled || !dismissed.length;
     pins.forEach((pin, i) => {
       if (!pin) return;
       const index = featured.indexOf(catalogs[i]);
-      pin.hidden = false;
+      pin.hidden = !listed.has(catalogs[i]);
       pin.disabled = index < 0 && featured.length >= 3;
       pin.setAttribute("aria-pressed", String(index >= 0));
       pin.textContent = index < 0 ? "Feature" : `Featured ${index + 1}`;
@@ -73,6 +79,7 @@ export function personaliseBoard(
   function save(next: HomeChoices): boolean {
     if (!current()) return false;
     if (!viewer?.save(next)) {
+      controls();
       if (status) status.textContent = "Could not save these choices. Reload Home to try again.";
       return false;
     }
@@ -80,18 +87,49 @@ export function personaliseBoard(
     return true;
   }
 
+  // Index only selected, mounted rows. Later pages append to that row without walking earlier pages.
+  const mountedPins = new Map<string, Set<string>>();
+  function pinnedLinks(): Set<string>[] {
+    const keys = selection();
+    for (const key of mountedPins.keys()) if (!keys.includes(key)) mountedPins.delete(key);
+    for (const key of keys) {
+      if (mountedPins.has(key)) continue;
+      const index = catalogs.indexOf(key);
+      // A repeated definition in one installation shares a stored choice, with no unique mounted row.
+      if (index < 0 || index !== catalogs.lastIndexOf(key)) continue;
+      const body = document.getElementById("rail-body-" + index);
+      const links = new Set<string>();
+      for (const card of body?.querySelectorAll("a.poster") ?? []) links.add(card.getAttribute("href") ?? "");
+      mountedPins.set(key, links);
+    }
+    return [...mountedPins.values()];
+  }
+
   function paintPicks(clicked?: HTMLButtonElement): void {
     const profile = current();
     if (!profile || !section || !picks || !viewer) return;
+    if (!viewer.allowsTaste()) {
+      mountedPins.clear();
+      picks.innerHTML = "";
+      section.hidden = true;
+      return;
+    }
     const live = sources(profile);
     const focused = clicked ?? document.activeElement;
     const links = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
     const index = focused ? links.findIndex(link => link === focused) : -1;
     const same = index >= 0 && !clicked ? focused?.getAttribute("href") ?? focused?.getAttribute("data-dismiss-pick") : null;
+    const pins = results.length ? pinnedLinks() : [];
     const cards: string[] = [];
     for (const { item, seed } of results) {
-      const source = live.get(seed.id);
-      if (!source || source.item.type !== seed.type || !libraryText(item.id) || live.has(item.id)) continue;
+      const source = live.get(recommendationKey(seed));
+      if (!source || source.item.type !== seed.type || !libraryText(item.id)) continue;
+      if (live.has(recommendationKey(item))) continue;
+      if (pins.length && (item.type === "movie" || item.type === "series") &&
+          /^tt[0-9]{7,10}$/.test(item.id) && /[1-9]/.test(item.id)) {
+        const href = hashFor({ name: "detail", type: item.type, id: item.id });
+        if (pins.some(links => links.has(href))) continue;
+      }
       const key = pickKey(item);
       if (viewer.choices.dismissed.includes(key)) continue;
       cards.push(`<div class="card-wrap home-pick">${poster(item)}
@@ -104,13 +142,42 @@ export function personaliseBoard(
     if (index >= 0) {
       const next = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
       const exact = same && next.find(link => (link.getAttribute("href") ?? link.getAttribute("data-dismiss-pick")) === same);
-      (exact || next[Math.min(index, next.length - 1)] || restore)?.focus();
+      const fallback = [restore, taste, auto].find(button => button && !button.hidden);
+      (exact || next[Math.min(index, next.length - 1)] || fallback)?.focus();
     }
   }
 
+  function refreshPicks(): void {
+    metadata.abort();
+    metadata = new AbortController();
+    results = [];
+    mountedPins.clear();
+    paintPicks();
+    const profile = current();
+    if (!profile || !picks || !viewer?.allowsTaste()) return;
+    const owner = captureMetadataScope();
+    if (!owner || !owner()) return;
+    const { signal } = metadata;
+    const seeds = sources(profile);
+    void fetchTopPicks(addons, [...seeds.values()].map(row => row.item), new Set(seeds.keys()),
+      seed => {
+        const active = current();
+        return !!active && !signal.aborted && owner() && viewer.allowsTaste() &&
+          sources(active).has(recommendationKey(seed));
+      }, batch => { results = batch; paintPicks(); }, { owner, signal });
+  }
+
   if (viewer) {
+    taste?.addEventListener("click", () => {
+      const disabling = viewer.choices.tasteEnabled === true;
+      if (disabling) metadata.abort();
+      if (save({ ...viewer.choices, tasteEnabled: !disabling }) || disabling) refreshPicks();
+    });
     auto?.addEventListener("click", () => {
-      if (save({ ...viewer.choices, featured: [] })) paintFeatured();
+      if (save({ ...viewer.choices, featured: [] })) {
+        paintFeatured();
+        if (results.length) paintPicks();
+      }
     });
     restore?.addEventListener("click", () => {
       if (save({ ...viewer.choices, dismissed: [] })) { paintPicks(); auto?.focus(); }
@@ -126,26 +193,24 @@ export function personaliseBoard(
       const key = catalogs[i];
       const selected = selection();
       const featured = selected.includes(key) ? selected.filter(k => k !== key) : [...selected, key];
-      if (featured.length <= 3 && save({ ...viewer.choices, featured })) paintFeatured();
+      if (featured.length <= 3 && save({ ...viewer.choices, featured })) {
+        paintFeatured();
+        if (results.length) paintPicks();
+      }
     }));
     controls();
-    const profile = current();
-    if (profile && picks) {
-      const seeds = sources(profile);
-      void fetchTopPicks(addons, [...seeds.values()].map(row => row.item), new Set(seeds.keys()),
-        seed => {
-          const active = current();
-          return !!active && sources(active).get(seed.id)?.item.type === seed.type;
-        }, batch => { results = batch; paintPicks(); }, { owner: captureMetadataScope(), signal: metadata.signal });
-    }
+    refreshPicks();
   }
 
   function omit(i: number): void {
     if (!currentBoard()) return;
+    const featured = selection().includes(catalogs[i]);
     listed.delete(catalogs[i]);
     available.delete(catalogs[i]);
+    mountedPins.delete(catalogs[i]);
     controls();
     paintFeatured();
+    if (featured && results.length) paintPicks();
   }
   pins.forEach((pin, i) => pin?.closest(".rail-section")?.querySelector(".rail-hide")?.addEventListener("click", () => omit(i)));
   const resume = () => queueMicrotask(paintFeatured);
@@ -155,10 +220,12 @@ export function personaliseBoard(
     if (!key || (!viewer && (key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1"))) {
       retire();
     } else if (viewer && key === viewer.key) {
+      const grant = viewer.choices.tasteGrant;
       if (!current() || !viewer.reload()) { retire(); return; }
       controls();
       paintFeatured();
-      paintPicks();
+      if (grant !== viewer.choices.tasteGrant) refreshPicks();
+      else paintPicks();
     } else if (key.startsWith("vortx.web.")) check();
   };
   const off = onSessionAuthority(retire);
@@ -169,8 +236,19 @@ export function personaliseBoard(
   window.addEventListener("vortx:progress-removed", check);
   return {
     omit,
+    rendered(i: number, batch: MetaItem[]) {
+      const key = catalogs[i];
+      if (!results.length || !selection().includes(key) || !current()) return;
+      const links = mountedPins.get(key);
+      if (links) for (const { type, id } of batch) links.add(hashFor({ name: "detail", type, id }));
+      paintPicks();
+    },
     offer(i: number, rows: MetaItem[]) {
       if (viewer && !current()) return;
+      if (pins[i] && !listed.has(catalogs[i])) {
+        listed.add(catalogs[i]);
+        controls();
+      }
       const art = rows.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5);
       if (!art.length) return;
       available.set(catalogs[i], art);

@@ -418,6 +418,7 @@ object SourceIndexClient {
                     cursor = null
                 }
                 for (source in parsePooled(body)) {
+                    if ((source.corroboration ?: 0) < MIN_CORROBORATION) continue
                     val key = source.kind?.let { kind -> source.id?.let { id -> "$kind\n$id" } }
                     if (key == null || identities.add(key)) collected += source
                 }
@@ -587,6 +588,7 @@ object SourceIndexClient {
                         cursor = null
                     }
                     for (source in page) {
+                        if ((source.corroboration ?: 0) < MIN_CORROBORATION) continue
                         val key = source.kind?.let { kind -> source.id?.let { id -> "$kind\n$id" } }
                         if (key == null || identities.add(key)) collected.add(source)
                     }
@@ -653,7 +655,12 @@ object SourceIndexClient {
                     quality = o.optStringOrNull("quality"),
                     sizeBytes = if (o.has("sizeBytes") && !o.isNull("sizeBytes")) o.optLong("sizeBytes") else null,
                     seeders = if (o.has("seeders") && !o.isNull("seeders")) o.optInt("seeders") else null,
-                    corroboration = if (o.has("corroboration") && !o.isNull("corroboration")) o.optInt("corroboration") else null,
+                    // optInt truncates fractions and accepts strings or wrapped counts as witnesses.
+                    corroboration = when (val count = o.opt("corroboration")) {
+                        is Int -> count.takeIf { it >= 0 }
+                        is Long -> count.takeIf { it in 0L..Int.MAX_VALUE.toLong() }?.toInt()
+                        else -> null
+                    },
                 ),
             )
         }
@@ -676,6 +683,17 @@ object SourceIndexClient {
             }
         }
         return built
+    }
+
+    /** A pool observation describes a whole torrent. Only its display fields may vary.
+     * A detached row carrying an add-on selector, playback token or cache grant is not a pool row. */
+    internal fun isPooledTorrent(row: StreamSource): Boolean {
+        val hash = row.infoHash ?: return false
+        // Ranking uses the ID prefix as its playable handle. It must name this very hash.
+        return CANONICAL_INFOHASH.matches(hash) && row.id.substringBefore('#') == hash && row == StreamSource(
+            id = row.id, addon = GROUP_ADDON, title = row.title, description = row.description,
+            quality = row.quality, isTorrent = true, infoHash = hash,
+        )
     }
 
     private fun makeTorrent(name: String, description: String, infoHash: String): StreamSource = StreamSource(
@@ -781,10 +799,7 @@ object SourceIndexClient {
     private val uploadPacer = SourceUploadPacer(INTER_BATCH_DELAY_MS)
     private val uploadLedger = SourceIndexUploadLedger()
 
-    private fun JSONObject.optStringOrNull(key: String): String? {
-        if (!has(key) || isNull(key)) return null
-        return optString(key).ifBlank { null }
-    }
+    private fun JSONObject.optStringOrNull(key: String): String? = (opt(key) as? String)?.ifBlank { null }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }
@@ -999,13 +1014,13 @@ class SourceIndexServeSource private constructor(
             val seen = HashSet<String>()
             val own = ArrayList<StreamSource>()
             for (s in extra) {
-                val hash = s.infoHash ?: continue
-                if (!CANONICAL_INFOHASH.matches(hash)) continue
-                val key = "t:$hash"
+                if (!SourceIndexClient.isPooledTorrent(s)) continue
+                val key = "t:${s.infoHash}"
                 if (seen.add(key)) own.add(s)
             }
             if (own.isEmpty()) return groups
-            return groups + StreamGroup(addon = SourceIndexClient.GROUP_ADDON, streams = own)
+            return groups + StreamGroup(addon = SourceIndexClient.GROUP_ADDON, streams = own,
+                pinOrigin = com.vortx.android.sources.SourcePinOrigin.local(SourceIndexClient.GROUP_ID))
         }
     }
 }

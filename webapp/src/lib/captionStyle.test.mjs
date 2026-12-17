@@ -33,7 +33,7 @@ globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem(key
   if (quota) throw new Error("full"); values.set(key, value);
 }, removeItem: key => values.delete(key) };
 const { renderSettings, handleSettingsClick } = await import("../views/settings.ts");
-const { mountControls } = await import("./playerControls.ts");
+const { mountControls, hidePlayerControls } = await import("./playerControls.ts");
 const { updateSettings, getSettings } = await import("./settings.ts");
 const { captionEditor } = await import("./captionStyle.ts");
 const { canonicalJSONHashSync } = await import("./nativeProfileEvents.ts");
@@ -307,7 +307,7 @@ test("quota errors and hostile records cannot claim success or feed markup to th
   assert.equal(view.innerHTML.includes("onerror=bad"), false);
 });
 
-function player(track, run) {
+function player(track, run, extra = {}) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const video = document.createElement("video");
@@ -315,6 +315,7 @@ function player(track, run) {
   Object.assign(video, { textTracks: track ? [track] : [], muted:false, currentTime:50, paused:true, playbackRate:1, volume:0.5,
     buffered:{length:0}, duration:100, videoWidth:1920, videoHeight:1080, clientWidth:1280, clientHeight:720,
     style:{ setProperty:(k,v)=>css.set(k,v), removeProperty:k=>css.delete(k) } });
+  Object.assign(video,extra);
   host.appendChild(video);
   const controller = mountControls(host,video,{title:"Playback", skipStep:10, onSelectSubtitle(){ throw Error("unexpected selection"); }});
   try {
@@ -637,3 +638,61 @@ for (const change of ["local read failure", "tab read failure", "another tab", "
     } finally { Object.assign(globalThis, previous); }
   });
 }
+
+test("automatic captions clear the visible bar and restore their exact native placement on hide and external output", () => {
+  const { cue, track } = fixture();
+  const original = { ...cue };
+  const remote = Object.assign(new EventTarget(), {state:"disconnected"});
+  player(track,(host,video)=>{
+    const stage=host.querySelector("#pl-stage");
+    const lifted=() => {
+      assert.equal(cue.snapToLines,false);
+      assert.ok(cue.line > 0 && cue.line < 85);
+      assert.equal(cue.startTime,1);
+      assert.equal(cue.endTime,5);
+      assert.equal(cue.text,"A\nB");
+    };
+    lifted();
+    host.querySelector("#pl-subs-btn").click();
+    assert.ok(hidePlayerControls());
+    assert.deepEqual(cue,original);
+    stage.dispatchEvent(new FakeEvent("pointermove"));
+    lifted();
+    remote.state="connecting";
+    remote.dispatchEvent(new Event("connecting"));
+    assert.deepEqual(cue,original);
+    remote.state="disconnected";
+    remote.dispatchEvent(new Event("disconnect"));
+    lifted();
+    document.pictureInPictureElement=video;
+    video.dispatchEvent(new FakeEvent("enterpictureinpicture"));
+    assert.deepEqual(cue,original);
+    document.pictureInPictureElement=null;
+    video.dispatchEvent(new FakeEvent("leavepictureinpicture"));
+    lifted();
+    const next=fixture().cue;
+    track.activeCues=[next];
+    track.dispatchEvent(new Event("cuechange"));
+    assert.deepEqual(cue,original);
+    assert.equal(next.snapToLines,false);
+    track.activeCues=[cue,next];
+    track.dispatchEvent(new Event("cuechange"));
+    assert.deepEqual(next,original);
+    assert.deepEqual(cue,original);
+  },{remote});
+  assert.deepEqual(cue,original);
+});
+
+test("automatic lift borrows only default, single, horizontal text and never overwrites authored placement", () => {
+  for (const properties of [{line:-2},{line:87,snapToLines:false},{position:23},{size:80},{align:"left"},
+    {lineAlign:"end"},{region:{}},{vertical:"lr"},{text:undefined}]) {
+    const { cue,track }=fixture();
+    Object.assign(cue,properties);
+    const before={...cue};
+    player(track,()=>{
+      assert.deepEqual(cue,before);
+      hidePlayerControls();
+      assert.deepEqual(cue,before);
+    });
+  }
+});

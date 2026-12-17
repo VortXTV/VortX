@@ -308,6 +308,16 @@ func testSummaryIsJSONSerializable() {
 
 // MARK: - 4. applyEdits(): the web-authored edit channel
 
+func testReenablingTrackingDoesNotReviveAnOldAction() {
+    resetToggles()
+    let trakt = TrackerPermission(ExternalSyncToggle.traktScrobble)
+    let simkl = TrackerPermission(ExternalSyncToggle.simklScrobble)
+    _ = ExternalSyncToggleSync.applyEdits(["trakt": ["scrobble": false]])
+    _ = ExternalSyncToggleSync.applyEdits(["trakt": ["scrobble": true]])
+    expect(TrackerPermission(ExternalSyncToggle.traktScrobble) != trakt, "a new opt-in retires earlier Trakt operations")
+    expect(TrackerPermission(ExternalSyncToggle.simklScrobble) == simkl, "Trakt leaves SIMKL in flight")
+}
+
 func testApplyEditsWritesPresentKeys() {
     resetToggles()
     let changed = ExternalSyncToggleSync.applyEdits([
@@ -473,9 +483,28 @@ func testDeviceLocalKeysMirrorMatchesRealSource() {
         failures.append("could not parse deviceLocalKeys from SettingsBackup.swift")
         return
     }
-    expectEqual(real, ["stremiox.diskCacheBytes", "stremiox.serverURL", "stremiox.videoUpscaling",
-                       "stremiox.dvRemux", "vortx.downloads.queueOrder", "vortx.downloads.maxConcurrent"],
-                "deviceLocalKeys mirror matches the real source")
+    expectEqual(real, [
+        "vortx.watchParty.enabled", "vortx.addons.tmdbMetaInstalled",
+        "stremiox.diskCacheBytes", "stremiox.serverURL",
+        "stremiox.videoUpscaling", "stremiox.dvRemux",
+        "vortx.pgsSubtitleOCR", "vortx.downloads.queueOrder",
+        "vortx.downloads.maxConcurrent", "vortx.moveSeeding.launchNagDismissedBuild",
+        "stremiox.update.lastChecked", "stremiox.update.cachedRelease",
+        "vortx.collections.decadeCovers", "vortx.collections.decadeCoversAt",
+        "vortx.collections.decadeCoversFailedAt", "vortx.collections.globalProviders.v2",
+        "vortx.collections.globalProvidersAt.v2", "vortx.effects.backdrop",
+        "vortx.effects.glass", "vortx.effects.motion",
+        "vortx.effects.artwork", "vortx.infuse.handoffs",
+        "vortx.devicePlaybackMemory.owner", "vortx.usenetReleaseMemory.v1",
+        "vortx.usenetReleaseMemory.engineForgetOwed", "vortx.usenetReleaseMemory.engineForgetPaid",
+        "vortx.verifiedTrackFacts.v1", "vortx.networkShares.list",
+        "vortx.topShelf.pinOptInSalt", "vortx.topShelf.trailerLedger",
+        "vortx.streams.rememberQuickFilters", "vortx.input.controllerEnabled",
+        "vortx.ambient.enabled", "vortx.ambient.delayMinutes",
+        "vortx.ambient.genericArt", "vortx.mdblist.shownLists",
+        "vortx.player.timeLabelMode", "vortx.player.showClock",
+        "vortx.player.holdSpeed",
+    ], "deviceLocalKeys mirror matches the real source")
     // The actual invariant: none of the synced toggles is device-local.
     for t in ExternalSyncToggleSync.toggles {
         expect(!real.contains(t.key), "\(t.key) is not in the real deviceLocalKeys")
@@ -500,6 +529,7 @@ struct ExternalSyncToggleSyncTests {
         testSummaryReflectsExplicitValues()
         testSummaryIsNotGatedOnConnection()
         testSummaryIsJSONSerializable()
+        testReenablingTrackingDoesNotReviveAnOldAction()
         testApplyEditsWritesPresentKeys()
         testApplyEditsAcceptsTheRealDashboardPayload()
         testApplyEditsIsUnionSafe()

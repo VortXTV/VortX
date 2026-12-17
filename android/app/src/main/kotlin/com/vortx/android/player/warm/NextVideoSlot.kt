@@ -1,5 +1,6 @@
 package com.vortx.android.player.warm
 
+import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.model.Playable
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +65,13 @@ internal class NextVideoSlot(
                 pending.invokeOnCancellation { cancelLoading(reads) }
                 var candidate: NextVideoPlayback? = null
                 try {
+                    if (SourceDecisions.warmingEnabled) {
+                        if (!SourceDecisions.warm(positionMs, durationMs, retry = held != null,
+                                current = pending.isActive && current() && canRequest(),
+                                sameEpisode = playing.watchPartyVideoId == episode, live = playing.isLive))
+                            throw java.io.IOException("Preparation unavailable")
+                        reads.checkCurrent()
+                    }
                     val video = NextVideoBuffer.load(reads, selected.url, expectedSize)
                     reads.checkCurrent()
                     if (!canRequest() || held?.confirms(video) == false) throw java.io.IOException("Preparation expired")

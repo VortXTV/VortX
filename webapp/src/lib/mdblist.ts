@@ -395,8 +395,16 @@ export async function fetchListItems(
       break;
     }
     entries.push(...page.entries);
-    if (entries.length >= bounded || quota?.remaining === 0) break;
-    if (page.nextCursor === null || page.hasMore === false || seenCursors.has(page.nextCursor)) break;
+    if (entries.length >= bounded || page.hasMore === false) break;
+    if (page.nextCursor === null && page.hasMore !== true) break;
+    if (quota?.remaining === 0) {
+      partialFailure = "dailyLimit";
+      break;
+    }
+    if (page.nextCursor === null || seenCursors.has(page.nextCursor) || requests === MDBLIST_MAX_PAGES) {
+      partialFailure = "badResponse";
+      break;
+    }
     seenCursors.add(page.nextCursor);
     cursor = page.nextCursor;
   }

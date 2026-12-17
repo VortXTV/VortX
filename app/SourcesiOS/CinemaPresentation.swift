@@ -647,10 +647,14 @@ struct CinemaBoardCatalogBrowse: View {
                     ContentUnavailableViewCompat(title: target.title, systemImage: "film.stack",
                                                  message: "This catalog has no available titles right now.")
                         .frame(minHeight: 360)
-                } else {
+                } else if let row {
                     PosterGrid(items: items, onTap: openDetails, onWatch: watch,
                                menu: .catalog, showWatchedBadges: true,
-                               onReachEnd: { core.loadBoardRowNextPage(engineIndex: target.engineIndex) })
+                               onReachEnd: { core.loadBoardRowNextPage(row) })
+                }
+                if let row, row.pageFailed {
+                    Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                 }
             }
             .padding(.vertical, Theme.Space.md)

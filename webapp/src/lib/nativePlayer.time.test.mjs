@@ -7,20 +7,21 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // The desktop shell's native player overlay: the same time label as the in-page player (Total, Time left, Ends
 // at, remembered), the optional clock, and a bar that hides after three seconds of playback and comes back on
-// any key or pointer movement. The shell bridge, the store and the host lookup are stand-ins; the settings and
+// any key or pointer movement. The shell bridge and host lookup are stand-ins. Progress storage, settings and
 // the time label helpers are the real ones.
 
-const bridge = globalThis.__nativeTime = { progress: null, paused: [] };
+const bridge = globalThis.__nativeTime = { progress: null, paused: [], seeks: [] };
 const mocks = {
   "./desktop": `const s = globalThis.__nativeTime;
     export const torrentFile = stream => stream;
+    export const nativePlaybackOwned = () => true;
+    export const captureNativePlayback = () => () => true;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};
-    export const seekNative = async () => {};
+    export const seekNative = async value => { s.seeks.push(value); return s.pendingSeek; };
     export const setNativePaused = async (value) => { s.paused.push(value); };
-    export const nativeStatus = async () => ({ state: s.state ?? "playing" });
+    export const nativeStatus = async () => { s.onPoll?.(); return s.terminal ?? { state: s.state ?? "playing" }; };
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
-  "./store": "export const captureProgressAdmission = () => () => true; export const cwPosition = () => 0; export const recordProgress = () => {};",
   "./dom": `export const el = () => globalThis.__nativeTime.host;
     export const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);`,
 };
@@ -53,6 +54,9 @@ globalThis.localStorage = {
   removeItem: (k) => store.delete(k),
 };
 
+store.set("vortx.web.profiles.v1", JSON.stringify([{ id: "owner", name: "Owner" }]));
+store.set("vortx.web.activeProfile.v1", "owner");
+const { cwPosition, cwResumeId } = await import("./store.ts");
 const { playNative, closeNative } = await import("./nativePlayer.ts");
 const { getSettings, updateSettings } = await import("./settings.ts");
 const label = await import("./playerTimeLabel.ts");
@@ -85,13 +89,13 @@ async function withTimers(run) {
   }
 }
 
-async function open() {
+async function open(canControl) {
   now = NOW;
   const host = dom.document.createElement("div");
   host.id = "player";
   dom.document.body.appendChild(host);
   bridge.host = host;
-  await playNative({ infoHash: "a".repeat(40) }, "Clock", { item: { id: "tt1", type: "movie", name: "Clock" } });
+  await playNative({ infoHash: "a".repeat(40) }, "Clock", { canControl, item: { id: "tt1", type: "movie", name: "Clock" } });
   bridge.progress({ positionMs: 600_000, durationMs: 3_000_000 });
   const chrome = () => host.querySelectorAll(".player-close, .player-title, .native-transport");
   return {
@@ -265,5 +269,148 @@ test("a session that stops unexpectedly shows the overlay again and its Back but
     assert.equal(ui.host.classList.contains("hidden"), true, "Back closes the player");
     assert.equal(ui.host.getAttribute("aria-hidden"), "true");
     ui.host.remove();
+  });
+});
+
+test("native keyboard uses local letters and commits one seek on release, never after focus or source changes", async () => {
+  await withTimers(async () => {
+    await open();
+    bridge.paused.length = bridge.seeks.length = 0;
+    const down = (key, code, repeat = false) => document.body.dispatchEvent(keydown(key, { code, repeat }));
+    const up = (key, code) => document.body.dispatchEvent(new FakeEvent("keyup", { key, code, bubbles: true }));
+    down("л", "KeyK");
+    down("л", "KeyK", true);
+    down("x", "KeyK");
+    assert.deepEqual(bridge.paused, [true]);
+    down("д", "KeyL");
+    down("j", "KeyL", true);
+    up("д", "KeyJ");
+    assert.deepEqual(bridge.seeks, []);
+    up("l", "KeyL");
+    up("l", "KeyL");
+    assert.deepEqual(bridge.seeks, [20]);
+    down("j", "");
+    up("j", "");
+    assert.deepEqual(bridge.seeks, [20, -10]);
+    down("j", "KeyJ");
+    const editor = document.createElement("textarea");
+    document.body.appendChild(editor);
+    editor.focus();
+    try {
+      let received = 0;
+      editor.addEventListener("keydown", () => { received++; });
+      editor.dispatchEvent(keydown("Escape"));
+      assert.equal(received, 1, "Escape reaches the native overlay's focused editor");
+      up("j", "KeyJ");
+      down("k", "KeyK");
+      assert.deepEqual(bridge.paused, [true]);
+    } finally {
+      editor.blur();
+      editor.remove();
+    }
+    down("д", "KeyL");
+    let current = true;
+    await open(() => current);
+    down("l", "KeyL", true);
+    up("l", "KeyL");
+    assert.deepEqual(bridge.seeks, [20, -10]);
+    down("l", "KeyL");
+    current = false;
+    up("l", "KeyL");
+    current = true;
+    down("l", "KeyL");
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    up("l", "KeyL");
+    down("l", "KeyL");
+    await closeNative();
+    up("l", "KeyL");
+    assert.deepEqual(bridge.seeks, [20, -10], "revocation, hiding and close retire pending input");
+  });
+});
+
+for (const mode of ["back10", "fwd10", "miss", "pending seek", "fresh"]) {
+  test("desktop EOF needs fresh end evidence after " + mode, async () => {
+    await withTimers(async ({ fire }) => {
+      const host = bridge.host = dom.document.createElement("div");
+      dom.document.body.appendChild(host);
+      const item = { id: "tt98765", type: "series", name: "Check", resumeId: "tt98765:1:2" };
+      const file = { infoHash: "a".repeat(40), fileIdx: 2 };
+      let advances = 0;
+      const tick = async () => {
+        fire(2000);
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      try {
+        await playNative(file, "Check", { item, onNextEpisode: () => advances++,
+          checkedFile: { permits: (row, id) => row === file && id === item.resumeId } });
+        const position = positionMs => bridge.progress({ positionMs, durationMs: 100_000 }, true);
+        position(50_000);
+        position(96_000);
+        let release;
+        if (mode === "pending seek") bridge.pendingSeek = new Promise(resolve => { release = resolve; });
+        if (mode === "miss") {
+          bridge.terminal = Promise.resolve(null);
+          await tick();
+        } else {
+          const action = mode === "fwd10" ? "fwd10" : "back10";
+          const before = bridge.seeks.length;
+          host.onclick({ target: host.querySelector('[data-native-action="' + action + '"]') });
+          assert.equal(bridge.seeks.length, before + 1);
+          if (mode === "pending seek") {
+            let polls = 0;
+            bridge.onPoll = () => polls++;
+            position(98_000);
+            await tick();
+            release();
+            assert.equal(polls, 0, "a status request cannot span the unacknowledged seek");
+          }
+          await new Promise(resolve => setImmediate(resolve));
+          if (mode === "fresh") position(99_000);
+        }
+        bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+        await tick();
+        assert.equal(cwPosition(item.resumeId), mode === "fresh" ? 0 : 50);
+        assert.equal(advances, mode === "fresh" ? 1 : 0);
+      } finally {
+        delete bridge.pendingSeek;
+        delete bridge.onPoll;
+        delete bridge.terminal;
+        host.remove();
+      }
+    });
+  });
+}
+
+test("a confirmed desktop end clears just the played episode", async () => {
+  await withTimers(async ({ fire }) => {
+    const host = dom.document.createElement("div");
+    bridge.host = host;
+    dom.document.body.appendChild(host);
+    const item = { id: "tt44444", type: "series", name: "Synthetic" };
+    for (const [episode, positionMs] of [[5, 50_000], [2, 95_000]]) {
+      const resumeId = item.id + ":1:" + episode;
+      const file = { infoHash: "a".repeat(40), fileIdx: episode };
+      await playNative(file, "Synthetic", { item: { ...item, resumeId },
+        checkedFile: { permits: (row, id) => row === file && id === resumeId } });
+      bridge.progress({ positionMs: 50_000, durationMs: 100_000 }, true);
+      if (episode === 5) {
+        await closeNative();
+        continue;
+      }
+      bridge.progress({ positionMs, durationMs: 100_000 }, true);
+      assert.equal(cwPosition(resumeId), 50, "a late sample alone cannot finish an episode");
+      bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+      try {
+        fire(2000);
+        await Promise.resolve();
+        await Promise.resolve();
+      } finally {
+        delete bridge.terminal;
+      }
+    }
+    host.remove();
+    assert.equal(cwPosition("tt44444:1:2"), 0);
+    assert.equal(cwResumeId(item.id), "tt44444:1:5");
+    assert.equal(cwPosition("tt44444:1:5"), 50);
   });
 });

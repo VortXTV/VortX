@@ -399,7 +399,7 @@ struct PlayerRapidBufferingRecoveryState: Equatable {
 }
 
 /// Semantic audio intent carried only across an automatic replacement of the same title. Engine track IDs are
-/// mount-local, so recovery resolves an exact normalized language/title pair first, then a language-only match.
+/// mount-local. An exact pair wins. A changed title can identify a single ordinary mix, never a special track.
 struct PlayerRecoveryAudioChoice: Equatable {
     struct Candidate: Equatable {
         let id: Int
@@ -412,18 +412,53 @@ struct PlayerRecoveryAudioChoice: Equatable {
     let title: String
 
     static func matchingID(for choice: PlayerRecoveryAudioChoice, in candidates: [Candidate]) -> Int? {
-        let language = normalized(choice.language)
+        let language = identity(choice.language)
         let title = normalized(choice.title)
-        if let exact = candidates.first(where: {
-            $0.selectable
-                && normalized($0.language) == language
-                && normalized($0.title) == title
-        }) {
-            return exact.id
+        let matching = candidates.filter { $0.selectable && identity($0.language) == language }
+        func uniqueID(_ rows: [Candidate]) -> Int? {
+            if rows.count == 1 { return rows[0].id }
+            // Prefer an explicitly requested regional or script variant, but never
+            // guess among regional dubs when a container reports only the base.
+            guard let suffix = variant(choice.language) else { return nil }
+            let precise = rows.filter { variant($0.language) == suffix }
+            return precise.count == 1 ? precise[0].id : nil
         }
-        return candidates.first(where: {
-            $0.selectable && normalized($0.language) == language
-        })?.id
+        let known = !["", "und", "unknown", "unk", "mis", "mul", "zxx"].contains(language)
+        guard known || !title.isEmpty else { return nil }
+        let exact = matching.filter { normalized($0.title) == title }
+        if !exact.isEmpty { return uniqueID(exact) }
+        guard known, !requiresTitle(title) else { return nil }
+        let ordinary = matching.filter { !requiresTitle($0.title) }
+        return uniqueID(ordinary)
+    }
+
+    /// Defaults are for absent languages. A partially arrived inventory may still
+    /// acquire the requested commentary, description or distinct same-language mix.
+    func fallbackID(_ id: Int?, in candidates: [Candidate]) -> Int? {
+        guard let id, !Self.requiresTitle(title),
+              !candidates.contains(where: { $0.selectable && Self.identity($0.language) == Self.identity(language) }),
+              let target = candidates.first(where: { $0.id == id && $0.selectable }),
+              !Self.requiresTitle(target.title) else { return nil }
+        return id
+    }
+
+    static func identity(_ language: String) -> String {
+        let raw = normalized(language)
+        // Preserve descriptive and unknown labels. The shared policy expects ISO tags.
+        let base = raw.prefix { $0 != "-" && $0 != "_" }
+        guard (2...3).contains(base.count) else { return raw }
+        return AudioLanguagePolicy.canonical(raw)
+    }
+
+    private static func variant(_ language: String) -> String? {
+        let parts = normalized(language).split(whereSeparator: { $0 == "-" || $0 == "_" })
+        return parts.count > 1 ? parts.dropFirst().joined(separator: "-") : nil
+    }
+
+    static func requiresTitle(_ title: String) -> Bool {
+        let words = title.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return words.contains { ["commentary", "description", "descriptive", "described", "ad", "dvs"].contains($0) }
+            || words.joined(separator: " ").contains("visually impaired")
     }
 
     private static func normalized(_ value: String) -> String {

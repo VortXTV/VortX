@@ -5,6 +5,7 @@ struct CoreStream: Sendable {
     let url: String?
     let isUsenet: Bool
     var isTorrent = false
+    var installedServiceID: UUID? = nil
     var infoHash: String? = nil
     func playableURL(isEpisode: Bool) -> URL? { url.flatMap(URL.init(string:)) }
 }
@@ -90,6 +91,20 @@ struct DebridPlaybackRef: Sendable {
         }
         precondition(backend.dispatches == [.torBox] && backend.lastGate == ["owned"],
             "losing aggregate cache state must not redirect the first submission")
+        let peer = CoreStream(name: "local", url: "http://127.0.0.1:11470/\(String(repeating: "f", count: 40))/2",
+                              isUsenet: false, isTorrent: true)
+        let afterMiss = await iOSResolveRankedEpisodeCandidate([attributed, peer, good], episode: episode,
+            providers: providers, allowsRawTorrentFallback: { _ in false })
+        let firstPeer = await iOSResolveRankedEpisodeCandidate([peer], episode: episode, allowsRawTorrentFallback: { _ in false })
+        backend.resolved[peer.name] = URL(string: "https://cdn.invalid/selected")
+        let remote = await iOSResolveRankedEpisodeCandidate([attributed, peer], episode: episode,
+            providers: providers, allowsRawTorrentFallback: { _ in false })
+        backend.resolved[peer.name] = nil
+        guard afterMiss?.index == 2, firstPeer?.index == 0, remote?.url.host == "cdn.invalid" else {
+            print("FAIL a ranked download miss must skip local peers, retaining a first choice and resolved CDN")
+            exit(1)
+        }
+        print("PASS a ranked download miss skips local peers, retaining a first choice and resolved CDN")
         for (generation, revision) in [(1, UInt64(8)), (2, UInt64(7))] {
             backend.generation = generation
             backend.revision = revision

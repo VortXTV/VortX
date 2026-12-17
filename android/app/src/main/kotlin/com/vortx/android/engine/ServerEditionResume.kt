@@ -7,12 +7,14 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import java.lang.ref.WeakReference
-import java.security.MessageDigest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import org.json.JSONArray
 import org.json.JSONObject
+
+internal class ServerPositionUnavailable : IllegalStateException(
+    "Couldn’t check your saved position. Select this version again in Sources to retry."
+)
 
 /** Local consent only. Every change retires the identity held by selections, receipts and pending clicks. */
 internal class ServerEditionTrial {
@@ -51,62 +53,134 @@ internal class ServerEditionTrial {
     }
 }
 
-/** One process-local receipt, under the repository monitor. Never persist or sync server identity. */
+/** Live grant and selection are process-local. Optional device witnesses always require a fresh engine check. */
 internal class ServerEditionResume(
     private val playbackAccess: (String) -> Any? = ServerEditionTrial.local::access,
     private val enabled: () -> Boolean = { RemoteConfig.isFeatureOn(ServerEditionTrial.FLAG, true) },
+    private val history: () -> ServerEditionHistory? = { MediaServerRepository.editionHistory },
 ) {
+    /** A remembered file authorizes a pending choice only. The mounted player owns its own server lease. */
+    class Automatic(val index: Int, @Volatile private var pending: (() -> Boolean)? = null) {
+        fun current() = pending?.invoke() != false
+        fun begin() {
+            check(current()) { "Choose a server version to play." }
+            pending = null
+        }
+    }
+
     private class Selection(
         context: PlaybackContext, server: MediaServerSelection,
         val digest: String, val viewer: PlaybackOwnerToken, val access: Any, val generation: Long,
+        val owner: VortxNativeOwner, val video: String, val automatic: Automatic?,
     ) {
         val context = WeakReference(context)
         private val selection = WeakReference(server)
+        // The player can release its lease before the final progress report runs.
+        // Retain only the mounted file's live check, never the pending row or the reader.
+        private var mountedCheck: (() -> Boolean)? = null
+        fun mount() { mountedCheck = selection.get()?.current }
+
         fun current(currentAccess: Any?) = access === currentAccess && PlaybackOwnerEpoch.isCurrent(viewer) &&
             generation == MediaServerRepository.configurationBoundary.value &&
-            runCatching { selection.get()?.current?.invoke() == true }.getOrDefault(false)
+            runCatching { (mountedCheck ?: selection.get()?.current)?.invoke() == true }.getOrDefault(false)
     }
 
-    private class Receipt(val digest: String, val viewer: PlaybackOwnerToken, val access: Any,
-                          val offset: Long, val duration: Long, val updatedAt: Long)
+    private class Receipt(val point: ServerEditionHistory.Point, val viewer: PlaybackOwnerToken, val access: Any)
+    // A Ready may overlap another lookup. Equal movie/episode contexts are separate launches.
+    // Selection only references its context and server weakly, so abandoned files are not retained.
+    private val pending = mutableListOf<Selection>()
     private var selected: Selection? = null
     private var receipt: Receipt? = null
 
     fun clear() { selected = null; receipt = null }
+    fun forgetReceipt() { receipt = null }
 
-    /** The foreground resolver mints a distinct context even for a repeat selection of the same row. */
+    /** Read device consent on discovery's IO dispatcher. Ranking consults only this published cache. */
+    fun prepare(owner: VortxNativeOwner) {
+        if (enabled()) history()?.grant(owner.scope.accountID, owner.profileID)
+    }
+
+    private fun currentAccess(owner: VortxNativeOwner): Any? =
+        history()?.grant(owner.scope.accountID, owner.profileID) ?: playbackAccess(owner.profileID)
+
+    fun preferred(owner: VortxNativeOwner, context: PlaybackContext, candidates: List<MediaServerSelection>): Automatic? {
+        val store = history()?.takeIf { enabled() }
+        val grant = store?.grant(owner.scope.accountID, owner.profileID, cachedOnly = true)
+        if (grant != null) {
+            val video = ServerEditionHistory.video(owner, context)
+            val previous = store.saved(grant, video)
+            if (previous != null) {
+                val index = candidates.indices.singleOrNull { i ->
+                    val file = candidates[i].editionDigest ?: return@singleOrNull false
+                    ServerEditionHistory.proof(grant, video, file) == previous.digest
+                } ?: return null
+                val viewer = PlaybackOwnerEpoch.capture() ?: return null
+                return Automatic(index) {
+                    enabled() && PlaybackOwnerEpoch.isCurrent(viewer) && history() === store &&
+                        store.saved(grant, video) === previous
+                }
+            }
+        }
+        return if (candidates.size == 1 && !candidates.first().requiresEditionResume) Automatic(0) else null
+    }
+
+    /** Zero means no matching position. Null means a known position could not be verified.
+     * A failed or cancelled lookup must leave the receipt available for a fresh tap. */
     fun selected(owner: VortxNativeOwner, context: PlaybackContext, server: MediaServerSelection,
-                 resolve: (JSONObject) -> JSONObject): Long {
-        val previous = receipt
-        clear()
+                 automatic: Automatic? = null, requestedStartMs: Long? = null,
+                 resolve: (JSONObject) -> JSONObject): Long? {
+        fun noPosition(): Long { forgetReceipt(); return requestedStartMs ?: 0L }
+        pending.removeAll { it.context.get().let { captured -> captured == null || captured === context } }
         if (!enabled() || context.nativeSessionRevision != owner.revision ||
-            context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return 0
-        val viewer = PlaybackOwnerEpoch.capture() ?: return 0
-        val access = playbackAccess(owner.profileID) ?: return 0
-        val file = server.editionDigest ?: return 0
+            context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return noPosition()
+        val viewer = PlaybackOwnerEpoch.capture() ?: return noPosition()
+        val access = currentAccess(owner) ?: return noPosition()
+        val file = server.editionDigest ?: return noPosition()
         val generation = MediaServerRepository.configurationBoundary.value
-        val facts = JSONArray(listOf("resume-v1", owner.scope.digest, owner.profileID, owner.revision, generation,
-            context.type, context.contentId, context.videoId, context.season, context.episode, file))
-        val digest = MessageDigest.getInstance("SHA-256").digest(facts.toString().toByteArray(Charsets.UTF_8))
-            .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-        val next = Selection(context, server, digest, viewer, access, generation)
-        if (!next.current(playbackAccess(owner.profileID))) return 0
-        selected = next
-        if (previous == null || previous.viewer !== viewer || previous.access !== access || previous.digest != digest) return 0
+        val video = ServerEditionHistory.video(owner, context)
+        val device = access as? ServerEditionHistory.Grant
+        val digest = if (device == null) ServerEditionHistory.digest("resume-v1", video, owner.revision, generation, file)
+            else ServerEditionHistory.proof(device, video, file)
+        val next = Selection(context, server, digest, viewer, access, generation, owner, video, automatic)
+        if (!next.current(currentAccess(owner))) return noPosition()
+        val local = receipt
+        val previous = if (device != null) history()?.saved(device, video)
+            else local?.takeIf { it.viewer === viewer && it.access === access }?.point
+        if (previous == null || previous.digest != digest) {
+            pending.add(next)
+            return noPosition()
+        }
+        // A user-supplied time does not consume the saved point. The new player still has
+        // to adopt its own pending selection before any progress can replace that point.
+        if (requestedStartMs != null) {
+            pending.add(next)
+            return requestedStartMs
+        }
         val request = JSONObject().put("kind", "edition_resume").put("version", 1)
             .put("profileId", owner.profileID).put("id", context.videoId)
             .put("selectedEdition", digest).put("recordedEdition", previous.digest)
             .put("offsetMs", previous.offset).put("durationMs", previous.duration).put("updatedAt", previous.updatedAt)
         // Older engines reject this query. Title-only history cannot establish an edition.
-        val reply = query(resolve, request) ?: return 0
+        val reply = query(resolve, request) ?: return null
+        val offset = reply.integer("offsetMs") ?: return null
         if (reply.length() != 3 || reply.opt("kind") != "edition_resume" || reply.integer("version") != 1L ||
-            reply.integer("offsetMs") != previous.offset || !enabled() || !next.current(playbackAccess(owner.profileID))) return 0
-        receipt = previous
-        return previous.offset
+            (offset != 0L && offset != previous.offset) || !enabled() || !next.current(currentAccess(owner)) ||
+            (if (device != null) history()?.saved(device, video) !== previous else receipt !== local)) return null
+        pending.add(next)
+        if (offset == 0L || device != null) forgetReceipt()
+        return offset
     }
 
     fun begin(context: PlaybackContext) {
-        if (selected?.context?.get() !== context) clear()
+        val next = pending.firstOrNull { it.context.get() === context }
+        if (next == null) {
+            if (selected?.context?.get() !== context) clear()
+            return
+        }
+        next.automatic?.begin()
+        pending.remove(next)
+        next.mount()
+        selected = next
     }
 
     fun end(context: PlaybackContext) {
@@ -117,7 +191,7 @@ internal class ServerEditionResume(
     private fun admitted(context: PlaybackContext): Selection? {
         val bound = selected ?: return null
         if (bound.context.get() !== context) return null
-        if (enabled() && bound.current(playbackAccess(context.owner.profileId))) return bound
+        if (enabled() && bound.current(currentAccess(bound.owner))) return bound
         clear()
         return null
     }
@@ -132,13 +206,29 @@ internal class ServerEditionResume(
 
     fun afterReport(context: PlaybackContext, before: Long?, result: List<String>, offset: Long, duration: Long,
                     resolve: (JSONObject) -> JSONObject) {
-        if (before == null || offset <= 0 || offset >= duration ||
-            result.singleOrNull()?.let { JSONObject(it).opt("ok") } != true) return
+        if (before == null || result.singleOrNull()?.let { JSONObject(it).opt("ok") } != true) return
         val bound = admitted(context) ?: return
-        val point = point(context, resolve)?.optJSONObject("resume") ?: return
+        val reply = point(context, resolve) ?: return
+        if (admitted(context) !== bound) return
+        val grant = bound.access as? ServerEditionHistory.Grant
+        if (reply.has("resume") && reply.isNull("resume")) {
+            if (grant != null) history()?.record(grant, bound.video, null, before)
+            return
+        }
+        val point = reply.optJSONObject("resume") ?: return
         val stamp = point.integer("updatedAt") ?: return
-        if (stamp > before && point.integer("offsetMs") == offset && point.integer("durationMs") == duration &&
-            admitted(context) === bound) receipt = Receipt(bound.digest, bound.viewer, bound.access, offset, duration, stamp)
+        if (offset <= 0 || offset >= duration || stamp <= before || point.integer("offsetMs") != offset ||
+            point.integer("durationMs") != duration) return
+        val confirmed = ServerEditionHistory.Point(bound.digest, offset, duration, stamp)
+        if (grant == null) receipt = Receipt(confirmed, bound.viewer, bound.access)
+        else history()?.record(grant, bound.video, confirmed, before)
+    }
+
+    fun completed(context: PlaybackContext) {
+        val bound = admitted(context) ?: return
+        val grant = bound.access as? ServerEditionHistory.Grant
+        if (grant != null) history()?.record(grant, bound.video, null, Long.MAX_VALUE)
+        clear()
     }
 
     private fun point(context: PlaybackContext, resolve: (JSONObject) -> JSONObject) =

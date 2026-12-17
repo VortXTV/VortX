@@ -1,8 +1,10 @@
+import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import type { LiveChannelLookup } from "../lib/liveGuide";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
-import { fetchMeta, fetchSimilar, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
+import { streamSubtitleChoices } from "../lib/streamSubtitles";
+import { fetchMeta, fetchSimilar, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
 import {
   applyStreamFilters,
@@ -33,7 +35,7 @@ import {
 import { fetchSkipSegments } from "../lib/skip";
 import type { SourceSort } from "../lib/settings";
 import { fileAlternatives, firstPerAddon, paginateSourceRows, SourcePage, sourceRows, type AddonWindow, type SourceRow } from "../lib/sourcePaging";
-import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
+import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchExplanation, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
 import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
 import {
@@ -80,6 +82,8 @@ import type { HopFacts } from "../lib/sourceStall";
 const TRAILER_HOST = "https://www.youtube-nocookie.com";
 
 interface SourceListSnapshot {
+  routePages: ((page: number) => string)[];
+  openRoute?: { toggle: HTMLElement; panel: HTMLElement; overflow: HTMLElement };
   moves: (() => SourceRow)[];
   listed: RankedGroup[];
   visible: RankedGroup[];
@@ -97,8 +101,10 @@ interface DetailState {
   meta: MetaItem | null;
   groups: StreamGroup[]; // streams for the current movie / open episode
   listingCurrent?: () => boolean;
+  desktopRefreshAfterTrailer?: boolean;
   backups?: BackupSearch;
   streamsLoading: boolean;
+  retrying?: Set<StreamGroup>;
   // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
@@ -111,6 +117,7 @@ interface DetailState {
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   sourcesCurrent?: () => boolean;
+  similarCurrent?: () => boolean;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
   quickFilters: SourceQuickFilters;
@@ -138,6 +145,9 @@ interface DetailState {
   // listed with a note until the viewer acts.
   bingeHeld: boolean;
   torrentRejected: boolean;
+  protectionHeld?: boolean;
+  torrentCheck?: { controller: AbortController; path?: string; movies?: desktop.CheckedTorrentFile[];
+    confirm?: (index?: string) => Promise<void> };
 }
 
 /** Who started a play: the viewer (a press, a row, a variant) or the binge (the next episode on its own). */
@@ -157,6 +167,14 @@ let streamReqToken = 0;
 let detailActionToken = 0;
 let dismissBadges: (() => void) | null = null;
 let badgeSizes: ResizeObserver | undefined;
+let badgeFrame: number | undefined;
+
+function retireBadges(): void {
+  if (badgeFrame !== undefined) window.cancelAnimationFrame?.(badgeFrame);
+  badgeFrame = undefined;
+  badgeSizes?.disconnect();
+  badgeSizes = undefined;
+}
 
 /** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. A VortX link in the
  *  route (`link`, read from the address by default) opens its episode with Play ready and offers its time on Play;
@@ -171,10 +189,20 @@ export async function openDetail(
 ): Promise<void> {
   dismissBadges?.();
   dismissBadges = null;
-  badgeSizes?.disconnect();
+  retireBadges();
   // A second navigation to this title can subscribe before the old page detaches.
+  if (state) cancelTorrentCheck(state);
   const previous = state?.metadata;
   if (previous) queueMicrotask(() => previous.abort());
+  // An overlapping Live station cannot fall back to whichever provider wins the generic lookup.
+  const route = parseRoute();
+  const station = route.name === "detail" ? route.station : undefined;
+  const listing = station && route.name === "detail" && route.type === type && route.id === id
+    ? installed.filter(addon => liveChannel?.accepts?.(station, addon.transportUrl)) : [];
+  if (station) {
+    if (listing.length !== 1) installed = [];
+    else if (!liveChannel?.allowsSharedSources) installed = listing;
+  }
   addons = installed;
   hostEl = host;
   streamReqToken++; // navigating to a new title invalidates any prior in-flight stream fetch
@@ -227,6 +255,7 @@ export async function openDetail(
   };
   const current = () => {
     if (!sameOwner() || activeProfile().restricted) return false;
+    if (station && (listing.length !== 1 || !liveChannel?.accepts?.(station, listing[0].transportUrl))) return false;
     const allowed = new Set(installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://")));
     return installed.length === transports.length &&
       transports.every((url, index) => installed[index].transportUrl === url && allowed.has(url));
@@ -261,7 +290,12 @@ export async function openDetail(
     void loadStreams(type, id);
   }
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
-  void loadSimilar(meta); // "More Like This" rail; keyless, repaints when it lands
+  if (!kids && grant) {
+    state.similarCurrent = metadataCurrent;
+    void loadSimilar(meta, installed, {
+      current: metadataCurrent, owner: grant, signal: openedState.metadata.signal,
+    });
+  }
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
   render();
 }
@@ -404,11 +438,11 @@ async function loadTrailer(meta: MetaItem): Promise<void> {
   render();
 }
 
-/** Fetch keyless "More Like This" titles (Cinemeta genre catalog). Fail-soft; repaints on arrival. */
-async function loadSimilar(meta: MetaItem): Promise<void> {
+async function loadSimilar(meta: MetaItem, providers: Addon[], request: RecommendationRead): Promise<void> {
   const owner = state;
-  const similar = await fetchSimilar(meta);
-  if (!state || state !== owner || state.meta?.id !== meta.id) return;
+  const similar = await fetchSimilar(meta, providers, request);
+  if (!state || state !== owner || state.meta?.id !== meta.id || state.meta.type !== meta.type ||
+      request.signal.aborted || !request.current()) return;
   if (!similar.length) return;
   state.similar = similar;
   render();
@@ -449,8 +483,9 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot): Stream | u
 }
 
 /** Keep rows separate until the automatic admission rule has checked every installation. */
-function continuityGroups(): RankedGroup[] {
-  return automaticGroups(filteredGroups().map(({ transportUrl, addonName, streams }) =>
+function continuityGroups(groups = state?.groups ?? []): RankedGroup[] {
+  const filtered = applyStreamFilters(groups, getSettings(), sourcePreferences());
+  return automaticGroups(filtered.map(({ transportUrl, addonName, streams }) =>
     ({ base: transportUrl, addon: addonName, streams })));
 }
 
@@ -487,7 +522,10 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH)
 
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
+  cancelTorrentCheck(s);
+  s.retrying = undefined;
   s.torrentRejected = false;
+  s.protectionHeld = false;
   s.backups = undefined;
   s.separate = null;
   s.limitPerAddon = false;
@@ -529,6 +567,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.sourcePage = new SourcePage();
   state.groups = [];
   state.backups = undefined;
+  state.retrying = undefined;
   render();
   const episode = owner.openEpisode;
   const active = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
@@ -546,10 +585,66 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   return accepted;
 }
 
+/** A recovered provider may precede the source that owns focus. Keep the actual file,
+ *  including a focused quality variant, even if its previous index now means another row. */
+function renderProviderUpdate(): void {
+  if (!hostEl) return;
+  const trailer = hostEl.querySelector(".trailer-overlay");
+  if (trailer) {
+    trailer.setAttribute("data-provider-refresh", "");
+    return;
+  }
+  const before = focusedControl(hostEl);
+  const action = before?.data.action;
+  const fileAt = (data: DOMStringMap) => action === "play-variant"
+    ? state?.renderedVariants?.[Number(data.index)]
+    : state?.renderedSources?.visible[Number(data.group)]?.streams[Number(data.index)];
+  const file = before && (action === "play-stream" || action === "play-variant") ? fileAt(before.data) : undefined;
+  render();
+  if (!before || dismissBadges || isPlayerOpen()) return;
+  if (file) {
+    const same = Array.from(hostEl.querySelectorAll<HTMLElement>("[data-action]")).find(button =>
+      button.dataset.action === action && !button.hasAttribute("disabled") && fileAt(button.dataset) === file);
+    if (same) {
+      same.focus({ preventScroll: true });
+      same.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else restoreControlFocus(hostEl, null, [{ action: "toggle-sources" }]);
+  } else if (action === "retry-provider" || action === "all-backups") {
+    restoreControlFocus(hostEl, null, [before.data, { action: "toggle-sources" }, { action: "refresh-sources" }]);
+  } else if (!tvFocusOn()) restoreControlFocus(hostEl, before);
+}
+
+async function retryProvider(node: HTMLElement): Promise<boolean> {
+  if (!state || !hostEl?.contains(node) || state.streamsLoading || state.backups?.busy) return true;
+  const owner = state, token = streamReqToken, episode = owner.openEpisode;
+  const addon = addons[Number(node.dataset.provider)];
+  const group = owner.groups.find(g => g.transportUrl === addon?.transportUrl);
+  if (!group?.issue || group.streams.length || owner.retrying?.has(group)) return true;
+  const current = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
+    owner.groups.includes(group) && !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() &&
+    (!owner.episodeChoice || owner.episodeChoice.current());
+  if (!addon || !current()) return true;
+  (owner.retrying ??= new Set()).add(group);
+  node.setAttribute("aria-disabled", "true");
+  node.textContent = `Checking ${group.addonName}…`;
+  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current });
+  if (token !== streamReqToken || !owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
+  if (!current()) {
+    hostEl?.querySelector("[data-provider-issues]")?.remove();
+    return true;
+  }
+  if (result?.transportUrl === group.transportUrl && !isPlayerOpen() && !desktop.nativePlaybackOwned()) {
+    owner.groups = owner.groups.map(g => g === group ? result : g);
+    if (result.streams.length && owner.backups?.retry) owner.backups = undefined;
+  }
+  renderProviderUpdate();
+  return true;
+}
+
 async function showBackups(node: HTMLElement): Promise<boolean> {
   if (!state?.backups || !hostEl?.contains(node)) return true;
   const owner = state, pending = state.backups, token = streamReqToken;
-  if (pending.busy) return true;
+  if (pending.busy || owner.retrying?.size) return true;
   if (!pending.current()) {
     node.textContent = "Add-ons changed. Refresh sources.";
     node.setAttribute("aria-disabled", "true");
@@ -558,37 +653,40 @@ async function showBackups(node: HTMLElement): Promise<boolean> {
   pending.busy = true;
   node.setAttribute("aria-disabled", "true");
   node.textContent = "Checking backups…";
-  const groups = await pending.load();
+  const episode = owner.openEpisode;
+  const current = () => state === owner && token === streamReqToken && owner.backups === pending &&
+    owner.openEpisode === episode && !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()) &&
+    pending.current();
+  const groups = await pending.load(owner.groups, current);
   if (state !== owner || token !== streamReqToken || owner.backups !== pending || !hostEl) return true;
   if (!sourcesCurrent(owner)) return true;
-  if (!pending.current()) {
+  if (isPlayerOpen() || desktop.nativePlaybackOwned()) {
+    pending.busy = false;
+    renderProviderUpdate();
+    return true;
+  }
+  if (!current()) {
     owner.backups = undefined;
     owner.groups = [];
     render();
     return true;
   }
-  if (groups.length === owner.groups.length) {
+  if (!groups.some(group => group.streams.length && !owner.groups.includes(group))) {
     pending.busy = false;
     pending.retry = true;
   } else {
     owner.backups = undefined;
-    owner.groups = groups;
   }
-  // Group ordinals can change when a deferred installation comes before a focused source.
-  const focus = focusedControl(hostEl);
-  render();
-  if (focus?.data.action === "play-stream") {
-    const { base, index } = focus.data;
-    restoreControlFocus(hostEl, null, [{ action: "play-stream", base, index }]);
-  } else if (focus?.data.action === "all-backups") {
-    restoreControlFocus(hostEl, null, [{ action: "all-backups" }, { action: "toggle-sources" }, { action: "refresh-sources" }]);
-  }
+  owner.groups = groups;
+  renderProviderUpdate();
   return true;
 }
 
 async function refreshStreams(): Promise<boolean> {
   if (!state || state.streamsLoading) return true;
+  cancelTorrentCheck(state);
   state.torrentRejected = false;
+  state.protectionHeld = false;
   const targetId = state.openEpisode?.id ?? state.id;
   await loadStreams(state.type, targetId);
   return true;
@@ -596,10 +694,11 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  if (state) cancelTorrentCheck(state);
   state?.metadata.abort();
   dismissBadges?.();
   dismissBadges = null;
-  badgeSizes?.disconnect();
+  retireBadges();
   disarmLinkFocus();
   removePageStatus();
   trailerAbort?.abort();
@@ -612,15 +711,25 @@ export function closeDetail(): void {
 /** A profile or add-on change can leave this overlay mounted while its replacement loads. */
 function sourcesCurrent(owner: DetailState): boolean {
   if (state !== owner) return false;
+  if (owner.similarCurrent && !owner.similarCurrent()) {
+    owner.similarCurrent = undefined;
+    owner.similar = [];
+    owner.metadata.abort();
+    hostEl?.querySelector("#rail-more")?.closest(".rail-section")?.remove();
+  }
   if (owner.sourcesCurrent?.()) return true;
+  cancelTorrentCheck(owner);
   dismissBadges?.();
   dismissBadges = null;
+  retireBadges();
   owner.sourcesCurrent = undefined;
   if (owner.backups) {
     owner.backups = undefined;
     hostEl?.querySelector(".hero-actions")?.remove();
   }
   owner.renderedSources = undefined;
+  owner.retrying = undefined;
+  hostEl?.querySelector("[data-provider-issues]")?.remove();
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   hostEl?.querySelector(".stream-panel")?.remove();
   return false;
@@ -638,13 +747,28 @@ if (typeof window !== "undefined") {
 }
 
 // Remove just the personal decoration. A refresh must not replace the focused Play button.
-onMarkChange(() => {
-  if (!state?.marks || state.marks.choices()) return;
+function retireChangedMarks(): void {
+  const owner = state;
+  if (!owner?.marks || owner.marks.choices() || owner !== state) return;
   hostEl?.querySelectorAll("[data-row-marks]").forEach(node => {
     node.closest(".stream")?.removeAttribute("aria-describedby");
     node.remove();
   });
-});
+}
+onMarkChange(retireChangedMarks);
+
+/** Re-rank the current listing when the desktop server becomes available. Keep the
+ *  episode, filters and search selection, without a route change or another lookup. */
+export function refreshDesktopSources(): void {
+  if (!hostEl || !state?.sourcesCurrent?.() || !state.listingCurrent?.() || state.streamsLoading ||
+      (state.episodeChoice && !state.episodeChoice.current()) ||
+      !state.groups.some(group => group.streams.some(isTorrent))) return;
+  if (hostEl.querySelector(".trailer-overlay")) {
+    state.desktopRefreshAfterTrailer = true;
+    return;
+  }
+  renderProviderUpdate();
+}
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
@@ -653,31 +777,65 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
+  if (hit.action === "confirm-torrent-file" || hit.action === "choose-movie-file") {
+    if (hostEl?.contains(hit.node)) await state.torrentCheck?.confirm?.(hit.node.dataset.file);
+    return true;
+  }
+  cancelTorrentCheck(state);
+  if (hit.action === "cancel-torrent-file") {
+    renderFocusing({ action: "play-best" });
+    return true;
+  }
   if (hit.action === "find-episodes") return findEpisodes(hit.node);
   disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
   // A rejected play must leave the current player's Next action live.
   if (hit.action === "play-best") return playBest();
   if (hit.action === "play-variant") return playVariant(hit.node);
   if (hit.action === "play-stream") return playStreamRow(hit.node);
-  if (hit.action === "source-alternatives") {
+  if (hit.action === "source-alternatives" || hit.action === "source-route-page") {
     const node = hit.node;
-    if (!hostEl?.contains(node) || !state.renderedSources) return true;
-    if (!alternativesCurrent(state, state.renderedSources)) {
+    const snapshot = state.renderedSources;
+    if (!hostEl?.contains(node) || !snapshot || (node as HTMLButtonElement).disabled) return true;
+    if (!alternativesCurrent(state, snapshot)) {
       render();
       return true;
     }
+    const paging = hit.action === "source-route-page";
     const panel = document.getElementById(node.getAttribute("aria-controls") ?? "");
-    if (!panel || !hostEl.contains(panel)) return true;
-    const open = panel.hidden === true;
+    if (!panel || !hostEl.contains(panel) || (paging && (panel.hidden || !panel.contains(node)))) return true;
+    const open = paging || panel.hidden === true;
     panel.hidden = !open;
-    const choices = panel.querySelectorAll<HTMLButtonElement>("button");
-    choices.forEach(choice => { choice.disabled = !open; });
-    node.setAttribute("aria-expanded", String(open));
-    node.textContent = alternativesLabel(choices.length, open);
+    const overflow = panel.querySelector<HTMLElement>(".route-page");
+    if (overflow) {
+      const draw = snapshot.routePages[Number(overflow.dataset.index)];
+      if (!draw) return true;
+      // One window of up to forty distant options, even when several files have mirrors.
+      const previous = snapshot.openRoute;
+      if (!paging && open && previous && previous.panel !== panel) {
+        previous.overflow.innerHTML = "";
+        previous.panel.hidden = true;
+        previous.panel.querySelectorAll<HTMLButtonElement>("button").forEach(choice => { choice.disabled = true; });
+        previous.toggle.setAttribute("aria-expanded", "false");
+        previous.toggle.textContent = alternativesLabel(Number(previous.toggle.dataset.count), false);
+      }
+      if (!paging) snapshot.openRoute = open ? { toggle: node, panel, overflow } : undefined;
+      overflow.innerHTML = open ? draw(paging ? Number(node.dataset.page) : 0) : "";
+      badgeSizes?.disconnect();
+      badgeSizes = fitBadges(hostEl);
+    }
+    panel.querySelectorAll<HTMLButtonElement>("button").forEach(choice => { choice.disabled = !open; });
+    if (paging) {
+      overflow?.querySelector<HTMLElement>(".stream")?.focus();
+    } else {
+      node.setAttribute("aria-expanded", String(open));
+      node.textContent = alternativesLabel(Number(node.dataset.count), open);
+    }
     return true;
   }
   ++detailActionToken;
   switch (hit.action) {
+    case "retry-provider":
+      return retryProvider(hit.node);
     case "all-backups":
       return showBackups(hit.node);
     case "refresh-sources":
@@ -729,9 +887,12 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
         render();
       }
       return playTrailer();
-    case "close-trailer":
+    case "close-trailer": {
+      const refresh = hostEl?.querySelector(".trailer-overlay[data-provider-refresh]");
       closeTrailer();
+      if (refresh && state.listingCurrent?.() && (!state.episodeChoice || state.episodeChoice.current())) renderProviderUpdate();
       return true;
+    }
     case "toggle-sources":
       state.sourceListMode = state.sourceListMode ? null : state.bingeHeld ? "held" : "viewer";
       render();
@@ -864,6 +1025,7 @@ function render(): void {
   const before = keepFocus ? focusedControl(hostEl) : null;
   const wishes = focusWishes;
   focusWishes = [];
+  retireBadges();
   state.renderedSources = undefined;
   state.renderedVariants = undefined;
   renderedReleases = releases();
@@ -872,10 +1034,9 @@ function render(): void {
   else renderMovie(hostEl, state.meta);
   if (keepFocus) restoreControlFocus(hostEl, before, wishes);
   if (!dismissBadges) landLinkFocus(hostEl);
-  badgeSizes?.disconnect();
   if (state.sourceListMode) {
     bindSourceSearch(hostEl, state, wishes.length ? null : caret);
-    badgeSizes = fitBadges(hostEl);
+    if (badgeFrame === undefined) badgeSizes = fitBadges(hostEl);
     if (state.sourceListMode === "viewer") offerBadges(hostEl);
   }
 }
@@ -940,7 +1101,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
     "",
     `${titleBlock(meta, logo)}
      ${heroActions(groups, extra)}
-     ${streamStatusNote(groups)}${preview}
+     ${streamStatusNote(groups)}${providerIssues()}${preview}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${streamPanel(groups)}
      ${creditsRow(meta)}
@@ -967,7 +1128,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
       `<button class="back" data-action="close-episode">${icon("back")}<span>Episodes</span></button>`,
       `${titleBlock(meta, logo, open)}
        ${heroActions(groups, "")}
-       ${streamStatusNote(groups)}${preview}
+       ${streamStatusNote(groups)}${providerIssues()}${preview}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
        ${streamPanel(groups)}`,
     );
@@ -995,7 +1156,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
 
 /** The "More Like This" rail: keyless genre-similar posters, reusing the board's poster card + rail. */
 function moreLikeThis(): string {
-  if (!state || !state.similar.length) return "";
+  if (!state?.similar.length || !state.similarCurrent?.()) return "";
   const cards = state.similar.map((m) => posterCard(m)).join("");
   return `
     <section class="rail-section detail-rail" aria-labelledby="rail-more">
@@ -1132,14 +1293,70 @@ function refreshPrimaryWords(): void {
   else button.removeAttribute("aria-label");
 }
 
+function providerIssues(): string {
+  if (!state || state.streamsLoading || state.torrentCheck || !state.listingCurrent?.() ||
+      !state.groups.some(group => group.issue || group.streams.some(hasArchive))) return "";
+  const { groups, retrying, backups } = state;
+  // A deferred backup can insert before a focused provider. Use its stable installation
+  // slot, never its sorted position or configured address, as the button identity.
+  const slots = new Map<string, number>(), names = new Map<string, number>();
+  addons.forEach(({ transportUrl, manifest }, index) => {
+    if (slots.has(transportUrl)) return;
+    slots.set(transportUrl, index);
+    names.set(manifest.name, (names.get(manifest.name) ?? 0) + 1);
+  });
+  // Keep archive refusals out of ranked rows, keyboard actions and automatic choices.
+  const archives: string[] = [];
+  let count = 0;
+  for (const group of groups) {
+    const slot = slots.get(group.transportUrl);
+    const label = group.addonName + (slot !== undefined && (names.get(group.addonName) ?? 0) > 1 ? " #" + (slot + 1) : "");
+    group.streams.forEach((stream, ordinal) => {
+      if (!hasArchive(stream)) return;
+      if (++count > 20) return;
+      const notice = archiveNotice(stream, ordinal)!;
+      archives.push(`<li>${escapeHtml(label)} · ${notice.ordinal + 1} · ${notice.name} · ${notice.description}</li>`);
+    });
+  }
+  const total = count > archives.length ? `first ${archives.length} of ${count}` : count;
+  const unavailable = archives.length
+    ? `<details class="stream-note"><summary>Unavailable archives (${total})</summary><ul>${archives.join("")}</ul></details>` : "";
+  const issues = groups.map(group => {
+    if (!group.issue) return "";
+    const index = slots.get(group.transportUrl);
+    if (index === undefined) return "";
+    const label = escapeHtml(group.addonName) + ((names.get(group.addonName) ?? 0) > 1 ? ` #${index + 1}` : "");
+    const busy = retrying?.has(group);
+    const text = busy ? `Checking ${label}…` : `${label} · ${escapeHtml(group.issue)} · Retry`;
+    return `<button type="button" class="chip" data-action="retry-provider" data-provider="${index}"
+      aria-disabled="${!!busy || !!backups?.busy}">${text}</button>`;
+  }).join("");
+  return unavailable + (issues ? `<div class="hero-actions" data-provider-issues role="group" aria-label="Source checks">${issues}</div>` : "");
+}
+
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
+  if (state.torrentCheck) {
+    const { path: file, movies } = state.torrentCheck;
+    return `<div class="stream-note" data-torrent-check>
+      ${movies ? `<p>Choose the movie file to play</p>${movies.map(movie =>
+        `<button type="button" class="chip" data-action="choose-movie-file" data-file="${movie.index}">
+          File ${movie.index + 1} · <bdi dir="auto">${escapeHtml(movie.path)}</bdi>${movie.quality ? ` · ${escapeHtml(movie.quality)}` : ""} · ${Math.ceil(movie.length / 1048576)} MiB</button>`).join("")}`
+      : file ? `<p>Check the file before playing this episode</p>
+      <bdi dir="auto">${escapeHtml(file)}</bdi>
+      <button type="button" class="btn-primary" data-action="confirm-torrent-file">Play this file</button>`
+      : `<span role="status">Checking the ${state.openEpisode ? "episode" : "movie"} file…</span>`}
+      <button type="button" class="btn-secondary" data-action="cancel-torrent-file">Cancel</button>
+    </div>`;
+  }
+  if (state.protectionHeld) return `<p class="stream-note" role="status">${PROTECTED_SOURCE_NOTE}</p>`;
   if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
   if (state.bingeHeld && !state.streamsLoading && !qualityHeld(groups)) {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
   if (!groups.length && !state.streamsLoading) {
+    if (state.groups.length && state.groups.every(group => group.issue || group.streams.every(hasArchive))) return "";
     const hidden = countPlayableStreams(state.groups);
     if (hidden > 0) return allHiddenNote(hidden, state.showFiltered);
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
@@ -1162,7 +1379,8 @@ function qualityHeld(groups: RankedGroup[]): boolean {
   return streamCount(groups) > 0 && streamCount(automaticGroups(groups)) === 0;
 }
 
-const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Choose another source.";
+const PROTECTED_SOURCE_NOTE = "This protected source is unavailable here. Choose another source.";
+const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Try again or choose another source.";
 
 /** Why the next episode is waiting on the viewer (see playNextPick). */
 const BINGE_HELD_NOTE =
@@ -1215,6 +1433,7 @@ function sourceList(filtered: RankedGroup[]): string {
   const total = state.showFiltered ? streamCount(listed) : countPlayableStreams(state.groups);
   const settings = getSettings();
   const snapshot: SourceListSnapshot = {
+    routePages: [],
     moves: [],
     rules: sourceRules(settings),
     listed,
@@ -1235,7 +1454,7 @@ function sourceList(filtered: RankedGroup[]): string {
       <button class="chip" data-action="clear-source-search" ${state.sourceSearch.text ? "" : "hidden"}>Clear search</button>
       <span class="source-count small" ${state.sourceListMode === "held" ? "" : 'role="status"'}>${results.count}</span>
     </div>
-    <p id="source-search-help" class="muted small source-help">Every word must match the add-on, release or format. Watch and Quality stay the same.</p>
+    <p id="source-search-help" class="muted small source-help">Every word must match the add-on, release or format. Watch and Quality stay the same. <span class="source-explanation">${escapeHtml(sourceSearchExplanation(state.sourceSearch))}</span></p>
     <div class="source-results">${results.html}</div>`;
 }
 
@@ -1244,6 +1463,7 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
   const field = host.querySelector<HTMLInputElement>(".source-query");
   const results = host.querySelector<HTMLElement>(".source-results");
   const count = host.querySelector<HTMLElement>(".source-count");
+  const explanation = host.querySelector<HTMLElement>(".source-explanation");
   const clear = host.querySelector<HTMLButtonElement>('[data-action="clear-source-search"]');
   const snapshot = owner.renderedSources;
   if (!field || !results || !count || !clear || !snapshot) return;
@@ -1259,14 +1479,15 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
     owner.sourceSearch = sourceSearchQuery(field.value);
     owner.sourcePage = new SourcePage();
     if (sourceRules(getSettings()) !== snapshot.rules) return render();
+    retireBadges();
     const next = sourceResults(snapshot);
     results.innerHTML = next.html;
     // A held episode announces its reason alone until the viewer starts filtering.
     count.setAttribute("role", "status");
     count.textContent = next.count;
+    if (explanation) explanation.textContent = sourceSearchExplanation(owner.sourceSearch);
     clear.hidden = !field.value;
-    badgeSizes?.disconnect();
-    badgeSizes = fitBadges(host);
+    if (badgeFrame === undefined) badgeSizes = fitBadges(host);
   };
   field.addEventListener("input", update);
   field.addEventListener("keydown", (event) => {
@@ -1285,6 +1506,74 @@ function alternativesCurrent(owner: DetailState, snapshot: SourceListSnapshot): 
 
 function alternativesLabel(count: number, open: boolean): string {
   return `${open ? "Hide" : "Show"} ${count} ${count === 1 ? "alternative" : "alternatives"} for this file`;
+}
+
+type Palette = ReturnType<typeof badgePainter>;
+type Decorate = (button: HTMLButtonElement, palette: Palette) => void;
+type RowBadges = { now?: Palette; later?: (key: string, decorate: Decorate) => void };
+
+// Land a complete, playable page first. One frame lets the browser paint the buttons and
+// accept input. The next adds artwork to those same buttons, never recreating the controls.
+function rowBadges(owner: DetailState, snapshot: SourceListSnapshot, settings: ReturnType<typeof getSettings>): RowBadges | null {
+  if (settings[STYLE] !== "plain" && settings[STYLE] !== "tinted") return null;
+  if (typeof window === "undefined" || !window.requestAnimationFrame) return { now: badgePainter(settings) };
+  const host = hostEl, visible = snapshot.visible;
+  const pending = new Map<string, Decorate>();
+  let palette: Palette | undefined;
+  function current() {
+    return host === hostEl && host?.isConnected && owner.renderedSources === snapshot &&
+      snapshot.visible === visible && sourcesCurrent(owner);
+  }
+  function decorate() {
+    if (!current() || !host) return;
+    badgeFrame = undefined;
+    try {
+      decorateBatch(host);
+    } finally {
+      // Another tab's mark change may precede its storage event. Check once per batch,
+      // including a partial pass or failed palette, before the browser can paint.
+      if (host.querySelector("[data-row-marks]") && current()) retireChangedMarks();
+    }
+  }
+  function decorateBatch(host: HTMLElement) {
+    const latest = getSettings();
+    if (latest[STYLE] !== settings[STYLE] || sourceRules(latest) !== snapshot.rules || !owner.listingCurrent?.()) {
+      pending.clear();
+      return;
+    }
+    // Yield between small batches on slower devices. Leave the readable row intact if the
+    // optional palette is unavailable and never issue a second request for the listing.
+    const until = performance.now() + 5;
+    try {
+      palette ??= badgePainter(latest);
+    } catch {
+      pending.clear();
+      return;
+    }
+    // An ownership or settings read can itself cause a redraw with identical row indices.
+    if (!current()) return;
+    for (const button of host.querySelectorAll<HTMLButtonElement>(".source-results .stream")) {
+      const key = button.dataset.group + "-" + button.dataset.index;
+      const job = pending.get(key);
+      if (!job) continue;
+      pending.delete(key);
+      job(button, palette);
+      if (pending.size && performance.now() >= until) {
+        badgeFrame = window.requestAnimationFrame(decorate);
+        return;
+      }
+    }
+    pending.clear();
+    badgeSizes?.disconnect();
+    badgeSizes = fitBadges(host);
+  }
+  return { later(key, job) {
+    pending.set(key, job);
+    if (badgeFrame !== undefined) return;
+    badgeFrame = window.requestAnimationFrame(() => {
+      if (current()) badgeFrame = window.requestAnimationFrame(decorate);
+    });
+  } };
 }
 
 function sourceResults(snapshot: SourceListSnapshot): { count: string; html: string } {
@@ -1339,17 +1628,17 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     filters: state.quickFilters, menu: state.quickMenu, index: scoped });
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
-  const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
+  const paint = rowBadges(state, snapshot, settings);
   const marks = state.marks?.choices() ?? null;
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
   snapshot.preview = undefined;
-  const draw = ({ group, stream, index: at }: SourceRow, alternative = 0) => {
+  const draw = ({ group, stream, index: at }: SourceRow, choices: string[] | null, alternative = 0) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
     if (!filtered) snapshot.preview ??= facts.row;
     return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
-      marks ? personalBadges(marks, facts.row) : "", alternative);
+      choices ? personalBadges(choices, facts.row) : "", alternative);
   };
   const episode = owner.openEpisode;
   const oneVideo = owner.meta && !isSchedule(owner.meta) && (torrentMovie(owner) ||
@@ -1357,7 +1646,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   let currentListing: boolean | undefined;
   const bundles = fileAlternatives(expanded.rows, stream => !!oneVideo && (!kept || kept.has(stream)) &&
     !!linkAvailability(stream) && isWebReady(stream) && shownReleases().verdict(stream) !== "dead" &&
-    (currentListing ??= !!owner.listingCurrent?.()));
+    (currentListing ??= !!owner.listingCurrent?.()), page.pageCount > 1 ? summary : expanded.rows);
   // Alternatives may be displayed with a different add-on's primary row. Put each control
   // after the last visible bundle containing one of that installation's rows, never inside it.
   const lastBundle = new Map<AddonWindow, number>();
@@ -1383,18 +1672,35 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     footers.set(position, (footers.get(position) ?? "") + footer);
   }
 
-  const rows = bundles.map(({ first, alternatives, position: i }) => {
+  snapshot.routePages = [];
+  snapshot.openRoute = undefined;
+  const rows = bundles.map(({ first, alternatives, otherPages, position: i }) => {
     const position = page.first - 1 + i;
     const heading = split && (i === 0 || i === expanded.boundary)
       ? `<h3 class="quality-eyebrow">${i < expanded.boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
-    const primary = heading + draw(first);
+    const primary = heading + draw(first, marks);
     const footer = footers.get(i) ?? "";
-    if (!alternatives.length) return primary + footer;
+    const count = alternatives.length + otherPages.length;
+    if (!count) return primary + footer;
     const id = `file-options-${position}`;
-    return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives"
-      aria-expanded="false" aria-controls="${id}">${alternativesLabel(alternatives.length, false)}</button></div>
+    // Keep distant options out of the initial DOM and page them separately from the source list.
+    const routePage = (requested: number) => {
+      const routes = paginateSourceRows(otherPages, requested);
+      // The viewer can revoke personal marks while this disclosure stays mounted.
+      const currentMarks = owner.marks?.choices() ?? null;
+      const move = (page: number, label: string) => page < 0 || page >= routes.pageCount ? "" :
+        `<button class="chip" data-action="source-route-page" aria-controls="${id}" data-page="${page}">${label}</button>`;
+      return `<div class="source-filter">${move(routes.page - 1, "Previous routes")}
+        <span class="muted small">From other pages · ${routes.first}–${routes.last} of ${routes.total}</span>
+        ${move(routes.page + 1, "Next routes")}</div>` +
+        routes.rows.map((row, n) => draw(row, currentMarks, alternatives.length + routes.first + n)).join("");
+    };
+    const overflow = otherPages.length
+      ? `<div class="streams route-page" data-index="${snapshot.routePages.push(routePage) - 1}"></div>` : "";
+    return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives" data-count="${count}"
+      aria-expanded="false" aria-controls="${id}">${alternativesLabel(count, false)}</button></div>
       <div class="streams" id="${id}" role="group" aria-label="Alternatives for this file" hidden>
-        ${alternatives.map((row, n) => draw(row, n + 1)).join("")}
+        ${alternatives.map((row, n) => draw(row, marks, n + 1)).join("")}${overflow}
       </div>` + footer;
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
@@ -1421,19 +1727,24 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   };
 }
 
+// Preserve the release title and other provider text, without repeating unsupported swarm claims.
+function spokenSourceText(text: string): string {
+  return text.replace(/(?:👤️?[:\t\p{Zs}]*|\bseed(?:er)?s?[\t\p{Zs}]*:[\t\p{Zs}]*|\b(?:seeds|seeders)[\t\p{Zs}]+(?=\d+[\t\p{Zs}]*[|,\/]?[\t\p{Zs}]*(?:peers?|leech(?:ers|es)?)(?![a-z])))[+-]?\d[\d,.\u202f]*(?:e[+-]?\d+|k)?|\b\d[\d,.\u202f]*(?:e[+-]?\d+|k)?[\t\p{Zs}]+(?:seeds|seeders?)\b/giu, " ");
+}
+
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
-function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean,
-  drawn?: ReturnType<typeof sourceBadgeRow>): string {
+function spokenStreamRow(addon: string, torrent: boolean, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean,
+  label: string, description: string, drawn?: ReturnType<typeof sourceBadgeRow>): string {
   const parts = [
     drawn?.quality ?? facts.quality ?? "",
     addon,
-    isTorrent(stream) ? "Torrent" : "",
+    torrent ? "Torrent" : "",
     facts.linkLabel ?? "",
     release ?? "",
     hiddenByFilter ? "Hidden by your filters" : "",
     drawn?.speech ?? spokenRowFacts(facts),
-    stream.name || stream.title || "",
-    stream.description ?? "",
+    spokenSourceText(label),
+    spokenSourceText(description),
   ];
   return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
@@ -1447,7 +1758,7 @@ function torrentMovie(owner: DetailState | null) {
 function presentation(owner: DetailState, stream: Stream, language: string) {
   const prior = owner.presentations.get(stream);
   if (prior?.language === language) return prior;
-  const row = rowFacts(stream, language, { movie: torrentMovie(owner) });
+  const row = rowFacts(stream, language, "live");
   const value = { language, row };
   owner.presentations.set(stream, value);
   return value;
@@ -1458,7 +1769,7 @@ function presentation(owner: DetailState, stream: Stream, language: string) {
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
 function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
-  paint: ReturnType<typeof badgePainter> | null = null, personal = "", alternative = 0): string {
+  paint: RowBadges | null = null, personal = "", alternative = 0): string {
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
@@ -1472,20 +1783,36 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const pills = facts.pills.map((pill) => `<span class="qtag">${escapeHtml(pill)}</span>`).join("");
   const factsLine = facts.factsLine ? `<span class="stream-facts">${escapeHtml(facts.factsLine)}</span>` : "";
   const brief = compact && (!!facts.quality || !!facts.factsLine);
-  const label = stream.name || stream.title;
+  const label = stream.name || stream.title || "";
+  const description = stream.description ?? "";
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
-  const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
-  const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, link + release + filtered) : undefined;
+  const desc = description && !brief ? `<div class="stream-desc">${escapeHtml(description)}</div>` : "";
+  const draw = (palette: Palette) => sourceBadgeRow(facts, !!torrentBadge, palette, badge, torrentBadge, link + release + filtered);
+  const drawn = paint?.now ? draw(paint.now) : undefined;
   const prefix = alternative ? `Alternative ${alternative}` : "";
-  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
-  const markId = `source-marks-${slot}-${index}`;
+  const spoken = (art?: ReturnType<typeof sourceBadgeRow>) => (prefix ? prefix + ", " : "") +
+    spokenStreamRow(group.addon, !!torrentBadge, facts, releaseText, hiddenByFilter, label, description, art);
+  const key = `${slot}-${index}`;
+  const markId = "source-marks-" + key;
   const marks = personal ? `<span class="sb-style" id="${markId}" data-row-marks>${personal}</span>` : "";
+  const details = (art: ReturnType<typeof sourceBadgeRow> | undefined, decorations: string) => `
+        <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${art?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${decorations}</span>
+        ${art?.factsLine ?? factsLine}${name}${desc}`;
+  paint?.later?.(key, (button, palette) => {
+    const text = button.querySelector(".stream-text");
+    if (!text || button.dataset.base !== group.base) return;
+    const art = draw(palette);
+    // Move only the existing mark node. A removed description must never be recreated.
+    const markNode = text.querySelector("[data-row-marks]");
+    text.innerHTML = details(art, "");
+    if (markNode) text.querySelector(".stream-meta")?.appendChild(markNode);
+    text.classList.add("sb-row");
+    button.setAttribute("aria-label", spoken(art));
+  });
   return `
-    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${prefix ? prefix + ", " : ""}${spoken}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${escapeHtml(spoken(drawn))}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
       <span class="stream-icon">${icon("play")}</span>
-      <span class="stream-text${drawn ? " sb-row" : ""}">
-        <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${marks}</span>
-        ${drawn?.factsLine ?? factsLine}${name}${desc}
+      <span class="stream-text${drawn ? " sb-row" : ""}">${details(drawn, marks)}
       </span>
     </button>`;
 }
@@ -1645,7 +1972,7 @@ function trailerYouTubeID(meta: MetaItem): string | undefined {
   // smuggle anything into the iframe src (defense-in-depth on top of encodeURIComponent).
   const YT_ID = /^[A-Za-z0-9_-]{11}$/;
   const candidate =
-    (meta.trailerStreams ?? []).map((s) => s.ytId).find((id) => id && YT_ID.test(id)) ??
+    (meta.trailerStreams ?? []).filter(s => !hasArchive(s)).map((s) => s.ytId).find((id) => id && YT_ID.test(id)) ??
     youTubeID((meta.links ?? []).find((l) => l.category.toLowerCase() === "trailer")?.name ?? "");
   return candidate && YT_ID.test(candidate) ? candidate : undefined;
 }
@@ -1740,17 +2067,114 @@ function openTrailer(youtubeId: string): void {
 
 function closeTrailer(): void {
   hostEl?.querySelector(".trailer-overlay")?.remove();
+  if (state?.desktopRefreshAfterTrailer) {
+    state.desktopRefreshAfterTrailer = false;
+    refreshDesktopSources();
+  }
 }
 
 // ---- Playback wiring ---------------------------------------------------------------------------
 
+function cancelTorrentCheck(owner: DetailState): void {
+  if (!owner.torrentCheck) return;
+  owner.torrentCheck.controller.abort();
+  owner.torrentCheck = undefined;
+  if (state === owner) hostEl?.querySelector("[data-torrent-check]")?.remove();
+}
+
+// Verify before spending the deep link or replacing the current player. A confirmation belongs
+// to the exact file, viewer and listing that rendered it, even across a slow native start.
+async function checkDesktopFile(owner: DetailState, stream: Stream,
+  file: ReturnType<typeof desktop.torrentFile>, how: PlayHow): Promise<void> {
+  cancelTorrentCheck(owner);
+  const video = owner.openEpisode, meta = owner.meta, groups = owner.groups;
+  const reject = () => {
+    cancelTorrentCheck(owner);
+    if (how === "binge") return holdSources(owner, true);
+    owner.torrentRejected = true;
+    render();
+    announceOnPage(TORRENT_FILE_NOTE);
+  };
+  const movie = torrentMovie(owner);
+  if (!meta || meta.id !== owner.id || isSchedule(meta)) return reject();
+  if (movie ? (how !== "viewer" || movie.type !== "movie") :
+      (!file || !video || !isSeries(owner.type) || !isSeries(meta.type) || owner.liveEpisodes.has(video))) return reject();
+  const action = detailActionToken, token = currentPlayToken();
+  const identity = () => JSON.stringify([meta.id, meta.type, !!torrentMovie(owner), "fileIdx" in stream,
+    stream.infoHash, stream.fileIdx, stream.sources, stream.url, stream.ytId,
+    stream.externalUrl, stream.name, stream.title, stream.description, stream.behaviorHints, sourceRules(getSettings())]);
+  const original = identity();
+  const sameRow = () => !hasArchive(stream) && state === owner && owner.openEpisode === video && owner.groups === groups &&
+    owner.meta === meta && groups.some(group => group.streams.includes(stream)) && owner.sourcesCurrent?.() &&
+    owner.listingCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()) && identity() === original;
+  if (!sameRow()) return reject();
+  const check: NonNullable<DetailState["torrentCheck"]> = { controller: new AbortController() };
+  owner.torrentCheck = check;
+  owner.torrentRejected = false;
+  render();
+  const retained = () => {
+    if (owner.torrentCheck !== check) return false;
+    if (action === detailActionToken && token === currentPlayToken() && sameRow()) return true;
+    cancelTorrentCheck(owner);
+    return false;
+  };
+  const signal = check.controller.signal;
+  const proof = file && video ? await desktop.checkEpisodeFile(file, video, signal, stream.behaviorHints?.filename, stream.title) : null;
+  const choices = movie ? await desktop.checkMovieFiles(stream, movie, signal) : proof ? [proof] : [];
+  if (!retained()) return;
+  if (!choices.length) return reject();
+  const start = async (choice: desktop.CheckedTorrentFile) => {
+    if (!retained()) return;
+    const selected = desktop.torrentFile({ ...stream, fileIdx: choice.index });
+    if (!selected || !choice.permits(selected, video?.id ?? meta.id)) return reject();
+    owner.torrentCheck = undefined;
+    hostEl?.querySelector("[data-torrent-check]")?.remove();
+    await playStream(stream, how, null, undefined, {
+      ...choice, permits: (next, id) => !!sameRow() && choice.permits(next, id),
+    });
+  };
+  if (choices.length === 1 && !choices[0].needsChoice) return start(choices[0]);
+  if (how !== "viewer") return reject();
+  if (movie) check.movies = choices;
+  else check.path = choices[0].path;
+  check.confirm = async index => {
+    const choice = movie ? choices.find(row => String(row.index) === index) : choices[0];
+    if (choice) await start(choice);
+  };
+  renderFocusing({ action: movie ? "choose-movie-file" : "confirm-torrent-file" });
+}
+
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
-async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number): Promise<void> {
+async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
+  checkedFile?: desktop.CheckedTorrentFile): Promise<void> {
+  if (hasArchive(stream)) return;
   const owner = state;
+  // Add-on declarations can veto playback, never grant it. Check before resolving
+  // a desktop file, spending a link position or disturbing an existing selection.
+  if (declaresProtection(stream)) {
+    if (!owner) return;
+    if (how === "binge") return holdSources(owner, "protected");
+    cancelTorrentCheck(owner);
+    owner.protectionHeld = true;
+    render();
+    return;
+  }
+  if (owner) owner.protectionHeld = false;
   const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
-  const file = torrent ? desktop.torrentFile(stream, movie) : null;
+  const file = torrent ? desktop.torrentFile(checkedFile ? { ...stream, fileIdx: checkedFile.index } : stream) : null;
+  // The exact listing now belongs to file verification and playback. Retire background
+  // lookups before the first await, including the gap before the native player takes over.
+  if (owner && (owner.retrying?.size || owner.backups?.busy)) {
+    ++streamReqToken;
+    owner.retrying = undefined;
+    if (owner.backups) owner.backups.busy = false;
+    render();
+  }
+  if (torrent && owner && !checkedFile && (movie || file)) {
+    return checkDesktopFile(owner, stream, file, how);
+  }
   if (torrent && !file) {
     if (owner) {
       owner.torrentRejected = true;
@@ -1794,6 +2218,8 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
     await playNative(file, title, {
+      checkedFile,
+      canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
       startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta
         ? {
@@ -1830,7 +2256,8 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // for that URL supplies its facts and identity, and it is tried only once.
   const byUrl = new Map<string, Stream>([[stream.url, stream]]);
   for (const candidate of playbackFallbacks(chainGroups, getSettings().sourceOrder, releases(), getSettings().preferKeywords)) {
-    if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url)) byUrl.set(candidate.url, candidate);
+    if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url) &&
+        !declaresProtection(candidate)) byUrl.set(candidate.url, candidate);
   }
   const fallbacks = [...byUrl.keys()];
   const retry = owner && !kids ? badSourceAutoRetrySetting(profileID, nativeBinding) : null;
@@ -1897,17 +2324,35 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   };
   const next = episode && !kids ? nextEpisode(episode) : null;
   const meta = state?.meta;
+  // A removed installation or a viewer round trip retires delayed caption choices.
+  const subtitleChoiceCurrent = owner && meta && meta.id === owner.id && meta.type === owner.type && !kids &&
+      !liveProgramme && (meta.type === "movie" || (meta.type === "series" && episode))
+    ? () => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
+      !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() : undefined;
 
   // Start playback SYNCHRONOUSLY inside the click's user-activation window: any `await` between the click and
   // play() (e.g. fetching skip segments) consumes the gesture, so the browser rejects unmuted autoplay and
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
+  const providers = liveProgramme ? groupsAtPlay?.filter(group => group.streams.includes(stream)) : undefined;
+  const provider = providers?.length === 1 ? providers[0].transportUrl : undefined;
+  const station = liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined &&
+    startSeconds === undefined && meta && owner?.id === meta.id && owner.type === meta.type ? owner.liveChannel : undefined;
+  const currentStation = () => current() && owner && owner.meta === meta && owner.groups === groupsAtPlay &&
+    !owner.streamsLoading && owner.sourcesCurrent?.() && owner.listingCurrent?.();
+  let stationConfirmed = false;
+  // Series projection rejects mismatched public chapter IDs. A partial episode can still play,
+  // but must never start a movie lookup or borrow another episode's timing.
+  const readTiming = !!meta && !liveProgramme && current() && !!owner && owner.id === meta.id && owner.type === meta.type &&
+    ((meta.type === "movie" && !episode) ||
+      (meta.type === "series" && !!episode && episode.season !== undefined && episode.episode !== undefined));
   const playing = play(stream.url, title, {
-    live: liveProgramme,
-    liveChannel: owner?.liveChannel && meta && owner.id === meta.id && owner.type === meta.type &&
-      liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined && startSeconds === undefined
-      ? step => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
-          owner.sourcesCurrent?.() && owner.listingCurrent?.() ? owner.liveChannel?.(step) : undefined
+    preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
+    skipTimingPending: readTiming,
+    liveProgramme: provider && station?.programme
+      ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
+    live: liveProgramme,
+    liveChannel: station ? step => currentStation() ? station(step) : undefined : undefined,
     item: meta
       ? {
           id: meta.id,
@@ -1919,14 +2364,29 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       : undefined,
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
-    // The original listing carries the add-on and viewer generation. A removed provider
-    // or a profile round trip retires only series memory, without interrupting the video.
-    seriesSubtitleCurrent: owner && meta?.type === "series" && meta.id === owner.id && episode && !liveProgramme && !kids
-      ? () => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
-        !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() : undefined,
+    subtitleChoiceCurrent,
+    streamSubtitles: subtitleChoiceCurrent && groupsAtPlay ? (url, indexed) => {
+      const row = byUrl.get(url);
+      return row?.url === url && subtitleChoiceCurrent()
+        ? streamSubtitleChoices(row, groupsAtPlay, addons, indexed) : [];
+    } : undefined,
+    seriesSubtitleCurrent: meta?.type === "series" ? subtitleChoiceCurrent : undefined,
     fallbacks,
     badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
+    receiverEligible: owner && meta && !kids ? url => {
+      const row = byUrl.get(url);
+      // Unknown transport fields may carry credentials, a license, or a proxy requirement
+      // before the browser reports an encrypted track. Leave those files with the local player.
+      if (!row || hasArchive(row) || row.url !== url || !current() || owner.meta !== meta || owner.groups !== groupsAtPlay ||
+          owner.streamsLoading || !owner.sourcesCurrent?.() || !owner.listingCurrent?.() ||
+          Object.keys(row).some(key => !["url", "name", "title", "description", "behaviorHints"].includes(key))) return false;
+      const hints = row.behaviorHints;
+      if (hints !== undefined && (!hints || typeof hints !== "object" || Array.isArray(hints) ||
+          (hints.notWebReady !== undefined && hints.notWebReady !== false) ||
+          Object.keys(hints).some(key => !["filename", "bingeGroup", "notWebReady", "videoHash", "videoSize"].includes(key)))) return false;
+      return owner.groups.some(group => group.streams.includes(row));
+    } : undefined,
     // A media address alone can belong to different rows. Keep the installation and file
     // description private and require the same unique row throughout this play.
     momentSource: owner && meta && !kids && !liveProgramme ? url => {
@@ -1947,7 +2407,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       };
       return { identity, current: () => {
         if (!current() || owner.meta !== meta || owner.groups !== groupsAtPlay || owner.streamsLoading ||
-            !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || row.url !== url || describe() !== identity) return false;
+            !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || hasArchive(row) || row.url !== url || describe() !== identity) return false;
         if (unique === undefined) {
           const mounted = address(url);
           unique = !!mounted && owner.groups.filter(g => g.transportUrl === base).length === 1 &&
@@ -2013,9 +2473,40 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       if (current() && automatic() && token === currentPlayToken()) prepareNextEpisode(owner, next,
         () => token === currentPlayToken() && ownsProfile(), () => automatic() ? watched : null);
     } : undefined,
+    onPreloadNextEpisode: owner && episode && next && next !== "choose" && !liveProgramme ? async () => {
+      const active = () => state === owner && token === currentPlayToken() && ownsProfile() && automatic() &&
+        !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && owner.meta === meta &&
+        !owner.liveEpisodes.has(next) && nextEpisode(episode) === next;
+      if (!current() || !active() || !watched?.height) return null;
+      prepareNextEpisode(owner, next, () => token === currentPlayToken() && ownsProfile(), () => automatic() ? watched : null);
+      const lookup = owner.preparing;
+      if (lookup?.episodeId === next.id) await lookup.promise;
+      const ready = owner.prepared;
+      if (!ready || ready.episodeId !== next.id || !current() || !active()) return null;
+      const eligible = () => ready.request.current() && preparedFresh(ready.at, Date.now()) &&
+        (!ready.request.more || ready.request.more.sufficient());
+      if (!eligible()) return null;
+      const row = nextStream(ready.groups, watched);
+      if (!row?.url || row.externalUrl || row.ytId || row.infoHash || row.behaviorHints?.notWebReady ||
+          isTorrent(row) || hasArchive(row) || declaresProtection(row)) return null;
+      const url = row.url;
+      // Use the same row object before and after Detail transfers the prepared listing. A new
+      // listing (even one with the same URL), profile, episode, audio or picture invalidates it.
+      const { height, floor } = watched;
+      const retained = () => state === owner && token === currentPlayToken() && !audioChanged &&
+        owner.sourcesCurrent !== undefined && watched?.height === height && watched.floor === floor && allowAutomaticPlayback();
+      return { row, url, episodeId: next.id, retained, current: () =>
+        active() && eligible() && row.url === url && nextStream(ready.groups, watched) === row &&
+        ((owner.openEpisode === episode && owner.prepared === ready) ||
+         (owner.openEpisode === next && owner.groups === ready.groups)) };
+    } : undefined,
     onSourceOutcome: (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
       const played = byUrl.get(url);
+      if (station && !stationConfirmed && outcome.kind === "played" && played && currentStation()) {
+        stationConfirmed = true;
+        station.confirmPlayback?.();
+      }
       rememberSourceOutcome(played, outcome);
       if (outcome.kind === "failed") watched = null;
       else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched);
@@ -2027,13 +2518,38 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // and fed into the live player once resolved. The session token guards against a stale fetch from a prior
   // title landing on the source now playing. Fail-soft: no segments simply means no Skip button.
   const token = currentPlayToken();
-  if (meta) {
+  if (meta && readTiming) {
     void fetchSkipSegments(meta.id, episode?.season, episode?.episode)
-      .then((segs) => setSkipSegments(token, segs))
+      .then((segs) => {
+        if (current() && token === currentPlayToken() && owner?.meta === meta) setSkipSegments(token, segs);
+      })
       .catch(() => undefined);
   }
 
   await playing;
+}
+
+// Only explicit protection fields matter. Names, signed links and container
+// extensions do not describe the rights of a particular source.
+function declaresProtection(row: Stream): boolean {
+  for (const entry of [row, row.behaviorHints]) {
+    if (!entry) continue;
+    for (const [name, value] of Object.entries(entry)) {
+      const key = name.replace(/[_-]/g, "").toLowerCase();
+      if (/^(?:is)?(?:drm(?:protected)?|protected|encrypted)$/.test(key)) {
+        if (value !== false) return true;
+      } else if (key === "drmfree") {
+        if (value !== true) return true;
+      } else if (key === "license" || key === "licence") {
+        // Allow ordinary text attribution, never a structured policy or licence endpoint.
+        if (typeof value !== "string" || /^https?:\/\//i.test(value.trim())) return true;
+      } else if (key.startsWith("drm") || /^(?:contentprotection|protection|keysystems?|widevine|fairplay|playready|clearkey|pssh)$/.test(key) ||
+                 /^(?:encryption|protection)scheme$/.test(key) || /^licen[cs]e(?:type|server|(?:server)?(?:url|uri|key|headers?))$/.test(key)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** The episode that follows `current` in play order (next episode this season, else first of the next
@@ -2079,7 +2595,8 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
   if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) return;
   if (owner.preparing?.episodeId === next.id && owner.preparing.request.current()) return;
   const from = owner.openEpisode;
-  const active = (): boolean => state === owner && owner.preparing?.promise === lookup && current() &&
+  let lookup: Promise<StreamGroup[] | null> | undefined;
+  const active = (): boolean => state === owner && (!lookup || owner.preparing?.promise === lookup) && current() &&
     !!owner.sourcesCurrent?.() && (owner.openEpisode === from || owner.openEpisode === next);
   const request = streamLookup(addonOrder(addons, "stream"), fetchStreams, owner.type, next.id,
     owner.meta, next, owner.liveEpisodes.has(next), active, watched);
@@ -2090,7 +2607,7 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     if (groups?.some((group) => group.streams.length > 0)) owner.prepared = { episodeId: next.id, groups, at: Date.now(), request };
     return groups;
   };
-  const lookup: Promise<StreamGroup[] | null> = request.promise.then(settle, () => settle(null));
+  lookup = request.promise.then(settle, () => settle(null));
   owner.preparing = { episodeId: next.id, promise: lookup, request };
 }
 
@@ -2106,6 +2623,7 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   if (ready.request.more && !ready.request.more.sufficient()) return false;
   owner.prepared = null;
   streamReqToken++; // an older lookup must not replace these
+  owner.retrying = undefined;
   owner.groups = ready.groups;
   owner.listingCurrent = ready.request.current;
   owner.backups = ready.request.more;
@@ -2124,6 +2642,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (!lookup && owner.prepared?.episodeId !== episodeId) return refresh();
   const token = ++streamReqToken;
   owner.streamsLoading = true;
+  owner.retrying = undefined;
   owner.sourcePage = new SourcePage();
   owner.groups = [];
   render();
@@ -2147,10 +2666,10 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (more && !more.sufficient()) {
     if (!active()) return false;
     if (!fresh()) return refresh();
-    groups = await more.load();
+    groups = await more.load(groups, () => active() && fresh());
     if (!active()) return false;
     if (!fresh()) return refresh();
-    more = groups.length === ready.groups.length ? { ...more, retry: true } : undefined;
+    more = groups.some(group => group.streams.length && !ready.groups.includes(group)) ? undefined : { ...more, retry: true };
   }
   owner.groups = groups;
   owner.listingCurrent = ready.request.current;
@@ -2160,14 +2679,18 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   return true;
 }
 
+function nextStream(groups: StreamGroup[], watched: WatchedSource | null): Stream | undefined {
+  if (!watched || !allowAutomaticPlayback()) return undefined;
+  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+  return bingePick(continuityGroups(groups), watched, preferredQuality, sourceOrder, releases(), preferKeywords);
+}
+
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
  *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
 async function playNextPick(owner: DetailState, watched: WatchedSource | null): Promise<void> {
   if (state !== owner) return;
-  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  const top = watched && allowAutomaticPlayback()
-    ? bingePick(continuityGroups(), watched, preferredQuality, sourceOrder, releases(), preferKeywords) : undefined;
+  const top = nextStream(owner.groups, watched);
   if (top && watched) return playStream(top, "binge", watched);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
@@ -2175,9 +2698,10 @@ async function playNextPick(owner: DetailState, watched: WatchedSource | null): 
   holdSources(owner, unresolved);
 }
 
-function holdSources(owner: DetailState, unresolved = false): void {
+function holdSources(owner: DetailState, unresolved: boolean | "protected" = false): void {
   if (state !== owner) return;
-  owner.torrentRejected = unresolved;
+  owner.torrentRejected = unresolved === true;
+  owner.protectionHeld = unresolved === "protected";
   owner.limitPerAddon = false;
   owner.separate = null;
   const player = unresolved && isPlayerOpen() ? document.getElementById("player") : null;
@@ -2198,7 +2722,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
     const note = document.createElement("p");
     note.setAttribute("role", "status");
     note.className = "pl-source-note";
-    note.textContent = "This torrent does not identify a playable file. Go back and choose another source.";
+    note.textContent = owner.protectionHeld ? PROTECTED_SOURCE_NOTE : "This torrent does not identify a playable file. Go back and choose another source.";
     player.appendChild(note);
     setTimeout(() => note.remove(), 5000);
     render();
@@ -2207,7 +2731,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
   renderFocusing({ action: "play-stream" });
   // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
   if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
-  announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
+  if (!owner.protectionHeld) announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
     qualityHeld(rankedFiltered(shownReleases())) ? QUALITY_HELD_NOTE : BINGE_HELD_NOTE);
 }
 

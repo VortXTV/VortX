@@ -24,6 +24,10 @@ struct SubtitleLoadDecision: Equatable {
     let visible: Bool
     let external: ExternalFallback
     let source: Source
+    /// A forced file with no reliable identity still vetoes recovery by a reused download URL.
+    struct ForcedFile: Equatable { let installation: String? }
+    var forcedFile: ForcedFile? = nil
+    var forcedInstallation: String? { forcedFile?.installation }
 }
 
 /// Per-series subtitle continuity. The viewer's remembered choice wins over the global policy (an explicit Off
@@ -39,6 +43,12 @@ enum SeriesSubtitleContinuity {
             }
             return SubtitleLoadDecision(track: chainCandidate?.id ?? -1, visible: false,
                                         external: .policy, source: .policy)
+        }
+        if memory.enabled && memory.kind == .addon && memory.forced {
+            // Missing or unverified installation evidence must never turn signs into full dialogue.
+            let installation = memory.language == nil ? nil : memory.forcedInstallation
+            return SubtitleLoadDecision(track: -1, visible: false, external: .none, source: .seriesMemory,
+                                        forcedFile: .init(installation: installation))
         }
         let remembered = memory.language.flatMap {
             rememberedTrack(subtitles, language: $0, forced: memory.forced, reject: p.rejectTerms)
@@ -69,7 +79,7 @@ enum SeriesSubtitleContinuity {
             return SubtitleLoadDecision(track: remembered.id, visible: true, external: external, source: .seriesMemory)
         }
         // The remembered language is not embedded in this release: fetch it from an add-on or the community pool.
-        // Forced subtitles are a container property, never offered externally.
+        // An embedded forced pick stays embedded-only.
         return SubtitleLoadDecision(track: chainCandidate?.id ?? -1, visible: false,
                                     external: memory.forced ? .none : .language(language), source: .seriesMemory)
     }
@@ -98,6 +108,25 @@ enum SeriesSubtitleContinuity {
         case let .language(language): return [language]
         case .policy: return policyWants() ? policyLanguages : nil
         }
+    }
+
+    /// Only a previously listed add-on may fill this gap. This is never a request for a community lookup.
+    static func installedDialogueLanguages(_ fallback: SubtitleLoadDecision.ExternalFallback, audio: [MPVTrack],
+                                           subtitles: [MPVTrack], preferences: TrackPreferences,
+                                           episodeAudioLanguage: String? = nil) -> [String]? {
+        // Evaluate the existing audio policy without treating a signs-only track as dialogue.
+        var policy = preferences
+        if let episodeAudioLanguage { policy.audioLanguages = [episodeAudioLanguage] }
+        guard fallback == .policy,
+              TrackSelector.wantsExternalSubtitle(audio: audio, subtitles: [], preferences: policy) else { return nil }
+        let matches = subtitles.filter { track in
+            track.isSelectable && !TrackSelector.isRejected(track, preferences.rejectTerms) &&
+                preferences.subtitleLanguages.contains { TrackSelector.matches(track.lang, $0) }
+        }
+        guard !matches.isEmpty, matches.allSatisfy({ track in
+            track.forced || track.title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
+        }) else { return nil }
+        return preferences.subtitleLanguages
     }
 
     /// A track in the remembered language of the remembered kind (forced or full). Prefers a title the reject

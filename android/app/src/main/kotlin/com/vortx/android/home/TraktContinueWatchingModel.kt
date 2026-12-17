@@ -9,12 +9,12 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.PreferredEpisode
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.Instant
 
 /** A separately-owned, read-only Trakt paused-playback row. It never alters engine progress. */
 internal const val TRAKT_CONTINUE_WATCHING_CATALOG_ID = "vortx.home.traktContinueWatching"
@@ -36,7 +36,7 @@ internal interface TraktContinueWatchingSource {
     fun sessionEpoch(): Long?
     fun toggleRevision(): Long
     fun isEnabled(): Boolean
-    suspend fun fetch(expectedEpoch: Long): Result<List<MetaItem>>
+    suspend fun fetch(expectedEpoch: Long, window: ContinueWatchingWindow, nowMillis: Long): Result<List<MetaItem>>
 }
 
 /** Complete, exact-session snapshot; failed refreshes retain the last successful snapshot. */
@@ -48,11 +48,14 @@ internal class TraktContinueWatchingModel(
     private var receipt: TraktContinueWatchingReceipt? = null
     private var revision = 0L
     private var lastSuccessAt: Long? = null
+    private var artworkWindow: ContinueWatchingWindow? = null
     private var cached: List<MetaItem> = emptyList()
     private var errorMessage: String? = null
 
     /** Network/artwork work runs outside [stateLock], so [clear] invalidates immediately. */
-    suspend fun refresh(allowOwner: Boolean): TraktContinueWatchingRefresh {
+    suspend fun refresh(allowOwner: Boolean, window: ContinueWatchingWindow = ContinueWatchingWindow.ITEMS_20): TraktContinueWatchingRefresh {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         val plan = synchronized(stateLock) {
             val before = cached
             val current = sourceReceipt()
@@ -61,9 +64,13 @@ internal class TraktContinueWatchingModel(
                 return@synchronized RefreshPlan.Immediate(snapshotLocked(before, current))
             }
             if (receipt != current) resetLocked(current)
-            if (lastSuccessAt?.let { nowMillis() - it < REFRESH_INTERVAL_MS } == true) {
+            if (artworkWindow == window && lastSuccessAt?.let { nowMillis() - it in 0 until REFRESH_INTERVAL_MS } == true) {
                 return@synchronized RefreshPlan.Immediate(snapshotLocked(before, current))
             }
+            // A second fetch in the same login supersedes the first, including late failures.
+            revision += 1
+            artworkWindow = window
+            lastSuccessAt = null
             RefreshPlan.Fetch(
                 receipt = current,
                 revision = revision,
@@ -73,8 +80,9 @@ internal class TraktContinueWatchingModel(
 
         if (plan is RefreshPlan.Immediate) return plan.refresh
         val fetchPlan = plan as RefreshPlan.Fetch
-        val response = source.fetch(requireNotNull(fetchPlan.receipt.sessionEpoch))
+        val response = source.fetch(requireNotNull(fetchPlan.receipt.sessionEpoch), window, nowMillis())
         return synchronized(stateLock) {
+            context.ensureActive()
             val current = sourceReceipt()
             val sourceStillMatches = source.isEnabled() && current == fetchPlan.receipt
             if (revision != fetchPlan.revision || receipt != fetchPlan.receipt || !sourceStillMatches) {
@@ -116,6 +124,7 @@ internal class TraktContinueWatchingModel(
     private fun resetLocked(nextReceipt: TraktContinueWatchingReceipt?) {
         revision += 1
         receipt = nextReceipt
+        artworkWindow = null
         lastSuccessAt = null
         cached = emptyList()
         errorMessage = null
@@ -155,17 +164,19 @@ private object TraktPlaybackSource : TraktContinueWatchingSource {
     override fun toggleRevision(): Long = ScrobbleService.toggleChanges.value
     override fun isEnabled(): Boolean = sessionEpoch() != null
 
-    override suspend fun fetch(expectedEpoch: Long): Result<List<MetaItem>> = preservingCancellation {
+    override suspend fun fetch(expectedEpoch: Long, window: ContinueWatchingWindow, nowMillis: Long): Result<List<MetaItem>> = preservingCancellation {
         val movies = TraktAuth.sessionBoundGet("/sync/playback/movies?extended=full", expectedEpoch)
             ?: error("Trakt session changed")
         val episodes = TraktAuth.sessionBoundGet("/sync/playback/episodes?extended=full", expectedEpoch)
             ?: error("Trakt session changed")
         check(movies.status in 200..299) { "Trakt movies HTTP ${movies.status}" }
         check(episodes.status in 200..299) { "Trakt episodes HTTP ${episodes.status}" }
-        val seeds = foldTraktContinueWatching(
-            JSONArray(movies.body).toObjects() + JSONArray(episodes.body).toObjects(),
-        )
-        coroutineScope { seeds.map { seed -> async { TraktPlaybackArtwork.resolve(seed) } }.awaitAll() }
+        withContext(Dispatchers.Default) {
+            val seeds = foldTraktContinueWatching(
+                JSONArray(movies.body).toObjects() + JSONArray(episodes.body).toObjects(),
+            )
+            continueWatchingArtwork(seeds, window, nowMillis, ::traktContinueWatchingFallback, TraktPlaybackArtwork::resolve)
+        }
     }
 }
 
@@ -182,13 +193,15 @@ internal data class TraktContinueWatchingSeed(
     val episode: Int? = null,
     val episodeName: String? = null,
     val aliases: Set<String> = emptySet(),
-)
+) {
+    val activityAtMillis = parseContinueWatchingActivity(pausedAt)
+}
 
 /** Newest valid pause wins; exact type/id duplicates cannot produce duplicate cards. */
 internal fun foldTraktContinueWatching(rows: List<JSONObject>): List<TraktContinueWatchingSeed> {
     return dedupeContinueWatchingSeeds(rows.mapNotNull(::traktSeed),
         aliases = { it.aliases.ifEmpty { setOf("${it.type.id}|${it.id}") } },
-        comparator = compareByDescending { seed: TraktContinueWatchingSeed -> parseContinueWatchingActivity(seed.pausedAt) }
+        comparator = compareByDescending { seed: TraktContinueWatchingSeed -> seed.activityAtMillis }
             .thenBy { it.id })
 }
 
@@ -246,7 +259,7 @@ internal object TraktPlaybackArtwork {
 /** Builds the remote read-only card before artwork enrichment; it deliberately has no local resume value. */
 internal fun traktContinueWatchingFallback(seed: TraktContinueWatchingSeed) = MetaItem(
     id = seed.id, type = seed.type, name = seed.name, progress = (seed.progress / 100f).coerceIn(0f, 1f),
-    continueWatchingActivityAtMillis = parseContinueWatchingActivity(seed.pausedAt),
+    continueWatchingActivityAtMillis = seed.activityAtMillis,
     preferredEpisode = if (seed.type == MediaType.SERIES && seed.season != null && seed.episode != null) {
         PreferredEpisode(season = seed.season, episode = seed.episode)
     } else {

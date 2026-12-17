@@ -50,6 +50,9 @@ internal fun SourceSearchField(
         } else null,
         label = { Text(stringResource(R.string.source_search_placeholder), maxLines = 1, overflow = TextOverflow.Ellipsis) },
         placeholder = { Text(stringResource(R.string.source_search_hint), style = VortXTheme.type.body, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingText = if (query.isActive) {
+            { Text(query.explanation, color = colors.textSecondary) }
+        } else null,
         singleLine = true,
         textStyle = VortXTheme.type.body,
         keyboardOptions = KeyboardOptions(

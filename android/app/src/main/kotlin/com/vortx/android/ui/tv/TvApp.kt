@@ -352,10 +352,13 @@ fun TvApp(
                 }
             }
         }
-        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return
+            val selected = vm.channelVisit(item, detailGeneration, stationKey) ?: return
+            if (!vm.admitsChannel(selected, item)) return
+            val previous = detailGeneration
             openDetail(item)
-            liveVisit = vm.channelVisit(item, detailGeneration)
+            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
         }
         fun openLibraryPlay(item: MetaItem, randomPlay: Boolean = false, providerGesture: (() -> Boolean)? = null) {
             if (fileRecoveryPausedNow()) return
@@ -417,6 +420,24 @@ fun TvApp(
             }
         }
 
+        val listHost = LocalTvListHost.current
+        val listToken = listHost?.listToken
+        LaunchedEffect(listToken, pickerRoster, showPicker, pickerUnavailable, pickerFileRecoveryPaused) {
+            if (listToken == null || listHost == null || showPicker || pickerUnavailable || pickerFileRecoveryPaused ||
+                pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true) return@LaunchedEffect
+            val target = app.tvLists?.resolve(listToken)
+            if (listHost.listToken != listToken) return@LaunchedEffect
+            listHost.listToken = null
+            if (target == null || fileRecoveryPausedNow() || !app.isPickerRosterCurrent(syncManager, pickerRoster) ||
+                !target.current()) return@LaunchedEffect
+            playing = null
+            playingMeta = null
+            importedCollectionsEntry = null
+            showingPlaybackQueueFor = null
+            autoAdvanceStreak[0] = 0
+            openDetail(target.item)
+        }
+
         LaunchedEffect(deepLinkEvent, pickerRoster) {
             val event = deepLinkEvent ?: return@LaunchedEffect
             // The picker and any PIN come first, under the account roster that is current now.
@@ -467,7 +488,12 @@ fun TvApp(
         // progress tick + Player unload) still completes after the player leaves composition -- the same
         // reason the phone shell uses an app-scoped coroutine for this.
         val appScope = rememberCoroutineScope()
-        val playbackSessions = remember(repo, appScope) { PlaybackSessionLifecycle(repo, appScope) }
+        val playbackSessions = remember(repo, appScope, appContext) {
+            PlaybackSessionLifecycle(repo, appScope) {
+                android.widget.Toast.makeText(appContext, com.vortx.android.R.string.playback_save_unconfirmed,
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
 
         // Player is the topmost layer. When a source resolves to a [Playable] it covers Home/Detail and back
         // returns to the detail page underneath. The begin/report/end-playback-session calls mirror
@@ -514,6 +540,7 @@ fun TvApp(
                         playerDetail.name,
                         playerDetail.preferredEpisode,
                         playerDetail.continueWatchingAdmission,
+                        liveStation = liveVisit?.selectionFor(detailGeneration, playerDetail),
                     ),
                     appContext = appContext,
                 ),
@@ -648,6 +675,7 @@ fun TvApp(
         }
 
         if (playable != null) {
+            playerVm?.let { com.vortx.android.ui.components.MovieFileDialog(it.movieFiles) }
             // The player is a separate early-return branch, so it must enter the TV Material scope here
             // rather than inheriting the browse shell's scope below. This keeps TV focus surfaces and their
             // pressed/selected locals available without changing the phone PlayerScreen host.
@@ -665,6 +693,9 @@ fun TvApp(
                 // begin executes -- any profile/account/principal/revision change in between fails
                 // closed instead of retargeting the session.
                 TvPlaybackHistorySession(historyIdentity, playbackSessions, historyOwnerToken)
+            }
+            DisposableEffect(historyIdentity, playerVm) {
+                onDispose { playerVm?.recordLastStreamProgress(playbackHistory.lastProgress, force = true) }
             }
             val playerSourceState = if (playerVm != null) {
                 playerVm.streams.collectAsStateWithLifecycle().value
@@ -757,7 +788,7 @@ fun TvApp(
                         playerVm.clearPlayback()
                         retryingSource = false
                         playing = if (manualSourcePick) {
-                            state.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
+                            state.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                         } else state.playable
                         manualSourcePick = false
                     }
@@ -808,7 +839,7 @@ fun TvApp(
                     onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && !fileRecoveryPausedNow() },
                     ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && !advancingEpisode &&
                         episodeHandoffRequest == null && showingPlaybackQueueFor == null },
-                    open = ::openLiveItem,
+                    open = { vm, item -> openLiveItem(vm, item, null) },
                 ),
                 queueCount = visibleQueueState?.entries?.size ?: 0,
                 onShowQueue = visibleQueueState?.let { {
@@ -866,13 +897,13 @@ fun TvApp(
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission, automatic ->
+                    { episodeId, playAdmission, automatic, advance ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         val sequence = ++episodeResolveSequence
                         advancingEpisode = true
-                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic) } finally {
+                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance) } finally {
                             if (sequence == episodeResolveSequence) advancingEpisode = false
                         }
                     }
@@ -885,6 +916,11 @@ fun TvApp(
                     cancelPreload()
                     if (ownsReplacement()) launchedPlayerViewModel?.notePlaybackAudioIntent(intent)
                 },
+                onServerSourceSwitched = { replacement, acceptedRevision ->
+                    if (ownsReplacement()) {
+                        historyIdentity = advancePlayerEpisodeHistory(historyIdentity, replacement, acceptedRevision)
+                    }
+                },
                 onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                     autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
                     historyIdentity = advancePlayerEpisodeHistory(
@@ -892,6 +928,9 @@ fun TvApp(
                         replacement = replacement,
                         acceptedRevision = acceptedRevision,
                     )
+                },
+                onSourcePresented = { video, progressOwner ->
+                    if (ownsReplacement()) playerVm?.confirmPresentedSource(video, progressOwner)
                 },
                 onBingeDimensions = { video, width, height ->
                     if (playing === playable && launchedPlayerViewModel === playerVm && launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken) {
@@ -973,6 +1012,7 @@ fun TvApp(
                 },
                 onProgress = { point ->
                     playbackHistory.report(point)
+                    if (ownsReplacement()) playerVm?.recordPlaybackProgress(point)
                 },
                 // TV player additions: the per-stream Share QR (a magnet for a torrent, else the raw URL) and
                 // the 10-foot audio/subtitle language + forced-policy sheets and hidden-chrome D-pad skip pill.
@@ -1067,6 +1107,7 @@ fun TvApp(
                                 current.name,
                                 current.preferredEpisode,
                                 current.continueWatchingAdmission,
+                                liveStation = liveVisit?.selectionFor(detailGeneration, current),
                             ),
                             appContext = appContext,
                         ),

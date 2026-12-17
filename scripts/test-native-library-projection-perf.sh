@@ -120,7 +120,7 @@ assert.ok(!member(current, 'private func isoTimestamp(').includes('ISO8601DateFo
 function verifyMembershipSource(source) {
   const publication = member(source, 'private func publish('), stateFields = member(source, 'private func stateFields('), close = member(source, 'func close(');
   assert.ok(publication.includes('library: metadataLibraryMembership') && !publication.includes('values["library"]'), 'Metadata publication must never use the filtered screen catalog');
-  assert.ok(stateFields.includes('let membership = VortxLibraryMembership(projected)') && stateFields.includes('metadataLibraryMembership = membership'), 'Full acknowledged projection replaces the membership index');
+  assert.ok(stateFields.includes('let membership = VortxLibraryMembership(projected, playback: playback)') && stateFields.includes('metadataLibraryMembership = membership'), 'Full acknowledged projection replaces the membership index');
   assert.ok(close.includes('metadataLibraryMembership = VortxLibraryMembership()') && close.indexOf('metadataLibraryMembership = VortxLibraryMembership()') < close.indexOf('lock.unlock()'), 'Close clears membership while holding the facade lock');
 }
 verifyMembershipSource(current);
@@ -132,8 +132,17 @@ if (mode !== '--owner-history-red') {
     && !snapshot.includes('try?'), 'one synchronous actor snapshot must require its original fenced composed view without fallback');
   assert.equal((current.match(/ownerHistoryLibrary = addonSnapshot\.ownerHistoryLibrary/g) || []).length, 2,
     'creation and locked acknowledged mutation must replace the composed view with their own snapshot');
-  assert.equal((current.match(/ownerLibrary\.playback/g) || []).length, 2,
+  const library = member(session, 'func librarySnapshot()');
+  assert.ok(library.includes('let snapshot = try addonSnapshot()')
+    && library.includes('let playback = try snapshot.ownerHistoryLibrary?.playback ?? playbackProjection(in: snapshot.state)')
+    && library.includes('return (snapshot.state, snapshot.inventories, snapshot.ownerHistoryLibrary, playback)')
+    && !/\bawait\b|\btry\?|presentationState\(/.test(library),
+    'require the same composed view or validated runtime state for playback without a second actor turn');
+  assert.equal((current.match(/let addonSnapshot = try await session\.librarySnapshot\(\)/g) || []).length, 2,
+    'creation and acknowledged mutation must each request their own paired publication');
+  assert.equal((current.match(/playback = addonSnapshot\.playback/g) || []).length, 2,
     'creation and acknowledged mutation must use playback from the same composed view');
+  assert.ok(!current.includes('session.playbackProjection()'), 'the facade cannot take a second playback sample');
   const projection = member(current, 'private func projectedLibraryItems(');
   assert.ok(projection.includes('view.profileID == active') && projection.includes('view.scope == string(state["nativeSync"]?["scope"])')
     && projection.includes('view.ownerProfileID == string(state["nativeSync"]?["ownerProfileId"])'), 'cached VIEW must reject replacement account/owner/profile');
@@ -145,7 +154,7 @@ if (mode !== '--owner-history-red') {
   assert.ok(!member(current, 'private func projectedLibraryItems(').includes('ownerHistoryLibrary'),
     'behavioral red must compile the real old body that ignores composed source membership');
 }
-for (const fragment of ['library: metadataLibraryMembership', 'let membership = VortxLibraryMembership(projected)',
+for (const fragment of ['library: metadataLibraryMembership', 'let membership = VortxLibraryMembership(projected, playback: playback)',
                         'metadataLibraryMembership = membership', 'metadataLibraryMembership = VortxLibraryMembership();']) {
   assert.ok(current.includes(fragment), 'missing negative control target');
   assert.throws(() => verifyMembershipSource(current.replace(fragment, 'REMOVED_NEGATIVE_CONTROL')), 'source guard must reject removal');

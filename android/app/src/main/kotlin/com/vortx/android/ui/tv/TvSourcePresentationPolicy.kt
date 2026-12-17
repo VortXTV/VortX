@@ -30,7 +30,10 @@ internal data class TvSourceJumpLease(val groupKey: String?, val requestRevision
 
 internal sealed interface TvSourceItem {
     data class Header(val key: String, val addon: String, val count: Int, val collapsed: Boolean) : TvSourceItem
-    data class Row(val source: StreamSource, val addon: String, val groupKey: String) : TvSourceItem
+    data class Row(
+        val source: StreamSource, val addon: String, val groupKey: String,
+        val pinOrigin: com.vortx.android.sources.SourcePinOrigin? = null,
+    ) : TvSourceItem
     data class More(val key: String, val page: SourcePage) : TvSourceItem {
         override fun toString() = "TvSourceMore($page)"
     }
@@ -63,7 +66,7 @@ internal fun tvSourceWindow(
         add(TvSourceItem.Header(key, group.addon, group.streams.size, folded))
         val page = pages.page(group, folded, if (key == jumpGroupKey) TV_SOURCE_JUMP_WINDOW else 0)
         if (!folded) {
-            if (page.shown > 0) sort(group.streams).take(page.shown).forEach { add(TvSourceItem.Row(it, group.addon, key)) }
+            if (page.shown > 0) sort(group.streams).take(page.shown).forEach { add(TvSourceItem.Row(it, group.addon, key, group.pinOrigin)) }
             if (page.remaining > 0) add(TvSourceItem.More(key, page))
         }
     }

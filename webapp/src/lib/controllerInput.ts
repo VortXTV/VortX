@@ -2,9 +2,10 @@
 // gamepad.ts is polled once a frame, but only while the Game controller setting is on and a pad is connected:
 // with the setting off (the default) nothing here reads input or runs a frame.
 //
-// The focus layer owns browsing and Back. A mounted web player handles its own presses.
+// The focus layer owns browsing and Back. The mounted player handles its own presses.
 
 import { createGamepadPoller, type ControllerInputEvent, type GamepadPoller, type GlyphFamily } from "./gamepad";
+import { nativeGamepadTarget } from "./nativePlayer";
 import { handlePlayerGamepad, isPlayerOpen, playerGamepadTarget } from "./player";
 import { getSettings, onSettingsChange } from "./settings";
 import { controllerNavigate } from "./tvnav";
@@ -17,11 +18,11 @@ let frame = 0;
 let blurred = false;
 let pending: ControllerInputEvent | undefined;
 const covered = Symbol("covered");
-// undefined is browsing, null is a blocked or native player where only Back works.
+// undefined is browsing, null is a blocked player where only Back works.
 function target() {
   if (!isPlayerOpen()) return undefined;
   if (document.activeElement?.closest("dialog[open], .profile-picker")) return covered;
-  return playerGamepadTarget();
+  return playerGamepadTarget() ?? nativeGamepadTarget();
 }
 let surface: ReturnType<typeof target>;
 
@@ -39,7 +40,7 @@ function deliver(): void {
   if (!event || !enabled() || surface === covered || target() !== surface) return;
   const handled = surface === undefined || event.action === "back"
     ? controllerNavigate(event.action)
-    : surface && handlePlayerGamepad(event);
+    : typeof surface === "function" ? surface(event) : surface && handlePlayerGamepad(event);
   if (handled) document.documentElement.classList.add(FOCUS_CLASS);
   else if (surface) poller?.reset(); // A rejected press cannot start acting later as a repeat.
 }

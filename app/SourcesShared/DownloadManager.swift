@@ -99,12 +99,52 @@ enum DownloadSourceClassifier {
 @MainActor
 struct NativeDownloadOwner {
     private let target = PlaybackMutationTarget.capture(core: CoreBridge.shared)
+    private let peerPublication = currentPeerPublication
+    private static var currentPeerPublication: UUID? {
+        #if VORTX_NO_EMBEDDED_SERVER
+        return nil
+        #elseif os(macOS)
+        return NodeServer.nativeDownloadPublication
+        #else
+        return VortxNativeServer.nativeDownloadPublication
+        #endif
+    }
+
+    /// Local peer URLs are short-lived capabilities, including old rows from before the marker.
+    /// A remote debrid resolution can also carry isTorrent. Leave that and custom LAN hosts alone.
+    nonisolated static func isLocalPeer(_ raw: String, isTorrent: Bool) -> Bool {
+        guard let parts = URLComponents(string: raw), let host = parts.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1" else { return false }
+        return isTorrent || parts.path.range(of: #"^/[a-fA-F0-9]{40}/[0-9]+$"#, options: .regularExpression) != nil
+    }
+
+    func ownsPeer(_ url: URL) -> Bool {
+        guard isCurrent, ownsDevice, let peerPublication, !PlaybackSettings.torrentsDisabled,
+              !StremioServer.isCustom, let port = url.port, (1...65535).contains(port),
+              StremioServer.embedded == "http://127.0.0.1:\(port)" else { return false }
+        return peerPublication == Self.currentPeerPublication
+    }
+
+    func allowsPeer(_ stream: CoreStream, url: URL) -> Bool {
+        // Even a movie can be a pack. Playback's implicit file zero is not an offline selection.
+        guard stream.isTorrent, let hash = stream.infoHash?.lowercased(),
+              hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let index = stream.fileIdx,
+              UInt32(exactly: index) != nil, url.absoluteString == "\(StremioServer.embedded)/\(hash)/\(index)"
+        else { return false }
+        return ownsPeer(url)
+    }
     /// The owner of the device when the download was requested: an account, or the signed-out device, in
     /// that one stay on the device.
     let deviceOwner = CredentialScopeRegistry.shared.ownerMark()
 
     var isCurrent: Bool {
         return !Task.isCancelled && target.stillOwnsCurrentContext(core: CoreBridge.shared)
+    }
+
+    var peerProfileID: UUID? {
+        guard case .native(let binding?) = target, isCurrent else { return nil }
+        return binding.profileID
     }
 
     /// True while the owner that made the request still owns the device. The owner, not one binding of its
@@ -210,14 +250,69 @@ final class DownloadManager: NSObject, ObservableObject {
     private var macExternalTasks: [UUID: MacExternalTask] = [:]
     #endif
 
-    /// Native NZB URLs and operation authority are process-local resources, owned by one accepted row.
+    /// Native NZB and local peer URLs are process-local resources, owned by one accepted row.
     /// Queueing/pausing keeps them alive; terminal transitions explicitly retire that exact operation.
     private struct NativeSource {
         let url: URL
-        let lease: UsenetNodeClient.OperationLease
+        let lease: UsenetNodeClient.OperationLease?
         let owner: NativeDownloadOwner
+        var createRequest: URLRequest?
+        var prime: Task<Void, Never>?
+
+        static func createRequest(for stream: CoreStream, selected url: URL) -> URLRequest? {
+            #if os(tvOS)
+            // Keep tvOS on its existing path, without a second create for downloads.
+            return nil
+            #else
+            guard let hash = stream.infoHash?.lowercased() else { return nil }
+            let sources = TorrentTrackers.sources(forHash: hash, streamSources: stream.sources)
+            let body: [String: Any] = ["torrent": ["infoHash": hash],
+                                       "peerSearch": ["sources": sources, "min": 40, "max": 150]]
+            var request = URLRequest(url: url.deletingLastPathComponent().appendingPathComponent("create"),
+                                     cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+            request.httpMethod = "POST"
+            request.httpShouldHandleCookies = false
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            return request.httpBody == nil ? nil : request
+            #endif
+        }
+
+        /// URLSession reports HTTP errors through the ordinary download completion callback too.
+        /// For a resumed task the on-disk object must include both the prefix and the full suffix.
+        func acceptsPeerFile(_ response: URLResponse?, bytes: Int) -> Bool {
+            guard let http = response as? HTTPURLResponse, http.url == url, bytes > 0,
+                  http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity" == "identity" else { return false }
+            if let mime = http.mimeType?.lowercased(),
+               !mime.hasPrefix("video/") && !mime.hasPrefix("audio/") && mime != "application/octet-stream" { return false }
+            let range = http.value(forHTTPHeaderField: "Content-Range")
+            let length = http.value(forHTTPHeaderField: "Content-Length")
+            if http.statusCode == 200 {
+                return range == nil && (length == nil || length == String(bytes))
+            }
+            guard http.statusCode == 206, let range, range.hasPrefix("bytes "),
+                  let start = Int(range.dropFirst(6).prefix(while: { $0.isNumber })), start >= 0, start < bytes,
+                  range == "bytes \(start)-\(bytes - 1)/\(bytes)" else { return false }
+            return length == nil || length == String(bytes - start)
+        }
     }
     private var nativeSources: [UUID: NativeSource] = [:]
+
+    /// Only an admitted task can start peer discovery. No independent retry loop may outlive it.
+    private func primePeer(id: UUID) {
+        guard let request = nativeSources[id]?.createRequest else { return }
+        nativeSources[id]?.prime?.cancel()
+        nativeSources[id]?.prime = Task { @MainActor [weak self] in
+            for attempt in 0..<5 {
+                guard !Task.isCancelled, let self, let row = self.store.record(id: id),
+                      row.state == .downloading, self.mayTransfer(row), !self.sourceExpired(for: row) else { return }
+                if await StreamingServerConnectionPolicy.read(request, limit: 64 * 1024,
+                                                              isolation: MainActor.shared) != nil { return }
+                guard attempt < 4, !self.sourceExpired(for: row) else { return }
+                try? await Task.sleep(for: .seconds(attempt + 1))
+            }
+        }
+    }
     /// Whether the owner the saved session named at launch is applied, or replaced by a later boundary.
     /// Nothing in this process starts, resumes or reconnects a transfer before it is.
     private var launchBoundarySettled = false
@@ -230,6 +325,95 @@ final class DownloadManager: NSObject, ObservableObject {
     private var boundaryHoldsAdmission = false
     private var boundaryDeferredAdmission = false
     static let nativeSourceMarker = "vortx-native-usenet:reselect-required"
+    static let peerSourceMarker = "vortx-native-peer:reselect-required"
+    private static let peerSourceExpired = String(localized: "The local streaming session ended. Choose a source again to download this title.")
+
+    /// A local navigation request. No saved stream, provider, file index or transport is carried.
+    struct PeerReturn: Hashable {
+        let recordID: UUID
+        let profileID: UUID
+        let owner: PlaybackMutationTarget
+        let titleID: String
+        let episode: VortXLink.Episode?
+
+        /// A duplicate coordinate or a changed video ID must never pick a neighbouring episode.
+        func episodeIndex(type: String, id: String, rows: [VortXLink.EpisodeRow]) -> Int? {
+            guard type == "series", id == titleID, let episode else { return nil }
+            let videoID = "\(titleID):\(episode.season):\(episode.episode)"
+            var match: Int?
+            for (index, row) in rows.enumerated() {
+                let coordinate = row.season == episode.season && row.episode == episode.episode
+                if coordinate || row.id == videoID {
+                    guard coordinate, row.id == videoID, match == nil else { return nil }
+                    match = index
+                }
+            }
+            return match
+        }
+    }
+
+    func peerReturn(for record: DownloadRecord) -> PeerReturn? {
+        guard record.remoteURL == Self.peerSourceMarker, record.isTorrent, record.headers == nil,
+              record.state == .failed || record.state == .paused, sourceExpired(for: record),
+              record.ownerUnknown != true, record.heldForOwner != true,
+              record.ownerAccountID != nil || record.queuedSignedOut == true, mayTransfer(record),
+              store.record(id: record.id) == record, let profileID = record.peerProfileID,
+              !ProfileStore.shared.needsPicker, let profile = ProfileStore.shared.active,
+              profile.id == profileID, !profile.isKids,
+              VortXLink.titleShareURL(type: record.type, id: record.contentId) != nil else { return nil }
+        let episode: VortXLink.Episode?
+        switch record.type {
+        case "movie":
+            guard record.videoId == record.contentId, record.season == nil, record.episode == nil else { return nil }
+            episode = nil
+        case "series":
+            guard let season = record.season, (0...VortXLink.maxSeason).contains(season),
+                  let number = record.episode, (1...VortXLink.maxEpisode).contains(number),
+                  record.videoId == "\(record.contentId):\(season):\(number)" else { return nil }
+            episode = .init(season: season, episode: number)
+        default: return nil
+        }
+        let owner = PlaybackMutationTarget.capture(core: CoreBridge.shared)
+        guard case .native(let binding?) = owner, binding.profileID == profileID,
+              owner.stillOwnsCurrentContext(core: CoreBridge.shared) else { return nil }
+        return .init(recordID: record.id, profileID: profileID, owner: owner,
+                     titleID: record.contentId, episode: episode)
+    }
+
+    func peerTitle(for selection: PeerReturn) -> DownloadRecord? {
+        guard let row = store.record(id: selection.recordID), peerReturn(for: row) == selection else { return nil }
+        return row
+    }
+
+    private func sourceExpired(for record: DownloadRecord) -> Bool {
+        let source = nativeSources[record.id]
+        if record.remoteURL == Self.peerSourceMarker {
+            guard let source, source.lease == nil, record.isTorrent else { return true }
+            return !source.owner.ownsPeer(source.url)
+        }
+        if record.remoteURL == Self.nativeSourceMarker {
+            return source?.lease?.isClosed != false || source?.owner.isCurrent != true
+        }
+        return source != nil || NativeDownloadOwner.isLocalPeer(record.remoteURL, isTorrent: record.isTorrent)
+    }
+
+    private static func retirePeer(_ row: inout DownloadRecord) {
+        row.headers = nil
+        row.remoteURL = Self.peerSourceMarker
+        if row.state != .completed {
+            row.state = .failed
+            row.taskIdentifier = nil
+            row.errorText = Self.peerSourceExpired
+        }
+    }
+
+    private func retireDetachedPeers() {
+        let detached = store.records.filter {
+            ($0.remoteURL == Self.peerSourceMarker && nativeSources[$0.id] == nil && $0.state != .completed)
+                || NativeDownloadOwner.isLocalPeer($0.remoteURL, isTorrent: $0.isTorrent)
+        }
+        if !detached.isEmpty { store.update(ids: detached.map(\.id)) { Self.retirePeer(&$0) } }
+    }
     private static let nativeSourceExpired = "This native download source is no longer available. Select the source again to download."
     private static let requestOwnerLeft = "The account that asked for this download is no longer signed in here."
     /// The row line of a transfer held for the account that started it while that account is away.
@@ -280,8 +464,6 @@ final class DownloadManager: NSObject, ObservableObject {
     /// destination must be resolvable WITHOUT hopping to the main actor. The box is its own thread-safe
     /// (`NSLock`-guarded) `Sendable` type, so it's safe to read from either thread.
     nonisolated let destinations = DownloadDestinationMap()
-
-    private static let hlsProgressScaleValue: Int64 = 10_000
 
     #if os(iOS)
     /// HLS callback state lives outside the main actor because AVFoundation delivers finish callbacks on its
@@ -385,9 +567,6 @@ final class DownloadManager: NSObject, ObservableObject {
     /// `URLSessionDownloadTask`, so it cannot live in `taskForRecord`). Keyed like the byte-download maps.
     private var assetTaskForRecord: [UUID: AVAssetDownloadTask] = [:]
     private var recordForAssetTask: [Int: UUID] = [:]
-    /// Fixed denominator for HLS progress (AVFoundation reports loaded/expected TIME, not bytes): the record's
-    /// `bytesDone`/`bytesTotal` are set to `fraction * this` so the existing progress bar works unchanged.
-    private static let hlsProgressScale = hlsProgressScaleValue
     #endif
 
     // MARK: Public API
@@ -437,20 +616,55 @@ final class DownloadManager: NSObject, ObservableObject {
                 errorText: String(localized: "Server download permission could not be verified."))
         }
         settleLaunchBoundary()
-        if let existing = store.records.first(where: { $0.videoId == meta.videoId && $0.state != .failed }) {
-            // A repeated tap resolves a fresh operation. Never close the already accepted operation if
-            // a caller happens to hand the same reference back, and never replace its owner with this tap.
-            if nativeSources[existing.id]?.lease !== nativeUsenetLease { nativeUsenetLease?.close() }
-            if existing.state == .paused, !nativeAdmissionFailed { resume(id: existing.id) }
-            return DownloadSchedulerCoordinator.postMutationValue(existing) { self.store.record(id: existing.id) }
+        let localPeer = nativeUsenetLease == nil &&
+            NativeDownloadOwner.isLocalPeer(resolvedURL.absoluteString, isTorrent: stream.isTorrent)
+        if localPeer && (replacingDownloadID != nil || !nativeOwner.allowsPeer(stream, url: resolvedURL)) {
+            nativeAdmissionFailed = true
         }
-
-        let id = UUID()
         let initialClassification: DownloadSourceClassification = stream.isTorrent || nativeUsenetLease != nil
             ? .byte
             : DownloadSourceClassifier.classify(
                 url: resolvedURL,
                 hintedFilename: stream.behaviorHints?.filename)
+        if let existing = store.records.first(where: { row in
+            guard row.videoId == meta.videoId, row.state != .failed else { return false }
+            // Choosing a fresh file or CDN must never silently resume another peer (or vice versa).
+            guard row.state == .paused, localPeer || row.remoteURL == Self.peerSourceMarker else { return true }
+            return localPeer && !nativeAdmissionFailed && row.remoteURL == Self.peerSourceMarker &&
+                row.matchesPlayback(meta) && nativeSources[row.id]?.url == resolvedURL && !sourceExpired(for: row)
+        }) {
+            // A repeated tap resolves a fresh operation. Never close the already accepted operation if
+            // a caller happens to hand the same reference back, and never replace its owner with this tap.
+            if nativeSources[existing.id]?.lease !== nativeUsenetLease { nativeUsenetLease?.close() }
+            // Only the exact transport, identity and request may reuse an active row. The
+            // manager and store remain on MainActor from this comparison through resume.
+            let sameSource: Bool
+            if localPeer || nativeUsenetLease != nil {
+                sameSource = existing.remoteURL == (localPeer ? Self.peerSourceMarker : Self.nativeSourceMarker)
+                    && nativeSources[existing.id]?.url.absoluteString == resolvedURL.absoluteString
+                    && !sourceExpired(for: existing)
+            } else {
+                sameSource = existing.remoteURL == resolvedURL.absoluteString
+                    && (existing.headers ?? [:]) == (stream.requestHeaders ?? [:])
+                    && existing.isHLSPackage == (initialClassification == .hls)
+            }
+            guard !nativeAdmissionFailed, replacingDownloadID == nil, sameSource,
+                  existing.matchesPlayback(meta), existing.isTorrent == stream.isTorrent,
+                  existing.ownerAccountID == nativeOwner.accountID,
+                  existing.ownerAccountID != nil || existing.queuedSignedOut == true,
+                  existing.ownerUnknown != true, existing.heldForOwner != true else {
+                return DownloadRecord(
+                    contentId: meta.libraryId, videoId: meta.videoId, type: meta.type, name: meta.name,
+                    poster: meta.poster, season: meta.season, episode: meta.episode, sourceName: sourceName,
+                    qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
+                    localFilename: "", state: .failed,
+                    errorText: String(localized: "A different download already exists for this video. Check Downloads to manage it."))
+            }
+            if existing.state == .paused { resume(id: existing.id) }
+            return DownloadSchedulerCoordinator.postMutationValue(existing) { self.store.record(id: existing.id) }
+        }
+
+        let id = UUID()
         let localFilename: String
         switch initialClassification {
         case .byte: localFilename = "\(id.uuidString).\(fileExtension(for: resolvedURL))"
@@ -468,14 +682,18 @@ final class DownloadManager: NSObject, ObservableObject {
             id: id, contentId: meta.libraryId, videoId: meta.videoId, type: meta.type,
             name: meta.name, poster: meta.poster, season: meta.season, episode: meta.episode,
             sourceName: sourceName, qualityText: qualityText, isTorrent: stream.isTorrent,
-            headers: nativeUsenetLease == nil ? stream.requestHeaders : nil,
-            remoteURL: nativeUsenetLease == nil ? resolvedURL.absoluteString : Self.nativeSourceMarker,
+            headers: nativeUsenetLease == nil && !localPeer ? stream.requestHeaders : nil,
+            remoteURL: localPeer ? Self.peerSourceMarker : (nativeUsenetLease == nil ? resolvedURL.absoluteString : Self.nativeSourceMarker),
             localFilename: localFilename,
             state: nativeAdmissionFailed ? .failed : .queued,
             errorText: nativeAdmissionFailed ? Self.nativeSourceExpired : nil,
             macDownloadLocationID: location)
         if let account = nativeOwner.accountID { record.ownerAccountID = account } else { record.queuedSignedOut = true }
-        if let nativeUsenetLease, !nativeAdmissionFailed {
+        if localPeer, !nativeAdmissionFailed {
+            record.peerProfileID = nativeOwner.peerProfileID
+            nativeSources[id] = NativeSource(url: resolvedURL, lease: nil, owner: nativeOwner,
+                                             createRequest: NativeSource.createRequest(for: stream, selected: resolvedURL))
+        } else if let nativeUsenetLease, !nativeAdmissionFailed {
             nativeSources[id] = NativeSource(url: resolvedURL, lease: nativeUsenetLease, owner: nativeOwner)
             nativeUsenetLease.onClose { [weak self] in
                 Task { @MainActor [weak self] in self?.nativeSourceDidClose(id: id) }
@@ -506,8 +724,11 @@ final class DownloadManager: NSObject, ObservableObject {
     /// no owner, so neither applies anything here.
     func settleLaunchBoundary() {
         guard !launchBoundarySettled else { return }
-        launchBoundarySettled = true
-        guard let owner = VortXSyncManager.shared.launchDownloadOwner else { return }
+        guard let owner = VortXSyncManager.shared.launchDownloadOwner else {
+            launchBoundarySettled = true
+            retireDetachedPeers()
+            return
+        }
         applyAccountBoundary(owner)
     }
 
@@ -520,6 +741,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
         // The owner this boundary names replaces whatever the saved session named at launch, and from here
         // on decides which transfer may start or resume.
+        let firstBoundary = !launchBoundarySettled
         launchBoundarySettled = true
         let plan = boundaryPlan(for: owner)
         // A new owner may run what the last one could not: an account's transfer that waited because the
@@ -527,14 +749,15 @@ final class DownloadManager: NSObject, ObservableObject {
         let ownerChanged = boundaryOwner != owner
         if ownerChanged { objectWillChange.send() }
         boundaryOwner = owner
-        guard !plan.isEmpty else {
-            if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
-            return
-        }
         // The process can stop after any write below. What a build that recorded no owners left and this
         // boundary ends is recorded as owned by nobody known, with no address, before anything else, so a
         // later launch ends it too instead of giving it to the account it reads.
         disown(plan.disown)
+        if firstBoundary { retireDetachedPeers() }
+        guard !plan.isEmpty else {
+            if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
+            return
+        }
         // Each removal, pause and restart below asks for a free slot to be filled. None is filled while the
         // boundary applies: a transfer the system kept running from before a relaunch is not counted until
         // the reconnection pass adopts it, so filling here could start more than the cap allows.
@@ -703,6 +926,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func pause(id: UUID) {
+        nativeSources[id]?.prime?.cancel()
         #if os(macOS)
         if let task = macExternalTasks[id] {
             guard !task.removeWhenClosed else { return }
@@ -751,10 +975,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func retryAction(for record: DownloadRecord) -> DownloadRetryAction? {
         guard record.state == .paused || record.state == .failed, mayTransfer(record),
               !NativeDownloadOwner.isPersonalFile(record.remoteURL) else { return nil }
-        if record.remoteURL == Self.nativeSourceMarker,
-           nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
-            return nil
-        }
+        guard !sourceExpired(for: record) else { return nil }
         let canResume: Bool
         if transport(for: record) == .hls {
             #if os(iOS)
@@ -773,18 +994,28 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         return DownloadRetryAction.forTransfer(
             state: record.state, bytesDone: record.bytesDone, canResume: canResume,
-            external: record.macDownloadLocationID != nil, held: record.heldForOwner == true)
+            external: record.macDownloadLocationID != nil, held: record.heldForOwner == true,
+            hasTimeCoverage: (record.hlsProgress ?? 0) > 0)
     }
 
     /// A stale button must not requeue a replacement or turn a displayed Resume into a known restart.
     func perform(_ action: DownloadRetryAction, for record: DownloadRecord) {
-        guard store.record(id: record.id) == record, retryAction(for: record) == action else { return }
+        guard !Task.isCancelled, store.record(id: record.id) == record else { return }
+        // The listener may retire without publishing a row change. Reveal the replacement action
+        // for this viewer, without interpreting the old tap as consent to choose a new source.
+        if record.state == .paused, peerReturn(for: record) != nil {
+            failNativeSource(id: record.id)
+            return
+        }
+        guard retryAction(for: record) == action else { return }
         resume(id: record.id)
     }
 
     func resume(id: UUID) {
         settleLaunchBoundary()
         guard let record = store.record(id: id), mayTransfer(record) else { return }
+        guard record.state == .paused || record.state == .failed else { return }
+        guard !sourceExpired(for: record) else { failNativeSource(id: id); return }
         guard !NativeDownloadOwner.isPersonalFile(record.remoteURL) else {
             store.update(id: id) { $0.state = .failed; $0.errorText = String(localized: "Server download permission could not be verified.") }
             return
@@ -932,32 +1163,66 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: Task lifecycle
 
-    /// Fail EARLY with a clear message when the Downloads volume can't hold the expected file, instead of
-    /// letting iOS run a full multi-GB transfer that ends in an opaque -3000 "cannot create file". Returns
-    /// true only on a HARD shortfall; an unknown size (bytesTotal == 0) is allowed through.
-    private func storageShortfall(for record: DownloadRecord) -> Bool {
-        guard record.bytesTotal > 0 else { return false }
-        // Only the REMAINING bytes still have to be written. A resumed (or -3000 self-heal restarted) partial
-        // already occupies its downloaded bytes on the volume, so comparing the FULL size double-counted them
-        // and failed a nearly-complete resume as "not enough storage" with ample free space (the reported bug).
-        let remaining = max(0, record.bytesTotal - record.bytesDone)
-        guard remaining > 0 else { return false }
+    private func freeSpace(at directory: URL) -> Int64? {
         #if os(iOS)
-        // ForImportantUsage reports the space the OS will actually free (purgeable caches included) for a
-        // user-initiated write, so the raw key does not UNDER-report free space and false-fail. tvOS lacks it.
-        let free = (try? DownloadStore.downloadsDirectory.resourceValues(
+        // Include caches that iOS can purge for a user-initiated download. tvOS lacks this key.
+        return (try? directory.resourceValues(
             forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
         #else
-        let free = (try? DownloadStore.downloadsDirectory.resourceValues(
+        return (try? directory.resourceValues(
             forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity.map(Int64.init)
         #endif
-        guard let free else { return false }
-        // Need the remaining bytes plus a ~200 MB margin (the background daemon stages a temp copy before the move).
-        return free < remaining + 200 * 1024 * 1024
+    }
+
+    private func sameVolume(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs == rhs { return true }
+        #if os(macOS)
+        // Two different selected folders can share a volume. Use the current mount, never its display name.
+        let fm = FileManager.default
+        guard let left = try? fm.attributesOfItem(atPath: lhs.path)[.systemNumber] as? NSNumber,
+              let right = try? fm.attributesOfItem(atPath: rhs.path)[.systemNumber] as? NSNumber else { return true }
+        return left == right
+        #else
+        return true
+        #endif
+    }
+
+    /// Rebuild on the main actor from the live ownership maps. Releasing a task releases its claim,
+    /// even when a cancelled worker later sends another delegate callback.
+    private func storageShortfall(for record: DownloadRecord) -> Bool {
+        guard let directory = store.storedFileURL(for: record)?.deletingLastPathComponent(),
+              let free = freeSpace(at: directory) else { return false }
+        var budget = DownloadStorageBudget(freeBytes: free)
+        guard budget.reserve(total: record.bytesTotal, done: record.bytesDone) else { return true }
+        #if os(macOS)
+        let active = Set(taskForRecord.keys).union(macExternalTasks.keys)
+        #else
+        let active = taskForRecord.keys
+        #endif
+        for id in active where id != record.id {
+            guard let row = store.progressRecord(id: id), row.state == .downloading else { continue }
+            #if os(macOS)
+            if let external = macExternalTasks[id] {
+                guard row.macDownloadAttemptID == external.attempt else { continue }
+            } else {
+                guard let task = taskForRecord[id], task.taskIdentifier == row.taskIdentifier else { continue }
+            }
+            #else
+            guard let task = taskForRecord[id], task.taskIdentifier == row.taskIdentifier else { continue }
+            #endif
+            guard let folder = store.storedFileURL(for: row)?.deletingLastPathComponent(),
+                  sameVolume(directory, folder) else { continue }
+            guard budget.reserve(total: row.bytesTotal, done: row.bytesDone) else { return true }
+        }
+        return false
     }
 
     private func startTask(for record: DownloadRecord, url: URL) -> DownloadStartDisposition {
-        if storageShortfall(for: record) {
+        var start = record
+        // Only a genuine resume can claim credit for the previous prefix.
+        if resumeData[record.id]?.isEmpty == true { resumeData[record.id] = nil }
+        if resumeData[record.id] == nil { start.bytesDone = 0 }
+        if storageShortfall(for: start) {
             store.update(id: record.id) {
                 $0.state = .failed
                 $0.errorText = "Not enough storage to save this download. Free up space and try again."
@@ -974,7 +1239,11 @@ final class DownloadManager: NSObject, ObservableObject {
         } else {
             task = makeTask(on: session, url: url, headers: nativeSources[record.id] == nil ? record.headers : nil)
         }
-        store.update(id: record.id) { $0.state = .downloading; $0.errorText = nil }
+        store.update(id: record.id) {
+            $0.state = .downloading
+            $0.bytesDone = start.bytesDone
+            $0.errorText = nil
+        }
         bind(task: task, to: record.id, on: session)
         // Persist the destination filename on the task (survives relaunch via the background session). See
         // the matching note in resume(): this is how the off-main delegate recovers the destination after a
@@ -998,7 +1267,16 @@ final class DownloadManager: NSObject, ObservableObject {
         // (START here, then either the save outcome in didFinishDownloadingTo or the -3000 branch in
         // didCompleteWithError). Before this the download subsystem logged only via NSLog, invisible in the
         // log users actually attach, which is why #132 could not be diagnosed from two rounds of reports.
+        if record.remoteURL == Self.peerSourceMarker {
+            guard taskForRecord[record.id] === task, let current = store.record(id: record.id),
+                  current.state == .downloading, mayTransfer(current), !sourceExpired(for: current) else {
+                task.cancel()
+                if taskForRecord[record.id] === task { failNativeSource(id: record.id) }
+                return .rejected
+            }
+        }
         logDownload("START id=\(record.id.uuidString) host=\(url.host ?? "?") torrent=\(record.isTorrent) session=\(foreground ? "fg" : "bg")")
+        primePeer(id: record.id)
         task.resume()
         return .started
     }
@@ -1027,7 +1305,7 @@ final class DownloadManager: NSObject, ObservableObject {
         store.update(id: record.id) {
             $0.state = .downloading
             $0.errorText = nil
-            $0.bytesTotal = Self.hlsProgressScale
+            $0.setHLSProgress(0)
         }
         task.taskDescription = record.id.uuidString
         assetTaskForRecord[record.id] = task
@@ -1079,6 +1357,9 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private nonisolated static func removeHLSAsset(at location: URL) -> Bool {
+        guard DownloadPackageSize.relativePath(for: location) != nil else {
+            return !FileManager.default.fileExists(atPath: location.path)
+        }
         guard let error = HLSAssetCleanupPolicy.remove(
             using: { try FileManager.default.removeItem(at: location) },
             isAbsent: { !FileManager.default.fileExists(atPath: location.path) }) else {
@@ -1099,6 +1380,11 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func makeTask(on session: URLSession, url: URL, headers: [String: String]?) -> URLSessionDownloadTask {
         var request = URLRequest(url: url)
+        if NativeDownloadOwner.isLocalPeer(url.absoluteString, isTorrent: false) {
+            request.httpShouldHandleCookies = false
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         // Apply the add-on's declared request headers (behaviorHints.proxyHeaders): a CDN behind a
         // header-gated add-on rejects a request without the right Referer / User-Agent.
         for (name, value) in headers ?? [:] { request.setValue(value, forHTTPHeaderField: name) }
@@ -1130,12 +1416,13 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func releaseNativeSource(id: UUID) {
         let source = nativeSources.removeValue(forKey: id)
+        source?.prime?.cancel()
         if source != nil { resumeData[id] = nil }
-        source?.lease.close()
+        source?.lease?.close()
     }
 
     private func nativeSourceDidClose(id: UUID) {
-        guard nativeSources[id]?.lease.isClosed == true else { return }
+        guard nativeSources[id]?.lease?.isClosed == true else { return }
         failNativeSource(id: id)
         fillAvailableSlots()
     }
@@ -1151,7 +1438,14 @@ final class DownloadManager: NSObject, ObservableObject {
         resumeData[id] = nil
         awaitingUnlockRetry.remove(id)
         unlockedSaveFailures[id] = nil
-        store.update(id: id) { $0.state = .failed; $0.errorText = Self.nativeSourceExpired }
+        store.update(id: id) {
+            if $0.remoteURL == Self.peerSourceMarker || NativeDownloadOwner.isLocalPeer($0.remoteURL, isTorrent: $0.isTorrent) {
+                Self.retirePeer(&$0)
+            } else {
+                $0.state = .failed
+                $0.errorText = Self.nativeSourceExpired
+            }
+        }
     }
 
     // MARK: Concurrency queue
@@ -1186,8 +1480,7 @@ final class DownloadManager: NSObject, ObservableObject {
             store.update(id: record.id) { $0.state = .failed; $0.errorText = String(localized: "Server download permission could not be verified.") }
             return .rejected
         }
-        if record.remoteURL == Self.nativeSourceMarker,
-           nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
+        if sourceExpired(for: record) {
             failNativeSource(id: record.id)
             return .rejected
         }
@@ -1231,8 +1524,9 @@ final class DownloadManager: NSObject, ObservableObject {
             return .rejected
         }
         let directory = destination.deletingLastPathComponent()
-        if let free = (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity,
-           record.bytesTotal > Int64(free) {
+        var start = record
+        start.bytesDone = 0
+        if storageShortfall(for: start) {
             parkMacDownload(id, message: String(localized: "Free up space on the selected download drive and try again."))
             return .rejected
         }
@@ -1253,14 +1547,49 @@ final class DownloadManager: NSObject, ObservableObject {
             return .rejected
         }
         var request = URLRequest(url: url)
+        let localPeer = record.remoteURL == Self.peerSourceMarker
+        if localPeer { request.httpShouldHandleCookies = false }
         if nativeSources[id] == nil {
             for (name, value) in record.headers ?? [:] { request.setValue(value, forHTTPHeaderField: name) }
         }
+        let admitsPeer: (@MainActor @Sendable () -> Bool)?
+        if localPeer {
+            admitsPeer = { [weak self] in
+                guard let self, self.macExternalTasks[id]?.attempt == attempt,
+                      let row = self.store.record(id: id), row.macDownloadAttemptID == attempt,
+                      row.state == .downloading else { return false }
+                guard self.mayTransfer(row), !self.sourceExpired(for: row) else {
+                    self.failNativeSource(id: id)
+                    return false
+                }
+                return true
+            }
+        } else { admitsPeer = nil }
         let transfer = MacExternalDownloadTransfer(request: request, directory: directory, locationID: location, filename: filename,
+            admitsPeer: admitsPeer,
+            reserveLength: { [weak self] total in
+                guard let self, self.macExternalTasks[id]?.attempt == attempt,
+                      var row = self.store.progressRecord(id: id), row.macDownloadAttemptID == attempt,
+                      row.state == .downloading, self.mayTransfer(row), !self.sourceExpired(for: row),
+                      self.store.storedFileURL(for: row)?.deletingLastPathComponent() == directory else { return false }
+                row.bytesDone = 0
+                row.bytesTotal = total
+                guard !self.storageShortfall(for: row) else { return false }
+                self.store.update(id: id, persistIndex: false) { $0.bytesTotal = total }
+                return true
+            },
             progress: { [weak self] done, total in
                 Task { @MainActor in
                     guard let self, self.macExternalTasks[id]?.attempt == attempt,
-                          self.store.record(id: id)?.state == .downloading else { return }
+                          var row = self.store.progressRecord(id: id), row.macDownloadAttemptID == attempt,
+                          row.state == .downloading else { return }
+                    if localPeer, self.sourceExpired(for: row) { self.failNativeSource(id: id); return }
+                    row.bytesDone = done
+                    if total <= 0, self.storageShortfall(for: row) {
+                        self.parkMacDownload(id, message: String(localized: "Free up space on the selected download drive and try again."))
+                        self.macExternalTasks[id]?.transfer.cancel()
+                        return
+                    }
                     self.store.update(id: id, persistIndex: false) {
                         $0.bytesDone = done
                         if total > 0 { $0.bytesTotal = total }
@@ -1274,13 +1603,13 @@ final class DownloadManager: NSObject, ObservableObject {
             guard let self, self.macExternalTasks[id]?.attempt == attempt,
                   let record = self.store.record(id: id), record.macDownloadAttemptID == attempt,
                   record.state == .downloading else { return false }
-            if record.remoteURL == Self.nativeSourceMarker,
-               self.nativeSources[id]?.lease.isClosed != false || self.nativeSources[id]?.owner.isCurrent != true {
+            if self.sourceExpired(for: record) {
                 self.failNativeSource(id: id)
                 return false
             }
             do {
                 try self.store.updateMacTransfer(id: id) { $0.macDownloadStagedFileID = fileID }
+                self.primePeer(id: id)
                 return true
             } catch {
                 self.parkMacDownload(id, message: String(localized: "VortX couldn’t save the download queue. Free up a little space on this Mac and try again."))
@@ -1316,8 +1645,8 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         guard let record = store.record(id: id), record.macDownloadAttemptID == attempt,
               record.state == .downloading else { return }
-        if record.remoteURL == Self.nativeSourceMarker,
-           nativeSources[id]?.lease.isClosed != false || nativeSources[id]?.owner.isCurrent != true {
+        if sourceExpired(for: record) {
+            if case .success(let staged) = result { staged.discard() }
             failNativeSource(id: id)
             return
         }
@@ -1380,7 +1709,7 @@ final class DownloadManager: NSObject, ObservableObject {
             taskIdentifier: record.taskIdentifier,
             isHLS: isHLS,
             isTorrent: record.isTorrent,
-            playbackOnly: NativeDownloadOwner.isPersonalFile(record.remoteURL),
+            playbackOnly: NativeDownloadOwner.isPersonalFile(record.remoteURL) || sourceExpired(for: record),
             downloading: record.state == .downloading)
     }
 
@@ -1622,12 +1951,14 @@ final class DownloadManager: NSObject, ObservableObject {
         // native/torrent task and let its late callback corrupt a resumed task with the same record id.
         guard session.configuration.identifier == Self.backgroundSessionIdentifier else { return nil }
         guard let filename else { return nil }
-        // A pre-upgrade transfer may finish before reconciliation sees it.
+        // A pre-upgrade transfer may finish before reconciliation sees it. A delayed callback
+        // after a storage refusal must never promote the failed row by filename.
         return store.records.first {
-            $0.macDownloadLocationID == nil && $0.localFilename == filename && $0.state != .completed &&
+            $0.macDownloadLocationID == nil && $0.localFilename == filename &&
+            $0.state != .completed && $0.state != .failed &&
                 ($0.taskIdentifier == nil || $0.taskIdentifier == task.taskIdentifier) &&
                 (taskForRecord[$0.id] == nil || taskForRecord[$0.id] === task) &&
-                !NativeDownloadOwner.isPersonalFile($0.remoteURL)
+                !NativeDownloadOwner.isPersonalFile($0.remoteURL) && !$0.isTorrent && !sourceExpired(for: $0)
         }?.id
     }
 
@@ -1813,18 +2144,57 @@ extension DownloadManager: URLSessionDownloadDelegate {
                                 didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                                 totalBytesExpectedToWrite: Int64) {
         Task { @MainActor [weak self] in
-            guard let self, let id = self.recordID(for: downloadTask, on: session) else { return }
+            guard let self, let id = self.recordID(for: downloadTask, on: session),
+                  self.taskForRecord[id] === downloadTask,
+                  let row = self.store.progressRecord(id: id), row.state == .downloading else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            if let last = self.lastProgressPush[id],
-               totalBytesWritten - last.bytes < 8_000_000, now - last.at < 0.5 {
+            let changed = totalBytesExpectedToWrite > row.bytesTotal || totalBytesWritten < row.bytesDone
+            if !changed, let last = self.lastProgressPush[id],
+               totalBytesWritten - last.bytes < DownloadStorageBudget.progressWindow, now - last.at < 0.5 {
+                return
+            }
+            if row.remoteURL == Self.peerSourceMarker, self.sourceExpired(for: row) {
+                self.failNativeSource(id: id)
+                self.fillAvailableSlots()
+                return
+            }
+            var current = row
+            current.bytesDone = totalBytesWritten
+            current.bytesTotal = max(0, totalBytesExpectedToWrite)
+            if (changed || self.lastProgressPush[id] == nil || current.bytesTotal == 0),
+               self.storageShortfall(for: current) {
+                downloadTask.taskDescription = nil
+                downloadTask.cancel()
+                self.store.update(id: id) {
+                    $0.state = .failed
+                    $0.bytesDone = 0
+                    $0.bytesTotal = current.bytesTotal
+                    $0.errorText = "Not enough storage to save this download. Free up space and try again."
+                }
+                self.releaseNativeSource(id: id)
+                self.clearTask(id: id)
                 return
             }
             self.lastProgressPush[id] = (bytes: totalBytesWritten, at: now)
             self.store.update(id: id, persistIndex: false) {
-                $0.bytesDone = totalBytesWritten
-                if totalBytesExpectedToWrite > 0 { $0.bytesTotal = totalBytesExpectedToWrite }
+                $0.bytesDone = current.bytesDone
+                $0.bytesTotal = current.bytesTotal
             }
         }
+    }
+
+    /// The embedded peer serves one exact file. A redirect is never a substitute for that selection.
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+                                willPerformHTTPRedirection response: HTTPURLResponse,
+                                newRequest request: URLRequest,
+                                completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        if let original = task.originalRequest?.url,
+           NativeDownloadOwner.isLocalPeer(original.absoluteString, isTorrent: false) {
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 
     /// Finished: the temp file is only valid for the duration of THIS synchronous callback (the OS
@@ -1925,13 +2295,18 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     return
                 }
             }
-            if let source = self.nativeSources[id], source.lease.isClosed || !source.owner.isCurrent {
+            if let record = self.store.record(id: id), self.sourceExpired(for: record) {
                 self.failNativeSource(id: id)
                 self.fillAvailableSlots()
                 return
             }
             var finalFailed = failed
             var finalFailureText = failureText
+            if !finalFailed, let source = self.nativeSources[id], source.lease == nil,
+               !source.acceptsPeerFile(downloadTask.response, bytes: srcBytes) {
+                finalFailed = true
+                finalFailureText = String(localized: "The local server did not return the complete file. Choose a source again.")
+            }
             if let staging, !finalFailed, let record = self.store.record(id: id) {
                 let canonical = self.store.fileURL(for: record)
                 do {
@@ -1956,7 +2331,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     $0.errorText = finalFailureText ?? String(localized: "Could not save downloaded file")
                 } else {
                     $0.state = .completed
-                    $0.bytesDone = max($0.bytesDone, $0.bytesTotal)
+                    // The installed file is authoritative, even if its last progress tick was
+                    // coalesced or a background completion arrived before reconnection.
+                    if srcBytes > 0 {
+                        $0.bytesDone = Int64(srcBytes)
+                        $0.bytesTotal = Int64(srcBytes)
+                    } else {
+                        $0.bytesDone = max($0.bytesDone, $0.bytesTotal)
+                    }
                     $0.errorText = nil
                 }
             }
@@ -2083,7 +2465,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 }
                 let id = self.recordForAssetTask[taskId] ?? taskDesc.flatMap { UUID(uuidString: $0) }
                 self.recordForAssetTask[taskId] = nil
-                if let id { self.assetTaskForRecord[id] = nil; self.lastProgressPush[id] = nil }
+                if let id, self.assetTaskForRecord[id]?.taskIdentifier == taskId {
+                    self.assetTaskForRecord[id] = nil
+                    self.lastProgressPush[id] = nil
+                }
                 self.fillAvailableSlots()
             }
             return
@@ -2093,6 +2478,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
         }
         let barrier = self.backgroundEventBarriers.beginWork(for: Self.hlsSessionIdentifier)
         let failureText = error.map { "\(String(localized: "Couldn't save this download:")) \(Self.downloadFailureDetail($0))" }
+        let relativePath = finishedLocation.flatMap { DownloadPackageSize.relativePath(for: $0) }
         var canonicalLocation: URL?
         Task { @MainActor [weak self] in
             defer {
@@ -2105,25 +2491,28 @@ extension DownloadManager: URLSessionDownloadDelegate {
             guard let id = self.recordForAssetTask[taskId] ?? taskDesc.flatMap({ UUID(uuidString: $0) }),
                   let record = self.store.record(id: id),
                   HLSBackgroundRecoveryPolicy.accepts(self.recoveryCandidate(for: record), for: .hlsAsset),
+                  (self.assetTaskForRecord[id]?.taskIdentifier ?? taskId) == taskId,
                   (record.taskIdentifier == nil || record.taskIdentifier == taskId) else {
+                self.recordForAssetTask[taskId] = nil
                 if let location = self.hlsAssetLifecycle.discard(taskIdentifier: taskId) {
                     self.cleanupHLSAsset(at: location, taskIdentifier: taskId)
                 }
                 return
             }
-            let succeeded = error == nil && finishedLocation != nil
             self.store.update(id: id) {
-                if succeeded, let rel = finishedLocation?.relativePath {
+                if error == nil, let rel = relativePath {
                     $0.state = .completed
                     $0.hlsRelativePath = rel   // persist here too so completion no longer races the finish Task
-                    $0.bytesTotal = Self.hlsProgressScale
-                    $0.bytesDone = Self.hlsProgressScale
+                    $0.setHLSProgress(1)
                     $0.errorText = nil
                     canonicalLocation = finishedLocation
                 } else {
                     $0.state = .failed
                     $0.errorText = failureText ?? String(localized: "The HLS download didn't complete.")
                 }
+            }
+            if canonicalLocation != nil, let installed = self.store.record(id: id) {
+                self.store.measureInstalledPackage(installed)
             }
             if canonicalLocation == nil,
                let location = self.hlsAssetLifecycle.discard(taskIdentifier: taskId) {
@@ -2192,26 +2581,22 @@ extension DownloadManager: URLSessionDownloadDelegate {
 // MARK: - AVAssetDownloadDelegate (offline HLS)
 
 extension DownloadManager: AVAssetDownloadDelegate {
-    /// Progress: AVFoundation reports the loaded vs expected TIME range (there is no byte count), so map the
-    /// fraction onto the record's byte-scaled progress so the existing bar works. Throttled like the byte path.
+    /// AVFoundation measures media time. Keep it independent of the installed file size.
     nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask,
                                 didLoad timeRange: CMTimeRange, totalTimeRangesLoaded loadedTimeRanges: [NSValue],
                                 timeRangeExpectedToLoad: CMTimeRange) {
         var loaded = 0.0
         for value in loadedTimeRanges { loaded += value.timeRangeValue.duration.seconds }
         let total = timeRangeExpectedToLoad.duration.seconds
-        let fraction = total > 0 ? min(1.0, max(0.0, loaded / total)) : 0
+        let fraction = total > 0 && total.isFinite ? loaded / total : 0
         let taskId = assetDownloadTask.taskIdentifier
         Task { @MainActor [weak self] in
-            guard let self, let id = self.recordForAssetTask[taskId] else { return }
+            guard let self, let id = self.recordForAssetTask[taskId],
+                  self.assetTaskForRecord[id]?.taskIdentifier == taskId else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if let last = self.lastProgressPush[id], now - last.at < 0.5 { return }
-            let done = Int64(fraction * Double(Self.hlsProgressScale))
-            self.lastProgressPush[id] = (bytes: done, at: now)
-            self.store.update(id: id, persistIndex: false) {
-                $0.bytesTotal = Self.hlsProgressScale
-                $0.bytesDone = done
-            }
+            self.lastProgressPush[id] = (bytes: 0, at: now)
+            self.store.update(id: id, persistIndex: false) { $0.setHLSProgress(fraction) }
         }
     }
 

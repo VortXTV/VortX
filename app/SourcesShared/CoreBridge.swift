@@ -35,8 +35,9 @@ final class CoreSearchPublicationFence: @unchecked Sendable {
 struct CoreBoardPageRequest {
     let itemCount: Int
     let pageCount: Int
-    func acceptsSettlement(pageCount observedPageCount: Int, isLoading: Bool) -> Bool {
-        observedPageCount > pageCount && !isLoading
+    var previousGeneration: String? = nil
+    func acceptsSettlement(pageCount observedPageCount: Int, isLoading: Bool, generation: String? = nil) -> Bool {
+        observedPageCount > pageCount && !isLoading && (previousGeneration == nil || generation != previousGeneration)
     }
 }
 
@@ -119,6 +120,17 @@ final class CoreBridge: ObservableObject {
     #endif
     var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.registryBinding }
     var hasNativeSession: Bool { nativeFacade?.isAvailable == true }
+
+    @MainActor private var hiddenProgressNotice: UUID?
+    @MainActor var progressSaveNotice: VortxNativeCoreFacade.ProgressSaveNotice? {
+        guard let notice = nativeFacade?.progressSaveNotice, notice.id != hiddenProgressNotice else { return nil }
+        return notice
+    }
+    @MainActor func hideProgressSaveNotice(_ id: UUID) {
+        guard progressSaveNotice?.id == id else { return }
+        hiddenProgressNotice = id
+        objectWillChange.send()
+    }
     var nativeCheckpointRequiresReopen: Bool { nativeFacade?.requiresCheckpointReopen == true }
     @MainActor
     func hasCertifiedNativeSession(capture: CredentialScopeRegistry.Capture, profileID: UUID?) -> Bool {
@@ -412,16 +424,43 @@ final class CoreBridge: ObservableObject {
             return (facade, binding.profileID)
         }
     }
-    @MainActor
-    func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget) async -> Double {
-        guard let (facade, profile) = nativePlaybackBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else { return 0 }
+    @MainActor func detailEpisodePosition(id: String, type: String) -> VortxLibraryMembership.EpisodePosition? {
+        if usesNativeProfileState {
+            guard let reader = captureNativeWatchlistTarget(),
+                  let value = reader.facade.episodePosition(id: id, type: type, expected: reader.binding),
+                  nativeWatchlistTargetIsCurrent(reader) else { return nil }
+            return value
+        }
+        if !ProfileStore.shared.activeUsesEngineHistory {
+            guard let entry = ProfileStore.shared.watch[id], let video = entry.videoId else { return nil }
+            return .init(videoId: video, timeOffsetMs: Double(entry.timeOffsetMs), durationMs: Double(entry.durationMs))
+        }
+        guard let item = metaDetails?.libraryItem, item.id == id, let video = item.state.videoId else { return nil }
+        return .init(videoId: video, timeOffsetMs: item.state.timeOffset, durationMs: item.state.duration)
+    }
+    @MainActor private func cachedNativeResumeSeconds(for meta: PlaybackMeta) -> Double? {
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
-        guard let value = try? await facade.resumeSeconds(id: id, profileID: profile.uuidString, expectedAccountGeneration: epoch),
-              nativePlaybackBinding(target)?.0 === facade else { return 0 }
+        guard let reader = captureNativeWatchlistTarget(),
+              let value = reader.facade.cachedResumeSeconds(id: id, expected: reader.binding),
+              nativeWatchlistTargetIsCurrent(reader),
+              nativePlaybackBinding(.native(reader.owner))?.0 === reader.facade else { return nil }
         return value
     }
+    @MainActor
+    func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,
+                             edition: VortxNativeSession.ServerEdition?) async -> Double? {
+        let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
+        guard let reader = captureNativeWatchlistTarget(), nativePlaybackBinding(target)?.0 === reader.facade,
+              let value = try? await reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition),
+              nativeWatchlistTargetIsCurrent(reader), nativePlaybackBinding(target)?.0 === reader.facade else { return nil }
+        return value
+    }
+    @MainActor
+    func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget) async -> Double {
+        await nativeResumeSeconds(for: meta, target: target, edition: nil) ?? 0
+    }
     func reportNativeProgress(for meta: PlaybackMeta, positionSeconds: Double, durationSeconds: Double,
-                              target: PlaybackMutationTarget) {
+                              target: PlaybackMutationTarget, edition: VortxNativeCoreFacade.EditionProgress? = nil) {
         guard let (facade, profile) = nativePlaybackBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else {
             DiagnosticsLog.log("native-playback", "operation=report_progress result=rejected reason=owner_or_profile_unavailable"); return
@@ -442,7 +481,7 @@ final class CoreBridge: ObservableObject {
                                           "durationMs": .unsigned(UInt64(durationSeconds * 1000)),
                                           "metadata": .object(["type": .string(meta.type), "poster": meta.poster.map(VortxJSON.string) ?? .null])]
         if case .episode(let videoID) = identity { action["videoId"] = .string(videoID) }
-        let accepted = facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)
+        let accepted = facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition)
         DiagnosticsLog.log("native-playback", "operation=report_progress admitted=\(accepted) positionMs=\(UInt64(positionSeconds * 1000)) durationMs=\(UInt64(durationSeconds * 1000)) episode=\(isEpisodic)")
     }
     private func nativeWatchedIntent(id: String, videoID: String? = nil, name: String, type: String,
@@ -457,6 +496,37 @@ final class CoreBridge: ObservableObject {
         let accepted = facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)
         DiagnosticsLog.log("native-playback", "operation=watched_intent admitted=\(accepted) watched=\(watched) episode=\(videoID != nil)")
     }
+    private struct ServerWatchAuthority: VortxMutationAuthority {
+        let current: @Sendable () -> Bool
+        func withActive(_ operation: () throws -> Void) throws {
+            guard current() else { throw VortxNativeError.superseded }
+            try operation()
+        }
+    }
+
+    @MainActor
+    func applyJellyfinWatch(_ meta: PlaybackMeta, watched: Bool, target: PlaybackMutationTarget,
+                            reviewed: JellyfinWatchMark, current: @escaping @Sendable () -> Bool) async -> Bool {
+        guard current(), let (facade, profile) = nativePlaybackBinding(target),
+              case .native(let binding?) = target, let expected = facade.watchlistBinding,
+              expected.profileID == profile.uuidString, expected.accountGeneration == binding.accountGeneration,
+              let reader = captureNativePlaybackReadCapability(target) else { return false }
+        // This import uses no tracker or manual playback callbacks.
+        var action: [String: VortxJSON] = ["type": .string(watched ? "mark_watched" : "reset_watched"),
+            "metaId": .string(meta.libraryId), "name": .string(meta.name),
+            "metadata": .object(["type": .string(meta.type), "poster": meta.poster.map(VortxJSON.string) ?? .null])]
+        if meta.type == "series" { action["videoId"] = .string(meta.videoId) }
+        let source = ServerWatchAuthority {
+            guard let selected = ProfileSelectionRead.snapshot(), selected.activeID == profile,
+                  selected.activeProfile?.id == profile, selected.activeProfile?.isOwner == true else { return false }
+            return current() && !ProfileStore.activeIsKids() && reader.originalInstallationIsCurrent()
+                && reader.originalEpochIsCurrent() && CredentialScopeRegistry.shared.isCurrent(binding.credential)
+        }
+        return await facade.applyServerWatch(.object(action), expected: expected, source: source) { state in
+            reader.isCurrent() && JellyfinWatchHistory.read(state, title: meta.libraryId, video: meta.videoId, type: meta.type) == reviewed
+        }
+    }
+
     /// Native series bulk operations are constrained to the exact episode inventory in the
     /// currently accepted metadata response.  IDs are opaque provider identities: never derive
     /// them from season/episode numbers or use a title-level marker that would claim unseen future
@@ -488,7 +558,7 @@ final class CoreBridge: ObservableObject {
 
     /// Account ownership alone does not prove add-on ownership. A secondary with an independent
     /// account can still use Main's installations, which this shortcut must never reorder.
-    @MainActor func nativeAddonOrderGeneration(for profile: UserProfile) -> UUID? {
+    @MainActor func nativeAddonOrderGeneration(for profile: UserProfile, requirePublishedOrder: Bool = true) -> UUID? {
         let id = profile.id.uuidString
         guard !enginePublicationBlocked, !profile.isKids, let facade = nativeFacade,
               let registry = facade.registryBinding, registry.profileID == id,
@@ -507,7 +577,58 @@ final class CoreBridge: ObservableObject {
             break
         default: return nil
         }
+        // A new installation may follow another in the same import before its UI publication.
+        // Replacements and removals always need the original, fully published membership.
+        if !requirePublishedOrder { return registry.generation }
         return facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) ? registry.generation : nil
+    }
+
+    struct NativeAddonEditTarget {
+        let viewer: NativeNavigationTarget
+        let generation: UUID
+    }
+
+    @MainActor func captureNativeAddonEditTarget(requirePublishedOrder: Bool = true) -> NativeAddonEditTarget? {
+        let profiles = ProfileStore.shared
+        guard !profiles.needsPicker, !profiles.activeSharesMainAddons, let profile = profiles.active,
+              profile.id == profiles.activeID, let viewer = captureNativeNavigationTarget(),
+              let generation = nativeAddonOrderGeneration(for: profile, requirePublishedOrder: requirePublishedOrder)
+        else { return nil }
+        return .init(viewer: viewer, generation: generation)
+    }
+
+    @MainActor func nativeAddonEditorIsCurrent(_ target: NativeAddonEditTarget) -> Bool {
+        nativeNavigationTargetIsCurrent(target.viewer) && captureNativeAddonEditTarget(requirePublishedOrder: false) != nil
+    }
+
+    @MainActor func nativeAddonEditTargetIsCurrent(_ target: NativeAddonEditTarget) -> Bool {
+        nativeNavigationTargetIsCurrent(target.viewer) && captureNativeAddonEditTarget()?.generation == target.generation
+    }
+
+    @MainActor func nativePlaylistRemovalOwner(_ target: NativeAddonEditTarget) -> Data? {
+        guard ProfileStore.shared.active?.isOwner == true, nativeAddonEditorIsCurrent(target),
+              let registry = nativeFacade?.registryBinding, registry.profileID == registry.scope.ownerProfileID,
+              !registry.scope.account.isEmpty else { return nil }
+        return registry.scope.authenticatedData
+    }
+
+    @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {
+        guard !descriptor.isProtected, nativeAddonEditTargetIsCurrent(target),
+              let raw = rawAddonsByUrl[descriptor.transportUrl] else { return false }
+        return dispatchCtx(["action": addonMutationAction("UninstallAddon", local: "UninstallAddonLocal"),
+                            "args": raw, "expectedRegistry": target.generation.uuidString])
+    }
+
+    @MainActor func nativeAddonRemovalIsCurrent(_ url: String, target: NativeAddonEditTarget) -> Bool {
+        nativeAddonEditorIsCurrent(target) && nativeFacade?.confirmsRemovedAddon(url, from: target.generation) == true
+    }
+
+    @MainActor func uninstallAddonConfirmed(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) async -> Bool {
+        let mutationToken = capturePublicationToken()
+        guard !Task.isCancelled, addonMutationStillAllowed(mutationToken), let facade = nativeFacade,
+              dispatchNativeRemoval(descriptor, target: target) else { return false }
+        await facade.settleNativeMutations()
+        return addonMutationStillAllowed(mutationToken) && nativeAddonRemovalIsCurrent(descriptor.transportUrl, target: target)
     }
 
     @MainActor @discardableResult
@@ -581,7 +702,8 @@ final class CoreBridge: ObservableObject {
         return document
     }
     @MainActor
-    private func refreshNativeProfiles(reloadCredentials: Bool = true) throws {
+    private func refreshNativeProfiles(reloadCredentials: Bool = true,
+                                       acknowledgingBadge receipt: (previous: NativeBadgeRecord, change: SourceBadgePatch)? = nil) throws {
         guard let facade = nativeFacade else { throw VortxNativeError.closed }
         #if os(tvOS)
         // Read this before the snapshot. A newer commit between the two
@@ -630,6 +752,9 @@ final class CoreBridge: ObservableObject {
             return retirement
         }
         if let subtitleRetirement { nativePlaybackReadLifetime.completeRetirement(subtitleRetirement) }
+        // A profile read is admissible only after its native account generation is published.
+        NativeBadgeProjection.shared.publish(state: state, target: projection, acknowledging: receipt)
+        SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {
                 projection.stillOwnsCurrentContext(core: self)
@@ -639,6 +764,23 @@ final class CoreBridge: ObservableObject {
         #if os(tvOS)
         facade.didApplyShelfProjection(shelfProjection)
         #endif
+    }
+    @MainActor
+    func saveNativeSourceBadges(_ change: SourceBadgePatch, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
+                                current: @escaping @Sendable () -> Bool) async throws {
+        guard current(), let (facade, _) = nativePlaybackBinding(target), case .native(let binding?) = target,
+              let epoch = binding.accountGeneration, binding.profileID.uuidString == expected.id,
+              let action = expected.action(change) else {
+            throw VortxNativeError.superseded
+        }
+        let authority = NativeProfilePreferenceAuthority(core: self, facade: facade,
+            credential: binding.credential, installation: binding.sessionGeneration)
+        try await facade.mutateProfiles([action], hostEdits: [], expectedProfileID: expected.id,
+                                       expectedAccountGeneration: epoch, preferenceAdmission: { state, _ in
+            current() && authority.isCurrent() && NativeBadgeRecord(state: state, id: expected.id) == expected
+        })
+        guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
+        try refreshNativeProfiles(acknowledgingBadge: (expected, change))
     }
     @MainActor
     func saveNativeProfile(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget,
@@ -794,6 +936,14 @@ final class CoreBridge: ObservableObject {
             acceptedNavigationOwnerIsCurrent(target.navigation)
                 && target.navigation.owner.facade.acceptedNavigationIsCurrent(target.receipt)
         }
+    }
+    @MainActor func websiteAddonStatus(for profileID: UUID, target: NativeAcceptedNavigationTarget) async
+        -> VortxNativeWebsiteAddonEdits.Status? {
+        guard !Task.isCancelled, target.receipt.owner.profileID == profileID.uuidString,
+              nativeAcceptedNavigationTargetIsCurrent(target) else { return nil }
+        let status = await target.navigation.owner.facade.websiteAddonStatus(for: target.receipt)
+        guard !Task.isCancelled, nativeAcceptedNavigationTargetIsCurrent(target) else { return nil }
+        return status
     }
     /// Called only under nativeFacadeLock; never recapture or substitute a current facade here.
     @MainActor private func acceptedNavigationOwnerIsCurrent(_ navigation: NativeNavigationTarget) -> Bool {
@@ -1513,8 +1663,9 @@ final class CoreBridge: ObservableObject {
         // Existing nonmetadata plain resets finish BEFORE the first callout.
         discoverPublishedFingerprint = nil; resetDiscoverPagination(); searchLoaded = false
         rawAddonsByUrl = [:]; manifestPreviewCache = [:]
+        AddonPairingClient.retireViewer()
         boardCatalogTotal = 0; boardPageInFlight = false; boardRowPageInFlight = [:]; boardRowExhausted = []
-        deferredBoardRowPages = []; deferredBoardRangeDepth = nil
+        deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         beforeNotifications() // synchronous,nonescaping; only original detached handles
         cancelLegacy(); cancelEffects()
         guard owns() else { return nil }
@@ -1524,6 +1675,7 @@ final class CoreBridge: ObservableObject {
         boardRows = []; guard owns() else { return nil }
         library = nil; guard owns() else { return nil }
         discover = nil; guard owns() else { return nil }
+        searchPageOptions = []
         searchResults = []; guard owns() else { return nil }
         searchSuggestions = []; guard owns() else { return nil }
         searchIsLoading = false; guard owns() else { return nil }
@@ -1548,6 +1700,9 @@ final class CoreBridge: ObservableObject {
     /// Decoded screen state, refreshed on the main queue as the engine emits field changes.
     @Published private(set) var continueWatching: [CoreCWItem] = []
     @Published private(set) var boardRows: [CoreBoardRow] = []
+    #if os(tvOS)
+    @MainActor private var shelfCatalogBoard: NativeShelfCatalogBoard?
+    #endif
     @MainActor private lazy var metadataPresentation =
         MetadataPresentation(objectWillChange: self.objectWillChange)
     @MainActor var metaDetails: CoreMetaDetails? { metadataPresentation.metaDetails }
@@ -1672,7 +1827,7 @@ final class CoreBridge: ObservableObject {
 
     /// Short-lived cache of a manifest preview so QR preview -> confirmed install uses the same guarded
     /// response instead of fetching a mutable/remote URL twice. The cache is consume-once and bounded.
-    private var manifestPreviewCache: [String: (manifest: [String: Any], canonicalURL: String, fetchedAt: Date)] = [:]
+    private var manifestPreviewCache: [String: (presentationID: UUID, manifest: [String: Any], canonicalURL: String, fetchedAt: Date)] = [:]
     private static let manifestCacheTTL: TimeInterval = 60
     private static let manifestCacheCap = 64
     private static let accountTransitionMessage = String(localized: "Your account is switching or signing out. Try again in a moment.")
@@ -1745,6 +1900,7 @@ final class CoreBridge: ObservableObject {
         let id: String
         let streamType: String?
         let streamID: String?
+        let liveProvider: String?
         var awaitingInvalidation: Bool
     }
     @MainActor private var refindGeneration = 0
@@ -1753,6 +1909,9 @@ final class CoreBridge: ObservableObject {
     // enclosure links and must never be serialized into an add-on, diagnostic, or sync payload.
     private struct NZBIndexerResultKey: Hashable, Sendable {
         let owner: String; let profileID: UUID; let revision: Int; let titleID: String; let streamID: String?
+        var refusalScope: Data {
+            UsenetIndexerRefusals.scope(owner: owner, profile: profileID, revision: revision, title: titleID)
+        }
     }
     @MainActor private var nzbIndexerResults: [NZBIndexerResultKey: [CoreStreamSourceGroup]] = [:]
     @MainActor private var nzbIndexerTasks: [NZBIndexerResultKey: Task<Void, Never>] = [:]
@@ -2031,7 +2190,7 @@ final class CoreBridge: ObservableObject {
     /// it atomically replaces the descriptor, then tombstones the old identity only after the new one is
     /// owner-fenced and confirmed, so peers cannot resurrect the obsolete URL.
     @MainActor
-    func uninstallAddon(_ descriptor: CoreDescriptor, tombstone: Bool = true) {
+    func uninstallAddon(_ descriptor: CoreDescriptor, tombstone: Bool = true, presented: NativeAddonEditTarget? = nil) {
         let mutationToken = capturePublicationToken()
         // A logout, unresolved binding, or rejected credential still belongs to the previous
         // account. Do not create a durable deletion intent or inspect engine state while fenced.
@@ -2040,8 +2199,8 @@ final class CoreBridge: ObservableObject {
             // Native removal owns its tombstone in the kernel's profile bucket.  The legacy
             // tombstone carrier cannot certify an asynchronous native transaction, so do not
             // write or publish it on this path.
-            guard let raw = rawAddonsByUrl[descriptor.transportUrl],
-                  dispatchCtx(["action": addonMutationAction("UninstallAddon", local: "UninstallAddonLocal"), "args": raw]) else { return }
+            guard let target = presented ?? captureNativeAddonEditTarget() else { return }
+            _ = dispatchNativeRemoval(descriptor, target: target)
             return
         }
         // Record the durable removal FIRST, before touching rawAddonsByUrl. A synced add-on can be visible
@@ -2090,13 +2249,40 @@ final class CoreBridge: ObservableObject {
         canonicalAddonIdentity(urlString)
     }
 
+    /// A refresh can only replace the installation that prompted the question.
+    struct AddonUpdateReview {
+        fileprivate let target: NativeAddonEditTarget
+        fileprivate let identity: String
+        fileprivate let descriptor: Data
+    }
+
+    @MainActor func captureAddonUpdateReview(_ identity: String) -> AddonUpdateReview? {
+        guard let target = captureNativeAddonEditTarget(),
+              let descriptor = installedAddonDescriptor(identity) else { return nil }
+        return AddonUpdateReview(target: target, identity: identity, descriptor: descriptor)
+    }
+
+    @MainActor private func installedAddonDescriptor(_ identity: String) -> Data? {
+        let matches = addonsForManagement.filter { $0.transportUrl == identity }
+        guard matches.count == 1, let row = matches.first, !row.isProtected,
+              row.manifest.behaviorHints?.configurationRequired != true,
+              let raw = rawAddonsByUrl[identity], raw["transportUrl"] as? String == identity,
+              raw["manifest"] is [String: Any] else { return nil }
+        return try? JSONSerialization.data(withJSONObject: raw, options: .sortedKeys)
+    }
+
+    @MainActor private func addonUpdateIsCurrent(_ review: AddonUpdateReview, identity: String) -> Bool {
+        identity == review.identity && nativeAddonEditTargetIsCurrent(review.target) &&
+            installedAddonDescriptor(identity) == review.descriptor
+    }
+
     /// Legacy facade: nil means the engine has confirmed the add-on, while the typed path below carries
     /// already-installed/retryability information for QR acknowledgements.
     @MainActor
-    func installAddon(urlString: String, replacingExisting: Bool = false,
-                      replacingDescriptor: CoreDescriptor? = nil) async -> String? {
-        switch await installAddonConfirmed(urlString: urlString, replacingExisting: replacingExisting,
-                                           replacingDescriptor: replacingDescriptor) {
+    func installAddon(urlString: String, updateReview: AddonUpdateReview? = nil,
+                      replacingDescriptor: CoreDescriptor? = nil, presented: NativeAddonEditTarget? = nil) async -> String? {
+        switch await installAddonConfirmed(urlString: urlString, updateReview: updateReview,
+                                           replacingDescriptor: replacingDescriptor, presented: presented) {
         case .installed, .alreadyInstalled:
             return nil
         case .failed(_, let message):
@@ -2109,12 +2295,23 @@ final class CoreBridge: ObservableObject {
     /// intact when the new manifest never confirms. A replacement is rejected before dispatch if the old
     /// descriptor is protected/configuration-required or its distinct target already exists.
     @MainActor
-    func installAddonConfirmed(urlString: String, replacingExisting: Bool = false,
-                               replacingDescriptor: CoreDescriptor? = nil) async -> AddonInstallOutcome {
+    func installAddonConfirmed(urlString: String, updateReview: AddonUpdateReview? = nil,
+                               replacingDescriptor: CoreDescriptor? = nil,
+                               presented: NativeAddonEditTarget? = nil,
+                               requireExactIdentity: Bool = false) async -> AddonInstallOutcome {
         let mutationToken = capturePublicationToken()
         let mutationCredential = CredentialScopeRegistry.shared.capture()
-        guard addonMutationStillAllowed(mutationToken) else {
+        guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
+        }
+        let replacingExisting = updateReview != nil
+        let editing = replacingExisting || replacingDescriptor != nil
+        let target = updateReview?.target ?? presented ?? captureNativeAddonEditTarget(requirePublishedOrder: editing)
+        if let presented, !nativeAddonEditorIsCurrent(presented) {
+            return .failed(retryable: false, message: "Switch to the profile that manages these add-ons and try again.")
+        }
+        if usesNativeProfileState, target == nil {
+            return .failed(retryable: true, message: "Switch to the profile that manages these add-ons and try again.")
         }
         // A /configure PAGE is not an installable manifest (it mints a per-user manifest only after sign-in +
         // debrid key). Normalizing it to /configure/manifest.json fetches a valid-shaped but DEAD default from
@@ -2127,7 +2324,10 @@ final class CoreBridge: ObservableObject {
         guard let normalized = normalizedAddonURL(urlString), let url = URL(string: normalized) else {
             return .failed(retryable: false, message: "Enter a valid add-on URL (https://…/manifest.json).")
         }
-        if addonsForManagement.contains(where: { $0.transportUrl == normalized }), !replacingExisting {
+        if let updateReview, replacingDescriptor != nil || !addonUpdateIsCurrent(updateReview, identity: normalized) {
+            return .failed(retryable: false, message: "Your add-ons changed. Reopen Add-ons and try again.")
+        }
+        if addonsForManagement.contains(where: { $0.transportUrl == normalized }), !editing {
             return .alreadyInstalled
         }
 
@@ -2138,18 +2338,31 @@ final class CoreBridge: ObservableObject {
         if replacingExisting || replacingDescriptor != nil {
             manifestPreviewCache.removeValue(forKey: normalized)
         }
-        if let cached = takeCachedManifest(normalized) {
+        if !requireExactIdentity, let cached = takeCachedManifest(normalized) {
             manifest = cached.manifest
             identity = cached.canonicalURL
         } else {
             let fetchResult = await AddonURLGuard.fetch(url)
-            guard addonMutationStillAllowed(mutationToken) else {
+            guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken),
+                  target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
                 return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
             }
             switch fetchResult {
             case .failure(let rejection):
                 return .failed(retryable: Self.isRetryable(rejection), message: rejection.message)
             case .success(let (data, finalURL)):
+                // Keeping the address in the URL editor is also a refresh. Only an
+                // explicit change of configuration may replace a different address.
+                let refreshing = updateReview != nil ||
+                    replacingDescriptor.flatMap { normalizedAddonURL($0.transportUrl) } == normalized
+                if refreshing && finalURL.absoluteString != normalized {
+                    return .failed(retryable: false, message: "This add-on returned a different address. Review it before installing.")
+                }
+                // Converter credentials belong to one registered playlist. A redirect must
+                // never install a different add-on while the local record keeps the old URL.
+                if requireExactIdentity && (normalized != urlString || finalURL.absoluteString != urlString) {
+                    return .failed(retryable: false, message: "The playlist returned a different add-on address.")
+                }
                 // Secondary net: a manifest URL that 3xx-redirects to a /configure page, or returns an HTML
                 // page instead of a JSON manifest, is the same dead-instance trap. Guide the user to configure
                 // rather than installing a dead copy (or falling through to a generic parse error).
@@ -2187,7 +2400,10 @@ final class CoreBridge: ObservableObject {
 
         // A redirect can land on an already-installed identity different from the submitted URL.
         let replacing = addonsForManagement.contains(where: { $0.transportUrl == identity })
-        if replacing, !replacingExisting { return .alreadyInstalled }
+        if let updateReview, !addonUpdateIsCurrent(updateReview, identity: identity) {
+            return .failed(retryable: false, message: "Your add-ons changed. Reopen Add-ons and try again.")
+        }
+        if replacing, !editing { return .alreadyInstalled }
         let previousManifest: [String: Any]? = replacing
             ? (rawAddonsByUrl[identity]?["manifest"] as? [String: Any]) : nil
 
@@ -2205,7 +2421,7 @@ final class CoreBridge: ObservableObject {
         // URL failed with "Install did not confirm". An explicit user install is intent to have the
         // add-on, the same authority the Library add path uses to supersede LibraryTombstones. If the
         // install itself fails, the user can remove the add-on again, which re-tombstones it.
-        let action: [String: Any]
+        var action: [String: Any]
         if let replacingDescriptor {
             guard let old = rawAddonsByUrl[replacingDescriptor.transportUrl] else {
                 return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
@@ -2225,17 +2441,25 @@ final class CoreBridge: ObservableObject {
                           "args": descriptor]
             }
         }
+        if let target {
+            guard editing ? nativeAddonEditTargetIsCurrent(target) : nativeAddonEditorIsCurrent(target) else {
+                return .failed(retryable: true, message: "Your add-ons changed. Reopen Add-ons and try again.")
+            }
+            if editing { action["expectedRegistry"] = target.generation.uuidString }
+        }
         let clearTombstoneBeforeDispatch: (() -> Void)? = {
             guard !self.usesNativeProfileState else { return }
             AddonTombstones.forget(identityURL.absoluteString)
         }
-        guard addonMutationStillAllowed(mutationToken), dispatchCtx(action, beforeDispatch: clearTombstoneBeforeDispatch) else {
+        guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken),
+              dispatchCtx(action, beforeDispatch: clearTombstoneBeforeDispatch) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
 
         let installConfirmed = await awaitAddonInstalled(identity, replacingManifest: previousManifest,
                                                          expectedManifest: manifest)
-        guard addonMutationStillAllowed(mutationToken) else {
+        guard addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken),
+              target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
         guard installConfirmed else {
@@ -2275,10 +2499,62 @@ final class CoreBridge: ObservableObject {
         let alreadyInstalled: Bool
     }
 
+    @MainActor private var addonPairingEpoch = UUID()
+    @MainActor private var pairingObservers = Set<AnyCancellable>()
+
+    /// Retain the permission boundary while the sheet is shut. The picker can return to the
+    /// same profile, and a roster publication can temporarily remove installation rights.
+    @MainActor private func observeAddonPairingPermissions() {
+        guard pairingObservers.isEmpty else { return }
+        let profiles = ProfileStore.shared
+        let retire = { [weak self] in
+            guard let self else { return }
+            self.addonPairingEpoch = UUID()
+            self.manifestPreviewCache.removeAll()
+            AddonPairingClient.retireViewer()
+        }
+        profiles.$activeID.removeDuplicates().dropFirst().sink { _ in retire() }.store(in: &pairingObservers)
+        profiles.$pickedThisLaunch.dropFirst().sink { picked in
+            if !picked { retire() }
+        }.store(in: &pairingObservers)
+        // Published sends the incoming roster while the previous viewer is still available.
+        profiles.$profiles.dropFirst().sink { [weak profiles] roster in
+            guard let profiles, let current = profiles.active,
+                  let next = roster.first(where: { $0.id == current.id }), !next.isKids,
+                  current.isOwner == next.isOwner, current.usesOwnAccount == next.usesOwnAccount,
+                  profiles.pickedThisLaunch || roster.count == 1 else { retire(); return }
+        }.store(in: &pairingObservers)
+    }
+
+    /// A replacement sheet can supersede a pending fallback without changing viewer or account.
+    @MainActor
+    private func addonPairingIsCurrent() -> Bool {
+        guard let presentation = AddonPairingClient.previewPresentation else { return true }
+        return AddonPairingClient.isCurrent(presentation, viewer: captureAddonPairingViewer())
+    }
+
+    @MainActor
+    func captureAddonPairingViewer() -> AddonPairingReducer.Viewer? {
+        observeAddonPairingPermissions()
+        let publication = capturePublicationToken()
+        guard let target = captureNativeAddonEditTarget(requirePublishedOrder: false),
+              nativeNavigationTargetIsCurrent(target.viewer), addonMutationStillAllowed(publication) else { return nil }
+        let viewer = target.viewer.owner
+        return .init(profileID: viewer.owner.profileID, profileGeneration: viewer.binding.profileGeneration,
+                     accountGeneration: viewer.binding.accountGeneration, installation: viewer.owner.sessionGeneration,
+                     credentialGeneration: viewer.owner.credential.generation, publicationEpoch: publication.epoch,
+                     permissionEpoch: addonPairingEpoch)
+    }
+
     /// Typed preview used by the durable QR reducer. It caches a guarded, final-redirect identity for the
     /// following install, while the legacy optional facade below preserves existing callers' behavior.
     @MainActor
     func previewAddonManifestResult(urlString: String) async -> AddonPreviewOutcome {
+        let presentation = AddonPairingClient.previewPresentation
+        guard !Task.isCancelled, let viewer = captureAddonPairingViewer(),
+              presentation.map({ AddonPairingClient.isCurrent($0, viewer: viewer) }) ?? true else {
+            return .rejected(retryable: true, message: Self.accountTransitionMessage)
+        }
         // Same install-boundary configuration-page guard as installAddonConfirmed, so a /configure link relayed
         // through QR previews as needs-configuration instead of resolving a dead default manifest.
         if isAddonConfigurationPageURL(urlString) {
@@ -2287,7 +2563,12 @@ final class CoreBridge: ObservableObject {
         guard let normalized = normalizedAddonURL(urlString), let url = URL(string: normalized) else {
             return .rejected(retryable: false, message: "Enter a valid add-on URL (https://…/manifest.json).")
         }
-        switch await AddonURLGuard.fetch(url) {
+        let result = await AddonURLGuard.fetch(url)
+        guard !Task.isCancelled, viewer == captureAddonPairingViewer(),
+              presentation.map({ AddonPairingClient.isCurrent($0, viewer: viewer) }) ?? true else {
+            return .rejected(retryable: true, message: Self.accountTransitionMessage)
+        }
+        switch result {
         case .failure(let rejection):
             return .rejected(retryable: Self.isRetryable(rejection), message: rejection.message)
         case .success(let (data, finalURL)):
@@ -2300,8 +2581,10 @@ final class CoreBridge: ObservableObject {
                 return .rejected(retryable: false, message: "That URL did not return a valid add-on manifest.")
             }
             let identity = normalizedAddonURL(finalURL.absoluteString) ?? normalized
-            storeCachedManifest(normalized, manifest: manifest, canonicalURL: identity)
             let alreadyInstalled = addons.contains { $0.transportUrl == normalized || $0.transportUrl == identity }
+            if !alreadyInstalled, let presentation {
+                storeCachedManifest(normalized, manifest: manifest, canonicalURL: identity, presentationID: presentation.id)
+            }
             return alreadyInstalled ? .alreadyInstalled(name: name) : .ready(name: name)
         }
     }
@@ -2391,13 +2674,21 @@ final class CoreBridge: ObservableObject {
 
     @MainActor
     private func takeCachedManifest(_ normalizedURL: String) -> (manifest: [String: Any], canonicalURL: String)? {
-        guard let cached = manifestPreviewCache.removeValue(forKey: normalizedURL) else { return nil }
+        guard !Task.isCancelled, let presentation = AddonPairingClient.previewPresentation,
+              AddonPairingClient.isCurrent(presentation, viewer: captureAddonPairingViewer()),
+              manifestPreviewCache[normalizedURL]?.presentationID == presentation.id,
+              let cached = manifestPreviewCache.removeValue(forKey: normalizedURL) else { return nil }
         guard Date().timeIntervalSince(cached.fetchedAt) < Self.manifestCacheTTL else { return nil }
         return (cached.manifest, cached.canonicalURL)
     }
 
     @MainActor
-    private func storeCachedManifest(_ normalizedURL: String, manifest: [String: Any], canonicalURL: String) {
+    func discardPairingPreviews(_ presentation: AddonPairingClient.Presentation) {
+        manifestPreviewCache = manifestPreviewCache.filter { $0.value.presentationID != presentation.id }
+    }
+
+    @MainActor
+    private func storeCachedManifest(_ normalizedURL: String, manifest: [String: Any], canonicalURL: String, presentationID: UUID) {
         let now = Date()
         manifestPreviewCache = manifestPreviewCache.filter {
             now.timeIntervalSince($0.value.fetchedAt) < Self.manifestCacheTTL
@@ -2406,7 +2697,7 @@ final class CoreBridge: ObservableObject {
            let oldest = manifestPreviewCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
             manifestPreviewCache.removeValue(forKey: oldest)
         }
-        manifestPreviewCache[normalizedURL] = (manifest, canonicalURL, now)
+        manifestPreviewCache[normalizedURL] = (presentationID, manifest, canonicalURL, now)
     }
 
     /// True when the engine has NO stream-capable add-on installed (every title would report "no
@@ -2862,7 +3153,7 @@ final class CoreBridge: ObservableObject {
         boardPageInFlight = false
         boardRowPageInFlight = [:]   // catalogs reload from page 1, so engine indices reset (#95)
         boardRowExhausted = []
-        deferredBoardRowPages = []; deferredBoardRangeDepth = nil
+        deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         dispatch(action: ["action": "Load",
                           "args": ["model": "CatalogsWithExtra",
                                    "args": ["type": NSNull(), "extra": []]]],
@@ -2887,7 +3178,7 @@ final class CoreBridge: ObservableObject {
     /// touched only on the main queue (mirrors `boardPageInFlight`).
     private var boardRowPageInFlight: [Int: CoreBoardPageRequest] = [:] // counts at dispatch, not at callback time
     private var boardRowExhausted: Set<Int> = []          // engine indices whose last settled load added nothing
-    private var deferredBoardRowPages: Set<Int> = []
+    private var deferredBoardRowPages: [Int: String] = [:]
     private var deferredBoardRangeDepth: Int?
 
     /// True while the requested range has not covered the engine's raw catalog count. The visible
@@ -2925,56 +3216,63 @@ final class CoreBridge: ObservableObject {
                  field: "board")
     }
 
-    /// Load the next page of ITEMS for one Home catalog row (#95, the horizontal infinite scroll). The
-    /// engine appends to `board.catalogs[engineIndex]` and re-emits `board`, so the row grows in place.
-    /// No-op while a page is already in flight for this row, or once the row is exhausted (a settled load
-    /// added no new items). Call from the row's last-card `onAppear`. Main-queue only (mirrors the others).
+    /// Keep the settled page receipt when another row is busy. A refresh, owner change or
+    /// replacement at the same ordinal invalidates a delayed appearance or retry.
     @MainActor
-    func loadBoardRowNextPage(engineIndex: Int) {
-        guard !boardRowExhausted.contains(engineIndex), boardRowPageInFlight[engineIndex] == nil else { return }
-        guard let board = decode(CoreBoardState.self, field: "board"), engineIndex < board.catalogs.count else { return }
-        let count = board.catalogs[engineIndex].compactMap { $0.content?.ready }.flatMap { $0 }.count
-        guard count > 0 else { return }   // the row has not hydrated yet; nothing to page from
+    func loadBoardRowNextPage(_ row: CoreBoardRow, retry: Bool = false) {
+        guard row.pageFailed == retry, let generation = row.pageGeneration else { return }
+        loadBoardRowNextPage(engineIndex: row.engineIndex, generation: generation)
+    }
+
+    @MainActor
+    private func loadBoardRowNextPage(engineIndex: Int, generation: String) {
+        guard !boardRowExhausted.contains(engineIndex), boardRowPageInFlight[engineIndex] == nil,
+              boardRows.contains(where: { $0.engineIndex == engineIndex && $0.pageGeneration == generation }),
+              let board = decode(CoreBoardState.self, field: "board"), board.catalogs.indices.contains(engineIndex),
+              board.catalogs[engineIndex].last?.pageGeneration == generation else { return }
         if !boardRowPageInFlight.isEmpty || board.catalogs.joined().contains(where: { $0.content?.isLoading == true }) {
-            deferredBoardRowPages.insert(engineIndex); return
+            deferredBoardRowPages[engineIndex] = generation
+            return
         }
         guard let nativeFacade, !enginePublicationBlocked else { return }
-        switch nativeFacade.dispatchCatalogPage(field: "board", index: engineIndex) {
+        switch nativeFacade.dispatchCatalogPage(field: "board", index: engineIndex, expectedGeneration: generation) {
         case .started(let itemCount, let pageCount):
-            boardRowPageInFlight[engineIndex] = CoreBoardPageRequest(itemCount: itemCount, pageCount: pageCount)
-        case .busy: deferredBoardRowPages.insert(engineIndex)
+            boardRowPageInFlight[engineIndex] = CoreBoardPageRequest(itemCount: itemCount, pageCount: pageCount,
+                                                                     previousGeneration: generation)
+        case .busy: deferredBoardRowPages[engineIndex] = generation
         case .exhausted: boardRowExhausted.insert(engineIndex)
         case .rejected: break
         }
     }
 
-    /// Reconcile in-flight per-row pagination after a `board` emit (#95). A SETTLED load (the catalog no
-    /// longer loading) that GREW the row clears the in-flight gate so the next page can load; a settled
-    /// load that added nothing marks the row exhausted so it stops (a finite catalog never loops on no-op
-    /// loads, mirroring `discoverExhausted`). Main-queue only; takes the board decoded off-main by the caller.
+    /// Settle exactly one appended page. Only successful pages without new titles exhaust a row.
     @MainActor
     private func reconcileBoardRowPagination(_ board: CoreBoardState?) {
         guard let board else { return }
         for (index, request) in boardRowPageInFlight {
             guard index < board.catalogs.count else { boardRowPageInFlight[index] = nil; continue }
             let pages = board.catalogs[index]
-            guard request.acceptsSettlement(pageCount: pages.count, isLoading: pages.contains(where: { $0.content?.isLoading == true })) else { continue }
-            if pages.contains(where: { $0.content?.isLoading == true }) { continue }   // still settling; wait
+            guard request.acceptsSettlement(pageCount: pages.count,
+                                            isLoading: pages.contains(where: { $0.content?.isLoading == true }),
+                                            generation: pages.last?.pageGeneration) else { continue }
             let count = pages.compactMap { $0.content?.ready }.flatMap { $0 }.count
             boardRowPageInFlight[index] = nil
-            if count <= request.itemCount { boardRowExhausted.insert(index) }
+            if count <= request.itemCount {
+                if case .err = pages.last?.content { continue }
+                boardRowExhausted.insert(index)
+            }
         }
         guard boardRowPageInFlight.isEmpty, !board.catalogs.joined().contains(where: { $0.content?.isLoading == true }) else { return }
         if let depth = deferredBoardRangeDepth {
             deferredBoardRangeDepth = nil
             if depth > boardRowsLoaded { widenBoardRange(to: depth); return }
         }
-        deferredBoardRowPages = deferredBoardRowPages.filter { $0 < board.catalogs.count && !boardRowExhausted.contains($0) }
-        for index in deferredBoardRowPages.sorted() {
-            deferredBoardRowPages.remove(index); loadBoardRowNextPage(engineIndex: index)
+        for index in deferredBoardRowPages.keys.sorted() {
+            guard let generation = deferredBoardRowPages.removeValue(forKey: index) else { continue }
+            loadBoardRowNextPage(engineIndex: index, generation: generation)
             // Exhausted/rejected admissions emit no callback. Drain them now so a later
             // pageable row cannot remain queued forever behind an unsupported catalog.
-            if !boardRowPageInFlight.isEmpty || deferredBoardRowPages.contains(index) { break }
+            if !boardRowPageInFlight.isEmpty || deferredBoardRowPages[index] != nil { break }
         }
     }
 
@@ -3051,39 +3349,24 @@ final class CoreBridge: ObservableObject {
                  field: "discover")
     }
 
-    /// True when the current Discover catalog has another page to load. `selectable.nextPage` is the
-    /// authoritative cursor, but the engine only sets it when the add-on declares the `skip` extra. Many
-    /// add-ons (e.g. AIO Metadata, KhmerAve) omit `skip`, so the cursor is always nil even though
-    /// `LoadNextPage` pages them fine and the official app paginates them too. For those catalogs we fall
-    /// back to a count-driven gate that keeps paging until a fully-settled load returns no new items
-    /// (`discoverExhausted`).
-    ///
-    /// #95: a catalog can ADVERTISE `skip` (so a cursor appears) yet have its cursor go nil mid-catalog
-    /// while more items still exist (MyTraktSync stops at ~15-20 this way). The old gate latched
-    /// `discoverEverHadCursor` the first time any cursor appeared and then returned `false` forever once the
-    /// cursor went nil, permanently disabling the count-driven fallback and stranding the catalog at one
-    /// page. So we no longer hard-stop on the latch alone: when there is no cursor we defer to the same
-    /// count-driven gate the cursorless catalogs use, which keeps paging only until a settled `LoadNextPage`
-    /// returns no new items (`discoverExhausted`). A genuinely finished cursored catalog therefore makes at
-    /// most ONE extra no-op `LoadNextPage` (the engine ignores it when there is truly no next page) and then
-    /// `discoverExhausted` stops it -- additive, and it does not loop. A healthy catalog that still has its
-    /// cursor returns early on the first line and is unaffected.
+    /// Retry only the exact failed selection and offset shown by this button.
+    @MainActor
+    func retryDiscover(_ snapshot: CoreDiscover) {
+        guard snapshot.hasFailedPage, let generation = snapshot.pageGeneration,
+              discover?.pageGeneration == generation, let request = snapshot.retryRequest,
+              let requestDict = Self.encodeToDict(request) else { return }
+        dispatch(action: ["action": "Load", "args": ["model": "CatalogWithFilters",
+                          "args": ["request": requestDict, "pageGeneration": generation]]], field: "discover")
+    }
+
+    /// The native projection derives the next request from raw page length and fresh typed
+    /// identities. A missing cursor after a repeat or an error is already conclusive.
     @MainActor
     var discoverHasNextPage: Bool {
-        if discover?.selectable.nextPage != nil { return true }
-        return !discoverExhausted && (discover?.items.count ?? 0) > 0   // count-driven fallback (#95)
+        guard let discover, !discover.isLoadingPage, !discover.hasFailedPage else { return false }
+        return discover.selectable.nextPage != nil
     }
-    /// Set while a next-page load is dispatched, cleared when the load SETTLES (not on the interim
-    /// "Loading" emit), so a burst of last-item onAppear events from the grid can't fire duplicate loads.
     private var discoverPageInFlight = false
-    /// Latched true when a next-page load settles without growing the list (no more pages), so a finite
-    /// catalog never loops on no-op loads. Reset on every catalog change. #95: this is now the SOLE stop for
-    /// a cursor that went nil (cursorless from the start, or a cursored catalog whose cursor dropped
-    /// mid-catalog), so it must stay accurate for both.
-    private var discoverExhausted = false
-    /// Item count captured when a next-page load is dispatched, to detect whether the settled load grew the
-    /// list (more pages) or not (end of a cursorless catalog).
-    private var discoverCountAtLoad = 0
     /// Fingerprint of the last `discover` payload actually published to `self.discover`. The engine
     /// re-announces `discover` as changed on every LibraryChanged FOR FREE (`catalog_with_filters.rs`
     /// returns `Effects::none()` for `LibraryChanged`, so `has_changed` is set with nothing actually
@@ -3097,25 +3380,23 @@ final class CoreBridge: ObservableObject {
     /// no-op gate for a newly settled profile.
     private var discoverPublishedFingerprint: Int?
 
-    /// Load the next page of the current Discover catalog (infinite scroll). The engine appends the
-    /// page to `discover.catalog` and clears `next_page` at the end. No-op at the end or while a page
-    /// is already in flight. Previously missing entirely, the catalog stopped at its first page, which
-    /// add-on authors saw as "next page / next catalog not loading."
+    /// A card can disappear and reappear after the user has selected a different feed.
     @MainActor
-    func loadDiscoverNextPage() {
-        guard discoverHasNextPage, !discoverPageInFlight else { return }
+    @discardableResult
+    func loadDiscoverNextPage(for snapshot: CoreDiscover) -> Bool {
+        guard let generation = snapshot.pageGeneration, discover?.pageGeneration == generation,
+              discoverHasNextPage, !discoverPageInFlight else { return false }
         discoverPageInFlight = true
-        discoverCountAtLoad = discover?.items.count ?? 0
-        dispatch(action: ["action": "CatalogWithFilters", "args": ["action": "LoadNextPage"]], field: "discover")
+        let started = dispatch(action: ["action": "CatalogWithFilters",
+                                        "args": ["action": "LoadNextPage", "pageGeneration": generation]],
+                               field: "discover")
+        if !started { discoverPageInFlight = false }
+        return started
     }
 
-    /// Reset the cursorless-pagination tracking on every catalog change (new type / catalog / genre), so
-    /// the next catalog starts fresh and the previous one's exhausted/cursor state never leaks across.
     @MainActor
     private func resetDiscoverPagination() {
         discoverPageInFlight = false
-        discoverExhausted = false
-        discoverCountAtLoad = 0
     }
 
     /// Load the Library (all types, most-recent first). Auto-refreshes on library changes.
@@ -3178,6 +3459,7 @@ final class CoreBridge: ObservableObject {
     /// `LoadRange`), matching the file's `playerActive` convention.
     @MainActor
     private var searchLoaded = false
+    @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
     private struct SearchQueryEnvelope: Decodable {
         struct Selection: Decodable { let extra: [[String]]? }
@@ -3192,6 +3474,7 @@ final class CoreBridge: ObservableObject {
         let prepared = searchPublication.prepare(trimmed)
         guard prepared.changed else { return }
         searchLoaded = false
+        searchPageOptions = []
         dispatch(action: ["action": "Unload"], field: "search")
         let clear: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
@@ -3213,6 +3496,25 @@ final class CoreBridge: ObservableObject {
                           "args": ["action": "LoadRange",
                                    "args": ["start": 0, "end": Self.searchLoadRangeEnd]]],
                  field: "search")
+    }
+
+    @MainActor
+    func searchPages(for query: String) -> [VortxNativeCoreFacade.SearchPageOption] {
+        guard searchLoaded, !searchIsLoading, !enginePublicationBlocked, !searchPageOptions.isEmpty,
+              searchPublication.activeQuery == query.trimmingCharacters(in: .whitespacesAndNewlines) else { return [] }
+        let scope = NativeResourceIntentScope(credential: CredentialScopeRegistry.shared.capture(),
+                                              profileID: ProfileStore.shared.activeID)
+        guard nativeFacadeLock.withLock({ nativeSearchRequestScope == scope }) else { return [] }
+        return searchPageOptions
+    }
+
+    @MainActor
+    func loadSearchPage(_ option: VortxNativeCoreFacade.SearchPageOption, query: String) {
+        guard searchPages(for: query).contains(option), let nativeFacade else { return }
+        if case .started = nativeFacade.dispatchCatalogPage(field: "search", index: option.index,
+                                                            expectedGeneration: option.generation) {
+            searchPageOptions = []
+        }
     }
 
     /// Search across the installed addons (engine `search` field = CatalogsWithExtra with a search
@@ -3361,6 +3663,60 @@ final class CoreBridge: ObservableObject {
         return assembleStreamGroups(details, streamId: nil) + indexerGroups(for: details, streamID: nil)
     }
 
+    /// Management rows may be waiting for a just-replaced inventory to publish.
+    @MainActor private func installedDebridGeneration() -> UUID? {
+        guard let profile = ProfileStore.shared.activeID, !ProfileStore.shared.needsPicker,
+              let facade = nativeFacade, let registry = facade.registryBinding,
+              registry.profileID == profile.uuidString,
+              facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) else { return nil }
+        return registry.generation
+    }
+
+    /// A playback record carries a digest, never its transport URL. Only an exact live
+    /// installation in this account and profile may issue a replacement provider link.
+    @MainActor func restoredDebridID(slot: String?, service: DebridService) -> UUID? {
+        let credential = CredentialScopeRegistry.shared.capture()
+        guard let profile = ProfileStore.shared.activeID, let generation = installedDebridGeneration() else {
+            return InstalledDebridAccess.unresolved
+        }
+        for addon in addonsForManagement where addon.providesStreams || addon.providesMeta {
+            let key = InstalledDebridAccess.slot(namespace: credential.namespace, profile: profile,
+                                                 transport: addon.transportUrl)
+            if slot == key {
+                return installedDebridChoice(for: addon.transportUrl, generation: generation)?.id ?? InstalledDebridAccess.unresolved
+            }
+            // A legacy record has no source proof. Never use it to bypass an explicit restriction.
+            if slot == nil, !InstalledDebridAccess.shared.permitsLegacy(key, service: service) {
+                return InstalledDebridAccess.unresolved
+            }
+        }
+        return slot == nil ? nil : InstalledDebridAccess.unresolved
+    }
+
+    @MainActor func installedDebridChoice(for transport: String) -> InstalledDebridAccess.Selection? {
+        guard let generation = installedDebridGeneration() else { return nil }
+        return installedDebridChoice(for: transport, generation: generation)
+    }
+
+    @MainActor private func installedDebridChoice(for transport: String, generation: UUID) -> InstalledDebridAccess.Selection? {
+        let profiles = ProfileStore.shared
+        let authority = CredentialScopeRegistry.shared.capture()
+        let target = captureNativePlaybackTarget()
+        guard !profiles.needsPicker, let profile = profiles.activeID, !transport.isEmpty else { return nil }
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, !profiles.needsPicker, profiles.activeID == profile,
+                  !profiles.isAddonDisabledForActive(base: transport),
+                  CredentialScopeRegistry.shared.isCurrent(authority),
+                  self.nativePlaybackTargetIsCurrent(target),
+                  self.nativeFacade?.registryBinding?.generation == generation else { return false }
+            return self.addonsForManagement.lazy.filter { $0.transportUrl.utf8.elementsEqual(transport.utf8) }
+                .prefix(2).count == 1
+        }
+        guard current() else { return nil }
+        let slot = InstalledDebridAccess.slot(namespace: authority.namespace, profile: profile, transport: transport)
+        return InstalledDebridAccess.shared.bind(slot: slot, current: current)
+    }
+
     /// Re-rank already-loaded sources when the account's order changes; never wait for an engine rehydrate.
 
     /// Shared assembly for both `streamGroups` overloads: walk the meta-embedded stream groups
@@ -3378,11 +3734,20 @@ final class CoreBridge: ObservableObject {
         let removed: Set<String> = [] // account/profile membership is already resolved by the kernel
         var groups: [CoreStreamSourceGroup] = []
         var indexByBase: [String: Int] = [:]
+        lazy var serviceGeneration = installedDebridGeneration()
         for group in details.allStreamGroups {
             if let streamId, group.request.path.id != streamId { continue }
             guard !disabledAddons.contains(ProfileAddonPreferencesPolicy.identity(group.request.base)) else { continue }
             guard removed.isEmpty || !isTombstonedAddonBase(group.request.base, removed: removed) else { continue }
-            guard let streams = group.content?.ready, !streams.isEmpty else { continue }
+            guard var streams = group.content?.ready, !streams.isEmpty else { continue }
+            if streams.contains(where: { $0.isTorrent || $0.isUsenet }) {
+                let proof = serviceGeneration.flatMap {
+                    installedDebridChoice(for: group.request.base, generation: $0)?.id
+                } ?? InstalledDebridAccess.unresolved
+                for i in streams.indices where streams[i].isTorrent || streams[i].isUsenet {
+                    streams[i].installedServiceID = proof
+                }
+            }
             if let i = indexByBase[group.request.base] {
                 // Dedupe by FULL Equatable containment, not CoreStream.id: the id fingerprint excludes
                 // behaviorHints and fileIdx, so keying on it could conflate two genuinely different
@@ -3410,11 +3775,21 @@ final class CoreBridge: ObservableObject {
     /// never bleed into a subsequent title or auto-next episode.
 
     @MainActor private func indexerGroups(for details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
-        guard let key = activeNZBIndexerKey, key.owner == NZBIndexerStore.captureScope().identity,
+        guard details.selected?.liveProvider == nil,
+              let key = activeNZBIndexerKey, key.owner == NZBIndexerStore.captureScope().identity,
               key.titleID == details.meta?.id,
               key.streamID == (streamID ?? details.selected?.streamPath?.id),
               key.profileID == (ProfileStore.shared.activeID ?? UserProfile.ownerID) else { return [] }
         return nzbIndexerResults[key] ?? []
+    }
+
+    /// The published, revisioned configuration already owns these rows. No Keychain read on rank.
+    @MainActor func indexerRefusalScope(for titleID: String) -> Data? {
+        guard !titleID.isEmpty, let key = activeNZBIndexerKey, key.titleID == titleID,
+              nzbIndexerResults[key] != nil, key.owner == NZBIndexerStore.captureScope().identity,
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.activeID == key.profileID,
+              let viewer = ProfileStore.shared.active, viewer.id == key.profileID, !viewer.isKids else { return nil }
+        return key.refusalScope
     }
 
     /// Snapshot-only contribution to the ordinary settlement contract. This keeps an indexer-only
@@ -3434,12 +3809,16 @@ final class CoreBridge: ObservableObject {
     /// Settings writes are synchronous and revisioned. Re-run the normal lifecycle for the resident
     /// title immediately, so an enabled/disabled indexer cannot leave old rows on screen.
 
-    private static func nzbIndexerStream(_ release: NZBIndexerClient.Release, indexerName: String) -> CoreStream? {
+    private static func nzbIndexerStream(_ release: NZBIndexerClient.Release, indexerName: String,
+                                         scope: Data, provider: Data) -> CoreStream? {
         let object: [String: Any] = ["name": "📰 " + indexerName, "description": release.title,
                                      "nzbUrl": release.enclosureURL.absoluteString,
                                      "behaviorHints": ["filename": release.title]]
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
-        return try? JSONDecoder().decode(CoreStream.self, from: data)
+        guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
+        stream.indexerEvidence = UsenetIndexerRefusals.evidence(scope: scope, provider: provider,
+                                                               link: release.enclosureURL.absoluteString)
+        return stream
     }
 
     /// True when a stream group's source add-on (keyed by its transport base URL, which is the
@@ -3539,7 +3918,12 @@ final class CoreBridge: ObservableObject {
               case .string(let streamType)? = args["streamPath"]?["type"],
               args["streamPath"]?["id"] == .string(streamId) else { return }
         VXProbe.log("engine", "reissue Load MetaDetails -> meta_details cause=undispatched")
-        loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId)
+        if let choice = args["liveProvider"] {
+            guard case .string(let provider) = choice else { return }
+            loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId, liveProvider: provider)
+        } else {
+            loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId)
+        }
     }
 
     /// Per-add-on stream-resolution state for the loaded title, read from the RAW engine JSON so it
@@ -3853,7 +4237,7 @@ final class CoreBridge: ObservableObject {
     /// Called by the player when a title is effectively watched (~end of playback) so the marker
     /// flips live instead of waiting for a library sync. CW launches and refreshes can temporarily
     /// unload meta_details; retain the exact episode mark until matching metadata becomes available.
-    @MainActor func markPlaybackWatched(_ meta: PlaybackMeta, target: PlaybackMutationTarget? = nil,
+    @MainActor func markPlaybackWatched(_ meta: PlaybackMeta, target: PlaybackMutationTarget? = nil, sessionToken: String,
                              allowEngineWrite: Bool = true) {
         let target = target ?? PlaybackMutationTarget.capture(core: self)
         guard target.stillOwnsCurrentContext(core: self) else {
@@ -3861,7 +4245,7 @@ final class CoreBridge: ObservableObject {
             return
         }
         if usesNativeProfileState {
-            ScrobbleCoordinator.shared.watched(meta)
+            ScrobbleCoordinator.shared.watched(meta, sessionToken: sessionToken)
             guard allowEngineWrite else { return }
             nativeWatchedIntent(id: meta.libraryId, videoID: meta.usesSeriesLifecycle ? meta.videoId : nil,
                                 name: meta.name, type: meta.type, poster: meta.poster, watched: true, target: target)
@@ -3880,7 +4264,7 @@ final class CoreBridge: ObservableObject {
         // (the 90% marker, the EOF path, and manual in-player marks all route here). Additive + fail-soft +
         // gated + once-latched inside the coordinator (owner profile only; a no-op with empty creds). It
         // never touches an engine libraryItem field, honoring the poison invariant.
-        ScrobbleCoordinator.shared.watched(meta)
+        ScrobbleCoordinator.shared.watched(meta, sessionToken: sessionToken)
         // Scrobble and overlay-profile state above are keyed by the explicit PlaybackMeta and remain safe even
         // when an episodic engine re-point failed. Only the owner-engine dispatch depends on confirmed Player
         // attribution; callers close this leg rather than suppressing the correct external watched signal.
@@ -3958,7 +4342,7 @@ final class CoreBridge: ObservableObject {
     /// nil to mean "consult the account fallback" and 0 to mean "genuinely start fresh". Once that
     /// lands, the caller reverts to trusting any non-nil answer.
     @MainActor func engineResumeSeconds(for meta: PlaybackMeta) -> Double? {
-        if usesNativeProfileState { return nativeFacade?.cachedResumeSeconds(id: meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId) }
+        if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }
         // Overlay (non-owner) profile: the engine library item belongs to the owner account, so its saved
         // resume position is not this profile's. Decline here so the caller falls back to account.resumeOffset,
         // which reads the active overlay profile's own history. Mirrors the activeUsesEngineHistory guard used
@@ -3994,7 +4378,7 @@ final class CoreBridge: ObservableObject {
     /// mirroring `engineResumeSeconds`.
     @MainActor
     func engineResumeSecondsByLibraryId(for meta: PlaybackMeta) -> Double? {
-        if usesNativeProfileState { return nativeFacade?.cachedResumeSeconds(id: meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId) }
+        if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }
         guard ProfileStore.shared.activeUsesEngineHistory else { return nil }   // overlay: not this profile's item
         // The engine's own library item for this id: the loaded meta, else the published CW, else the RAW preview
         // (which still includes finished movies / mid-series roll-forwards the published CW prunes), else the
@@ -4797,7 +5181,7 @@ final class CoreBridge: ObservableObject {
     @discardableResult
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, sourceGroupID: String? = nil) -> Bool {
-        guard let data = stateData("meta_details"),
+        guard stream.archive == nil, let data = stateData("meta_details"),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         let metaItems = object["metaItems"] as? [[String: Any]] ?? []
         let metaRequest = (metaItems.first { ($0["content"] as? [String: Any])?["type"] as? String == "Ready" }
@@ -4827,7 +5211,10 @@ final class CoreBridge: ObservableObject {
             guard let content = group["content"] as? [String: Any],
                   content["type"] as? String == "Ready",
                   let streams = content["content"] as? [[String: Any]] else { continue }
-            if firstReadyStream == nil, let s = streams.first { firstReadyStream = s; firstReadyRequest = group["request"] }
+            if firstReadyStream == nil, let s = streams.first(where: { !CoreStream.declaresArchive($0) }) {
+                firstReadyStream = s
+                firstReadyRequest = group["request"]
+            }
             let requestPath = ((group["request"] as? [String: Any])?["path"] as? [String: Any])
             let requestVideoID = requestPath?["id"] as? String ?? metaPath?["id"] as? String ?? ""
             let requestType = requestPath?["type"] as? String ?? metaType
@@ -4835,6 +5222,7 @@ final class CoreBridge: ObservableObject {
                 type: requestType, season: nil, episode: nil, videoID: requestVideoID
             )
             if let match = streams.first(where: { raw in
+                guard !CoreStream.declaresArchive(raw) else { return false }
                 if sourceGroupID != nil {
                     guard let data = try? JSONSerialization.data(withJSONObject: raw),
                           let candidate = try? JSONDecoder().decode(CoreStream.self, from: data) else { return false }
@@ -4894,6 +5282,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, videoId: String, libraryId: String? = nil, base: String?,
                           resolvedURL: URL? = nil) -> Bool {
+        guard stream.archive == nil else { return false }
         let object = stateData("meta_details").flatMap {
             (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
         } ?? [:]
@@ -5953,6 +6342,9 @@ final class CoreBridge: ObservableObject {
     private struct NativeLegacyBoardSample: Sendable {
         let state: CoreBoardState?
         let rows: [CoreBoardRow]
+        #if os(tvOS)
+        let shelf: NativeShelfCatalogBoard
+        #endif
     }
 
     @MainActor
@@ -6120,10 +6512,10 @@ final class CoreBridge: ObservableObject {
                     return content.isLoading
                 }
             }
-            var seen = Set<String>()
+            var seen = Set<[String]>()
             var unique: [CoreMeta] = []
             for item in catalogs.flatMap({ $0 }).compactMap({ $0.content?.ready }).flatMap({ $0 })
-                where seen.insert(item.id).inserted { unique.append(item) }
+                where seen.insert(item.catalogIdentity).inserted { unique.append(item) }
             search = .init(isLoading: isLoading, items: unique)
         }
         let local = work.fields.contains("local_search")
@@ -6152,8 +6544,6 @@ final class CoreBridge: ObservableObject {
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
            next.fingerprint != discoverPublishedFingerprint || discoverPageInFlight {
             discoverPublishedFingerprint = next.fingerprint
-            if discoverPageInFlight, let value = next.value, !value.isLoadingPage,
-               value.items.count <= discoverCountAtLoad { discoverExhausted = true }
             discover = next.value
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
                next.value?.isLoadingPage != true { discoverPageInFlight = false }
@@ -6169,6 +6559,11 @@ final class CoreBridge: ObservableObject {
         if let search = sample.search, let searchToken,
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
            searchPublication.accepts(searchToken) {
+            if !search.isLoading, let query = searchPublication.activeQuery, let nativeFacade {
+                searchPageOptions = nativeFacade.searchPageOptions(query: query, through: Self.searchLoadRangeEnd)
+            } else {
+                searchPageOptions = []
+            }
             searchIsLoading = search.isLoading
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
                searchPublication.accepts(searchToken),
@@ -6286,9 +6681,18 @@ final class CoreBridge: ObservableObject {
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
             self.boardCatalogTotal = sample.state?.catalogs.count ?? 0
+            #if os(tvOS)
+            // The synchronous publisher first announces the old board. Never pair it with the new grant.
+            self.shelfCatalogBoard = nil
+            #endif
             self.boardRows = sample.rows
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
+            #if os(tvOS)
+            if self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "addon_management") {
+                self.shelfCatalogBoard = sample.shelf
+            }
+            #endif
             self.boardPageInFlight = false
             if !CatalogPrefsStore.order().isEmpty {
                 self.ensureCatalogOrderRangeLoaded(installedCatalogTotal: 0)
@@ -6326,17 +6730,26 @@ final class CoreBridge: ObservableObject {
                   !preferences.disabled.contains(ProfileAddonPreferencesPolicy.identity(request.base)),
                   !ghostBases.contains(AddonTombstones.normalize(request.base)) else { continue }
             let items = catalog.compactMap { $0.content?.ready }.flatMap { $0 }
-            guard !items.isEmpty else { continue }
+            if items.isEmpty {
+                guard case .err = catalog.last?.content, catalog.last?.pageGeneration != nil else { continue }
+            }
             let key = catalogKey(base: request.base, type: request.path.type, id: request.path.id)
             guard !preferences.hidden.contains(key) else { continue }
-            rows.append(.init(id: key, title: titles[key] ?? request.path.id,
-                type: request.path.type, items: items, engineIndex: engineIndex))
+            var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
+                                   type: request.path.type, items: items, engineIndex: engineIndex)
+            row.pageGeneration = catalog.last?.pageGeneration
+            if case .err = catalog.last?.content { row.pageFailed = true }
+            rows.append(row)
         }
         let ordered = rows.enumerated().sorted { lhs, rhs in
             let left = preferences.order.rank(lhs.element.id), right = preferences.order.rank(rhs.element.id)
             return left != right ? left < right : lhs.offset < rhs.offset
         }.map(\.element)
+        #if os(tvOS)
+        return .init(state: board, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
+        #else
         return .init(state: board, rows: ordered)
+        #endif
     }
 
 
@@ -6445,11 +6858,16 @@ final class CoreBridge: ObservableObject {
             guard !disabledAddons.contains(ProfileAddonPreferencesPolicy.identity(request.base)) else { continue }
             guard !ghostBases.contains(AddonTombstones.normalize(request.base)) else { continue }
             let items = catalog.compactMap { $0.content?.ready }.flatMap { $0 }
-            guard !items.isEmpty else { continue }
+            if items.isEmpty {
+                guard case .err = catalog.last?.content, catalog.last?.pageGeneration != nil else { continue }
+            }
             let key = Self.catalogKey(base: request.base, type: request.path.type, id: request.path.id)
             if hiddenCatalogs.contains(key) { continue }   // user hid this catalog row (catalog manager)
-            rows.append(CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
-                                     type: request.path.type, items: items, engineIndex: engineIndex))
+            var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
+                                   type: request.path.type, items: items, engineIndex: engineIndex)
+            row.pageGeneration = catalog.last?.pageGeneration
+            if case .err = catalog.last?.content { row.pageFailed = true }
+            rows.append(row)
         }
         // Apply the user's catalog order; unlisted catalogs keep the engine's relative order after the listed ones.
         return rows.enumerated().sorted { a, b in
@@ -6533,18 +6951,86 @@ final class CoreBridge: ObservableObject {
         boardRows.filter { LiveTypes.contains($0.type) }
     }
 
-    /// The Home board rows of the built-in catalog: each row whose catalog key starts with the transport address
-    /// of an add-on the engine marks protected, followed by the key's bar. Derived from the published
-    /// `boardRows`, so a row the board leaves out (a hidden catalog, a disabled add-on) is left out here too.
-    @MainActor
-    func builtInCatalogRows() -> [CoreBoardRow] {
-        let prefixes = addons.compactMap { (addon: CoreDescriptor) -> String? in
-            addon.isProtected ? addon.transportUrl + "|" : nil
+    #if os(tvOS)
+    /// The enabled resource list omits flags. Join it to the management inventory from the
+    /// same accepted board, never to a later account or a disabled provider. A configured
+    /// third-party catalog cannot become public by setting its own "protected" flag.
+    private struct NativeShelfCatalogBoard: Sendable {
+        static let base = "https://v3-cinemeta.strem.io/manifest.json"
+        let publication = UUID()
+        let sourceID, accountGeneration, profileGeneration, registryGeneration: UUID
+        let profileID: String
+        let keys: [Int: (id: String, generation: String)]
+
+        func includes(_ row: CoreBoardRow) -> Bool {
+            guard let key = keys[row.engineIndex] else { return false }
+            return key.id == row.id && key.generation == row.pageGeneration && !row.items.isEmpty
         }
-        return boardRows.filter { (row: CoreBoardRow) -> Bool in
-            prefixes.contains { (prefix: String) -> Bool in row.id.hasPrefix(prefix) }
+
+        init(receipt: VortxNativeCoreFacade.ChangeReceipt, board: CoreBoardState?) {
+            sourceID = receipt.sourceID
+            accountGeneration = receipt.accountGeneration
+            profileGeneration = receipt.profileGeneration
+            registryGeneration = receipt.registryGeneration
+            profileID = receipt.profileID
+            func descriptor(_ field: String) -> VortxJSON? {
+                let matches = receipt.values[field]?["profile"]?["addons"]?.array?.filter {
+                    $0["transportUrl"] == .string(Self.base)
+                }
+                return matches?.count == 1 ? matches?.first : nil
+            }
+            guard receipt.values["board"]?["selected"]?["extra"] == .array([]),
+                  let active = descriptor("ctx"), let installed = descriptor("addon_management"),
+                  installed["flags"]?["protected"] == .bool(true), let manifest = active["manifest"],
+                  manifest == installed["manifest"], manifest["id"] == .string("com.linvo.cinemeta"),
+                  let catalogs = manifest["catalogs"]?.array else { keys = [:]; return }
+            var admitted: [Int: (id: String, generation: String)] = [:]
+            for (index, pages) in (board?.catalogs ?? []).enumerated() {
+                guard let generation = pages.last?.pageGeneration, !generation.isEmpty,
+                      let path = pages.first?.request.path, path.type == "movie" || path.type == "series",
+                      !path.id.isEmpty, !path.id.contains("|"),
+                      catalogs.contains(where: { $0["type"] == .string(path.type) && $0["id"] == .string(path.id) }),
+                      pages.allSatisfy({ page in
+                          let request = page.request
+                          return request.base == Self.base && request.path.resource == "catalog"
+                              && request.path.type == path.type && request.path.id == path.id
+                      }) else { continue }
+                admitted[index] = (CoreBridge.catalogKey(base: Self.base, type: path.type, id: path.id), generation)
+            }
+            keys = admitted
         }
     }
+
+    @MainActor private var currentShelfBoard: NativeShelfCatalogBoard? {
+        guard let board = shelfCatalogBoard, !board.keys.isEmpty,
+              let target = captureNativeAcceptedNavigationTarget(),
+              target.navigation.owner.facade.sourceID == board.sourceID,
+              target.receipt.owner.accountGeneration == board.accountGeneration,
+              target.receipt.owner.profileID == board.profileID,
+              target.receipt.owner.profileGeneration == board.profileGeneration,
+              target.receipt.registry.generation == board.registryGeneration,
+              !ProfileStore.activeDisabledAddons().contains(NativeShelfCatalogBoard.base) else { return nil }
+        return board
+    }
+
+    struct ShelfCatalogPublication: Sendable, Equatable {
+        let receipt: UUID
+        let visibleIndices: [Int]
+    }
+
+    @MainActor var shelfCatalogPublication: ShelfCatalogPublication? {
+        guard let board = currentShelfBoard else { return nil }
+        let visible = boardRows.compactMap { board.includes($0) ? $0.engineIndex : nil }
+        return visible.isEmpty ? nil : .init(receipt: board.publication, visibleIndices: visible)
+    }
+
+    /// Only Home rows from the accepted, still enabled built-in catalog can reach the shelf.
+    @MainActor
+    func builtInCatalogRows() -> [CoreBoardRow] {
+        guard let board = currentShelfBoard else { return [] }
+        return boardRows.filter(board.includes)
+    }
+    #endif
 
     /// `{base|type|id → "Catalog name"}` from the installed addons' manifests. The addon's own catalog
     /// name is already descriptive (e.g. "Debridio TMDB - Trending Movies"), so we don't prefix the
@@ -7377,6 +7863,11 @@ extension CoreBridge {
                 VortXSyncManager.shared.nativeMutationDidCommit(credentialCapture: origin.credential)
             case .progressAccepted:
                 VortXSyncManager.shared.nativeMutationDidCommit(credentialCapture: origin.credential, progressOnly: true)
+            case .progressSaveNoticeChanged:
+                // An uncertain write blocks data publication. The warning must still invalidate
+                // this viewer's UI while the exact installation, credential and epoch are live.
+                guard core.publicationEpochMatches(origin.publication) else { return }
+                core.objectWillChange.send()
             case .hostCarrierChanged(let receipt):
                 core.receiveNativePlaylistHostChange(receipt, producer: event.producer, origin: origin)
             case .changed:
@@ -7547,17 +8038,19 @@ extension CoreBridge {
     /// The small wire action is constructed without decoding resident metadata.
     /// Invalid/incomplete stream arguments preserve the current null-stream-path policy.
     private static func nativeDirectMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamID: String?) -> VortxJSON {
+        streamType: String?, streamID: String?, liveProvider: String? = nil) -> VortxJSON {
         let stream: VortxJSON
         if let streamType, let streamID {
             stream = .object(["resource": .string("stream"), "type": .string(streamType),
                 "id": .string(streamID), "extra": .array([])])
         } else { stream = .null }
+        var args: [String: VortxJSON] = [
+            "metaPath": .object(["resource": .string("meta"), "type": .string(type),
+                "id": .string(id), "extra": .array([])]),
+            "guessStream": .bool(true), "streamPath": stream]
+        if let liveProvider { args["liveProvider"] = .string(liveProvider) }
         return .object(["action": .string("Load"), "args": .object([
-            "model": .string("MetaDetails"), "args": .object([
-                "metaPath": .object(["resource": .string("meta"), "type": .string(type),
-                    "id": .string(id), "extra": .array([])]),
-                "guessStream": .bool(true), "streamPath": stream])])])
+            "model": .string("MetaDetails"), "args": .object(args)])])
     }
 
     /// Route bookkeeping must already describe the new intent before this calls old
@@ -7619,9 +8112,10 @@ extension CoreBridge {
     /// Replace actual loadMeta. The primitive dispatches using the original host M/W
     /// request and owner F selection, then schedules its immutable explicit host seed.
     @MainActor
-    func loadMeta(type: String, id: String, streamType: String? = nil, streamId: String? = nil) {
+    func loadMeta(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
+                  liveProvider: String? = nil) {
         let action = Self.nativeDirectMetadataLoadAction(type: type, id: id,
-            streamType: streamType, streamID: streamId)
+            streamType: streamType, streamID: streamId, liveProvider: liveProvider)
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
         // Plain replacement state is established BEFORE cancelling either old task.
         appleCWMetaRefreshRequest = nil
@@ -7631,7 +8125,7 @@ extension CoreBridge {
         guard startNativeMetadataDirectEntry(entry, refind: refindGeneration,
             invalidateIndexer: true) else { return }
         let selected = metaDetails?.selected
-        let sameMeta = selected?.metaPath.resource == "meta"
+        let sameMeta = selected?.liveProvider == liveProvider && selected?.metaPath.resource == "meta"
             && selected?.metaPath.type == type && selected?.metaPath.id == id
         let sameStream: Bool
         if let streamType, let streamId {
@@ -7688,7 +8182,8 @@ extension CoreBridge {
 
     /// Replace actual refindSources. Optional movie stream paths are preserved.
     @MainActor
-    func refindSources(type: String, id: String, streamType: String? = nil, streamId: String? = nil) {
+    func refindSources(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
+                       liveProvider: String? = nil) {
         let action: VortxJSON = .object(["action": .string("Unload")])
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
         appleCWMetaRefreshRequest = nil
@@ -7697,7 +8192,7 @@ extension CoreBridge {
         refindGeneration &+= 1
         let generation = refindGeneration
         refindRequest = .init(generation: generation, type: type, id: id,
-            streamType: streamType, streamID: streamId, awaitingInvalidation: true)
+            streamType: streamType, streamID: streamId, liveProvider: liveProvider, awaitingInvalidation: true)
         guard startNativeMetadataDirectEntry(entry, refind: generation,
             invalidateIndexer: true) else { return }
         _ = clearNativeMetadataForDirectEntry(entry)
@@ -8149,7 +8644,7 @@ extension CoreBridge {
             hasStreamRequests: !(details?.allStreamGroups.isEmpty ?? true))
         if let request = refindRequest, request.awaitingInvalidation, invalidated {
             guard let action = ownedMetadataLoadAction(type: request.type, id: request.id,
-                    streamType: request.streamType, streamId: request.streamID),
+                    streamType: request.streamType, streamId: request.streamID, liveProvider: request.liveProvider),
                   let next = continueOwnedMetadataIntent(operation.intent, action: action),
                   nativeMetadataIntentIsCurrent(next), refindRequest?.generation == request.generation else { return }
             refindRequest = nil
@@ -8182,7 +8677,11 @@ extension CoreBridge {
     }
 
     @MainActor private func ownedMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamId: String?) -> VortxJSON? {
+        streamType: String?, streamId: String?, liveProvider: String? = nil) -> VortxJSON? {
+        if let liveProvider {
+            return Self.nativeDirectMetadataLoadAction(type: type, id: id, streamType: streamType,
+                streamID: streamId, liveProvider: liveProvider)
+        }
         guard let data = try? JSONSerialization.data(withJSONObject:
             metaLoadAction(type: type, id: id, streamType: streamType, streamId: streamId)) else { return nil }
         return try? JSONDecoder().decode(VortxJSON.self, from: data)
@@ -8260,7 +8759,7 @@ extension CoreBridge {
         isCurrent: @escaping @MainActor @Sendable () -> Bool,
         lifecycleIsCurrent: @escaping @MainActor @Sendable () -> Bool,
         finalAdmission: NativeMetadataFrameAdmission) {
-        guard isCurrent(), lifecycleIsCurrent() else { return }
+        guard details.selected?.liveProvider == nil, isCurrent(), lifecycleIsCurrent() else { return }
         let scope = NZBIndexerStore.captureScope()
         let document = NZBIndexerStore.load(scope: scope)
         guard !document.enabled.isEmpty, let meta = details.meta else { return }
@@ -8318,7 +8817,11 @@ extension CoreBridge {
                                   apiKey: apiKey, search: query, scope: activityScope, revision: document.revision, isCurrent: {
                                       ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
                                   }) else { return nil }
-                        let streams = releases.compactMap { Self.nzbIndexerStream($0, indexerName: config.name) }
+                        let scopeStamp = key.refusalScope
+                        let provider = UsenetIndexerRefusals.provider(scope: scopeStamp, id: config.id)
+                        let streams = releases.compactMap {
+                            Self.nzbIndexerStream($0, indexerName: config.name, scope: scopeStamp, provider: provider)
+                        }
                         return streams.isEmpty ? nil : (index, CoreStreamSourceGroup(
                             id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
                     }
@@ -8631,3 +9134,75 @@ extension CoreBridge {
         }
     }
 }
+
+extension CoreBridge {
+    /// The device choice and every draft belong to one authenticated installation and profile.
+    struct SourcePatternOwner {
+        fileprivate let target: NativeWatchlistTarget
+        var profile: UUID { target.owner.profileID }
+        var namespace: String { target.owner.credential.namespace }
+    }
+
+    @MainActor func sourcePatternOwner() -> SourcePatternOwner? {
+        guard let target = captureNativeWatchlistTarget(), case .account = target.owner.credential.scope,
+              target.binding.scope.account == target.owner.credential.namespace,
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.active?.id == target.owner.profileID else { return nil }
+        return .init(target: target)
+    }
+
+    @MainActor func sourcePatternOwnerIsCurrent(_ owner: SourcePatternOwner) -> Bool {
+        nativeWatchlistTargetIsCurrent(owner.target) && !ProfileStore.shared.needsPicker &&
+            ProfileStore.shared.active?.id == owner.profile
+    }
+
+    @MainActor func sourcePatternRegister(_ owner: SourcePatternOwner) throws -> VortxJSON? {
+        guard sourcePatternOwnerIsCurrent(owner), let registry = owner.target.facade.registryBinding,
+              let snapshot = owner.target.facade.capturedHostProfileSnapshot(
+                expected: owner.target.binding, registry: registry),
+              sourcePatternOwnerIsCurrent(owner) else { throw SourcePatternTerms.Failure.changed }
+        return snapshot.registers[SourcePatternTerms.field]
+    }
+
+    @MainActor func saveSourcePatterns(_ terms: SourcePatternTerms, owner: SourcePatternOwner,
+                                       baseline: VortxJSON?, target: NativeXperienceTarget) async throws {
+        try Task.checkCancellation()
+        guard sourcePatternOwnerIsCurrent(owner), nativeXperienceTargetIsCurrent(target),
+              ProfileStore.shared.active?.isKids == false,
+              try SourcePatternTerms.decode(terms.wire) == terms else { throw SourcePatternTerms.Failure.changed }
+        let edit = VortxNativeHostFieldEdit(field: SourcePatternTerms.field, expectedRegister: baseline,
+                                            value: terms.wire.map(VortxJSON.string) ?? .null)
+        let validator = try await prepareNativeXperienceExportBudget(target: target)
+        try Task.checkCancellation()
+        guard sourcePatternOwnerIsCurrent(owner), nativeXperienceTargetIsCurrent(target),
+              ProfileStore.shared.active?.isKids == false else { throw SourcePatternTerms.Failure.changed }
+        _ = try await target.owner.facade.setCapturedHostProfileField(edit, expected: owner.target.binding,
+            registry: target.registry, sourceAuthority: target.authority, checkpointValidator: validator)
+        guard sourcePatternOwnerIsCurrent(owner), nativeXperienceTargetIsCurrent(target) else {
+            throw SourcePatternTerms.Failure.changed
+        }
+    }
+}
+
+#if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+extension CoreBridge {
+    /// A repair may outlive the menu. Retain its original resource producer
+    /// and reject a changed registry or result even before the next UI frame.
+    @MainActor func captureNativeUsenetSelection(libraryID: String, type: String,
+                                                episodeID: String?) -> (@Sendable () -> Bool)? {
+        guard let intent = ownedMetadataIntent, let selection = ownedMetadataSelection,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+              let selected = selection.selection,
+              selected["metaPath"]?["id"] == .string(libraryID),
+              selected["metaPath"]?["type"] == .string(type),
+              episodeID.map({ selected["streamPath"]?["id"] == .string($0) }) ?? true else { return nil }
+        let facade = intent.owner.facade, installation = intent.owner.installation
+        let lifetime = nativeMetadataAdmissionFence
+        guard let source = facade.captureHostChange(fields: ["meta_details"]),
+              facade.metadataSelection(for: source, expected: intent.owner.navigation) == selection else { return nil }
+        return {
+            lifetime.captureInstallation() == installation && facade.metadataSelectionIsCurrent(selection)
+                && facade.acceptsChange(source, field: "meta_details", settlingResource: true)
+        }
+    }
+}
+#endif

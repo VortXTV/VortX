@@ -25,6 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
+import com.vortx.android.data.SearchPageAction
 import com.vortx.android.home.CollectionsHubLabel
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
@@ -52,6 +53,8 @@ internal fun TvSearchResultRails(
     onItem: (MetaItem) -> Unit,
     modifier: Modifier = Modifier,
     errorMessage: String? = null,
+    pageActions: List<SearchPageAction> = emptyList(),
+    onPage: (SearchPageAction) -> Unit = {},
 ) {
     val collections = if (isSearchQueryEligible(query)) rememberDiscoverHub() else null
     val snapshot = collections?.snapshot?.collectAsStateWithLifecycle()?.value
@@ -131,12 +134,23 @@ internal fun TvSearchResultRails(
                 }
             }
         }
+        if (pageActions.isNotEmpty()) item("catalog-page-actions") {
+            LazyRow(
+                modifier = Modifier.focusGroup(),
+                contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            ) {
+                items(pageActions) { action ->
+                    TvFilterChip(action.label, selected = false, onClick = { if (!isLoading) onPage(action) })
+                }
+            }
+        }
         if (errorMessage != null) {
             item("tv-search-addon-error") {
                 Text(errorMessage, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                     modifier = Modifier.padding(horizontal = TvDimens.edge))
             }
-        } else if (!isLoading && !collectionsLoading && sections.isEmpty() && collectionTiles.isEmpty()) {
+        } else if (!isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
             item("tv-search-empty") {
                 searchEmptyMessage(query, UiState.Success(items))?.let { TvEmpty(stringResource(it.textResourceId)) }
             }

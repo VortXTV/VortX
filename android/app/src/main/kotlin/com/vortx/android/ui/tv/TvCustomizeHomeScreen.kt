@@ -58,6 +58,8 @@ fun TvCustomizeHomeScreen(
 ) {
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
+    val tasteRevision by preferences.taste.revision.collectAsStateWithLifecycle()
+    val taste = preferences.taste.choice(tasteRevision)
     val rails = remember(layout) { preferences.ordered(HomeRailSurface.TV) }
     val catalogs = rememberCatalogLayoutEditorState()
 
@@ -73,6 +75,18 @@ fun TvCustomizeHomeScreen(
                     "Move or hide Home rows. Continue Watching always stays first.",
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
+                if (taste != null) {
+                    TvHomeEditorAction(
+                        label = if (taste.enabled) "History recommendations on" else "History recommendations off",
+                        selected = taste.enabled,
+                        enabled = true,
+                        onClick = { preferences.taste.set(taste, !taste.enabled) },
+                    )
+                    Text(
+                        "Use this profile’s history and Library with TMDB and Cinemeta for Top Picks and Because You Watched.",
+                        style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+                    )
+                }
                 Text("Catalog layout", style = VortXTheme.type.cardTitle)
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     TvHomeEditorAction(

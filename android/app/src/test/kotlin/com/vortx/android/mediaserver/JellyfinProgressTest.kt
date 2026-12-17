@@ -1,6 +1,8 @@
 package com.vortx.android.mediaserver
 
 import androidx.compose.runtime.mutableStateOf
+import com.vortx.android.integrations.FakeCredentialStore
+import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.ControlSheet
 import com.vortx.android.player.JellyfinProgressChoice
@@ -170,15 +172,25 @@ class JellyfinProgressTest {
             "Fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
         var parent: Int? = 3
         var show = series
+        var seriesCount = 1
+        var episodeCount = 1
         serve = { request ->
             if (request.url.queryParameter("IncludeItemTypes") == "Series") {
                 val row = JSONObject().put("Type", "Series").put("Id", series)
                     .put("ProviderIds", JSONObject().put("Imdb", title))
-                JSONObject().put("Items", JSONArray().put(row)).toString()
+                JSONObject().put("TotalRecordCount", seriesCount).put("Items", JSONArray().put(row)).toString()
             } else page { row, _, _ -> row.put("Type", "Episode").put("SeriesId", show)
-                .put("ParentIndexNumber", parent).put("IndexNumber", 2) }.toString()
+                .put("ParentIndexNumber", parent).put("IndexNumber", 2) }
+                .put("TotalRecordCount", episodeCount).toString()
         }
         suspend fun selection() = provider.editionsByImdb(title, 3, 2).single()
+        seriesCount = 2
+        assertNull(selection().progressTitle)
+        seriesCount = 1
+        episodeCount = 1001
+        val unproven = selection()
+        assertNull(unproven.progressTitle)
+        episodeCount = 1
         val exact = selection()
         mount(file = exact).use { lease ->
             lease.bindProgress(context)
@@ -187,18 +199,19 @@ class JellyfinProgressTest {
             show = other
             assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
         }
-        val foreign = selection()
-        show = series
-        parent = null
-        val missingSeason = selection()
-        parent = 3
-        for (row in listOf(foreign, missingSeason)) {
-            mount(file = row).use { lease ->
+        // Refuse contradictory discoveries altogether. A retained partial typed file
+        // from before either change still cannot bind a position or watched mark.
+        for (foreignParent in listOf(true, false)) {
+            show = if (foreignParent) other else series
+            parent = if (foreignParent) 3 else null
+            assertTrue(provider.editionsByImdb(title, 3, 2).isEmpty())
+            mount(file = unproven).use { lease ->
                 lease.bindProgress(context)
                 assertFalse(lease.ownsProgress(context))
                 assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
             }
         }
+        parent = 3
         for (wrong in listOf(context.copy(videoId = "tt111111"), context.copy(season = 2),
             context.copy(episode = 3), context.copy(contentId = "tt999999"))) {
             mount(file = exact).use { lease ->
@@ -217,6 +230,124 @@ class JellyfinProgressTest {
             serve = { page { row, _, _ -> row.put("ProviderIds", JSONObject().put("Imdb", "tt111111")) }.toString() }
             assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
         }
+    }
+
+    @Test fun resumedComparisonMustRecheckBothSourcesAndNeverMovesThePlayerOrPosts() = runBlocking {
+        val title = "tt123456"
+        val context = PlaybackContext(PlaybackContext.Owner("owner", true), title, title, "movie",
+            null, null, "Fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
+        var ticks = 18_000_000_000L
+        var access = true
+        serve = { req ->
+            if (req.url.encodedPath == "/prefix/Users/Me") JSONObject().put("Id", user).put("Policy", JSONObject()
+                .put("IsDisabled", false).put("EnableAllDevices", true).put("EnableMediaPlayback", access)).toString()
+            else page { row, _, data ->
+                row.put("ProviderIds", JSONObject().put("Imdb", title))
+                data.put("PlaybackPositionTicks", ticks)
+            }.toString()
+        }
+        val storage = FakeCredentialStore()
+        var reads = 0
+        var live = true
+        var permission = true
+        var playbackId = 942L
+        var progress = "16.66667"
+        suspend fun open(backing: FakeCredentialStore, use: suspend (JellyfinProgressChoice) -> Unit) {
+            mount(file = hit.copy(progressTitle = title)).use { lease ->
+                lease.bindProgress(context)
+                val menu = JellyfinProgressChoice(lease, { player }, { switches.captureSourceWitness(outer) }, { seeks.add(it) }, context)
+                checkOnce(menu)
+                coroutineScope {
+                    menu.compare(this, checkNotNull(menu.preview()), { live }, { live },
+                        ResumeDecision.Access { pair, change, current ->
+                            pair.resolve(backing, "account", "grant", change, current)
+                        }, { live && permission }) { request, current ->
+                            reads++
+                            assertTrue(current())
+                            assertNull(request.body)
+                            request.read(200, """[{"id":$playbackId,"type":"movie","movie":{"ids":{"imdb":"tt123456"}},"progress":$progress,"paused_at":"2024-01-01T00:00:00Z"}]""")
+                        }
+                }
+                use(menu)
+                menu.dismiss()
+            }
+        }
+        open(storage) { menu ->
+            val review = checkNotNull(menu.resumeReview())
+            assertNull(review.choice)
+            coroutineScope { repeat(2) { menu.resolve(this, review, ResumeDecision.Source.TRAKT) } }
+            assertEquals(2, reads)
+            assertEquals(ResumeDecision.Source.TRAKT, menu.resumeReview()?.choice)
+        }
+        // Do not collapse different remote observations to the same rendered millisecond.
+        ticks++
+        open(storage) { assertNull(checkNotNull(it.resumeReview()).choice) }
+        ticks--
+        progress = "16.666671"
+        open(storage) { assertNull(checkNotNull(it.resumeReview()).choice) }
+        progress = "16.66667"
+        open(storage.reopen()) { menu ->
+            val original = checkNotNull(menu.resumeReview())
+            assertEquals(ResumeDecision.Source.TRAKT, original.choice)
+            playbackId++
+            coroutineScope { menu.resolve(this, original, ResumeDecision.Source.JELLYFIN) }
+            assertNull(menu.resumeReview())
+            assertTrue(menu.changed)
+            playbackId--
+        }
+        open(storage) { menu ->
+            val original = checkNotNull(menu.resumeReview())
+            assertEquals(ResumeDecision.Source.TRAKT, original.choice)
+            val held = checkNotNull(menu.preview())
+            ticks = 8_000_000_000L
+            coroutineScope { menu.resolve(this, original, ResumeDecision.Source.JELLYFIN) }
+            assertNull(menu.resumeReview())
+            assertTrue(menu.changed)
+            menu.choose(held, 600000L)
+            menu.restart(held, 600000L)
+            assertTrue(seeks.isEmpty())
+        }
+        open(storage) { menu ->
+            val original = checkNotNull(menu.resumeReview())
+            assertNull(original.choice)
+            live = false
+            coroutineScope { menu.resolve(this, original, ResumeDecision.Source.TRAKT) }
+            assertNull(menu.resumeReview())
+        }
+        live = true
+        ticks = 18_000_000_000L
+        playbackId = 0L
+        open(storage) { menu ->
+            assertNull(menu.resumeReview())
+            assertNotNull(menu.traktPreview())
+        }
+        playbackId = 942L
+        access = false
+        open(storage) { menu ->
+            assertNull(menu.resumeReview())
+            assertNull(menu.traktPreview())
+            assertTrue(menu.changed)
+        }
+        assertTrue(seeks.isEmpty())
+        assertEquals(600000L, player!!.positionMs)
+        access = true
+        open(storage.reopen()) { menu ->
+            val memory = checkNotNull(menu.resumeReview())
+            val preview = checkNotNull(menu.preview())
+            val pause = checkNotNull(menu.traktPreview())
+            assertTrue(seeks.isEmpty())
+            permission = false
+            val prior = reads
+            menu.chooseSaved(memory, preview, pause, 600000L)
+            menu.chooseTrakt(pause, 600000L)
+            coroutineScope { menu.resolve(this, memory, ResumeDecision.Source.JELLYFIN) }
+            assertEquals(prior, reads)
+            assertTrue(seeks.isEmpty())
+            permission = true
+            repeat(2) { menu.chooseSaved(memory, preview, pause, 600000L) }
+            assertEquals(listOf(1200000L), seeks)
+        }
+        assertTrue(requests.all { it.method == "GET" })
     }
 
     @Test fun tenTwentyThirtyAndRestartAreSeparateChoicesBoundToLiveViewerAndDirection() = runBlocking {
@@ -280,6 +411,51 @@ class JellyfinProgressTest {
             assertEquals(listOf(1200000L, 0L), seeks)
             assertEquals(3, reads)
         }
+    }
+
+    @Test fun incompleteOrMalformedDiscoveryCanPlayButCannotBindHistory() = runBlocking {
+        fun movie() = page { row, _, _ ->
+            row.put("Name", "Fixture").put("ProviderIds", JSONObject().put("Imdb", "tt1234567"))
+        }
+        val resolver = JellyfinProvider(config, MediaServerHttp(calls))
+        suspend fun discovered(payload: JSONObject): MediaServerHit {
+            response = payload.toString()
+            return resolver.editionsByImdb("tt1234567", null, null).single()
+        }
+        assertEquals("tt1234567", discovered(movie()).progressTitle)
+        assertNull(discovered(movie().put("TotalRecordCount", 2)).progressTitle)
+        assertNull(discovered(movie().put("StartIndex", 1)).progressTitle)
+        assertNull(discovered(movie().apply { remove("TotalRecordCount") }).progressTitle)
+        assertNull(discovered(movie().put("TotalRecordCount", 2).apply {
+            getJSONArray("Items").put("unreadable")
+        }).progressTitle)
+    }
+
+    @Test fun automaticSyncNeverUsesHttpOrRetriesRejectedAccessOnTheSameLease() = runBlocking {
+        suspend fun sync(target: JellyfinProgressTarget) = target.sync("fixture", calls, false, { true },
+            { JellyfinWatchMark(false) }, { _, _ -> error("No import") })
+        val file = hit.copy(progressTitle = "tt1234567")
+        val http = config.copy(baseUrl = "http://server.invalid/prefix")
+        val plain = requireNotNull(JellyfinProgressTarget.forSelection(http, file))
+        assertNull(sync(plain))
+        assertTrue(requests.isEmpty())
+        for (status in listOf(401, 403)) {
+            val secure = requireNotNull(JellyfinProgressTarget.forSelection(config, file))
+            requests.clear()
+            code = status
+            assertNull(sync(secure))
+            assertNull(sync(secure))
+            assertEquals(1, requests.size)
+            assertEquals("/prefix/Users/Me", requests.single().url.encodedPath)
+        }
+        code = 200
+        requests.clear()
+        val forbidden = requireNotNull(JellyfinProgressTarget.forSelection(config, file))
+        response = JSONObject().put("Id", user).put("Policy", JSONObject().put("IsDisabled", false)
+            .put("EnableAllDevices", true).put("EnableMediaPlayback", false)).toString()
+        assertNull(sync(forbidden))
+        assertNull(sync(forbidden))
+        assertEquals(1, requests.size)
     }
 
     @Test fun actualJellyfinDiscoveryAndCheckRequestTheirOwnAuthoritativeFields() = runBlocking {
@@ -387,6 +563,7 @@ class JellyfinProgressTest {
             page { item, _, _ -> item.put("PlayAccess", "full") },
             page { item, _, _ -> item.put("MediaSourceCount", 2) },
             page { item, _, _ -> item.put("RunTimeTicks", 10000L) },
+            page { item, _, _ -> item.put("RunTimeTicks", duration * 10000L + 1) },
             page { item, _, _ -> item.put("SupportsDirectPlay", false) },
             page { item, _, _ -> item.put("UserId", other) },
             page { item, source, _ -> item.getJSONArray("MediaSources").put(source) },

@@ -217,6 +217,9 @@ private enum UsenetOutcomeContractTests {
         let outcomes = capabilities["outcomes"] as? [String: Any] ?? [:]
         check(UsenetNodeClient.advertisesReleaseOutcomes(json(capabilities)),
               "the engine's outcomes capability (version 2) is read")
+        var extended = capabilities
+        extended["outcomes"] = outcomes.merging(["positiveEvidence": "opened"]) { _, new in new }
+        check(UsenetNodeClient.advertisesReleaseOutcomes(json(extended)), "v2 with explicit opened evidence is compatible")
         for (index, other) in (fixture["notAdvertised"] as? [Any] ?? []).enumerated() {
             check(!UsenetNodeClient.advertisesReleaseOutcomes(json(other)),
                   "a capability the engine never sends is not read as outcomes (\(index))")
@@ -384,6 +387,15 @@ private enum UsenetOutcomeContractTests {
         check(memory.verdict(forNZBURLs: [deadLink], now: Date(timeIntervalSince1970: 1_799_582_001)) == nil,
               "an engine verdict ends when the engine says it expires")
 
+        for enabled in [false, true] {
+            let siblings = UsenetReleaseOutcomes.engineAnswers(
+                nzbURLs: [otherLink, unseenLink], knownPostHashes: [nil, nil],
+                outcomes: .init(links: [.known(postHash: fixtureHash), .deadHint(postHash: fixtureHash, at: 1, expires: 10)],
+                                posts: [.played(postHash: fixtureHash, at: 1, expires: 10)]),
+                postHashes: [fixtureHash], releaseOutcomes: enabled)
+            check(siblings.count == 2 && siblings.allSatisfy { $0.verdict == nil },
+                  "an opened post cannot speak for a known or hinted sibling")
+        }
         let hintPost = UsenetReleaseOutcomes.engineAnswers(
             nzbURLs: [otherLink], knownPostHashes: [fixtureHash],
             outcomes: UsenetNodeClient.ReleaseOutcomes(

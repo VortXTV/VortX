@@ -2,7 +2,10 @@ package com.vortx.android.player
 
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.NzbMediaLease
+import com.vortx.android.usenet.selectedNzbMissingParts
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
@@ -37,7 +40,7 @@ internal fun playbackSourceFacts(source: StreamSource): SourceRowFacts {
         bytes < 1_000_000_000L -> String.format(Locale.US, "%.2f MB", bytes / 1_000_000.0)
         else -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
     }
-    return StreamRanking.badgeFacts(source).copy(size = size)
+    return StreamRanking.badgeFacts(source, showSwarm = false).copy(size = size)
 }
 
 private fun SourceRowFacts.claims(): String = buildList {
@@ -73,6 +76,22 @@ internal fun PlayerState.matchesDecodedAudio(): Boolean {
         (track.channels <= 0 || metadata.audioChannels <= 0 || track.channels == metadata.audioChannels)
 }
 
+private const val MISSING_PARTS = "Missing parts"
+
+/** Sample with Info so a paused screen updates even if decoder rows stay equal. Recheck on display. */
+internal fun selectedFilePlaybackInfo(
+    rows: List<Pair<String, String>>, playable: Playable, active: () -> Boolean,
+): List<Pair<String, String>> {
+    if (rows.isEmpty() || !active()) return emptyList()
+    val lease = playable.playbackLease as? NzbMediaLease
+    val missing = if (lease != null && playable.providerIsCurrent()) lease.selectedNzbMissingParts(playable.url) else null
+    if (!active()) return emptyList()
+    val prior = rows.first().takeIf { it.first == MISSING_PARTS }
+    if (prior?.second == missing?.toString()) return rows
+    val details = if (prior == null) rows else rows.drop(1)
+    return if (missing == null) details else listOf(MISSING_PARTS to missing.toString()) + details
+}
+
 /** Recheck the same physical mount and tracks around the live reads. Transport ticks alone are harmless. */
 internal fun samplePlaybackInfo(
     active: () -> Boolean,
@@ -82,6 +101,7 @@ internal fun samplePlaybackInfo(
     sound: SoundPanelFacts,
     display: () -> String?,
     stats: () -> List<Pair<String, String>>,
+    displayRatio: () -> Float? = { null },
 ): List<Pair<String, String>> {
     fun valid(): Boolean {
         if (!active()) return false
@@ -95,9 +115,11 @@ internal fun samplePlaybackInfo(
     val audioSelected = state.matchesDecodedAudio()
     val output = if (audioSelected) sound else SoundPanelFacts()
     val mode: String?
+    val ratio: Float?
     val readings: List<Pair<String, String>>
     try {
         mode = display()
+        ratio = if (mode == null) null else displayRatio()?.takeIf { it.isFinite() && it >= 1f }
         // Both engines may retain track lists and counters while retiring a load's metadata.
         readings = if (audioSelected || (data.width > 0 && data.height > 0)) stats() else emptyList()
     } catch (cancelled: CancellationException) {
@@ -114,6 +136,8 @@ internal fun samplePlaybackInfo(
         add("Video input" to listOfNotNull(size, data.dynamicRange.description()).joinToString(" · ").ifEmpty { UNKNOWN })
         data.filterOutputRange?.let { add("Video after filters" to (it.description() ?: UNKNOWN)) }
         add("Display mode" to (mode ?: UNKNOWN))
+        // Current display brightness headroom can also be driven by another surface.
+        if (ratio != null) add("Display HDR/SDR ratio" to String.format(Locale.US, "%.2f×", ratio))
         // File signalling does not measure output, processing of an enhancement layer or actual mapping.
         add("Display HDR output" to UNKNOWN)
         val vision = data.dolbyVision?.takeIf { size != null }
@@ -128,12 +152,24 @@ internal fun samplePlaybackInfo(
         }
         add("Dolby Vision layer" to layers)
         if (vision != null) {
+            if (vision.base == true && vision.profile == 8) {
+                when (vision.baseCompatibilityId) {
+                    1 -> add("Dolby Vision base layer" to "HDR10 compatible · declared")
+                    4 -> add("Dolby Vision base layer" to "HLG compatible · declared")
+                }
+            }
             if (vision.enhancement == true) add("Enhancement type (MEL/FEL)" to UNKNOWN)
             add("Dolby Vision RPU metadata" to when (vision.rpu) {
                 true -> "Declared in track configuration"
                 false -> "Not declared in track configuration"
                 null -> UNKNOWN
             })
+            if (vision.rpu == true) {
+                when (vision.metadataCompression) {
+                    1 -> add("RPU compression" to "Limited · declared")
+                    3 -> add("RPU compression" to "Extended · declared")
+                }
+            }
         }
         add("Dolby Vision content mapping" to UNKNOWN)
         val codec = when (data.audioCodec?.lowercase(Locale.ROOT)) {
@@ -147,6 +183,7 @@ internal fun samplePlaybackInfo(
         add("Audio input" to audio)
         add("Player audio output" to output.outputLabel)
         add("Expected Android route" to output.routeLabel)
+        add(ACTIVE_ANDROID_ROUTE to output.activeRouteLabel)
         val subtitle = if (size != null || audioSelected) state.subtitleTracks.singleOrNull { it.selected } else null
         add("Selected subtitle track" to (language(subtitle?.lang) ?: UNKNOWN))
         for ((label, value) in readings) {

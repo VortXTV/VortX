@@ -63,7 +63,7 @@ internal fun TvHomeCatalogBrowse(
                 footer = if (catalog.hasNextPage) {
                     {
                         TvFilterChip(
-                            label = if (catalog.pageLoading) "Loading…" else "Load more",
+                            label = if (catalog.pageLoading) "Loading…" else catalog.pagePrompt?.label ?: "Load more",
                             selected = false,
                             onClick = { if (!catalog.pageLoading) onLoadNextPage(catalog) },
                         )

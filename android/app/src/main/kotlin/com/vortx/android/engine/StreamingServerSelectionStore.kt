@@ -15,6 +15,7 @@ class StreamingServerSelectionStore private constructor(context: Context) {
     fun save(raw: String): Boolean = selection.save(raw)
     fun useEmbedded(): Boolean = selection.useEmbedded()
     internal fun capture(): ChosenStreamingServer? = selection.capture()
+    internal fun movieSelection() = selection.movieSelection()
 
     companion object {
         private const val PREFS_FILE = "vortx_streaming_server_device"

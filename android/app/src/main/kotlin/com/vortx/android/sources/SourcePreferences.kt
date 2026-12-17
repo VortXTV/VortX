@@ -427,7 +427,7 @@ class SourcePreferencesStore(context: Context) {
             audioLanguages = audioLanguages,
             isKids = isKids,
             limits = limits(),
-            patterns = patterns.read() ?: SourcePatternList.EMPTY,
+            patterns = patterns.rankingPatterns(isKids),
         )
     }
 

@@ -34,10 +34,18 @@ enum SourceSettlementPolicy {
     static func decide(
         raw: SourceContributorSettlement,
         auxiliary: [SourceContributorSettlement],
-        deadlineExpired: Bool
+        deadlineExpired: Bool,
+        resolve: ((_ pending: Bool, _ deadline: Bool) -> String?)? = nil
     ) -> SourceSettlementDecision {
-        if !([raw] + auxiliary).contains(where: \.isUnsettled) { return .settledAll }
-        return deadlineExpired ? .settledDeadline : .waiting
+        let pending = ([raw] + auxiliary).contains(where: \.isUnsettled)
+        // A pending contributor before the deadline never authorises selection or a poll-time query.
+        if pending && !deadlineExpired { return .waiting }
+        switch resolve?(pending, deadlineExpired) {
+        case "wait": return .waiting
+        case "complete" where !pending: return .settledAll
+        case "deadline" where pending && deadlineExpired: return .settledDeadline
+        default: return pending ? .settledDeadline : .settledAll
+        }
     }
 
     /// Raw add-on stream contributor state for one page target. Registered legs decide on progress. With no

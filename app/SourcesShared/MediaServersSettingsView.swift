@@ -10,18 +10,22 @@ import SwiftUI
 /// the only surface that mentions the feature. The add flows are the only place a network call originates
 /// until a server exists.
 struct MediaServersSettingsView: View {
+    var addFirst = false
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var core = CoreBridge.shared
 
     var body: some View {
-        MSAccountSettings(store: MediaServerStore.shared).id(MediaServerOwner.current)
+        MSAccountSettings(store: MediaServerStore.shared, addFirst: addFirst).id(MediaServerOwner.current)
     }
 }
 
 private struct MSAccountSettings: View {
     @ObservedObject var store: MediaServerStore
+    let addFirst: Bool
     @State private var adding: MediaServerKind?
     @State private var syncLogins = MediaServerStore.shared.syncLogins
+    @State private var rememberEditions = false
+    @State private var editionSaveFailed = false
 
     var body: some View {
         ScrollView {
@@ -34,6 +38,7 @@ private struct MSAccountSettings: View {
                 Text("A VortX profile PIN only unlocks this profile. It does not switch Plex Home users or change server permissions.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 if let owner = MediaServerOwner.current, store.isCurrent {
+                    if addFirst { addControls(owner) }
                     if store.servers.isEmpty {
                         Text("If you connected a server before this update, sign in again to confirm its owner.")
                             .font(Theme.Typography.label)
@@ -42,15 +47,37 @@ private struct MSAccountSettings: View {
                         .tint(Theme.Palette.accent)
                         .onValueChange(of: syncLogins) { if owner == MediaServerOwner.current { store.syncLogins = $0 } }
 
-                    ForEach(store.servers) { record in
-                        MSServerCard(record: record) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
+                    Toggle("Look up server posters on Home", isOn: Binding(
+                        get: { store.showHomePosters },
+                        set: { if owner == MediaServerOwner.current { store.showHomePosters = $0 } }))
+                        .tint(Theme.Palette.accent)
+                    Text("Send IMDb IDs and title types to Cinemeta for Recently Added posters. Turn this off to show server titles only for this account on this device.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+                    if ServerEditionPlayback.shared.enabled(owner) ||
+                        (ServerEditionPlayback.shared.available && store.servers.contains(where: { !$0.needsReauth })) {
+                        Toggle("Remember server versions on this device", isOn: Binding(
+                            get: { rememberEditions },
+                            set: { next in
+                                guard owner == MediaServerOwner.current else { return }
+                                editionSaveFailed = !ServerEditionPlayback.shared.setEnabled(next, for: owner)
+                                rememberEditions = ServerEditionPlayback.shared.enabled(owner)
+                            }))
+                            .tint(Theme.Palette.accent)
+                            .onAppear { rememberEditions = ServerEditionPlayback.shared.enabled(owner) }
+                        Text("Resume the exact file after restarting VortX. If it changes, choose a version again. Turning this off clears saved versions for this profile.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        if editionSaveFailed {
+                            Text("Couldn’t save the version preference. Try again.")
+                                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
+                        }
                     }
 
-                    if let kind = adding {
-                        MSAddServerFlow(owner: owner, kind: kind, onDone: { adding = nil }, onCancel: { adding = nil }).id(owner)
-                    } else {
-                        addSection
+                    ForEach(store.servers) { record in
+                        MSServerCard(record: record, owner: owner) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
                     }
+
+                    if !addFirst { addControls(owner) }
                 } else {
                     Text("Media servers require an unlocked adult profile on the main account.")
                         .font(Theme.Typography.label)
@@ -62,6 +89,14 @@ private struct MSAccountSettings: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .onValueChange(of: MediaServerOwner.current) { _ in adding = nil }
+    }
+
+    @ViewBuilder private func addControls(_ owner: MediaServerOwner) -> some View {
+        if let kind = adding {
+            MSAddServerFlow(owner: owner, kind: kind, onDone: { adding = nil }, onCancel: { adding = nil }).id(owner)
+        } else {
+            addSection
+        }
     }
 
     private var addSection: some View {
@@ -90,6 +125,7 @@ private struct MSAccountSettings: View {
 
 private struct MSServerCard: View {
     let record: MediaServerRecord
+    let owner: MediaServerOwner
     let onRemove: () -> Void
     @State private var confirmRemove = false
 
@@ -111,6 +147,10 @@ private struct MSServerCard: View {
                 Text("Sign in again to use this server.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
             }
+            if owner == MediaServerOwner.watchOwner, case .native(let binding?) = owner.target,
+               let key = MediaServerStore.shared.watchKey(record, profile: binding.profileID) {
+                MSWatchedSetting(key: key, record: record, owner: owner).id(key)
+            }
             if confirmRemove {
                 HStack(spacing: Theme.Space.sm) {
                     Button("Remove server") { onRemove() }.buttonStyle(ChipButtonStyle(selected: false))
@@ -131,6 +171,35 @@ private struct MSServerCard: View {
         case .jellyfin: return "Jellyfin"
         case .emby: return "Emby"
         }
+    }
+}
+
+private struct MSWatchedSetting: View {
+    let key: String
+    let record: MediaServerRecord
+    let owner: MediaServerOwner
+    @AppStorage private var grant: String?
+
+    init(key: String, record: MediaServerRecord, owner: MediaServerOwner) {
+        self.key = key
+        self.record = record
+        self.owner = owner
+        _grant = AppStorage(key)
+    }
+
+    var body: some View {
+        Toggle("Sync watched status", isOn: Binding(get: { grant != nil }, set: { enabled in
+            guard owner == MediaServerOwner.watchOwner, owner.allows(record.id),
+                  case .native(let binding?) = owner.target,
+                  MediaServerStore.shared.watchKey(record, profile: binding.profileID) == key else { return }
+            if enabled != (grant != nil) {
+                UserDefaults.standard.removeObject(forKey: key + ".marks")
+                grant = enabled ? UUID().uuidString : nil
+            }
+        }))
+        .tint(Theme.Palette.accent)
+        Text("While you play a matching Jellyfin file, sync watched and unwatched changes both ways for this profile on this device. Resume positions stay separate.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
     }
 }
 

@@ -1,3 +1,4 @@
+import "./fixtures/desktopImports.mjs";
 import test, { after, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -28,7 +29,9 @@ globalThis.__TAURI__ = {
     },
   },
 };
+globalThis.location = { origin: "https://web.vortx.tv" };
 const desktop = await import("./desktop.ts");
+const { hasArchive } = await import("./archiveSource.ts");
 const HASH = "0123456789abcdef0123456789abcdef01234567";
 
 function deferred(value = undefined) {
@@ -38,7 +41,7 @@ function deferred(value = undefined) {
   gates.push(gate);
   return gate;
 }
-function request(stream = { infoHash: HASH }, context = { id: "tt5", type: "movie" }) {
+function request(stream = { infoHash: HASH, fileIdx: 0 }, context = { id: "tt5", type: "movie" }) {
   const pending = desktop.playTorrent(stream, 0, context);
   requests.push(pending);
   void pending.catch(() => undefined);
@@ -69,6 +72,7 @@ function closePlayer() {
     endSessionMemory: () => undefined,
     document: { fullscreenElement: null },
     PLAYER_HOST_ID: "player",
+    controller: null,
     playerLauncher: null,
     manualAudio: null,
     playToken: 0,
@@ -83,6 +87,9 @@ function httpSourcePlayer(played) {
   let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
+    hasArchive,
+    isPlayerOpen: () => false,
+    playNative: (...args) => played.push(args),
     detailActionToken: 0,
     captureProgressAdmission: () => () => true,
     activeProfile: () => ({ id: "fixture" }),
@@ -90,7 +97,7 @@ function httpSourcePlayer(played) {
     admittedGroups: () => [],
     desktop,
     torrentMovie: productionFunction("../views/detail.ts", "function torrentMovie(", "// Cache only within this Detail", {}, "torrentMovie"),
-    isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", {}, "isTorrent"),
+    isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", { hasArchive }, "isTorrent"),
     sourcePreferences: () => ({ hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false }),
     releaseNative,
     rankedFiltered: () => [],
@@ -262,4 +269,20 @@ test("a failed current native command releases pending ownership without grantin
   await assert.rejects(request(), /synthetic native command failure/);
   assert.equal(desktop.nativePlaybackOwned(), false);
   assert.equal(desktop.nativePlaybackActive(), false);
+});
+
+test("declared protection is held before the desktop or browser file handoff", async () => {
+  const played = [], select = httpSourcePlayer(played);
+  await select({ infoHash: HASH, fileIdx: 0, behaviorHints: { drm: {} } });
+  await select({ url: "https://media.invalid/one.mp4", licenseUrl: "opaque" });
+  assert.deepEqual([calls.length, creates.length, played.length], [0, 0, 0]);
+});
+
+test("direct calls cannot start a browser or native handoff from an archive descriptor", async () => {
+  const played = [], select = httpSourcePlayer(played);
+  for (const key of ["rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"]) {
+    await select({ infoHash: HASH, fileIdx: 0, [key]: null });
+    await select({ url: "https://media.invalid/one.mp4", [key]: [["opaque-part", 2]] });
+  }
+  assert.deepEqual([calls.length, creates.length, played.length], [0, 0, 0]);
 });

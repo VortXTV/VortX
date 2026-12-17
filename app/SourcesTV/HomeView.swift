@@ -20,6 +20,7 @@ struct HomeView: View {
     @StateObject private var focusModels = HomeFocusModels()   // owned, not observed: focus re-renders only the hero layers
     private var focusModel: FocusedItemModel { focusModels.focus }
     private var heroTrailer: HomeHeroTrailerModel { focusModels.trailer }
+    @ObservedObject private var homeTaste = HomeTaste.shared
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -294,7 +295,7 @@ struct HomeView: View {
             if phase == .active, isActive { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
-        .onChange(of: core.boardRows.first?.id) { seed() }
+        .onChange(of: core.boardRows.first(where: { !$0.items.isEmpty })?.id) { seed() }
         // Built-in titles may arrive after an add-on has claimed the first
         // row. Coalesce board work separately from hero selection.
         .onReceive(core.$boardRows.dropFirst()) { _ in
@@ -351,6 +352,8 @@ struct HomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onChange(of: account.isSignedIn) { refreshTopPicks() }
+        .onChange(of: homeTaste.revision) { refreshHistorySuggestions() }
+        .onChange(of: railPrefs.hidden) { refreshHistorySuggestions() }
         .onChange(of: becauseYouWatchedOwnerKey) { refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
@@ -423,8 +426,17 @@ struct HomeView: View {
         interestsPresentation = ForYouInterestsPresentation(firstRun: false, session: session)
     }
 
-    /// Recompute the "Top Picks for you" rail from the profile-aware Continue Watching + library.
-    /// The model no-ops when the seed set is unchanged, so this is cheap to call on every re-emit.
+    /// Rank only the authenticated rows in their current display order.
+    private var homeSuggestions: HomeTaste.Visible {
+        let top = topPicks.currentItems(profileID: profiles.activeID, ownerKey: becauseYouWatchedOwnerKey)
+        let watched = becauseYouWatched.currentRail(profileID: profiles.activeID, ownerKey: becauseYouWatchedOwnerKey)
+        guard !top.isEmpty || watched != nil else { return .init() }
+        let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
+            ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
+        return homeTaste.visible(top: top, watched: watched, interests: interests,
+                                 order: railPrefs.arrange(HomeRail.tvDefaultOrder))
+    }
+
     private func refreshTopPicks() {
         refreshForYou()
         // These independently owned rails do not require the engine-history recommendation receipt.
@@ -432,6 +444,16 @@ struct HomeView: View {
         traktRails.refresh()
         simklRails.refresh()
         mediaServerRails.refresh()
+        refreshHistorySuggestions()
+    }
+
+    private func refreshHistorySuggestions() {
+        guard homeTaste.permit(.topPicks, profile: profiles.activeID) != nil ||
+              homeTaste.permit(.becauseYouWatched, profile: profiles.activeID) != nil else {
+            topPicks.clear()
+            becauseYouWatched.clear()
+            return
+        }
         let usesEngineHistory = profiles.activeUsesEngineHistory
         let activeKeychainAccount = profiles.activeKeychainAccount
         let historySnapshot = becauseYouWatchedHistorySnapshot
@@ -505,7 +527,7 @@ struct HomeView: View {
     private func seed() {
         let localHistory = core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
         focusModel.seedIfEmpty(localHistory.first?.focusedHero
-                               ?? core.boardRows.first?.items.first?.focusedHero)
+                               ?? core.boardRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
         focusModel.warm(localHistory.map(\.focusedHero))
         // Mirror Continue Watching onto the tvOS Home screen's Top Shelf. Hooked HERE because `seed()`
         // is already the point every input the shelf cares about converges on: it runs on appear and on
@@ -553,8 +575,7 @@ struct HomeView: View {
                 interests: forYou.interests).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
-            pool.recommendations += topPicks.currentItems(profileID: profiles.activeID,
-                ownerKey: becauseYouWatchedOwnerKey).map(HomeSurpriseItem.init)
+            pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
         }
         if !railPrefs.isHidden(.addonCatalogs) {
             // Re-apply current visibility at action time: preference changes may precede the
@@ -594,12 +615,13 @@ struct HomeView: View {
             }
         case .topPicks:
             // Local recommendations seeded from this profile's recent watch history (#0.3.9).
-            if !topPicks.items.isEmpty {
-                TopPicksRow(items: topPicks.items, focusModel: focusModel)
+            let picks = homeSuggestions.top
+            if !picks.isEmpty {
+                TopPicksRow(items: picks, focusModel: focusModel)
             }
         case .becauseYouWatched:
             // "Because you watched <title>": recommendations named after the most recent seed.
-            if let rail = becauseYouWatched.rail {
+            if let rail = homeSuggestions.watched {
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
             }
         case .traktWatchlist:
@@ -624,7 +646,7 @@ struct HomeView: View {
                 Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
             }
             ForEach(mediaServerRails.rails) { rail in
-                StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
+                StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel, serverRowID: rail.id)
             }
         case .importedLists:
             // Imported lists (Integrations -> Import a list): each imported public list paints as its own row.
@@ -635,12 +657,12 @@ struct HomeView: View {
             }
         case .upcomingEpisodes:
             // "Upcoming Episodes": next-airing episode of each library series within 45 days, soonest first.
-            if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
-                UpcomingEpisodesRow(items: releaseCalendar.upcoming, calendar: releaseCalendar, focusModel: focusModel)
+            if releaseCalendar.isCurrent, !releaseCalendar.visibleEpisodes.isEmpty {
+                UpcomingEpisodesRow(items: releaseCalendar.visibleEpisodes, calendar: releaseCalendar, focusModel: focusModel)
             }
         case .upcomingMovies:
             // "Upcoming Movies": library movies with a future release date in the next 45 days.
-            if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
+            if releaseCalendar.isCurrent, !releaseCalendar.visibleMovies.isEmpty {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
@@ -665,7 +687,7 @@ struct HomeView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(releaseCalendar.upcomingMovies) { m in
+                    ForEach(releaseCalendar.visibleMovies) { m in
                         VStack(alignment: .leading, spacing: 6) {
                             PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
                                        onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
@@ -697,7 +719,7 @@ struct HomeView: View {
         // next window of Home catalogs. At the SECTION level so it fires in BOTH the rail and wall layouts;
         // repeats are gated inside CoreBridge.loadBoardNextPage (boardHasNextPage + boardPageInFlight).
         .onAppear {
-            if row.id == core.boardRows.last(where: { !$0.items.isEmpty })?.id {
+            if row.id == core.boardRows.last?.id {
                 core.loadBoardNextPage()
             }
         }
@@ -962,10 +984,9 @@ private struct HomeHeroTrailerLayer: View {
 /// The add-on meta response, narrowed to the trailer fields (parity with `TrailerRequest.from(meta:)` over
 /// the same shape the engine decodes into `CoreMetaItem`).
 private struct TrailerMetaResponse: Decodable {
-    struct Stream: Decodable { let ytId: String?; let url: String? }
     struct Link: Decodable { let name: String; let category: String; let url: String? }
     struct Meta: Decodable {
-        let trailerStreams: [Stream]?
+        let trailerStreams: [CoreStream.Trailer]?
         let links: [Link]?
         let releaseInfo: String?
 
@@ -1259,6 +1280,11 @@ struct CoreContinueWatchingRow: View {
         if hasEpisodicPhysicalIdentity, let cwVideo = item.state.videoId, cwVideo != entry.videoId {
             LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
         }
+        if entry.debridService == nil,
+           EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
+                                                          isEpisode: hasEpisodicPhysicalIdentity, refreshed: false) {
+            return nil
+        }
         LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)
         return { startRemembered(item, entry: entry, profileID: pid, upNextLock: nil) }
     }
@@ -1296,7 +1322,7 @@ struct CoreContinueWatchingRow: View {
             season: pick.season, episode: pick.episode, name: pick.name,
             poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
             bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
-            headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+            headers: pick.headers, debridService: pick.debridService, debridOrigin: pick.debridOrigin, infoHash: pick.infoHash,
             debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
             fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
         )
@@ -1402,6 +1428,11 @@ struct CoreContinueWatchingRow: View {
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
             let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
+            if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
+                                                               isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
+                openDetails(item)
+                return
+            }
             if hasEpisodicPhysicalIdentity, entry.torrent == true,
                entry.fileIdx == nil, !refreshed {
                 LastStreamStore.logResume(
@@ -1436,7 +1467,7 @@ struct CoreContinueWatchingRow: View {
                 }
                 let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
                                             torrentId: verifiedTorrentId, fileId: verifiedFileId,
-                                            fileIdx: entry.fileIdx)
+                                            fileIdx: entry.fileIdx, installedServiceID: entry.installedServiceID)
                 presenter.request = PlaybackRequest(
                     url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
                     sourceHint: entry.qualityText, torrent: false,
@@ -1584,8 +1615,7 @@ struct CoreContinueWatchingRow: View {
                                   usesSeriesLifecycle: Bool) async -> [CoreVideo] {
         guard usesSeriesLifecycle else { return [] }
         for _ in 0 ..< 6 {
-            if let meta = bridge.metaDetails?.meta, meta.id == itemID,
-               let vids = meta.videos, !vids.isEmpty { return vids }
+            if let vids = bridge.metaDetails?.appleCWLaunchEpisodes(for: itemID), !vids.isEmpty { return vids }
             try? await Task.sleep(for: .milliseconds(250))
         }
         return []
@@ -1606,7 +1636,7 @@ struct CoreCatalogRowView: View {
             RailHeader(title: row.title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(row.items) { item in
+                    ForEach(row.items, id: \.catalogIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id),
                                    menu: .catalog,
@@ -1615,7 +1645,11 @@ struct CoreCatalogRowView: View {
                                    })
                             // #95: horizontal infinite scroll. The last card asks the engine for this
                             // catalog's next page, so a Home row keeps loading instead of capping at ~20.
-                            .onAppear { if item.id == row.items.last?.id { core.loadBoardRowNextPage(engineIndex: row.engineIndex) } }
+                            .onAppear { if item.catalogIdentity == row.items.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
+                    }
+                    if row.pageFailed {
+                        Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
+                            .buttonStyle(ChipButtonStyle(selected: false))
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -1656,7 +1690,7 @@ struct CoreCatalogWallSection: View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             RailHeader(title: row.title)
             LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
-                ForEach(row.items) { item in
+                ForEach(row.items, id: \.catalogIdentity) { item in
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
                                menu: .catalog,
@@ -1667,7 +1701,11 @@ struct CoreCatalogWallSection: View {
                         // materializes cells as D-pad focus scrolls the section toward its end, so the last
                         // card's onAppear asks the engine for this catalog's next page and the section grows
                         // in place (no-op while in flight / once exhausted, gated inside CoreBridge).
-                        .onAppear { if item.id == row.items.last?.id { core.loadBoardRowNextPage(engineIndex: row.engineIndex) } }
+                        .onAppear { if item.catalogIdentity == row.items.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
+                }
+                if row.pageFailed {
+                    Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                 }
             }
             .padding(.horizontal, Theme.Space.screenEdge)
@@ -1770,6 +1808,7 @@ struct StreamingRow: View {
     let title: String
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
+    var serverRowID: String?
     @EnvironmentObject private var theme: ThemeManager
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
     @ObservedObject private var watchedIndex = WatchedIndex.shared
@@ -1780,12 +1819,21 @@ struct StreamingRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in
+                        let key = serverRowID.map { "\($0):\(item.id)" }
+                        let titleOnly = key != nil && item.poster == nil
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id),
-                                   menu: .catalog,
+                                   menu: .catalog, privateArtwork: titleOnly, serverTitleOnly: titleOnly,
                                    onFocus: focusModel.map { model in
-                                       { model.focus(hero(for: item)) }
+                                       {
+                                           if let key { model.focusServer(key, hero: titleOnly ? nil : hero(for: item)) }
+                                           else { model.focus(hero(for: item)) }
+                                       }
                                    })
+                            .onValueChange(of: item.poster) { _ in
+                                if let key { focusModel?.refreshServer(key, hero: titleOnly ? nil : hero(for: item)) }
+                            }
+                            .onDisappear { if let key { focusModel?.retireServer(key) } }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -1891,6 +1939,7 @@ struct LoadingRail: View {
 /// Done chip) closes it.
 struct TVHomeRailEditorView: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var homeTaste = HomeTaste.shared
     @ObservedObject private var prefs = HomeRailPreferences.shared
     private let defaults = HomeRail.tvDefaultOrder
 
@@ -1909,6 +1958,18 @@ struct TVHomeRailEditorView: View {
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                     .padding(.horizontal, Theme.Space.screenEdge).padding(.bottom, Theme.Space.sm)
 
+                if let viewer = homeTaste.viewer {
+                    let enabled = homeTaste.enabled(viewer)
+                    Button { homeTaste.setEnabled(!enabled, for: viewer) } label: {
+                        Label("Use my history and Library for recommendations",
+                              systemImage: enabled ? "checkmark.circle.fill" : "circle")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: enabled))
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                    Text("Uses title IDs with TMDB and Cinemeta, plus Kitsu for anime, on this device. Top Picks requires your TMDB key.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .padding(.horizontal, Theme.Space.screenEdge)
+                }
                 let rails = prefs.arrange(defaults)
                 LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
                     ForEach(Array(rails.enumerated()), id: \.element.id) { index, rail in

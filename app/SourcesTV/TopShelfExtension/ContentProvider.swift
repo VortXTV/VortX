@@ -57,7 +57,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         // The group fields are the same closed values the app logs, so one export from each side shows whether
         // the two processes made the same choice. No title, identifier, path or team is ever written.
         Self.log.info("read=\(result.status.rawValue, privacy: .public) layout=\(rendered.shown.rawValue, privacy: .public) rows=\(rendered.continueWatching, privacy: .public) rec=\(rendered.recommended, privacy: .public) output=\(output, privacy: .public) group=\(TopShelfSnapshot.appGroupSource.rawValue, privacy: .public) source=\(TopShelfSnapshot.appGroupResolutionSource, privacy: .public) decision=\(TopShelfSnapshot.appGroupResolutionDecision, privacy: .public) candidates=\(TopShelfSnapshot.appGroupCandidateCount, privacy: .public)")
-        TopShelfSnapshot.noteProviderOutput(rendered.diagnostic(status: result.status))
+        TopShelfSnapshot.noteProviderOutput(rendered.diagnostic(status: result.status), publicationID: result.publicationID)
         completionHandler(rendered.content)
     }
 
@@ -111,13 +111,19 @@ final class ContentProvider: TVTopShelfContentProvider {
         // and series from different catalogs may share an id without sharing a shelf identifier.
         let shelf = TVTopShelfSectionedItem(identifier: item.shelfIdentifier)
         shelf.title = item.title
-        shelf.imageShape = .poster   // 2:3, matching the portrait art the snapshot carries
-        shelf.playbackProgress = item.progress   // draws the resume stripe the rail shows in-app
-
-        if let poster = item.poster, let url = URL(string: poster) {
-            // The system picks the variant per screen scale. We publish ONE art URL: the source is a
-            // single fixed-size poster, so pointing both traits at it is honest, and claiming a
-            // distinct 2x asset we do not have would gain nothing.
+        shelf.playbackProgress = item.progress
+        let image: URL?
+        switch item.rowArtwork {
+        case let .poster(url):
+            shelf.imageShape = .poster
+            image = url
+        case let .landscape(url):
+            shelf.imageShape = .hdtv
+            image = url
+        case nil:
+            image = nil
+        }
+        if let url = image {
             shelf.setImageURL(url, for: .screenScale1x)
             shelf.setImageURL(url, for: .screenScale2x)
         }

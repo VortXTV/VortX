@@ -81,7 +81,82 @@ extension FocusedItemModel {
 }
 
 @main enum TVBackdropContinuityTests {
+    @MainActor static func posterReturn() throws {
+        let key = ["series", "shared"]
+        let other = ["movie", "shared"]
+        var shown = (0..<83).map { ["movie", String($0)] } + [key, other]
+        var revision = UUID()
+        var restore = TVPosterReturn<UUID>()
+        func visible(_ route: UUID) -> Bool {
+            route == revision && shown.filter { $0 == key }.count == 1
+        }
+        func choose() { restore.select(revision, key: key) }
+        func begin() -> UUID {
+            choose()
+            precondition(restore.ticket(for: key) == nil, "opening detail must never move focus")
+            precondition(restore.begin(visible) == key && restore.ticket(for: other) == nil)
+            return restore.ticket(for: key)!
+        }
+        let returned = begin()
+        shown += (100..<145).map { ["series", String($0)] }
+        precondition(!restore.finish(returned, key: other, visible), "same id, different type")
+        precondition(restore.finish(returned, key: key, visible), "page append keeps the requested poster")
+        precondition(!restore.finish(returned, key: key, visible), "one selection restores once")
+        let automatic = begin()
+        restore.focusMoved(from: nil, to: other)
+        precondition(restore.finish(automatic, key: key, visible), "automatic initial placement does not steal Back")
+        let delayed = begin()
+        let replacement = begin()
+        precondition(!restore.finish(delayed, key: key, visible))
+        precondition(restore.finish(replacement, key: key, visible))
+        for move in [other, nil] {
+            let ticket = begin()
+            restore.focusMoved(from: key, to: move)
+            precondition(!restore.finish(ticket, key: key, visible), "a new card or pill wins")
+        }
+        let remote = begin()
+        restore.cancel()
+        precondition(!restore.finish(remote, key: key, visible), "a remote move wins even if focus did not move")
+        let removed = begin()
+        shown.removeAll { $0 == key }
+        precondition(!restore.finish(removed, key: key, visible))
+        shown += [key]
+        let transient = begin()
+        shown.removeLast()
+        restore.validate(visible)
+        shown.append(key)
+        precondition(!restore.finish(transient, key: key, visible), "a removed poster does not reclaim focus on reappearance")
+        shown += [key]
+        choose()
+        precondition(restore.begin(visible) == nil, "ambiguous destination cannot scroll")
+        shown.removeLast()
+        let refreshed = begin()
+        revision = UUID()
+        precondition(!restore.finish(refreshed, key: key, visible), "same ids after catalogue or filter replacement")
+        let reset = begin()
+        TabScrollToTop.shared.bump("discover")
+        precondition(!restore.finish(reset, key: key, visible), "explicit tab reset wins")
+        let changedViewer = begin()
+        CoreBridge.shared.grant = UUID()
+        precondition(!restore.finish(changedViewer, key: key, visible), "reopened profile has a new grant")
+        choose()
+        ProfileStore.shared.needsPicker = true
+        precondition(restore.begin(visible) == nil, "profile picker blocks the scroll")
+        choose()
+        ProfileStore.shared.needsPicker = false
+        precondition(restore.begin(visible) == nil, "a locked gesture cannot be revived")
+        for name in ["DiscoverView", "BrowseGridView"] {
+            let source = try String(contentsOfFile: "app/SourcesTV/\(name).swift", encoding: .utf8)
+            precondition(source.contains("posterReturn.select(") && source.contains("posterReturn.begin(")
+                            && source.contains(".whenPosterVisible(posterReturn.ticket(")
+                            && source.contains(".onPosterRemoteMove") && source.contains("posterReturn.finish("),
+                         "both grids must wait for the selected card and cancel on user movement")
+        }
+        print("PASS typed poster return, page growth, removal, duplicate, interrupted layout, tab reset and viewer change")
+    }
+
     @MainActor static func main() async throws {
+        try posterReturn()
         let frame = TVBackdropFrame<String>()
         let grant = UUID()
         func request(_ id: String, owner: UUID = grant, pixels: Int = 1920) -> TVBackdropRequest {
@@ -248,6 +323,30 @@ extension FocusedItemModel {
         ProfileStore.shared.active = UserProfile()
         registry.providers = []
         registry.grant = UUID()
+        model.resetFocus()
+        model.seedIfEmpty(hero("previous"))
+        var trailers: [String?] = []
+        model.onHeroIDChange = { trailers.append($0?.id) }
+        model.focusServer("one", hero: nil)
+        model.seedIfEmpty(hero("unrelated"))
+        precondition(model.hero == nil && trailers == [nil], "a title-only selection must retire the previous trailer")
+        model.refreshServer("one", hero: hero("one"))
+        await model.settle()
+        precondition(model.hero?.id == "one", "the poster arrived with no second focus movement")
+        model.refreshServer("one", hero: nil)
+        precondition(model.hero == nil && trailers == [nil, "one", nil], "an artwork opt-out retires the visible hero")
+        model.refreshServer("one", hero: hero("one"))
+        model.retireServer("one")
+        model.refreshServer("one", hero: hero("late"))
+        await model.settle()
+        precondition(model.hero == nil, "removed selection ignored its late poster")
+        model.focusServer("one", hero: hero("one"))
+        model.focus(hero("other"))
+        model.retireServer("one")
+        model.refreshServer("one", hero: hero("late"))
+        await model.settle()
+        precondition(model.hero?.id == "other", "removing a previous server card cannot take over a later focus")
+        model.onHeroIDChange = nil
         model.resetFocus()
         model.seedIfEmpty(hero("A"))
         let first = model.artworkID

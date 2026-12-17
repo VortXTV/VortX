@@ -11,7 +11,7 @@ readonly REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly GRADLE_BUILD="$REPO_ROOT/android/app/build.gradle.kts"
 readonly ANDROID_CI_WF="$REPO_ROOT/.github/workflows/android.yml"
 readonly ANDROID_RELEASE_WF="$REPO_ROOT/.github/workflows/android-release.yml"
-readonly REVIEWED_NATIVE_SHA='e398eb352b9396ae02e86557a9edd191d51065e9'
+readonly REVIEWED_NATIVE_SHA='7cc2401c9c7921ae89fb19cef4d61c20abfca594'
 readonly APP_SOURCE="$REPO_ROOT/android/app/src/main/kotlin/com/vortx/android/VortXApplication.kt"
 readonly KOTLIN_ROOT="$REPO_ROOT/android/app/src/main/kotlin"
 readonly RESOURCE_BRIDGE="$REPO_ROOT/android/app/src/main/kotlin/com/vortx/android/engine/VortxResourceBridge.kt"
@@ -79,7 +79,7 @@ for workflow in "$ANDROID_CI_WF" "$ANDROID_RELEASE_WF"; do
     require_literal "$(basename "$workflow") installs the engine compiler" 'toolchain: nightly-2026-12-13' "$workflow"
     require_literal "$(basename "$workflow") builds host JNI on the same compiler" 'cargo +nightly-2026-12-13 build --locked' "$workflow"
     require_literal "$(basename "$workflow") verifies both server entry points before host tests" \
-        'READELF=readelf bash scripts/verify-native-engine-abi.sh android "$library" protected-server' "$workflow"
+        'READELF=readelf bash scripts/verify-native-engine-abi.sh android "$library" protected-recovery' "$workflow"
     require_literal "$(basename "$workflow") verifies artifacts against the source SHA" '--source-sha "$VORTX_ENGINE_SOURCE_SHA"' "$workflow"
     # rust-cache's explicit key survives its lockfile-prefix fallback. Bind that key to the
     # private source, not only the branch, so updating engine code cannot restore older targets.
@@ -122,7 +122,7 @@ require_literal "artifact verifier checks the resource-host JNI ABI" 'verify-nat
 require_literal "artifact verifier compares staged and packaged bytes after strip normalization" '"$strip" --strip-debug --strip-unneeded "$normalized_package"' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 require_literal "artifact verifier records normalized packaged hashes with exact source and features" 'native-engine source=%s features=jni,server,resource-host' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 require_literal "resource-host ABI helper requires the native host surface" 'nativeResourceHostAbiVersion' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
-require_literal "normal Android source adds the protected server ABI" "$REVIEWED_NATIVE_SHA) abi_mode=protected-server ;;" "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
+require_literal "normal Android source adds the protected server ABI" "$REVIEWED_NATIVE_SHA) abi_mode=protected-recovery ;;" "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 require_literal "Beta 1 keeps its owner-history ABI" '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 require_literal "previous D2 source retains its explicit ABI admission" 'd2ca37b89556c732da6edc1e5ca1f5908cf5d508) abi_mode=owner-history ;;' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 require_literal "historical owner-history source retains its explicit ABI admission" '0c30f4782aee544a2b7e33169ad60d03630d4097) abi_mode=owner-history ;;' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
@@ -134,8 +134,10 @@ for method in nativeOwnerHistoryCanonicalize nativeOwnerHistoryOpen nativeOwnerH
 done
 require_literal "protected mode adds both entry points to the JNI export check" \
     'expected+=(nativeProtectedV1 nativeRecoverV1)' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
+require_literal "current Android needs the protected capability query" \
+    '[[ "$protected_recovery" != 1 ]] || expected+=(nativeProtectedCapabilitiesV1)' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "the protected entry points belong to VortxServer" \
-    'nativeProtectedV1|nativeRecoverV1) owner=VortxServer ;;' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
+    'nativeProtectedV1|nativeRecoverV1|nativeProtectedCapabilitiesV1) owner=VortxServer ;;' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "owner-history JNI extends resource requirements" '[[ "$mode" == state ]] || expected+=(nativeResourceHostAbiVersion' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "owner-history JNI is an explicit additional requirement" '[[ "$mode" != owner-history ]] || expected+=(nativeOwnerHistoryCanonicalize' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "release provenance records normalized package hashes" 'normalized-sha256=%s' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"

@@ -1,5 +1,15 @@
 import SwiftUI
 
+private extension Binding where Value == Bool {
+    func tracking(_ key: String) -> Binding<Bool> {
+        Binding(get: { wrappedValue }, set: { enabled in
+            guard wrappedValue != enabled else { return }
+            wrappedValue = enabled
+            TrackerPermission.revoke(key)
+        })
+    }
+}
+
 /// "External services" section for the shared VortX account/sync screen: connect Trakt (device-code
 /// OAuth) and SIMKL (PIN flow), each with per-service scrobble + watchlist toggles. Cross-platform
 /// (iPhone / iPad / Mac / Apple TV) because it is mounted inside `SyncSettingsView`, which both the iOS
@@ -103,7 +113,7 @@ private struct TraktConnectCard: View {
                 if let errorMessage {
                     Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
                 }
-                Toggle("Scrobble what you watch", isOn: $scrobble).tint(Theme.Palette.accent)
+                Toggle("Scrobble what you watch", isOn: $scrobble.tracking(ExternalSyncToggle.traktScrobble)).tint(Theme.Palette.accent)
                 Toggle("Add to watchlist when you add to Library", isOn: $watchlist).tint(Theme.Palette.accent)
                 Toggle("Show titles watched on Trakt as watched here", isOn: $importWatched)
                     .tint(Theme.Palette.accent)
@@ -139,7 +149,7 @@ private struct TraktConnectCard: View {
                 // Adds an "I'm watching this" action to detail pages, for a cinema or someone else's TV.
                 // Never fires on its own: what you play in VortX is already scrobbled, so this is only
                 // for viewing VortX cannot see, and it always takes a deliberate tap.
-                Toggle("Let me check in to what I watch elsewhere", isOn: $checkin)
+                Toggle("Let me check in to what I watch elsewhere", isOn: $checkin.tracking(ExternalSyncToggle.traktCheckin))
                     .tint(Theme.Palette.accent)
                 Button("Disconnect") { disconnect() }
                     .buttonStyle(ChipButtonStyle(selected: false))
@@ -261,7 +271,7 @@ private struct SIMKLConnectCard: View {
                 if let errorMessage {
                     Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
                 }
-                Toggle("Mark watched when you finish", isOn: $scrobble).tint(Theme.Palette.accent)
+                Toggle("Mark watched when you finish", isOn: $scrobble.tracking(ExternalSyncToggle.simklScrobble)).tint(Theme.Palette.accent)
                 Toggle("Add to watchlist when you add to Library", isOn: $watchlist).tint(Theme.Palette.accent)
                 Toggle("Show titles watched on SIMKL as watched here", isOn: $importWatched)
                     .tint(Theme.Palette.accent)

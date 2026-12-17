@@ -20,6 +20,8 @@ xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/PosterImage
     sed -n '/^struct FocusedHero:/,/^}$/p; /^@MainActor struct TVArtworkAccess {/,/^}$/p' "$shared"
     sed -n '/^private func metahubLogo(/,/^}$/p; /^@MainActor final class FocusedItemModel:/,/^}$/p; /^private struct AddonMetaResponse:/,/^}$/p' "$shared" \
         | sed 's|FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)\[0\]|URL(fileURLWithPath: CommandLine.arguments[1])|'
+    sed -n '/^@MainActor struct TVPosterReturn</,/^}$/p' app/SourcesTV/BrowseGridView.swift
+    sed -n '/^@MainActor$/,/^}$/p' app/SourcesShared/TabScrollToTop.swift
     echo 'enum RatingPresentationPolicy {'
     sed -n '/^    static func imdb(/,/^    }/p; /^    static func imdbToken(/,/^    }/p; /^    static func mergingIMDbLine(/,/^    }/p' app/SourcesShared/VortXRatings.swift
     echo '}'

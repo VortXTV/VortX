@@ -1,9 +1,4 @@
-// When the web player asks for the next episode to be prepared, and how long a prepared one stays usable. The same
-// gates as the Apple and Android players: forty percent in (ninety seconds into a stream with no length), and one
-// more chance in the last hundred seconds (five minutes into a stream with no length). Preparing finds the next
-// episode's sources and its pick only: it never opens a link. Kept free of imports so the player loads it as it is.
-
-/** How far into an episode its next one is prepared. */
+/** The listing lookup stays separate from opening an admitted link near the end. */
 export const PREPARE_FRACTION = 0.4;
 
 /** Without a known length, how far in the next episode is prepared. */
@@ -38,4 +33,9 @@ export function nearCredits(position: number, duration: number): boolean {
 /** Whether a next episode prepared at `at` can still be used at `now` (both in milliseconds). */
 export function preparedFresh(at: number, now: number): boolean {
   return now >= at && now - at < PREPARED_MAX_AGE_MS;
+}
+
+/** Only a known, playing episode can spend the one extra media load. Times are in seconds. */
+export function preloadDue(position: number, duration: number): boolean {
+  return hasLength(duration) && validPosition(position) && position > 0 && position < duration && duration - position <= 360;
 }

@@ -68,11 +68,13 @@ test("an unlabelled source from the watched release still needs a choice", () =>
   assert.equal(pick([group("a", row("A WEB-DL"))]), undefined);
 });
 
-test("raw torrents cannot follow an instant source even when the desktop server is available", async () => {
+test("raw torrents cannot follow an instant source even when the desktop server is available", async t => {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   const raw = row("A 2160p WEB-DL", { url: undefined, infoHash: "a".repeat(40), fileIdx: 0 });
   const groups = [group("a", raw)];
   assert.equal(pickPreferred(groups, 0, undefined, EMPTY_RELEASES, ""), raw, "still available to the viewer");
@@ -198,4 +200,13 @@ for (const name of ["1080p English subbed", "1080p English hardsubs", "1080p Eng
 test("matching English and ENG declarations remain eligible", () => {
   const candidate = row("1080p English + ENG", { description: "" });
   assert.equal(pick([group("a", candidate)]), candidate.name);
+});
+
+test("open video only inside the last six minutes of a playing episode with a known end", () => {
+  assert.equal(timing.preloadDue(1139.99, 1500), false);
+  assert.equal(timing.preloadDue(1140, 1500), true);
+  assert.equal(timing.preloadDue(1200, 1500), true);
+  assert.equal(timing.preloadDue(10, 300), true);
+  for (const pair of [[0, 300], [1500, 1500], [1501, 1500], [-1, 12], [NaN, 200], [600, Infinity], [901, NaN], [4, 0]])
+    assert.equal(timing.preloadDue(...pair), false);
 });

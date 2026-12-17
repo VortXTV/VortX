@@ -58,8 +58,9 @@ AETHER_7_82 = {
 # with no version and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt
 # records which case was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
 TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
-# The pins app/project.yml builds for Beta 2 candidate.2 and its spare.
+# The pins used by app/project.yml.
 CURRENT_PACKAGES = AETHER_7_82
+BETA3_REF = "refs/tags/v0.5.8-beta.3"
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
     "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,
@@ -77,6 +78,7 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.8-beta.2-candidate.4": AETHER_7_82,
     "refs/tags/v0.5.8-beta.2-candidate.5": AETHER_7_82,
     "refs/tags/v0.5.8-beta.2-candidate.6": AETHER_7_82,
+    BETA3_REF: AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
 RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")
@@ -144,10 +146,20 @@ def native_normalizer():
     return verifier.unsigned_hash
 
 
+def checked_release_tag(ref):
+    # Beta 3 builds from its own tag. Later verification steps may omit the dispatch input.
+    tag = os.environ.get("RELEASE_TAG", "")
+    supplied = "refs/tags/" + tag
+    if tag and BETA3_REF in (ref, supplied):
+        require(ref == supplied, "Beta 3 release tag does not match the build ref")
+    return tag
+
+
 def identity():
     source = os.environ["BUILD_SOURCE_SHA"]
     workflow = os.environ["GITHUB_SHA"]
     ref = os.environ["GITHUB_REF"]
+    checked_release_tag(ref)
     run_id = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
@@ -167,7 +179,7 @@ def release_build_mode():
     tag; raises for any other release ref, so a new tag stops the build instead of skipping the pins.
     """
     ref = os.environ["GITHUB_REF"]
-    release_tag = os.environ.get("RELEASE_TAG", "")
+    release_tag = checked_release_tag(ref)
     if not release_tag and not RELEASE_REF.fullmatch(ref):
         return "unprotected"
     require(ref in PACKAGES_BY_REF,

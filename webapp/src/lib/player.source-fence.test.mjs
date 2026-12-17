@@ -43,7 +43,7 @@ registerHooks({ resolve(specifier, context, next) {
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|playerControls|playerTiming|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|nativeProfileEvents|addon|seriesSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playerTiming|scrubFrames|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -75,13 +75,22 @@ Object.defineProperty(globalThis, "navigator", { configurable: true, value: { us
 const player = await import("./player.ts");
 const waitFor = async (ready) => { for (let attempt = 0; attempt < 100 && !ready(); attempt++) await new Promise((resolve) => setImmediate(resolve)); assert.ok(ready()); };
 
-test("a fallback during the lazy HLS import cannot attach the old source or overwrite current controls", async () => {
-  const pending = player.play("https://media.test/old.m3u8", "Old", { fallbacks: ["https://media.test/old.m3u8", "https://media.test/new.mp4"] });
+test("close and fallback during the lazy HLS import cannot attach an old source or overwrite current controls", async () => {
+  const closing = player.play("https://media.test/closing.m3u8", "Closing");
   await waitFor(() => state.importStarted);
-  const first = state.controls[0], oldVideo = first.video;
+  const closed = state.controls.at(-1);
+  let unloaded = false;
+  closed.video.load = () => { unloaded = true; };
+  player.close();
+  assert.equal(closed.disposed, true);
+  assert.equal(closed.video.paused, true);
+  assert.equal(unloaded, true);
+  const pending = player.play("https://media.test/old.m3u8", "Old", { fallbacks: ["https://media.test/old.m3u8", "https://media.test/new.mp4"] });
+  const first = state.controls.at(-1), oldVideo = first.video;
   first.ctx.onTryNextSource();
   const current = state.controls.at(-1); assert.equal(current.video.src, "https://media.test/new.mp4"); assert.equal(first.disposed, true);
-  state.gate.resolve(); await pending;
+  state.gate.resolve(); await Promise.all([closing, pending]);
+  assert.equal(closed.video.plays, 0);
   assert.equal(state.instances.length, 0, "a superseded import must never allocate a worker-backed HLS instance");
   assert.equal(current.hls, null); assert.equal(oldVideo.plays, 0);
   player.close();
@@ -103,6 +112,46 @@ test("late callbacks from a destroyed HLS instance cannot recover, play, or adva
   player.close(); assert.equal(current.destroyed, true);
   current.handlers.get("attached")(); current.handlers.get("error")(null, { fatal: true, type: "network" });
   assert.equal(current.video.plays, 0); assert.equal(current.starts, 1);
+});
+
+test("an import that completes after host removal cannot create a worker", async () => {
+  const host = state.host;
+  const workers = state.instances.length;
+  try {
+    const pending = player.play("https://media.test/removed.m3u8", "Removed");
+    state.host = null;
+    await pending;
+    assert.equal(state.instances.length, workers);
+  } finally {
+    state.host = host;
+    player.close();
+  }
+});
+
+test("a removed host cannot keep an HLS worker or write progress after close", async () => {
+  const host = state.host;
+  let advances = 0;
+  state.recorded = [];
+  try {
+    await player.play("https://media.test/closing.m3u8", "Removed", {
+      item: { type: "series", id: "fixture", name: "Show", resumeId: "ep1" },
+      onNextEpisode: () => { advances++; },
+    });
+    const control = state.controls.at(-1), stream = state.instances.at(-1);
+    state.host = null;
+    player.close();
+    assert.ok(stream.destroyed && control.disposed);
+    stream.handlers.get("attached")();
+    stream.handlers.get("error")(null, { type: "network", fatal: true });
+    for (const kind of ["playing", "timeupdate", "ended"]) control.video.dispatchEvent(new Event(kind));
+    assert.equal(stream.starts, 0);
+    assert.equal(control.video.plays, 0);
+    assert.deepEqual(state.recorded, []);
+    assert.equal(advances, 0);
+  } finally {
+    state.host = host;
+    player.close();
+  }
 });
 
 function pressC(options = {}) {
@@ -315,7 +364,7 @@ const FIXTURE_CUES = [
   { startMs: 400_000, endMs: 401_000, text: "Much later" },
 ];
 
-async function withTimingSurfaces(run, { beforeControls } = {}) {
+async function withTimingSurfaces(run, { beforeControls, subtitleMenu } = {}) {
   const realDocument = globalThis.document;
   const dom = createFakeDom({
     Base: globalThis.HTMLElement,
@@ -339,7 +388,7 @@ async function withTimingSurfaces(run, { beforeControls } = {}) {
     await beforeControls?.(dom);
     const { mountControls } = await import("./playerControls.ts");
     controller = mountControls(surface, video, {
-      title: "Timing surfaces",
+      title: "Timing surfaces", subtitleMenu,
       skipStep: 10,
       onSelectSubtitle() {},
       timing: () => snapshot,
@@ -347,7 +396,7 @@ async function withTimingSurfaces(run, { beforeControls } = {}) {
     });
     const live = controller;
     state.dismissSurface = () => live.dismissSurface();
-    await run({ dom, surface, video, actions, reached });
+    await run({ dom, surface, video, controller, actions, reached });
   } finally {
     controller?.dispose();
     state.dismissSurface = undefined;
@@ -862,4 +911,341 @@ test("only the current player generation can request its own source facts, inclu
     assert.equal(second.sourcePresentation(),null);
     assert.deepEqual(reads,urls);
   } finally { player.close(); }
+});
+
+test("a stream row keeps remote focus while loading and follows the selected track", async () => {
+  let loading = false;
+  let selected;
+  let choices = 0;
+  const first = { slot: 3, label: "FR", choose() { choices++; loading = true; } };
+  const next = { slot: 6, label: "FR 2", choose() { assert.fail("another row must not inherit a press"); } };
+  const subtitleMenu = () => ({
+    tracks: selected ? [selected] : [], reason: "", offered: selected ? [next] : [{ ...first, loading }, next],
+    matches: selected ? new Map([[selected, { origin: "This source", streamSlot: first.slot }]]) : undefined,
+  });
+  await withTimingSurfaces(async ({ dom, surface, controller }) => {
+    surface.querySelector("#pl-subs-btn").click();
+    const button = surface.querySelector('[data-action="player-subtitle-stream"]');
+    button.focus();
+    button.click();
+    controller.refreshSubtitles();
+    assert.equal(choices, 1);
+    const pending = dom.document.activeElement;
+    assert.equal(pending.getAttribute("aria-disabled"), "true");
+    assert.equal(pending.disabled, false);
+    pending.click();
+    assert.equal(choices, 1);
+    selected = { mode: "showing", label: "FR", language: "fr", kind: "subtitles" };
+    controller.refreshSubtitles();
+    assert.equal(dom.document.activeElement.dataset.action, "player-subtitle");
+    assert.equal(dom.document.activeElement.dataset.value, "0");
+  }, { subtitleMenu });
+});
+
+// Official browser surface only. No CDM, transport, account or real media.
+function temporaryKeys(t) {
+  const original = document.createElement, platform = { ...navigator };
+  const top = window.top, secure = window.isSecureContext;
+  const audit = { sessions: [], calls: [], bound: [], access: null, attach: null, permission: "approved" };
+  const revoked = new AbortController();
+  const url = "https://media.invalid/one.mp4";
+  const permit = { version: 1, route: "browser", transport: "direct-file", signal: revoked.signal,
+    keySystem: "com.widevine.alpha", contentType: 'video/mp4; codecs="avc1.4d401f"', encryptionScheme: "cenc",
+    decision: source => source === url ? audit.permission : "denied",
+    async bind(session, signal) {
+      audit.bound.push({ session, signal });
+      if (audit.bind) await audit.bind;
+      session.keyStatuses.set(0, "usable");
+      return true;
+    },
+  };
+  const browser = { userAgent: "Fixture", userActivation: { isActive: true },
+    async requestMediaKeySystemAccess(keySystem, configurations) {
+      audit.calls.push({ keySystem, configurations });
+      if (audit.access) await audit.access;
+      return { keySystem, getConfiguration: () => audit.configuration ?? configurations[0],
+        async createMediaKeys() {
+          if (audit.makeKeys) await audit.makeKeys;
+          return { createSession(type) {
+            const ended = deferred();
+            const session = Object.assign(new EventTarget(), { type, keyStatuses: new Map(),
+              closed: ended.promise, closedCount: 0,
+              async close() { session.closedCount++; ended.resolve(); } });
+            audit.sessions.push(session);
+            return session;
+          } };
+        },
+      };
+    },
+  };
+  document.createElement = tag => {
+    if (tag === "p") return {};
+    const el = original(tag);
+    if (tag === "video") Object.assign(el, {
+      mediaKeys: null, canPlayType: () => audit.canPlay ?? "probably",
+      async setMediaKeys(keys) { if (keys && audit.attach) await audit.attach; this.mediaKeys = keys; },
+      removeAttribute(name) { if (name === "src") this.src = ""; },
+    });
+    return el;
+  };
+  window.top = window; window.isSecureContext = true;
+  Object.assign(navigator, browser);
+  state.recorded = [];
+  t.after(() => {
+    player.close();
+    document.createElement = original;
+    for (const key of Object.keys(browser)) delete navigator[key];
+    Object.assign(navigator, platform);
+    window.top = top; window.isSecureContext = secure;
+    state.recorded = [];
+  });
+  const item = { type: "movie", id: "film", name: "Film" };
+  const play = (protection = permit, options = {}) => player.play(url, item.name, { item, protection, ...options });
+  return { audit, url, permit, revoked, play, video: () => state.host.querySelector("video"),
+    notices: () => state.host.children.filter(el => el.className === "player-error").map(el => el.textContent) };
+}
+
+test("protected play requires a live direct-file approval before asking the browser", async t => {
+  const f = temporaryKeys(t);
+  for (const approval of [null, {}, { ...f.permit, version: 0 }, { ...f.permit, transport: "playlist" },
+    { ...f.permit, route: "override" }, { ...f.permit, keySystem: "unknown" },
+    ...["denied", "expired", "unknown", "output-restricted", "origin-denied"].map(status => ({ ...f.permit, decision: () => status }))]) {
+    await f.play(approval, { fallbacks: [f.url, "https://media.invalid/other.mp4"] });
+    const video = f.video();
+    assert.ok(!video.src && !video.plays);
+    for (const kind of ["playing", "timeupdate", "error", "ended"]) video.dispatchEvent(new Event(kind));
+    assert.equal(f.video(), video);
+    assert.equal(f.notices().length, 1);
+    assert.match(f.notices()[0], /another source/i);
+  }
+  navigator.userActivation.isActive = false;
+  await f.play();
+  assert.ok(!f.video().src);
+  assert.deepEqual([f.audit.calls.length, f.audit.bound.length, state.recorded.length], [0, 0, 0]);
+});
+
+test("a browser capability is specific to the temporary configuration and never inferred from Safari", async t => {
+  const f = temporaryKeys(t);
+  navigator.userAgent = "Safari";
+  f.permit.keySystem = "com.apple.fps";
+  f.permit.encryptionScheme = "cbcs";
+  f.audit.canPlay = "";
+  await f.play();
+  assert.ok(!f.video().src);
+  assert.equal(f.audit.calls.length, 0);
+  f.audit.canPlay = "maybe";
+  f.audit.configuration = { sessionTypes: ["persistent-license"] };
+  await f.play();
+  assert.ok(!f.video().src);
+  assert.equal(f.audit.sessions.length, 0);
+  f.audit.configuration = null;
+  await f.play();
+  const { keySystem, configurations: [config] } = f.audit.calls.at(-1);
+  assert.equal(keySystem, f.permit.keySystem);
+  assert.deepEqual(config.sessionTypes, ["temporary"]);
+  assert.equal(config.persistentState, "not-allowed");
+  assert.equal(config.distinctiveIdentifier, "not-allowed");
+  assert.deepEqual(config.videoCapabilities, [{ contentType: f.permit.contentType, encryptionScheme: "cbcs" }]);
+  assert.equal(f.audit.sessions[0].type, "temporary");
+  assert.equal(f.video().src, f.url);
+  assert.ok(f.video().mediaKeys);
+  assert.equal(f.video().plays, 1);
+  assert.equal(f.notices().length, 0);
+});
+
+test("a five-second browser deadline prevents late attachment and authorisation", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = temporaryKeys(t), gate = deferred();
+  f.audit.access = gate.promise;
+  const pending = f.play();
+  t.mock.timers.tick(4999);
+  assert.equal(f.notices().length, 0);
+  assert.equal(f.video().plays, 0);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.match(f.notices()[0], /timed out/i);
+  gate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!f.video().mediaKeys && !f.video().src);
+  assert.deepEqual([f.audit.sessions.length, f.audit.bound.length], [0, 0]);
+});
+
+for (const stage of ["access", "makeKeys", "attach", "bind"]) {
+  test("a second selection retires an unfinished protected " + stage, async t => {
+    const f = temporaryKeys(t), gate = deferred();
+    f.audit[stage] = gate.promise;
+    const first = f.play();
+    const old = f.video();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(old.plays, 0);
+    await player.play("https://media.invalid/clear.mp4", "New");
+    const current = f.video();
+    gate.resolve();
+    await first;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.audit.bound.length, stage === "bind" ? 1 : 0);
+    assert.ok(f.audit.bound.every(entry => entry.signal.aborted));
+    assert.ok(f.audit.sessions.every(session => session.closedCount === 1));
+    assert.ok(!old.mediaKeys && !old.src && !old.plays);
+    assert.equal(current.src, "https://media.invalid/clear.mp4");
+    assert.equal(current.plays, 1);
+    assert.deepEqual(f.notices(), []);
+  });
+}
+
+test("revocation, profile change and output restriction end protected playback before any progress or fallback", async t => {
+  const f = temporaryKeys(t);
+  for (const retire of [
+    session => { session.keyStatuses.set(0, "output-restricted"); session.dispatchEvent(new Event("keystatuseschange")); },
+    () => window.dispatchEvent(new Event("vortx:profile-changed")),
+    () => f.revoked.abort(),
+  ]) {
+    await f.play(f.permit, { fallbacks: [f.url, "https://media.invalid/not-selected.mp4"] });
+    const old = f.video(), session = f.audit.sessions.at(-1);
+    assert.equal(old.plays, 1);
+    retire(session);
+    for (const event of ["timeupdate", "ended", "error"]) old.dispatchEvent(new Event(event));
+    assert.equal(f.video(), old);
+    assert.ok(!old.src && !old.mediaKeys && old.paused);
+    assert.equal(session.closedCount, 1);
+    assert.equal(f.notices().length, 1);
+  }
+  assert.deepEqual(state.recorded, []);
+});
+
+test("100 synthetic replacements leave no retired temporary session or late progress", async t => {
+  const f = temporaryKeys(t);
+  const retired = [];
+  for (let i = 0; i < 100; i++) {
+    await f.play();
+    retired.push(f.video());
+    assert.equal(f.audit.sessions.length, i + 1);
+    assert.equal(f.audit.sessions.filter(s => !s.closedCount).length, 1);
+  }
+  player.close();
+  for (const old of retired) {
+    for (const kind of ["playing", "timeupdate", "ended", "error"]) old.dispatchEvent(new Event(kind));
+    assert.ok(!old.src && !old.mediaKeys && old.paused);
+  }
+  assert.equal(f.audit.bound.length, 100);
+  assert.ok(f.audit.bound.every(entry => entry.signal.aborted));
+  assert.ok(f.audit.sessions.every(session => session.closedCount === 1));
+  assert.deepEqual(state.recorded, []);
+});
+
+test("unexpected encrypted tracks cannot start key acquisition or a fallback", async t => {
+  const f = temporaryKeys(t);
+  await player.play(f.url, "File", { fallbacks: [f.url, "https://media.invalid/next.mp4"], item: { id: "movie", type: "movie" } });
+  const old = f.video();
+  for (const kind of ["encrypted", "waitingforkey", "error", "timeupdate", "ended"]) old.dispatchEvent(new Event(kind));
+  assert.equal(f.video(), old);
+  assert.ok(old.paused && !old.src);
+  assert.equal(f.notices().length, 1);
+  assert.deepEqual([f.audit.calls.length, f.audit.bound.length, state.recorded.length], [0, 0, 0]);
+});
+
+test("a silent viewer change retires the session on the next ownership check", async t => {
+  const f = temporaryKeys(t);
+  let current = true;
+  await f.play(f.permit, { continuity: { current: () => current, minimumHeight: null, minimumFloor: null } });
+  const old = f.video();
+  current = false;
+  old.dispatchEvent(new Event("timeupdate"));
+  assert.equal(f.audit.sessions[0].closedCount, 1);
+  assert.ok(!old.src && !old.mediaKeys && old.paused);
+  assert.deepEqual(state.recorded, []);
+});
+
+test("protected output and permission source are rechecked before the first handoff", async t => {
+  const f = temporaryKeys(t);
+  for (const change of [
+    () => { f.audit.permission = "output-restricted"; },
+    () => { f.permit.signal = new AbortController().signal; },
+  ]) {
+    const gate = deferred();
+    f.audit.access = gate.promise;
+    f.audit.permission = "approved";
+    const pending = f.play();
+    change();
+    gate.resolve();
+    await pending;
+    assert.equal(f.audit.bound.length, 0);
+    assert.ok(!f.video().src && !f.video().mediaKeys);
+  }
+});
+
+test("a denied or rejected browser capability never gets to the host or starts playback", async t => {
+  const f = temporaryKeys(t);
+  for (const access of [undefined, async () => { throw new Error("provider detail"); }]) {
+    navigator.requestMediaKeySystemAccess = access;
+    await f.play();
+    assert.deepEqual([f.audit.sessions.length, f.audit.bound.length, f.video().plays], [0, 0, 0]);
+    assert.match(f.notices()[0], /unavailable/i);
+    assert.doesNotMatch(f.notices()[0], /provider detail/);
+  }
+});
+
+test("protected playback closes immediately when the host withdraws a usable result", async t => {
+  const f = temporaryKeys(t);
+  f.permit.bind = async () => false;
+  await f.play();
+  assert.equal(f.audit.sessions[0].closedCount, 1);
+  assert.ok(!f.video().mediaKeys && !f.video().src && !f.video().plays);
+  assert.match(f.notices()[0], /not authorised/i);
+});
+
+test("a protected direct file cannot activate the playlist loader through its query", async t => {
+  const f = temporaryKeys(t);
+  state.gate.resolve();
+  const before = state.instances.length;
+  const url = f.url + "?name=clip.m3u8";
+  await player.play(url, "Film", { protection: { ...f.permit, decision: source => source === url ? "approved" : "denied" } });
+  assert.equal(state.instances.length, before);
+  assert.equal(f.video().src, url);
+  assert.equal(f.video().plays, 1);
+});
+
+test("a permitted direct file never installs an automatic quality or source switch", async t => {
+  const f = temporaryKeys(t);
+  const set = window.setInterval, clear = window.clearInterval;
+  let watchers = 0;
+  window.setInterval = () => ++watchers;
+  window.clearInterval = () => {};
+  try {
+    await f.play(f.permit, { fallbacks: [f.url, "https://media.invalid/no.mp4"],
+      continuity: { current: () => true, minimumHeight: null, minimumFloor: null, reviewLower: () => null },
+      sourceFacts: new Map([[f.url, { resolution: 1080, p2p: false }]]) });
+    assert.equal(watchers, 0);
+    assert.equal(state.controls.at(-1).ctx.onTryNextSource, undefined);
+  } finally { player.close(); window.setInterval = set; window.clearInterval = clear; }
+});
+
+for (const pending of [false, true]) {
+  test("a terminal protected-media error retires " + (pending ? "the pending approval" : "the attached session"), async t => {
+    const f = temporaryKeys(t), gate = deferred(), outcomes = [];
+    if (pending) f.audit.bind = gate.promise;
+    const start = f.play(f.permit, { onSourceOutcome: (...args) => outcomes.push(args) });
+    await waitFor(() => f.audit.bound.length === 1);
+    if (!pending) await start;
+    const video = f.video();
+    video.dispatchEvent(new Event("error"));
+    gate.resolve();
+    await start;
+    for (const type of ["playing", "timeupdate", "ended", "error"]) video.dispatchEvent(new Event(type));
+    assert.equal(f.audit.sessions[0].closedCount, 1);
+    assert.ok(f.audit.bound[0].signal.aborted);
+    assert.ok(!video.src && !video.mediaKeys && video.paused);
+    assert.equal(f.notices().length, 1);
+    assert.deepEqual(outcomes, []);
+    assert.deepEqual(state.recorded, []);
+  });
+}
+
+test("a protected source cannot post progress after losing its usable key while the event is queued", async t => {
+  const f = temporaryKeys(t);
+  await f.play();
+  f.audit.sessions[0].keyStatuses.set(0, "output-restricted");
+  f.video().dispatchEvent(new Event("ended"));
+  assert.deepEqual(state.recorded, []);
+  assert.equal(f.audit.sessions[0].closedCount, 1);
 });

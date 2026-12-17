@@ -71,12 +71,13 @@ internal fun nativeSourceIndexTarget(detail: MetaDetail?, type: MediaType, id: S
 internal class NativeSourceIndexResult(
     val target: NativeSourceIndexTarget,
     private val authorization: SourceIndexAuthorization,
-    private val sources: List<StreamSource>,
+    sources: List<StreamSource>,
 ) {
-    private val membership = sources.toHashSet()
+    private val sources = sources.filter(SourceIndexClient::isPooledTorrent)
+    private val membership = this.sources.toHashSet()
     fun isCurrent(expected: NativeSourceIndexTarget?): Boolean = expected == target && authorization.isCurrent()
     fun isRetired(expected: NativeSourceIndexTarget?): Boolean = expected != target || authorization.isRetired()
-    fun groups(): List<StreamGroup> = if (sources.isEmpty()) emptyList() else
+    fun groups(): List<StreamGroup> = if (sources.isEmpty() || !authorization.isCurrent()) emptyList() else
         listOf(StreamGroup(SourceIndexClient.GROUP_ADDON, sources, SourceIndexClient.GROUP_ID))
     fun binding(source: StreamSource): NativeSourceIndexBinding? =
         source.takeIf { it in membership }?.let { NativeSourceIndexBinding(this, it) }

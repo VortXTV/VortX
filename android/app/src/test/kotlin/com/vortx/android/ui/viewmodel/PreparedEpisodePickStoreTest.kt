@@ -85,18 +85,17 @@ class PreparedEpisodePickStoreTest {
         assertEquals(saved, store().pick(saved.seriesId))
     }
 
-    @Test fun `only this accepted playback may advance its own watched class at handoff`() {
+    @Test fun `a change of watched class before presentation invalidates the prepared choice`() {
         val previous = sticky.copy(watchedClass = WatchedClass.PEER_TO_PEER)
         val access = PreparedEpisodeAccess(PlaybackOwnerToken(), Any(), false, false, previous)
         val promoted = access.copy(sticky = sticky)
         assertTrue(access.accepts(access))
         assertFalse(access.accepts(promoted))
-        assertTrue(access.accepts(promoted, WatchedClass.INSTANT))
-        assertFalse(access.accepts(promoted.copy(sticky = sticky.copy(bingeGroup = "other")), WatchedClass.INSTANT))
-        assertFalse(access.accepts(promoted.copy(profile = Any()), WatchedClass.INSTANT))
-        assertFalse(access.accepts(promoted.copy(kids = true), WatchedClass.INSTANT))
-        assertFalse(access.accepts(promoted.copy(owner = PlaybackOwnerToken()), WatchedClass.INSTANT))
-        assertFalse(access.accepts(promoted.copy(directOnly = true), WatchedClass.INSTANT))
+        assertFalse(access.accepts(access.copy(sticky = sticky.copy(bingeGroup = "other"))))
+        assertFalse(access.accepts(access.copy(profile = Any())))
+        assertFalse(access.accepts(access.copy(kids = true)))
+        assertFalse(access.accepts(access.copy(owner = PlaybackOwnerToken())))
+        assertFalse(access.accepts(access.copy(directOnly = true)))
         assertFalse(access.accepts(null))
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Client for the embedded VortX streaming server (in-process on iOS/tvOS, a child process on
 /// macOS). Direct/debrid streams play straight from their URL; torrents are created on the local
@@ -30,9 +31,13 @@ enum StremioServer {
         // an unavailable control channel or while remote settings are loading.
         if VortxNativeServer.protectedSession != nil { return nil }
         #endif
-        return nativeTransportBase.map { UsenetNodeClient.Endpoint(base: $0) }
+        let publication = UsenetNodeClient.Endpoint.currentPublication
+        let endpoint = nativeTransportBase.map { UsenetNodeClient.Endpoint(base: $0) }
+        return endpoint?.publication == publication ? endpoint : nil
     }
     private static let urlKey = "stremiox.serverURL"
+    private static let movieSelection = OSAllocatedUnfairLock(initialState: UUID())
+    static var movieSelectionID: UUID { movieSelection.withLock { $0 } }
 
     /// The active streaming-server base, the user's custom URL if set, else the embedded one.
     static var base: String {
@@ -40,6 +45,15 @@ enum StremioServer {
         return v.isEmpty ? embedded : v
     }
     static var isCustom: Bool { base != embedded }
+
+    /// File stats belong only to the published local listener. A protected media port has no stats API.
+    static var transferStatsBase: String? {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if VortxNativeServer.protectedSession != nil { return nil }
+        #endif
+        guard (UserDefaults.standard.string(forKey: urlKey) ?? "").isEmpty else { return nil }
+        return nativeTransportBase
+    }
 
     /// Whether the embedded server can proxy (the Lite build ships no server, so it can't).
     static var canProxy: Bool {
@@ -112,9 +126,13 @@ enum StremioServer {
     @discardableResult
     static func setBase(_ raw: String?) -> String {
         UserDefaults.standard.setValue(normalize(raw), forKey: urlKey)
+        movieSelection.withLock { $0 = UUID() }
         return base
     }
-    static func useEmbedded() { UserDefaults.standard.removeObject(forKey: urlKey) }
+    static func useEmbedded() {
+        UserDefaults.standard.removeObject(forKey: urlKey)
+        movieSelection.withLock { $0 = UUID() }
+    }
 
     static func normalize(_ raw: String?) -> String? {
         StreamingServerConnectionPolicy.normalizedBase(raw)
@@ -130,24 +148,33 @@ enum StremioServer {
     /// only at its published address, never at a guessed conventional port. Validates the /settings body
     /// shape so a foreign local listener can never be mistaken for ours.
     static func isOnline() async -> Bool {
-        guard isCustom else {
-            guard let nativeBase = nativeTransportBase else { return false }
-            return await respondsAsServer("\(nativeBase)/settings")
+        let custom = isCustom
+        guard let endpoint = custom ? base : nativeTransportBase else { return false }
+        return await respondsAsServer("\(endpoint)/settings") {
+            isCustom == custom && (custom ? base : nativeTransportBase) == endpoint
         }
-        return await respondsAsServer("\(base)/settings")
+    }
+
+    /// A stale negative result is just as misleading as a stale successful response.
+    @MainActor @discardableResult
+    static func refreshStatus(_ owner: StreamingServerConnectionPolicy.StatusOwner,
+                              enabled: () -> Bool, publish: (Bool) -> Void) async -> Bool {
+        let custom = isCustom
+        let endpoint = custom ? base : nativeTransportBase
+        return await owner.refresh(current: {
+            enabled() && isCustom == custom && (custom ? base : nativeTransportBase) == endpoint
+        }, check: { await isOnline() }, publish: publish)
     }
 
     /// True only when `urlString` answers /settings with HTTP 200 AND a settings body (a top-level
     /// `values` object). The body check keeps an unrelated local listener from being mistaken for our
     /// embedded server.
-    private static func respondsAsServer(_ urlString: String) async -> Bool {
+    private static func respondsAsServer(_ urlString: String, current: @Sendable () -> Bool = { true }) async -> Bool {
         guard let url = URL(string: urlString) else { return false }
         var req = URLRequest(url: url)
         req.timeoutInterval = StreamingServerConnectionPolicy.timeoutSeconds
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse else { return false }
-        return StreamingServerConnectionPolicy.accepts(statusCode: http.statusCode, body: data)
+        return await StreamingServerConnectionPolicy.probe(req, current: current)
     }
 
     /// The playable URL for a stream, its direct URL, or the local server's file endpoint for a
@@ -155,8 +182,8 @@ enum StremioServer {
     static func resolveURL(for stream: Stream) -> URL? {
         if let u = stream.url, let url = URL(string: u) { return url }
         guard !PlaybackSettings.torrentsDisabled else { return nil }
-        guard let ih = stream.infoHash?.lowercased() else { return nil }
-        return URL(string: "\(base)/\(ih)/\(stream.fileIdx ?? 0)")
+        guard let ih = stream.infoHash?.lowercased(), let file = stream.fileIdx, file >= 0 else { return nil }
+        return URL(string: "\(base)/\(ih)/\(file)")
     }
 
     /// For torrents, tell the server to create the torrent (start fetching peers) before playback.
@@ -184,10 +211,10 @@ enum StremioServer {
             do {
                 let code = try await TorrentCreateTransport.shared.create(url: url, jsonBody: data)
                 if code / 100 != 2 {
-                    NSLog("[create-probe] prepare %@: HTTP %d", ih, code)
+                    NSLog("[create-probe] prepare HTTP %d", code)
                 }
             } catch {
-                NSLog("[create-probe] prepare %@: %@", ih, error.localizedDescription)
+                NSLog("[create-probe] prepare failed (%ld)", (error as NSError).code)
             }
         }
     }
@@ -213,10 +240,10 @@ enum StremioServer {
             do {
                 let code = try await TorrentCreateTransport.shared.create(url: url, jsonBody: data)
                 if code / 100 != 2 {
-                    NSLog("[create-probe] primeTorrent %@: HTTP %d", hash, code)
+                    NSLog("[create-probe] primeTorrent HTTP %d", code)
                 }
             } catch {
-                NSLog("[create-probe] primeTorrent %@: %@", hash, error.localizedDescription)
+                NSLog("[create-probe] primeTorrent failed (%ld)", (error as NSError).code)
             }
         }
     }

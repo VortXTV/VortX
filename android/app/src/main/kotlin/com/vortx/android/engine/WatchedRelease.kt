@@ -100,7 +100,7 @@ internal class WatchedRelease private constructor(
             val multiple = candidates.hasNext()
             (sequenceOf(first) + candidates.asSequence()).singleOrNull {
                 watchedFile.accepts(StreamRanking.episodeFile(it), floor, multiple)
-            }
+            }?.takeIf { directFileAgrees(it, expected) }
         } ?: return emptyList()
         return listOf(group.copy(streams = listOf(candidate)))
     }
@@ -109,12 +109,7 @@ internal class WatchedRelease private constructor(
         val filename = row.filename?.substringAfterLast('/')?.substringAfterLast('\\')
         if (filename != null && absoluteEpisode.containsMatchIn(filename) &&
             filename.equals(source.filename?.substringAfterLast('/')?.substringAfterLast('\\'), ignoreCase = true)) return false
-        // Only a decoded media filename can contradict the episode. Folder names,
-        // query strings and opaque add-on identifiers do not describe the file.
-        val leaf = if (tier == Tier.DIRECT) row.url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()
-            ?.substringAfterLast('/')?.substringAfterLast('\\')
-            ?.takeIf { it.substringAfterLast('.', "").lowercase() in mediaExtensions } else null
-        if (listOfNotNull(filename, row.title, row.description, leaf).any {
+        if (listOfNotNull(filename, row.title, row.description).any {
                 DebridFileSelection.episodeClaim(it, expected) == false
             }) return false
         if (row.nativePlaybackToken == source.nativePlaybackToken || row.url != null && row.url == source.url) return false
@@ -122,6 +117,17 @@ internal class WatchedRelease private constructor(
         if (!source.infoHash.isNullOrBlank() && row.infoHash.equals(source.infoHash, ignoreCase = true) &&
             (row.fileIdx == null || source.fileIdx == null || row.fileIdx == source.fileIdx)) return false
         return true
+    }
+
+    // A decoded media filename can veto a match but cannot establish one or break a tie.
+    // Ignore directory names, query parameters and opaque add-on identifiers.
+    private fun directFileAgrees(row: StreamSource, expected: DebridResolver.Episode): Boolean {
+        val leaf = if (tier == Tier.DIRECT) row.url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()
+            ?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf { it.substringAfterLast('.', "").lowercase() in mediaExtensions } else null
+        if (leaf == null) return true
+        return DebridFileSelection.episodeClaim(leaf, expected) != false &&
+            watchedFile.accepts(StreamRanking.mediaFileTags(leaf, direct = true), floor)
     }
 
     private fun sameFile(row: StreamSource): Boolean {

@@ -519,6 +519,7 @@ final class TraktSyncEngine: Sendable {
         /// Auth session captured when this push was created. nil decodes legacy queue rows, which are
         /// rejected fail closed because their account cannot be proven.
         let sessionID: TraktSessionID?
+        let watchProfileID: UUID?
         /// Ratings only: the 1...10 score to send. nil for every other kind, and for `ratingRemove`.
         var rating: Int?
         /// Ratings only: when the user actually rated, so a push that drains days later still lands on
@@ -535,6 +536,7 @@ final class TraktSyncEngine: Sendable {
             season: Int?,
             episode: Int?,
             sessionID: TraktSessionID? = TraktAuth.storedSessionID,
+            watchProfileID: UUID? = nil,
             rating: Int? = nil,
             ratedAtEpoch: Double? = nil
         ) {
@@ -545,6 +547,7 @@ final class TraktSyncEngine: Sendable {
             self.season = season
             self.episode = episode
             self.sessionID = sessionID
+            self.watchProfileID = watchProfileID
             self.rating = rating
             self.ratedAtEpoch = ratedAtEpoch
         }
@@ -650,18 +653,16 @@ final class TraktSyncEngine: Sendable {
                     expectedSession: sessionID
                 )
             case .watched:
-                if push.isSeries, let s = push.season, let e = push.episode {
-                    _ = try await TraktService.shared.scrobbleStop(
-                        item: .episodeInShow(show: TraktShow(ids: ids), episode: TraktEpisode(season: s, number: e)),
-                        progress: 100,
-                        expectedSession: sessionID
-                    )
+                guard let profileID = push.watchProfileID else { return false }
+                let item: TraktScrobbleItem
+                if push.isSeries {
+                    guard let season = push.season, let number = push.episode else { return false }
+                    item = .episodeInShow(show: TraktShow(ids: ids), episode: TraktEpisode(season: season, number: number))
                 } else {
-                    _ = try await TraktService.shared.scrobbleStop(
-                        item: .movie(TraktMovie(ids: ids)),
-                        progress: 100,
-                        expectedSession: sessionID
-                    )
+                    item = .movie(TraktMovie(ids: ids))
+                }
+                _ = try await TraktPlaybackRetry.$profileID.withValue(profileID) {
+                    try await TraktService.shared.scrobbleStop(item: item, progress: 100, expectedSession: sessionID)
                 }
             case .ratingSet:
                 guard let rating = push.rating else { return false }
@@ -765,11 +766,13 @@ final class TraktSyncEngine: Sendable {
         if let stamp = push.ratedAtEpoch, !stamp.isFinite { return false }
         switch push.kind {
         case .watched:
+            // Keep old session-only watches in the opaque cache. They cannot prove a viewer.
+            guard push.watchProfileID != nil else { return false }
             // Actual recordWatched/scrobbleItem callers require episode coordinates for a show.
             // A whole-show watched row must never fall through to a movie with the same numeric id.
             if push.isSeries {
                 guard let season = push.season, let episode = push.episode,
-                      season >= 0, episode >= 0 else { return false }
+                      season >= 0, episode > 0 else { return false }
             }
             return push.rating == nil && push.ratedAtEpoch == nil
         case .watchlistAdd, .watchlistRemove:

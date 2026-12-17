@@ -7,6 +7,13 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
     private var next: UInt = 0
     private var states: [UInt: String] = [:]
     private var playbackUnavailable = false
+    private var stateReadCount = 0
+    private var inventoryRead: Int?
+    private var sharedPlaybackProfiles: [String?] = []
+    var stateReads: Int { lock.withLock { stateReadCount } }
+    var publishedProfiles: [String?] { lock.withLock { sharedPlaybackProfiles } }
+    private var rejectProgress = false
+    func rejectNextProgress() { lock.withLock { rejectProgress = true } }
     private var progressCount = 0
     var progressDispatches: Int { lock.withLock { progressCount } }
     func failPlaybackQueries() { lock.withLock { playbackUnavailable = true } }
@@ -21,7 +28,13 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
         guard var state = try? JSONSerialization.jsonObject(with: Data(states[handle]!.utf8)) as? [String: Any],
               let action = try? JSONSerialization.jsonObject(with: Data(action.utf8)) as? [String: Any] else { return nil }
         if action["type"] as? String == "fail" { return "{\"ok\":false}" }
-        if action["type"] as? String == "report_progress" { progressCount += 1 }
+        if action["type"] as? String == "report_progress" {
+            progressCount += 1
+            if rejectProgress {
+                rejectProgress = false
+                return #"{"ok":false}"#
+            }
+        }
         if action["type"] as? String == "bind_sync_scope" {
             let roster = state["roster"] as! [String: Any]
             let profiles = roster["profiles"] as! [String: [String: Any]]
@@ -43,12 +56,17 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
     func resolve(_ handle: UInt, request: String) -> String? {
         lock.lock(); defer { lock.unlock() }
         guard var query = try? JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String: Any] else { return nil }
-        if query["kind"] as? String == "installed_addons" { query["addons"] = [] }
+        if query["kind"] as? String == "installed_addons" {
+            inventoryRead = stateReadCount
+            query["addons"] = []
+        }
         if query["kind"] as? String == "external_cw_eligibility" {
             let candidates = query.removeValue(forKey: "candidates") as! [[String: Any]]
             query["verdicts"] = candidates.map { ["key": $0["key"]!, "disposition": "eligible", "reason": "clear"] }
         }
         if query["kind"] as? String == "profile_playback" {
+            sharedPlaybackProfiles.append(inventoryRead == stateReadCount ? query["profileId"] as? String : nil)
+            inventoryRead = nil
             if playbackUnavailable { return "{\"kind\":\"error\"}" }
             query["continueWatching"] = [["metaId": "unsaved-series", "videoId": "opaque-video", "name": "In progress", "type": "series", "offsetMs": 120001, "durationMs": 1200001, "updatedAt": 1700000000, "watched": false, "timesWatched": 0]]
             query["history"] = [["metaId": "watched-movie", "name": "Watched movie", "type": "movie", "offsetMs": 0, "durationMs": 1000000, "updatedAt": 1700000001, "watched": true, "timesWatched": 2]]
@@ -56,10 +74,28 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
             query["watchedTitles"] = ["watched-movie": 2]
             query["resumeById"] = ["opaque-video": ["offsetMs": 120001, "durationMs": 1200001, "updatedAt": 1700000000], "finished": NSNull()]
         }
+        if query["kind"] as? String == "edition_resume" {
+            guard query["profileId"] as? String == "owner", query["selectedEdition"] as? String == query["recordedEdition"] as? String,
+                  query["updatedAt"] as? UInt64 == 1700000000, query["durationMs"] as? UInt64 == 100000 else { return nil }
+            switch query["id"] as? String {
+            case "movie": return #"{"kind":"edition_resume","version":1,"offsetMs":20001}"#
+            case "cleared": return #"{"kind":"edition_resume","version":1,"offsetMs":0}"#
+            case "invalid-zero": return #"{"kind":"edition_resume","version":1,"offsetMs":false}"#
+            case "stale": return #"{"kind":"edition_resume","version":1,"offsetMs":20002}"#
+            case "floating": return #"{"kind":"edition_resume","version":1.0,"offsetMs":20001.0}"#
+            case "malformed": return #"{"kind":"edition_resume","version":1,"offsetMs":20001,"extra":1}"#
+            default: return nil
+            }
+        }
         if query["kind"] as? String == "resume_point" { query["resume"] = ["offsetMs": 3001, "durationMs": 100000, "updatedAt": 1700000000] }
         return String(decoding: try! JSONSerialization.data(withJSONObject: query), as: UTF8.self)
     }
-    func state(_ handle: UInt) -> String? { lock.lock(); defer { lock.unlock() }; return states[handle] }
+    func state(_ handle: UInt) -> String? {
+        lock.withLock {
+            stateReadCount += 1
+            return states[handle]
+        }
+    }
     func delta(_ handle: UInt) -> String? { "{}" }
     func free(_ handle: UInt) { lock.lock(); defer { lock.unlock() }; precondition(states.removeValue(forKey: handle) != nil) }
 }
@@ -783,6 +819,47 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         func state(_ target: VortxNativeCoreFacade) -> VortxJSON? {
             target.stateData("meta_details").flatMap { try? JSONDecoder().decode(VortxJSON.self, from: $0) }
         }
+        do {
+            let stationTransport = DetailFanoutTransport(held: [])
+            let scoped = try VortxNativeSession(scope: .init(account: "station-choice", ownerProfileID: "owner"),
+                ownerName: "Owner", abi: SessionABI(), store: SessionStore(), transport: stationTransport, allowNewAccount: true)
+            let station = try await VortxNativeCoreFacade.create(session: scoped, registry: Array(registry.prefix(2)), changed: { _ in })
+            func provider(_ n: Int) -> VortxJSON {
+                .string(SHA256.hash(data: Data(registry[n].transportUrl.utf8)).map { String(format: "%02x", $0) }.joined())
+            }
+            func open(_ provider: VortxJSON?, type: String = "tv", streamID: String = "station") throws -> Bool {
+                var paths: [String: VortxJSON] = [
+                    "metaPath": try VortxResourceProjection.path(.init(resource: .meta, type: type, id: "station")),
+                    "streamPath": try VortxResourceProjection.path(.init(resource: .stream, type: type, id: streamID))
+                ]
+                paths["liveProvider"] = provider
+                let action: VortxJSON = .object(["action": .string("Load"), "args": .object(["model": .string("MetaDetails"),
+                    "args": .object(paths)])])
+                return try station.dispatch(data: JSONEncoder().encode(action), field: "meta_details")
+            }
+            check(try open(provider(1)))
+            await station.settled()
+            check(Set(stationTransport.started) == ["station/meta/source1", "station/stream/source1"],
+                "a Live choice must bind both request legs to the selected provider")
+            check(state(station)?["selected"]?["liveProvider"] == provider(1))
+            check(state(station)?["metaItems"]?.array?.count == 1 && state(station)?["streams"]?.array?.count == 1)
+            check(try !open(provider(2)) && !open(.bool(true)) && !open(provider(0), type: "movie")
+                && !open(provider(0), streamID: "another"), "an unknown or mismatched choice cannot become an open search")
+            await station.settled()
+            check(stationTransport.started.count == 2)
+            check(try open(provider(0)))
+            await station.settled()
+            check(state(station)?["selected"]?["liveProvider"] == provider(0))
+            check(state(station)?["metaItems"]?.array?.first?["request"]?["base"] == .string(registry[0].transportUrl))
+            check(try open(provider(0), type: "Linear"), "linear station aliases keep their original resource type")
+            await station.settled()
+            check(state(station)?["selected"]?["metaPath"]?["type"] == .string("Linear"))
+            check(try open(nil))
+            await station.settled()
+            check(state(station)?["selected"]?["liveProvider"] == nil && state(station)?["streams"]?.array?.count == 2)
+            await station.shutdown()
+            print("Live detail choice: exact metadata and stream legs, invalid choices denied, unqualified search preserved")
+        }
         try load(facade, "title")
         try await eventually { transport.started.count == 10 && transport.started.filter { $0.contains("/stream/") }.count == 8 }
         check(transport.maximumActive == 10 && transport.started.count == 10)
@@ -949,7 +1026,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         await facade.settled()
         check(rows()[4].array?.count == 2 && rows()[4].array?.last?["content"]?["type"] == .string("Err"))
         check(rows().count == ids.count && rows()[2].array?.count == 2 && status(0) == .string("Ready"))
-        check(facade.dispatchCatalogPage(field: "board", index: 4) == .exhausted)
+        // A failed second page is retryable at the same offset, even if that provider fails again.
+        check(facade.dispatchCatalogPage(field: "board", index: 4) == .started(itemCount: 1, pageCount: 1))
+        await facade.settled()
+        check(transport.started.filter { $0 == "first/fifth/skip1" }.count == 2)
+        check(rows()[4].array?.count == 2 && rows()[4].array?.last?["content"]?["type"] == .string("Err"))
         check(facade.dispatchCatalogPage(field: "board", index: 5) == .started(itemCount: 1, pageCount: 1))
         await facade.settled()
         check(rows()[5].array?.last?["content"]?["type"] == .string("Ready"))
@@ -1154,10 +1235,18 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
                 check(completion.value == 1 && accepted.value == 1 && settled.value == 1)
                 let acknowledged = nativeState()!
                 let checkpointBefore = try store.read(scope: scope)!
+                let resumeReader = facade.watchlistBinding!
+                check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == 120.001)
                 store.failWrites(afterInstall: afterInstall)
                 do { try await mutate(false); check(false) } catch VortxNativeError.checkpointUncertain {}
                 check(!facade.isAvailable && facade.requiresCheckpointReopen)
                 check(nativeState() == acknowledged && facade.profileSnapshot() != nil)
+                check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == nil)
+                check(facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader) == nil)
+                do {
+                    _ = try await facade.resumeSeconds(id: "opaque-video", expected: resumeReader)
+                    check(false)
+                } catch VortxNativeError.checkpointUncertain {}
                 check(accepted.value == 1)
                 let authoritative = try store.read(scope: scope)!
                 check((authoritative != checkpointBefore) == afterInstall)
@@ -1202,7 +1291,63 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         }
         print("Hydration preservation: derived additions accepted; deletion, name/duration changes, null/missing contexts and changed native authority rejected")
     }
+    static func editionResponseTests() async throws {
+        let scope = VortxAccountScope(account: "edition-check", ownerProfileID: "owner")
+        let session = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: SessionABI(), store: SessionStore(),
+                                             transport: SessionTransport(), allowNewAccount: true)
+        let facade = try await VortxNativeCoreFacade.create(session: session, registry: [], changed: { _ in })
+        let resumeReader = facade.watchlistBinding!
+        let edition = VortxNativeSession.ServerEdition(digest: String(repeating: "a", count: 64),
+            offset: 20001, duration: 100000, updated: 1700000000)
+        check(try await facade.resumeSeconds(id: "movie", expected: resumeReader,
+            edition: edition) == 20.001)
+        check(try await facade.resumeSeconds(id: "cleared", expected: resumeReader, edition: edition) == 0)
+        for id in ["stale", "malformed", "floating", "unsupported", "invalid-zero"] {
+            let offset = try? await facade.resumeSeconds(id: id, expected: resumeReader,
+                edition: edition)
+            check(offset == nil)
+        }
+        await facade.shutdown()
+        print("PASS edition response distinguishes exact position and confirmed zero from malformed or unavailable replies")
+    }
+
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
+    static func liveEditionResumeTests() async throws {
+        let profile = "10000000-0000-0000-0000-000000000124"
+        let scope = VortxAccountScope(account: "synthetic-edition", ownerProfileID: profile)
+        let store = SessionStore()
+        let initial = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: VortxCABI(), store: store,
+                                             transport: SessionTransport(), allowNewAccount: true)
+        let facade = try await VortxNativeCoreFacade.create(session: initial, registry: [], changed: { _ in })
+        let writes = MutationCounter()
+        let progress = VortxNativeCoreFacade.EditionProgress(id: "tt123456") { before, after in
+            check(before == nil || before == .null)
+            check(after?["offsetMs"] == .integer(20001) && after?["durationMs"] == .integer(100000))
+            check((after?["updatedAt"]?.projectedUInt64 ?? 0) > 0)
+            writes.increment()
+        }
+        let action: VortxJSON = .object(["type": .string("report_progress"), "metaId": .string("tt123456"),
+            "name": .string("Fixture"), "positionMs": .integer(20001), "durationMs": .integer(100000),
+            "metadata": .object(["type": .string("movie")])])
+        check(facade.dispatchForProfile(action, profileID: profile, expectedAccountGeneration: facade.accountGeneration,
+                                        edition: progress))
+        await facade.settleNativeMutations()
+        check(writes.value == 1)
+        let point = try await initial.playbackProjection()["resumeById"]?["tt123456"]
+        let stamp = try point!["updatedAt"]!.decode(UInt64.self)
+        await facade.shutdown()
+        let reopened = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: VortxCABI(), store: store,
+                                              transport: SessionTransport())
+        let proof = VortxNativeSession.ServerEdition(digest: String(repeating: "e", count: 64),
+                                                     offset: 20001, duration: 100000, updated: stamp)
+        check(try await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: proof) == 20.001)
+        let stale = VortxNativeSession.ServerEdition(digest: proof.digest, offset: proof.offset, duration: proof.duration,
+                                                     updated: stamp + 1)
+        check(try await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: stale) == 0)
+        await reopened.close()
+        print("PASS native progress acknowledgement, checkpoint reopen, exact server edition and stale timestamp rejection")
+    }
+
     static func liveHydrationPreservationTests() throws {
         let scope = VortxAccountScope(account: "synthetic-live-hydration", ownerProfileID: "10000000-0000-0000-0000-000000000123")
         let runtime = try VortxNativeRuntime(abi: VortxCABI(), ownerID: scope.ownerProfileID, ownerName: "Synthetic")
@@ -1276,15 +1421,21 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         catch VortxNativeError.checkpointUncertain {}
         await session.close()
 
-        let laneABI = SessionABI()
+        let laneABI = SessionABI(), laneStore = SessionStore()
+        let noticeChanges = MutationCounter()
         let laneSession = try VortxNativeSession(scope: .init(account: "progress-lanes", ownerProfileID: "owner"), ownerName: "Owner",
-                                                 abi: laneABI, store: SessionStore(), transport: SessionTransport(), allowNewAccount: true)
-        let facade = try await VortxNativeCoreFacade.create(session: laneSession, registry: [], changed: { _ in })
+                                                 abi: laneABI, store: laneStore, transport: SessionTransport(), allowNewAccount: true)
+        let facade = try await VortxNativeCoreFacade.create(session: laneSession, registry: [], sourceEvent: { event in
+            if case .progressSaveNoticeChanged = event.kind { noticeChanges.increment() }
+        }, changed: { _ in })
+        let editionACKs = MutationCounter()
         func report(_ meta: String, _ video: String?, _ ms: UInt64) -> Bool {
             var action: [String: VortxJSON] = ["type": .string("report_progress"), "metaId": .string(meta), "name": .string(meta),
                                                "positionMs": .unsigned(ms), "durationMs": .unsigned(3_600_000)]
             if let video { action["videoId"] = .string(video) }
-            return facade.dispatchForProfile(.object(action), profileID: "owner", expectedAccountGeneration: facade.accountGeneration)
+            let edition = VortxNativeCoreFacade.EditionProgress(id: video ?? meta) { _, _ in editionACKs.increment() }
+            return facade.dispatchForProfile(.object(action), profileID: "owner", expectedAccountGeneration: facade.accountGeneration,
+                                             edition: edition)
         }
         let base = laneABI.progressDispatches
         check(report("tt1", nil, 60_000) && report("tt1", "tt1", 60_400))                  // both lanes of one movie tick
@@ -1309,7 +1460,42 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
                                         profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
         check(report("tt2", "tt2:1:1", 65_000)); await facade.settleNativeMutations()
         check(laneABI.progressDispatches == base + 4)                                      // a watched change lets it through
+        check(editionACKs.value == 4) // only actual engine publications may mint an edition receipt
+        laneABI.rejectNextProgress()
+        check(report("tt3", nil, 71_000)); await facade.settleNativeMutations()
+        check(editionACKs.value == 4 && laneABI.progressDispatches == base + 5)
+        check(facade.progressSaveNotice?.requiresReopen == false && noticeChanges.value == 1)
+        check(report("tt3", nil, 71_000)); await facade.settleNativeMutations()
+        check(laneABI.progressDispatches == base + 6, "rejected sample suppressed an identical retry")
+        check(editionACKs.value == 5)
+        check(report("tt3", nil, 71_000)); await facade.settleNativeMutations()
+        check(laneABI.progressDispatches == base + 6 && editionACKs.value == 5)
+        check(facade.progressSaveNotice == nil && noticeChanges.value == 2)
+        laneABI.rejectNextProgress()
+        check(report("tt4", "tt4:1:1", 46_000)); await facade.settleNativeMutations()
+        let firstFailure = facade.progressSaveNotice?.id
+        laneABI.rejectNextProgress()
+        check(report("tt4", "tt4:1:2", 30_000)); await facade.settleNativeMutations()
+        let nextFailure = facade.progressSaveNotice?.id
+        check(firstFailure != nil && nextFailure != nil && nextFailure != firstFailure,
+              "later episode inherited a hidden warning")
+        laneABI.rejectNextProgress()
+        check(report("tt4", "tt4:1:2", 30_000)); await facade.settleNativeMutations()
+        check(facade.progressSaveNotice?.id == nextFailure && noticeChanges.value == 4)
+        check(report("tt4", "tt4:1:1", 46_000)); await facade.settleNativeMutations()
+        check(facade.progressSaveNotice?.id == nextFailure)
+        check(report("tt4", "tt4:1:2", 30_000)); await facade.settleNativeMutations()
+        check(facade.progressSaveNotice == nil && noticeChanges.value == 5)
+        let beforeFlush = laneABI.progressDispatches, confirmedBeforeFlush = editionACKs.value
+        laneStore.failWrites()
+        facade.flushPendingProgress()
+        await facade.settleNativeMutations()
+        check(facade.progressSaveNotice?.requiresReopen == true && noticeChanges.value == 6)
+        laneStore.recover()
+        check(!report("tt3", nil, 83_000))
+        check(editionACKs.value == confirmedBeforeFlush && laneABI.progressDispatches == beforeFlush)
         await facade.shutdown()
+        check(facade.progressSaveNotice == nil)
         print("Native progress writes: duplicate lane dropped, 30 s coalescing, immediate non-progress writes, flush and failure passed")
     }
     // Actual Facade/Session task-chain tests; only kernel, transport, checkpoint and
@@ -1429,12 +1615,20 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         // Acknowledged A -> B -> A does not revive the original read.
         do {
             let (facade, _, _, _, _) = try await mount("profile-aba")
+            let previousReader = facade.watchlistBinding!
             let source = FIFOTestSource(), read = try capture(facade, source)
             check(facade.dispatch(data: try action("switch_profile", id: "kid"), field: nil))
             await facade.settleNativeMutations()
             check(facade.dispatch(data: try action("switch_profile", id: "owner"), field: nil))
             await facade.settleNativeMutations()
             try rejected { try read.withActive {} }
+            check(facade.cachedResumeSeconds(id: "opaque-video", expected: previousReader) == nil)
+            check(facade.episodePosition(id: "unsaved-series", type: "series", expected: previousReader) == nil)
+            do {
+                _ = try await facade.resumeSeconds(id: "opaque-video", expected: previousReader)
+                check(false)
+            } catch VortxNativeError.superseded {}
+            check(facade.cachedResumeSeconds(id: "opaque-video", expected: facade.watchlistBinding!) == 120.001)
             try capture(facade, source).withActive {}
             await facade.shutdown()
         }
@@ -1550,6 +1744,20 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     }
 
     static func main() async throws {
+        let skewed: VortxJSON = .object(["event": .string("native_sync_merged"), "watchOrderUnresolved": .bool(true)])
+        func clock(_ event: VortxJSON, ok: Bool = true) -> Bool? {
+            VortxCheckpointDiagnostics.watchClockWarning(.object(["ok": .bool(ok), "events": .array([event])]))
+        }
+        precondition(clock(skewed) == true && clock(skewed, ok: false) == nil)
+        precondition(clock(.object(["event": .string("native_sync_merged")])) == false)
+        precondition(clock(.object(["event": .string("native_sync_merged"), "watchOrderUnresolved": .string("true")])) == false)
+        precondition(clock(.object(["event": .string("progress"), "watchOrderUnresolved": .bool(true)])) == nil)
+#if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
+        if CommandLine.arguments.contains("--server-edition") {
+            try await editionResponseTests()
+            try await liveEditionResumeTests(); return
+        }
+#endif
         if CommandLine.arguments.contains("--website-roster-checkpoint") {
             try await websiteRosterCheckpointTests(); return
         }
@@ -1560,12 +1768,16 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         if CommandLine.arguments.contains("--metadata-merge-admission") {
             try await metadataLoadDuringSyncMergeIsNotDropped(); return
         }
+        if CommandLine.arguments.contains("--detail-fanout") {
+            try await detailFanoutTests(); return
+        }
         if CommandLine.arguments.contains("--provider-leg-scheduling") {
             try await providerLegSchedulingTests(); return
         }
         try await migrationDraftProtocolTests()
         try await migrationProgressLeaseTests()
         try hydrationPreservationTests()
+        try await editionResponseTests()
         try await progressWriteTests()
         try await fifoHandoffTests()
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
@@ -1973,7 +2185,10 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         let transitionStore = SessionStore()
         let transitionSession = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: abi, store: transitionStore, transport: transport, allowNewAccount: true)
         let mutations = MutationCounter()
+        let beforeCreate = abi.stateReads
         let facade = try await VortxNativeCoreFacade.create(session: transitionSession, registry: [], mutationAccepted: { mutations.increment() }, changed: { _ in })
+        check(abi.stateReads - beforeCreate == 1, "Facade creation read the store \(abi.stateReads - beforeCreate) times")
+        check(abi.publishedProfiles.last == "owner")
         let nativeCW = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("continue_watching_preview")!)
         check(nativeCW["items"]?.array?.first?["state"]?["timeOffset"] == .integer(120001))
         check(nativeCW["items"]?.array?.first?["state"]?["video_id"] == .string("opaque-video"))
@@ -1983,28 +2198,39 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             Set((rows?.array ?? []).compactMap { row -> String? in if case .string(let id)? = row["_id"] { return id }; return nil })
         }
         check(!ids(nativeCW["items"]).isEmpty && ids(nativeCW["items"]).isSubset(of: ids(nativeLibrary["catalog"])))
-        check(facade.cachedResumeSeconds(id: "opaque-video") == 120.001)
-        check(facade.cachedResumeSeconds(id: "finished") == 0)
-        check(facade.cachedResumeSeconds(id: "unknown") == nil)
-        check(try await facade.resumeSeconds(id: "unknown", profileID: "owner", expectedAccountGeneration: facade.accountGeneration) == 3.001)
+        let resumeReader = facade.watchlistBinding!
+        check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == 120.001)
+        check(facade.cachedResumeSeconds(id: "finished", expected: resumeReader) == 0)
+        check(facade.cachedResumeSeconds(id: "unknown", expected: resumeReader) == nil)
+        let position = facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader)
+        check(position?.videoId == "opaque-video" && position?.timeOffsetMs == 120_001 && position?.durationMs == 1_200_001)
+        check(try await facade.resumeSeconds(id: "unknown", expected: resumeReader) == 3.001)
+        check(facade.reorderAddonURLs([], profileID: "owner"))
+        await facade.settled()
+        check(mutations.value == 1) // The owner can change the installation order.
+        let beforeSwitch = abi.publishedProfiles.count
         transitionStore.blockNextWrite()
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"kid"}}"#.utf8), field: nil))
         await withCheckedContinuation { done in DispatchQueue.global().async { precondition(transitionStore.entered.wait(timeout: .now() + 5) == .success); done.resume() } }
         check(!facade.dispatch(data: Data(#"{"action":"Ctx","args":{"action":"AddToLibrary","args":{"id":"tt-old","type":"movie","name":"Old"}}}"#.utf8), field: nil))
         check(facade.lastFailure == "profile_transition_pending")
+        check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == nil)
+        check(facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader) == nil)
         check(!facade.dispatchForProfile(.object(["type": .string("report_progress")]), profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"get_state"}}"#.utf8), field: nil))
         transitionStore.release.signal(); await facade.settled()
         let published = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("native_state")!)
         check(published["activeProfileId"] == .string("kid"))
+        let switched = Array(abi.publishedProfiles.dropFirst(beforeSwitch))
+        check(switched == ["kid", "kid"], "The switch and queued read each need a paired publication: \(switched)")
         check(facade.registryBinding?.profileID == "kid")
         check(facade.lastFailure == nil)
         check(!facade.dispatchForProfile(.object(["type": .string("mark_watched"), "metaId": .string("late")]), profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
-        check(mutations.value == 1) // switch acknowledged; queued get_state does not schedule a push
+        check(mutations.value == 2) // switch acknowledged; queued get_state does not schedule a push
         check(!facade.reorderAddonURLs([], profileID: "owner"))
-        check(facade.reorderAddonURLs([], profileID: "kid"))
+        check(!facade.reorderAddonURLs([], profileID: "kid"))
         await facade.settled()
-        check(mutations.value == 2) // the single admitted local reorder acknowledges once
+        check(mutations.value == 2) // Shared viewers can edit their preferences, never the owner bucket.
         let remote: VortxJSON = .object(["schemaVersion": .integer(1), "scope": .string(scope.account), "ownerProfileId": .string(scope.ownerProfileID), "fixturePeer": .string("retained")])
         let exported = try await facade.mergeSyncDocument(remote)
         check(exported == remote && exported["activeProfileId"] == nil && exported["libraries"] == nil)

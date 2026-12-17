@@ -322,7 +322,7 @@ class RoutingTests(unittest.TestCase):
     def test_iphone_ipad_and_mac_open_the_page_on_the_linked_episode_and_time(self):
         host = squeeze(read(IOS_HOST))
         self.assertIn('iOSDetailView(id: parked.link.id, type: parked.link.type, title: "", '
-                      "initialResumeSeconds: parked.link.startSeconds.map(Double.init), "
+                      "initialResumeSeconds: parked.link.startSeconds.map(Double.init), initialResumeFromLink: true, "
                       "linkEpisode: parked.link.episode)", host)
         # The page reports that it is on screen, so a page another sheet refused is never waited on.
         self.assertIn(".onAppear { sheet.didAppear(parked.id) }", host)

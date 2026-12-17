@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 
 @main
@@ -31,6 +32,21 @@ enum AVNativeSubtitleOverlayBridgeTests {
                              nativeSampleBuffers: [], forItemTime: .zero)
         precondition(bridge.output.suppressesPlayerRendering, "Native renderer must be suppressed before overlay")
         precondition(rendered.last! == "Line one\nLine two", "Publish one current cue snapshot, not an accumulating list")
+        precondition(!bridge.followsControls, "A native cue pair stays together")
+        bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [NSAttributedString(string: "Plain")],
+                             nativeSampleBuffers: [], forItemTime: .zero)
+        precondition(bridge.followsControls, "Plain native text can clear the controls")
+        for key in [kCMTextMarkupAttribute_VerticalLayout, kCMTextMarkupAttribute_Alignment,
+                    kCMTextMarkupAttribute_TextPositionPercentageRelativeToWritingDirection,
+                    kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection,
+                    kCMTextMarkupAttribute_WritingDirectionSizePercentage] {
+            let positioned = NSMutableAttributedString(string: "Plain")
+            positioned.addAttribute(NSAttributedString.Key(key as String), value: 85, range: NSRange(location: 2, length: 1))
+            bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [positioned],
+                                 nativeSampleBuffers: [], forItemTime: .zero)
+            precondition(!bridge.followsControls && rendered.last! == "Plain",
+                         "A placement attribute on any run excludes the whole cue from automatic movement")
+        }
         bridge.outputSequenceWasFlushed(bridge.output)
         precondition(rendered.last! == nil, "Seek flush clears old cue")
         bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [], nativeSampleBuffers: [], forItemTime: .zero)

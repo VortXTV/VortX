@@ -146,7 +146,8 @@ private enum UsenetNodeClientIntegrationTests {
                 try await UsenetNodeClient.createStream(
                     endpoint: .init(base: "http://127.0.0.1:45678"), nzbURLs: ["https://fixture.invalid/media"],
                     servers: [], session: session, timeout: 2, selection: .init(fileIdx: 1),
-                    segmentHealth: .init(enabled: { active.withLock { $0 } }, warn: { n in warnings.withLock { $0.append(n) } }),
+                    segmentHealth: .init(enabled: { active.withLock { $0 } }, warn: { n in warnings.withLock { $0.append(n) } },
+                                         displayCurrent: { owner.withLock { $0 } }),
                     ownerIsCurrent: { owner.withLock { $0 } })
             }
             if cancel {
@@ -158,6 +159,10 @@ private enum UsenetNodeClientIntegrationTests {
             defer { result?.lease?.close() }
             let shouldOpen = (200...299).contains(status) && key?.isEmpty == false && !retire && !cancel
             precondition((result != nil) == shouldOpen, "warning must not change playback")
+            let displayed = await MainActor.run {
+                result.flatMap { $0.lease?.selectedMissingParts(for: $0.url) }
+            }
+            precondition(displayed == expected.first, "the legacy local display must use only negotiated selected evidence")
             guard let sent = FakeNodeProtocol.capturedRequest().1,
                   let object = try JSONSerialization.jsonObject(with: sent) as? [String: Any],
                   object["fileIdx"] as? Int == 1,
@@ -173,7 +178,8 @@ private enum UsenetNodeClientIntegrationTests {
         }
         try await run(version: nil, request: false)
         try await run(enabled: false, request: false)
-        for wrong in ["false", "true", "0", "-1", "2", "1.0", "\"1\"", "{}", "null"] {
+        for wrong in ["false", "true", "0", "-1", "2", "1.0", "\"1\"", "{}", "null",
+                      #"1,"segmentHealth":1"#] {
             try await run(version: wrong, request: false)
         }
         print("PASS  legacy, disabled and unrelated capability versions omit the request field")
@@ -181,13 +187,14 @@ private enum UsenetNodeClientIntegrationTests {
         try await run(count: "2147483647", expected: [2147483647])
         try await run(count: nil)
         for bad in ["false", "true", "0", "-1", "2147483648", "1.0", "1.5", "\"1\"", "[]", "{}", "null",
-                    #"1,"complete":true"#] {
+                    #"1,"complete":true"#, #"1,"missingParts":1"#] {
             try await run(count: bad)
         }
         try await run(key: nil)
         try await run(key: "")
         try await run(key: "opaque old key")
         try await run(extra: #","error":"selection_ambiguous""#)
+        try await run(extra: #","segmentHealth":{"missingParts":1}"#)
         try await run(status: 422)
         try await run(status: 503)
         try await run(revoke: true)

@@ -150,17 +150,128 @@ enum PlayerTimeLabelCore {
         return h > 0 ? "\(h):\(twoDigits(m)):\(twoDigits(x))" : "\(m):\(twoDigits(x))"
     }
 
-    private static func unit(_ count: Int64, _ word: String) -> String {
-        "\(count) \(word)\(count == 1 ? "" : "s")"
+    /// The reference vectors always use English. Production uses the language of the launched app,
+    /// including a per-app override, without translating a title, provider name or formatted value.
+    struct Words: Sendable {
+        static let english = Words(language: "en")
+        static let device = Words(language: Bundle.main.preferredLocalizations.first ?? "en", bundle: .main)
+        private let russian: Bool
+        private let bundle: Bundle?
+
+        init(language: String, bundle: Bundle? = nil) {
+            russian = language.split(whereSeparator: { $0 == "-" || $0 == "_" }).first?.lowercased() == "ru"
+            self.bundle = bundle
+        }
+
+        /// Localized catalogue entries take priority. Supply the missing Russian player captions
+        /// alongside the existing English defaults until the full app catalogue includes them.
+        private static let ru = [
+            "MODE_TOTAL": "Всего", "MODE_REMAINING": "Осталось", "MODE_ENDS_AT": "Окончание",
+            "TOTAL_A11Y": "Всего {d}", "REMAINING_A11Y": "Осталось {d}",
+            "ENDS": "Конец в {t}", "ENDS_A11Y": "Закончится в {t}",
+            "CREDITS": "Титры в {t}", "CREDITS_A11Y": "Титры начнутся в {t}", "CLOCK_A11Y": "Сейчас {t}",
+            "LABEL_HINT": "Переключает между длительностью, оставшимся временем и временем окончания",
+            "HOLD_PILL": "{s}×", "HOLD_PILL_A11Y": "Скорость воспроизведения {s}",
+            "SETTING_TIME_LABEL": "Показ времени",
+            "SETTING_TIME_LABEL_DESCRIPTION": "Что показывать рядом со шкалой воспроизведения. Нажмите на время в плеере, чтобы изменить режим.",
+            "SETTING_CLOCK": "Показывать часы", "SETTING_CLOCK_DESCRIPTION": "Показывать текущее время в плеере.",
+            "SETTING_HOLD_SPEED": "Ускорять при удержании",
+            "SETTING_HOLD_SPEED_DESCRIPTION": "Нажмите и удерживайте видео для ускорения. Отпустите, чтобы вернуться к обычной скорости.",
+            "Play": "Воспроизвести", "Pause": "Пауза", "Resume playback": "Продолжить воспроизведение",
+            "Pause playback": "Приостановить воспроизведение", "Playback position": "Позиция воспроизведения",
+            "Swipe up or down to seek": "Смахните вверх или вниз для перемотки",
+            "Swipe up or down to seek ten seconds": "Смахните вверх или вниз для перемотки на десять секунд",
+            "Restart": "С начала", "Restart from beginning": "Начать сначала", "Close player": "Закрыть плеер",
+            "Player settings": "Настройки плеера", "Toggle fullscreen": "Переключить полноэкранный режим",
+            "Previous episode": "Предыдущая серия", "Next episode": "Следующая серия", "Episodes": "Серии",
+            "Speed": "Скорость", "Playback speed": "Скорость воспроизведения", "Chapters": "Главы",
+            "Aspect": "Формат", "Aspect ratio": "Соотношение сторон", "Quality": "Качество",
+            "Audio": "Звук", "Audio tracks": "Аудиодорожки", "Volume": "Громкость",
+            "Mute": "Выключить звук", "Unmute": "Включить звук", "Watch Party": "Совместный просмотр",
+            "Show party chat": "Открыть чат просмотра", "Hide party chat": "Скрыть чат просмотра",
+            "Show chat": "Открыть чат", "Hide chat": "Скрыть чат", "Edit skip segment": "Изменить отрезок для пропуска",
+            "More player options": "Дополнительные настройки плеера", "Close options": "Закрыть настройки",
+            "More playback controls": "Другие элементы управления", "Playback controls": "Управление воспроизведением",
+            "Scroll for more playback controls": "Прокрутите, чтобы увидеть другие элементы управления",
+            "Unlock player controls": "Разблокировать управление", "Lock player controls": "Заблокировать управление",
+            "Show player controls": "Показать управление", "Sleep timer": "Таймер сна",
+            "Sleep · End": "До конца серии", "Grab frame": "Сохранить кадр",
+            "Aspect ratio · Fit / Fill / Stretch": "Формат · Вписать / Заполнить / Растянуть", "Play in another app": "Открыть в другом приложении",
+            "Starting Picture in Picture": "Запуск режима «Картинка в картинке»",
+            "Stopping Picture in Picture": "Остановка режима «Картинка в картинке»",
+            "Exit Picture in Picture": "Выйти из режима «Картинка в картинке»",
+            "Enter Picture in Picture": "Включить режим «Картинка в картинке»",
+            "Grab": "Снимок", "Sleep": "Таймер сна", "Reconnecting playback": "Восстанавливаем подключение",
+            "Source failed. Trying another source": "Источник недоступен. Пробуем другой"
+        ]
+
+        private func translated(_ english: String, key: String) -> String {
+            let fallback = russian ? Self.ru[key] ?? english : english
+            return bundle?.localizedString(forKey: english, value: fallback, table: nil) ?? fallback
+        }
+
+        func control(_ label: StaticString) -> String {
+            translated(label.description, key: label.description)
+        }
+
+        func text(_ key: String) -> String {
+            guard let english = copy[key] else { return key }
+            return translated(english, key: key)
+        }
+
+        fileprivate func fill(_ key: String, _ placeholder: String, _ value: String) -> String {
+            let token = "{\(placeholder)}"
+            let template = text(key)
+            let safe = template.contains(token) ? template : copy[key] ?? ""
+            return safe.replacingOccurrences(of: token, with: value)
+        }
+
+        fileprivate func unit(_ count: Int64, _ word: String, seeking: Bool = false) -> String {
+            guard russian else { return "\(count) \(word)\(count == 1 ? "" : "s")" }
+            let forms: (String, String, String)
+            switch word {
+            case "hour": forms = ("час", "часа", "часов")
+            case "minute": forms = ("минута", "минуты", "минут")
+            default: forms = (seeking ? "секунду" : "секунда", "секунды", "секунд")
+            }
+            let last = count % 10
+            let form = (11...14).contains(count % 100) ? forms.2
+                : last == 1 ? forms.0 : (2...4).contains(last) ? forms.1 : forms.2
+            return "\(count) \(form)"
+        }
+
+        func seek(_ delta: Double) -> String {
+            let step = abs(delta)
+            let count = step.isFinite && (1...3600).contains(step) ? Int64(step.rounded()) : 10
+            let direction = russian ? (delta < 0 ? "Назад на" : "Вперёд на")
+                                    : (delta < 0 ? "Skip back" : "Skip forward")
+            return direction + " " + unit(count, "second", seeking: true)
+        }
+
+        func sleep(minutes: Int) -> String {
+            russian ? "Таймер сна · \(minutes) мин" : "Sleep · \(minutes)m"
+        }
+
+        func loading(season: Int, episode: Int) -> String {
+            russian ? "Загрузка. Сезон \(season), серия \(episode)" : "Loading season \(season), episode \(episode)"
+        }
+
+        func position(_ current: String, of total: String) -> String {
+            russian ? "\(current) из \(total)" : "\(current) of \(total)"
+        }
+
+        fileprivate func speed(_ raw: String) -> String {
+            russian ? raw.replacingOccurrences(of: ".", with: ",") : raw
+        }
     }
 
     /// A duration a screen reader can say: hours and minutes, or minutes and seconds, or seconds.
-    static func spokenDuration(_ seconds: Double?) -> String {
+    static func spokenDuration(_ seconds: Double?, words: Words = .english) -> String {
         let s = wholeSeconds(seconds)
         let h = s / 3600, m = (s / 60) % 60, x = s % 60
-        if h > 0 { return unit(h, "hour") + (m > 0 ? " " + unit(m, "minute") : "") }
-        if m > 0 { return unit(m, "minute") + (x > 0 ? " " + unit(x, "second") : "") }
-        return unit(x, "second")
+        if h > 0 { return words.unit(h, "hour") + (m > 0 ? " " + words.unit(m, "minute") : "") }
+        if m > 0 { return words.unit(m, "minute") + (x > 0 ? " " + words.unit(x, "second") : "") }
+        return words.unit(x, "second")
     }
 
     /// Whole seconds left: floor(duration) - floor(position), so position plus time left is the total shown.
@@ -224,15 +335,11 @@ enum PlayerTimeLabelCore {
         return style.periodBefore ? "\(symbol) \(time)" : "\(time) \(symbol)"
     }
 
-    private static func fill(_ key: String, _ placeholder: String, _ value: String) -> String {
-        (copy[key] ?? "").replacingOccurrences(of: "{\(placeholder)}", with: value)
-    }
-
     // MARK: - Labels
 
     /// The text beside the progress bar for a mode, or nil when the duration is unknown (a live stream).
     static func timeLabel(_ input: Input, style: ClockStyle,
-                          localTime: (Int64) -> LocalClockTime) -> LabelText? {
+                          localTime: (Int64) -> LocalClockTime, words: Words = .english) -> LabelText? {
         guard let duration = knownDuration(input.durationSeconds) else { return nil }
         func clock(at ms: Int64) -> String {
             let local = localTime(displayMinute(ms))
@@ -241,12 +348,12 @@ enum PlayerTimeLabelCore {
         switch input.mode {
         case .total:
             return LabelText(text: formatMediaTime(duration),
-                             accessibility: fill("TOTAL_A11Y", "d", spokenDuration(duration)),
+                             accessibility: words.fill("TOTAL_A11Y", "d", spokenDuration(duration, words: words)),
                              credits: nil, creditsAccessibility: nil)
         case .remaining:
             let left = Double(remainingSeconds(position: input.positionSeconds, duration: duration) ?? 0)
             return LabelText(text: "-" + formatMediaTime(left),
-                             accessibility: fill("REMAINING_A11Y", "d", spokenDuration(left)),
+                             accessibility: words.fill("REMAINING_A11Y", "d", spokenDuration(left, words: words)),
                              credits: nil, creditsAccessibility: nil)
         case .endsAt:
             let ends = endsAtMs(nowMs: input.nowMs, position: input.positionSeconds, duration: duration, rate: input.rate)
@@ -255,17 +362,17 @@ enum PlayerTimeLabelCore {
                 clock(at: creditsAtMs(nowMs: input.nowMs, position: input.positionSeconds, duration: duration,
                                       rate: input.rate, start: $0))
             }
-            return LabelText(text: fill("ENDS", "t", end), accessibility: fill("ENDS_A11Y", "t", end),
-                             credits: credits.map { fill("CREDITS", "t", $0) },
-                             creditsAccessibility: credits.map { fill("CREDITS_A11Y", "t", $0) })
+            return LabelText(text: words.fill("ENDS", "t", end), accessibility: words.fill("ENDS_A11Y", "t", end),
+                             credits: credits.map { words.fill("CREDITS", "t", $0) },
+                             creditsAccessibility: credits.map { words.fill("CREDITS_A11Y", "t", $0) })
         }
     }
 
     /// The current time of day for the clock in the player controls.
-    static func clockLabel(nowMs: Int64, style: ClockStyle, localTime: (Int64) -> LocalClockTime) -> SpokenText {
+    static func clockLabel(nowMs: Int64, style: ClockStyle, localTime: (Int64) -> LocalClockTime, words: Words = .english) -> SpokenText {
         let local = localTime(clockMinute(nowMs))
         let text = formatClock(hour: local.hour, minute: local.minute, style: style)
-        return SpokenText(text: text, accessibility: fill("CLOCK_A11Y", "t", text))
+        return SpokenText(text: text, accessibility: words.fill("CLOCK_A11Y", "t", text))
     }
 
     /// The speed without trailing zeros: 2 is "2", 1.5 is "1.5".
@@ -276,9 +383,9 @@ enum PlayerTimeLabelCore {
     }
 
     /// The pill shown while a hold plays faster.
-    static func holdPill(_ speed: Double) -> SpokenText {
-        let s = speedText(speed)
-        return SpokenText(text: fill("HOLD_PILL", "s", s), accessibility: fill("HOLD_PILL_A11Y", "s", s))
+    static func holdPill(_ speed: Double, words: Words = .english) -> SpokenText {
+        let s = words.speed(speedText(speed))
+        return SpokenText(text: words.fill("HOLD_PILL", "s", s), accessibility: words.fill("HOLD_PILL_A11Y", "s", s))
     }
 
     // MARK: - Device

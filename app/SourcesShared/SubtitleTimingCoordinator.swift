@@ -147,6 +147,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let id = player.map(ObjectIdentifier.init)
         guard id != self.player else { return }
         self.player = id
+        closeTools()
         dropWorkInFlight()
         startLedger()
         mounting?.rawOnScreen = false
@@ -394,11 +395,28 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// them. Touch and pointer keep their search in the view and pick from `listing(query:)`.
     func searchLines(_ text: String) { linePicker?.search(text) }
 
+    func compareLine(_ index: Int, from presentation: UUID) {
+        guard linePicker?.presentation == presentation, lineListState == machine.state, !seekedSincePause,
+              linePicker?.list?.subtitleKey == mounting?.subtitleKey, page().rows.contains(.line) else { return }
+        if let refusal = linePicker?.compare(index) { finishTool(.line, .refused(refusal)) }
+    }
+
+    func focusComparison(_ id: UUID, apply: Bool) { linePicker?.focusComparison(id, apply: apply) }
+
+    @discardableResult
+    func finishComparison(_ id: UUID, apply: Bool) -> Bool {
+        guard let preview = linePicker?.comparison, preview.id == id else { return false }
+        linePicker?.cancelComparison(id)
+        guard apply, !seekedSincePause, lineListState == machine.state, page().rows.contains(.line),
+              linePicker?.list?.subtitleKey == mounting?.subtitleKey else { return false }
+        return pickLine(preview.index)
+    }
+
     /// Picks line `index` of the picker. A change or a refusal closes the picker; true when playback resumes
     /// (the tool's own control made the pause).
     @discardableResult
     func pickLine(_ index: Int) -> Bool {
-        guard let outcome = linePicker?.pick(index) else { return false }
+        guard linePicker?.comparison == nil, let outcome = linePicker?.pick(index) else { return false }
         closeTool(.line)
         finishTool(.line, outcome)
         return outcome.resumes

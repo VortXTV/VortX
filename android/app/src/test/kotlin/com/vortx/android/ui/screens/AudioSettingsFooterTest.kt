@@ -36,14 +36,14 @@ class AudioSettingsFooterTest {
     }
 
     @Test
-    fun `the loudness footer says what it does and names VortX Player`() {
+    fun `the loudness footer does not promise a missing filter`() {
         for (bundled in listOf(true, false)) {
             val footer = loudnessNormalizationFooter(vortxPlayerBundled = bundled)
 
             assertNamesNoEngine(footer)
-            assertTrue(footer.startsWith("Evens out volume"))
-            assertTrue(footer.contains("VortX Player"))
-            assertEquals(!bundled, footer.contains("no effect here"))
+            assertTrue(footer.contains("unavailable"))
+            assertEquals(bundled, footer.contains("VortX Player"))
+            assertFalse(footer.contains("Evens out volume"))
         }
     }
 
@@ -62,7 +62,7 @@ class AudioSettingsFooterTest {
 
         assertTrue(playback.contains("footer = audioOutputFooter(),"))
         assertTrue(playback.contains("footer = loudnessNormalizationFooter(),"))
-        assertTrue(tv.contains("detail = loudnessNormalizationFooter(),"))
+        assertTrue(tv.contains("Text(loudnessNormalizationFooter(),"))
     }
 
     @Test

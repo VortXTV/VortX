@@ -119,6 +119,25 @@ class PlayerControlWordsTest {
         assertEquals(PlayerTimeLabel.holdPill(1.5), PlayerTimeLabel.holdPill(1.5, words))
     }
 
+    @Test fun russianResourcesSpeakTheRenderedCountdownAndPreserveTitles() {
+        val res = localized(Locale.forLanguageTag("ru-RU")).resources
+        fun count(id: Int, n: Int) = res.getQuantityString(id, n, n)
+        for ((n, label) in listOf(0 to "0 секунд", 1 to "1 секунда", 2 to "2 секунды", 5 to "5 секунд",
+            11 to "11 секунд", 12 to "12 секунд", 21 to "21 секунда", 22 to "22 секунды")) {
+            assertEquals(label, count(R.plurals.player_time_duration_second, n))
+        }
+        assertEquals("Назад на 21 секунду", count(R.plurals.player_seek_back, 21))
+        assertEquals("Вперёд на 30 секунд", count(R.plurals.player_seek_forward, 30))
+        assertEquals("Пропустить заставку сейчас. Автопропуск через 2 секунды.",
+            count(R.plurals.player_skip_intro_spoken, 2))
+        val title = "20% {t} %1\$s"
+        assertEquals("Сезон 1, серия 24. $title", res.getString(R.string.player_episode_spoken, 1, 24, title))
+        val words = playerTimeWords(res)
+        assertEquals("Скорость воспроизведения 1,5", PlayerTimeLabel.holdPill(1.5, words).accessibility)
+        assertEquals("Сейчас 09:05", PlayerTimeLabel.clockLabel(0L, PlayerTimeLabel.ClockStyle(true, "", "", false),
+            { PlayerTimeLabel.LocalClockTime(9, 5) }, words).accessibility)
+    }
+
     @Test fun actualResourcesIncludeEnglishFallbackCountsAndKeepViewerTextOpaque() {
         for (locale in listOf(Locale.US, Locale.GERMANY)) {
             val res = localized(locale).resources

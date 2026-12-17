@@ -88,7 +88,22 @@ class BingePrefetchScreenWiringTest {
             .substringBefore("progressTimeline.acknowledgeLocalResume(")
         assertTrue(handback.contains("sample.isRejectedPlayerEnd(currentPlayable)"))
         assertTrue(screen.contains("PlayerProgressTimeline(castOwner, originalPlaybackOwner,"))
-        assertTrue(screen.contains("progressTimeline.scrobbleStopProgress(latestRejected)?.let { ScrobbleService.stop(ref, it) }"))
+        assertTrue(screen.contains("if (tracker.isInitialized()) tracker.value?.stop(progressTimeline.scrobbleStopPoint(latestRejected))"))
+    }
+
+    @Test fun `a first receipt alone wakes the tracker and reads the currently mounted engine`() {
+        val effect = screen.substringAfter("private fun PlaybackScrobbleEffect(").substringBefore("\n}")
+        val trigger = effect.substringAfter("LaunchedEffect(").substringBefore(") {")
+        assertTrue(trigger.contains("playerState.hasPlaybackReceipt()"))
+        assertTrue(effect.contains("if (!rejected) progressTimeline.updateTracker()"))
+        assertTrue(effect.contains("progressTimeline.tracker = tracker"))
+        assertTrue(effect.contains("progressTimeline.observePresentation(playerState, rejected)"))
+        val mounted = screen.substringAfter("PlayerProgressTimeline(castOwner,").substringBefore("var castChooserOpen")
+        assertTrue(mounted.contains("playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine)"))
+        assertTrue(mounted.contains("engine.state.value else null"))
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        assertTrue(mpv.substringAfter("override fun load(playable: Playable)").contains("startupSampleBudget = StartupSampleBudget()"))
+        assertTrue(mpv.contains("playing = !state.isPaused && !state.isBuffering"))
     }
 
     @Test fun `a rejected end cannot send its discarded position to the phone or TV retry ladder`() {
@@ -111,7 +126,7 @@ class BingePrefetchScreenWiringTest {
             "if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && " +
                 "!s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs))"))
         assertTrue("the current timeline must also suppress pending audio or picture scrobbles", compact.contains(
-            "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, " +
+            "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer, " +
                 "awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)"))
     }
 
@@ -128,11 +143,14 @@ class BingePrefetchScreenWiringTest {
         // (MpvPrefetchHandoffWiringTest), so this one effect guards both.
         val ended = screen.substringAfter("var queueCompletionAttempted by remember(playbackSessionKey)")
             .substringBefore("// Periodic progress writeback while playing")
-        val guardLine = "if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {"
+        val guardLine = "if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||"
         val guard = ended.indexOf(guardLine)
         assertTrue("the end effect checks the end against the expected runtime", guard >= 0)
         assertTrue("the end effect reads the hasEnded state the engine publishes", ended.indexOf("!playerState.hasEnded") in 0 until guard)
         val rejected = ended.substring(guard).substringBefore("\n        }\n")
+        assertTrue("the current file's protected story tightens the same terminal guard",
+            screen.contains("(mayReadTitle || playerState.hasEnded) && skipTitle != null && !skipLookupComplete") &&
+                rejected.substringBefore("{").contains("skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers))"))
         assertTrue("a rejected end disarms and leaves without advancing",
             rejected.contains("engine.disarmNextEpisodePrefetch(\"junk\")") && rejected.contains("return@LaunchedEffect"))
         val accepted = ended.indexOf("progressTimeline.finish(s.positionMs, s.durationMs)")

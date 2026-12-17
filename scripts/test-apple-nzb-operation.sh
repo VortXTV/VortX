@@ -41,6 +41,7 @@ else
   if [[ -n $warm_baseline ]]; then baseline_flag+=(-D NZB_WARM_CAPTURE_BASELINE); fi
   {
     printf '%s\n' 'import Foundation'
+    printf '%s\n' '#if !VORTX_PROTECTED_CONTROL_TEST' 'enum UsenetViewerFence { static func capture() -> (@Sendable () -> Bool)? { { true } } }' '#endif'
     sed -n '/^enum UsenetLocalResolver {/,/^\/\/ MARK: - Settings screen/p' app/SourcesShared/UsenetProvider.swift | sed '$d'
     sed -n '/^struct DebridPlaybackRef: /,/^}/p' app/SourcesShared/DebridResolver.swift
     # Exercise the actual receipt code, backed only by the in-memory fixture.
@@ -48,7 +49,9 @@ else
     sed -n '/^    @TaskLocal static var submissionOwner:/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' '}'
     sed -n '/^enum Keychain {/,/^}/p' app/Tests/DebridPlayAuthorityTests.swift
-  printf '%s\n' 'extension FixtureStream { var infoHash: String? { nil }; var isTorrent: Bool { false } }'
+    printf '%s\n' 'extension FixtureStream { var infoHash: String? { nil }; var isTorrent: Bool { false }'
+    sed -n '/^    struct IndexerEvidence: /,/^    }/p' app/SourcesShared/CoreModels.swift
+    printf '%s\n' '}'
     sed -n '/^struct DebridProviderEvidence:/,/^}/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^enum DebridSubmissionReceipt {/,/^}/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' 'actor CoordinatorFixture {' \
@@ -62,9 +65,9 @@ else
       'func recordBreakerFailure(_ error: Error, provider: String, sourceID: String, phase: ProviderCircuitBreaker.Phase) async {}' \
       'func currentAuthorityCapture() -> CredentialScopeRegistry.Capture? { CredentialScopeRegistry.shared.capture() }' \
       'var latestCredentialRevision: UInt64 { 0 }' \
-      'var lastLocalUsenetFailure: [String: String] = [:]' 'var usenetCloudCreateWithheld: Set<String> = []' \
       'func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool { CredentialScopeRegistry.shared.isCurrent(capture) }' \
       'func runProvider<T: Sendable>(capture: CredentialScopeRegistry.Capture, revision: UInt64, operation: @Sendable () async throws -> T) async throws -> T { do { return try await operation() } catch { await failureGate?.wait(); throw error } }'
+    sed -n '/^    private final class UsenetAttempt {$/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private func claimSubmission(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private func continuingOwner(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     if [[ -n $warm_baseline ]]; then
@@ -96,7 +99,7 @@ else
       sed -n '/    private func resolvePlaybackRef(/,/        let selectionEpisode = episode.map/p' app/SourcesShared/DebridResolver.swift | sed '$d'
       printf '%s\n' 'let selectionEpisode = episode; let nzb = stream.usenetURLs[0]' \
         'if true {' 'var nativeFallbackOwner: UsenetLocalResolver.NativeOwner?'
-      sed -n '/            let ownsNativeAttempt = !TorBoxUsenetCacheGate.isCached(nzb, /,/            let usenetRevision = latestCredentialRevision/p' \
+      sed -n '/            let ownsNativeAttempt = /,/            let usenetRevision = latestCredentialRevision/p' \
         app/SourcesShared/DebridResolver.swift \
         | sed '/^[[:space:]]*#else$/,/^[[:space:]]*#endif$/d; /^[[:space:]]*#if/d; /^[[:space:]]*#endif/d'
       rg -Fq 'if resumingCloudJob { nativeFallbackOwner = nativeOwner }' app/SourcesShared/DebridResolver.swift
@@ -108,13 +111,13 @@ else
       printf '%s\n' '}' 'return nil' '} catch { return nil }' '}' '}'
     else
       # Actual local result/error and cloud fallback, including the inherited-owner worker.
-      sed -n '/            let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(nzb, /,/        \/\/ Raw torrent only:/p' \
+      sed -n '/            let torBoxHasItCached = /,/        \/\/ Raw torrent only:/p' \
         app/SourcesShared/DebridResolver.swift | sed '$d; /^[[:space:]]*#endif/d; /^[[:space:]]*#if !VORTX_NO_EMBEDDED_SERVER$/d; s/UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)/savedServers/'
       printf '%s\n' 'return nil' '}' '}'
     fi
   } > "$nzb_operation_dir/resolver.swift"
   additional_sources=("$nzb_operation_dir/resolver.swift" app/Tests/AppleNZBOwnerFixture.swift
-    app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift
+    app/SourcesShared/InstalledDebridAccess.swift app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift
     app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/UsenetIndexerRefusals.swift
     app/SourcesShared/UsenetPlaybackDiagnostics.swift app/SourcesShared/UsenetReleaseMemory.swift
     app/SourcesShared/UsenetReleaseOutcomes.swift app/SourcesShared/TorBoxUsenetWait.swift)
@@ -167,11 +170,11 @@ if [[ $# -eq 0 && -z $warm_baseline && -z $fallback_baseline ]]; then
   for marker in 'enum UsenetLocalResolver {' 'enum TorBoxUsenetCacheGate {' 'func resolvedPlaybackRef(' 'func recoverUsenetPlayback(' 'nativeUsenetLease: local.nativeLease'; do
     rg -Fq "$marker" "$nzb_operation_dir/resolver.swift"
   done
-  rg -Fq 'let ownsNativeAttempt = !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift"
-  [[ $(rg -Fc 'let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift") == 1 ]]
+  rg -Fq 'let ownsNativeAttempt = !services.contains(.torBox) || !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift"
+  [[ $(rg -Fc 'let torBoxHasItCached = services.contains(.torBox) && TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift") == 1 ]]
   rg -Fq 'claimFallbackCreate(nzbURL: nzb' "$nzb_operation_dir/resolver.swift"
-  rg -Fq 'usenetCloudCreateWithheld.insert(nzb)' "$nzb_operation_dir/resolver.swift"
-  [[ $(rg -Fc 'let resolverAtCapture = torboxUsenet' "$nzb_operation_dir/resolver.swift") == 1 ]]
+  rg -Fq 'if !allowCloudCreate, !resumingCloudJob { attempt?.cloudWithheld = true }' "$nzb_operation_dir/resolver.swift"
+  [[ $(rg -Fc 'let resolverAtCapture = services.contains(.torBox) ? torboxUsenet : nil' "$nzb_operation_dir/resolver.swift") == 1 ]]
   rg -Fq 'return { oldLease, newLease in' "$nzb_operation_dir/hooks.swift"
   rg -Fq 'oldLease?.close()' "$nzb_operation_dir/hooks.swift"
   rg -Fq 'UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)' app/SourcesShared/DebridResolver.swift
@@ -180,7 +183,7 @@ fi
 if [[ $protected_test == 1 ]]; then
   # Keep production lifecycle, owner checks, provider routing and request parsing. Only the
   # linked C ABI, filesystem root and the surrounding app services are inert on the host.
-  sed '1d;$d;/^import VortxEngine$/d;s/ProtectedNzbControl.linked()/MobileProbe.linked()/g;s/NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first/ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]/g' \
+  sed '1d;$d;/^import VortxEngine$/d;s/ProtectedNzbControl.linked()/MobileProbe.linked()/g;s/ProtectedNzbControl.protectedFeatures/MobileProbe.protectedFeatures/g;s/NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first/ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]/g' \
     app/SourcesShared/VortxNativeServer.swift > "$nzb_operation_dir/MobileServer.swift"
   {
     printf '%s\n' 'import Foundation' 'import os'
@@ -191,6 +194,21 @@ if [[ $protected_test == 1 ]]; then
     sed -n '/^    static func clear(ownerCapture/,/^    }/p' app/SourcesShared/UsenetProvider.swift
     printf '%s\n' '}' 'enum StremioServer {' 'static var nativeTransportBase: String? { VortxNativeServer.publishedBaseURL }'
     sed -n '/    static var usenetEndpoint:/,/^    }/p' app/SourcesShared/StremioServer.swift
+    printf '%s\n' '}'
+    # Keep the exact source-list owner capture and the Settings receipt path
+    # under strict concurrency checks. Only style tokens and surrounding UI
+    # actions are inert in this harness.
+    printf '%s\n' 'import SwiftUI' '@MainActor final class HistorySourceFixture {'
+    sed -n '/^    private lazy var releaseLookups: UsenetReleaseLookups = {$/,/^    }()$/p' app/SourcesShared/SourceListModel.swift
+    printf '%s\n' 'func source() -> UsenetReleaseLookups { releaseLookups }' '}' \
+      '@MainActor struct HistorySettingsFixture: View {' 'var body: some View { rememberedReleasesSection }'
+    sed -En '/^    @State private var (ownerCapture|statusMessage|isError|rememberedReleases|forgetOrigin|forgetRequest)/p' \
+      app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' 'func boundaryReset() {}' 'func fail(_ message: String) {}' 'func loadHistoryOrigin() {'
+    sed -n '/^        forgetOrigin = nil$/,/^        }$/p' app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' '}'
+    sed -n '/^    private static var rememberedReleasesNote: String {$/,/^    }$/p; /^    private var rememberedReleasesSection:/,/^    }$/p; /^    private static var engineMayRemember:/,/^    }$/p; /^    private static func forgetEngineReleases()/,/^    }$/p' \
+      app/SourcesShared/UsenetProvider.swift | sed 's/Theme.Space.md/10/g;s/Theme.Typography.label/Font.body/g;s/Theme.Palette.textTertiary/Color.secondary/g;s/ChipButtonStyle(selected: false)/PlainButtonStyle()/g'
     printf '%s\n' '}'
     # Read through the common AV/Aether/MPV coordinator, then exercise the
     # delayed MPV load after the first-mount read has already returned.
@@ -203,8 +221,18 @@ if [[ $protected_test == 1 ]]; then
     printf '%s\n' '}' 'typealias PlayerLoadToken = Int' 'enum PlayerLoadProvenanceState {'
     sed -n '/^    static func accepts(callbackToken:/,/^    }/p' app/SourcesShared/CoreModels.swift
     printf '%s\n' '}' '@MainActor protocol PlayerEngine { var activeLoadToken: PlayerLoadToken? { get } }' \
+      '@MainActor protocol PlexMultipartDecoder { var multipartPlayback: NoMultipart? { get } }' \
+      'struct NoMultipart { func event(_ name: String, data: Any?, token: Int, on: any PlexMultipartDecoder) -> (String, Any?)? { fatalError("unexpected Plex event") } }' \
       '@MainActor class TestEngine: PlayerEngine { let activeLoadToken: Int? = 1; var nativeMediaAdmission: (@Sendable () -> Bool)? }' \
       'final class AVPlayerEngineController: TestEngine {}' 'final class MPVMetalViewController: TestEngine {}'
+    sed -n '/^struct UsenetMediaGapRow: View {$/,/^}/p' app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' 'extension GapHostFixture {'
+    sed -n '/^    private func callbackBelongsToCommittedMedia(/,/^    }/p' app/Sources/PlayerScreen.swift
+    sed -n '/^    private var selectedMissingParts: Int? {$/,/^    }/p' app/Sources/PlayerScreen.swift \
+      | sed 's/private var selectedMissingParts/var handheldMissingParts/'
+    sed -n '/^    private var selectedMissingParts: Int? {$/,/^    }/p' app/SourcesTV/TVPlayerView.swift \
+      | sed 's/private var selectedMissingParts/var tvMissingParts/'
+    printf '%s\n' '}'
     printf '%s\n' '@MainActor final class DelayedMountFixture {' \
       'weak var nativePlaybackLease: UsenetNodeClient.OperationLease?' 'var playUrl: URL?' 'var loaded: URL?' \
       'var playStartOrigin: Double?' 'var playHeaders: [String: String]?' 'var playUrlLive = false' \
@@ -227,14 +255,25 @@ if [[ $protected_test == 1 ]]; then
     app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" "${additional_sources[@]}" \
     app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/ProtectedNzbControl.swift app/SourcesShared/ProtectedNzbSession.swift \
     "$nzb_operation_dir/ProtectedFixture.swift" "$nzb_operation_dir/MobileServer.swift" \
-    app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
+    app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/UsenetViewerFence.swift \
+    app/SourcesShared/UsenetDownloadRepair.swift app/SourcesShared/ValueChangeObservation.swift app/SourcesiOS/UsenetRepairView.swift \
+    app/Tests/AppleDownloadRepairTests.swift app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
   export VORTX_TEST_NATIVE_CACHES="$PWD/$nzb_operation_dir"
   "$nzb_operation_dir/embedded"
+  "$nzb_operation_dir/embedded" --fixture-recovery
+  "$nzb_operation_dir/embedded" --fixture-recovery -stremiox-no-server
+  "$nzb_operation_dir/embedded" --fixture-limits-request
+  "$nzb_operation_dir/embedded" --fixture-limits-revoked
+  "$nzb_operation_dir/embedded" --fixture-limits-request
+  "$nzb_operation_dir/embedded" --fixture-limits-consume
+  "$nzb_operation_dir/embedded" --fixture-limits-spent
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control -stremiox-no-server
+  "$nzb_operation_dir/embedded" --vortx-protected-usenet-control --fixture-refusal
+  "$nzb_operation_dir/embedded" --vortx-protected-usenet-control --fixture-history
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control
   exit 0
 fi
 nice -n 15 xcrun swiftc "${swift_flags[@]}" "${baseline_flag[@]}" \
-  app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" \
+  app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" app/SourcesShared/OwnerHistoryExactJSON.swift \
   "$nzb_operation_dir/hooks.swift" "${additional_sources[@]}" app/Tests/AppleNZBOperationTests.swift -o "$nzb_operation_dir/operation"
 python3 test/apple-nzb-operation-http.py "$nzb_operation_dir/operation"

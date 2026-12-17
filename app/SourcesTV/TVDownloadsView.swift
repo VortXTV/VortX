@@ -34,6 +34,7 @@ struct TVDownloadsView: View {
             // (regardless of download order); a movie renders as a standalone row. The grouping is derived
             // from the shared store, so the iOS downloads screen renders the same folders from the same API.
             LazyVStack(spacing: Theme.Space.md) {
+                ServerOriginalDownloads(onPlay: play)
                 ForEach(store.groupedDownloads()) { group in
                     if group.isShow {
                         showFolder(group)
@@ -169,7 +170,7 @@ struct TVDownloadsView: View {
         let parts: [String] = {
             switch record.state {
             case .completed:
-                let size = ByteCountFormatter.string(fromByteCount: max(record.bytesDone, record.bytesTotal), countStyle: .file)
+                let size = store.recordedSize(of: [record])
                 return [record.sourceName, record.qualityText, size].compactMap { $0 }
             case .downloading:
                 let pct = Int(record.fractionComplete * 100)
@@ -215,6 +216,14 @@ struct TVDownloadsView: View {
                             manager.perform(action, for: record)
                         }
                         .focused($retryFocus, equals: .action(record.id))
+                    } else if let selection = manager.peerReturn(for: record) {
+                        NavigationLink {
+                            PeerDownloadDestination(selection: selection)
+                        } label: {
+                            Label("Choose source", systemImage: "list.bullet.rectangle")
+                        }
+                        .buttonStyle(ChipButtonStyle())
+                        .focused($retryFocus, equals: .unavailable(record.id))
                     } else {
                         // Keep a harmless focus target in the revoked action's place, next to Delete.
                         Label("Unavailable", systemImage: "lock.fill")
@@ -257,6 +266,7 @@ struct TVDownloadsView: View {
     /// the file was purged out from under us: drop the stale row instead of presenting a dead player.
     private func play(_ record: DownloadRecord) {
         guard record.state == .completed, store.fileExists(for: record) else {
+            if record.remoteURL == "vortx-offline://server" { ServerOriginalStore.shared.refresh(); return }
             if record.state == .completed { manager.cancel(id: record.id) }   // file gone -> clean up the stale row
             return
         }

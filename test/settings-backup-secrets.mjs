@@ -16,6 +16,21 @@ const backup = readFileSync(backupPath, 'utf8');
 const sharedInputs = ['CredentialScope.swift', 'Keychain.swift', 'LegacySyncRetention.swift',
   'SettingsDirtyKeys.swift', 'NativeForegroundSyncPolicy.swift']
   .map(name => join(root, 'app/SourcesShared', name));
+// Use the production toggle and permission types without mounting the tracker clients.
+const trackerSources = ['ExternalScrobbleProvider.swift', 'ExternalSyncToggleSync.swift']
+  .map(name => join(root, 'app/SourcesShared', name));
+function declaration(path, start) {
+  const text = readFileSync(path, 'utf8');
+  const offset = text.indexOf(start);
+  const end = text.indexOf('\n}', offset);
+  if (offset < 0 || text.lastIndexOf(start) !== offset || end < 0) throw new Error('Missing declaration ' + start);
+  return text.slice(offset, end + 2);
+}
+const trackerHost = join(out, 'TrackerSettings.swift');
+writeFileSync(trackerHost, ['import Foundation', 'import os',
+  declaration(trackerSources[0], 'enum ExternalSyncToggle {'),
+  declaration(trackerSources[1], 'struct TrackerPermission: Equatable, Sendable {'), ''].join('\n'));
+sharedInputs.push(trackerHost);
 const proofComposer = join(root, 'scripts/extract-subtitle-proof-hosts.cjs');
 const proofHostPath = join(out, 'NativeSubtitleProofHosts.swift');
 const proofHostReceipt = join(out, 'native-subtitle-proof-hosts.json');
@@ -27,7 +42,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const proofOwners = [proofComposer, join(root, 'app/SourcesShared/CoreBridge.swift'),
   join(root, 'app/SourcesShared/LegacyWatchOwnership.swift'),
   join(root, 'app/SourcesShared/VortxNativeCoreFacade.swift')];
-const inputs = [backupPath, testPath, ...sharedInputs, ...proofOwners, proofHostPath, proofHostReceipt].map(path => ({
+const inputs = [backupPath, testPath, ...sharedInputs, ...trackerSources, ...proofOwners, proofHostPath, proofHostReceipt].map(path => ({
   path, sha256: digest(readFileSync(path)),
 }));
 
@@ -47,6 +62,9 @@ const variants = [
   { name: 'invalidation-negative', source: replaceOnce(backup,
     'Keychain.invalidationKeyPrefix,', ''), expected: 1,
     failures: ['T1.5', 'T2.3', 'T3.4', 'T5.5'] },
+  { name: 'tracker-negative', source: replaceOnce(backup,
+    'TrackerPermission.revoke(destination)', ''), expected: 1,
+    failures: ['T8.6'] },
   { name: 'conversion-cursor-negative', source: replaceOnce(backup,
     '"vortx.native.legacyConversion.",', ''), expected: 1,
     failures: ['T9.1', 'T9.3', 'T9.6', 'T9.8', 'T9.9', 'T9.10', 'T9.12', 'T9.13', 'T9.14'] },

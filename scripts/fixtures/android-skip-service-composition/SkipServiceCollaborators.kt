@@ -5,23 +5,31 @@ import java.io.File
 import org.json.JSONObject
 
 // Synthetic collaborator boundary only. No network, filesystem, credentials, TTL, or Android services.
-data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null)
+data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null,
+                      val releaseMatched: Boolean = false)
 
 class SkipTimestampStore(val file: File) {
-    data class Entry(val fetchedAt: Long, val spans: List<StoredSpan>, val introEstimateMs: Int? = null) {
+    data class Entry(val fetchedAt: Long, val spans: List<StoredSpan>, val introEstimateMs: Int? = null,
+                     val storyAware: Boolean = true) {
         companion object { fun miss() = Entry(System.currentTimeMillis(), emptyList()) }
     }
     private val rows = linkedMapOf<String, Entry>()
     val reads = mutableListOf<String>()
     val writes = mutableListOf<Pair<String, Entry>>()
-    var onEstimate: (() -> Unit)? = null
-    suspend fun entry(key: String): Entry? { reads += key; return rows[key] }
-    suspend fun introEstimate(key: String): Int? = entry(key)?.introEstimateMs.also { onEstimate?.invoke() }
+    var onRead: (() -> Unit)? = null
+    suspend fun entry(key: String): Entry? { reads += key; return rows[key].also { onRead?.invoke() } }
     suspend fun store(entry: Entry, key: String) { writes += key to entry; rows[key] = entry }
-    suspend fun invalidate(key: String) { rows.remove(key) }
+    private val edits = mutableMapOf<String, Long>()
+    suspend fun revision(key: String) = edits[key] ?: 0L
+    suspend fun store(entry: Entry, key: String, revision: Long): Boolean {
+        if (revision != this.revision(key)) return false
+        store(entry, key)
+        return true
+    }
+    suspend fun invalidate(key: String) { edits[key] = revision(key) + 1; rows.remove(key) }
     fun seed(key: String, entry: Entry) { rows[key] = entry }
     fun snapshot(): Map<String, Entry> = rows.toMap()
-    fun reset() { rows.clear(); reads.clear(); writes.clear(); onEstimate = null }
+    fun reset() { rows.clear(); reads.clear(); writes.clear(); edits.clear(); onRead = null }
 }
 
 // Same conserved helper semantics as actual SkipTimestampStore.kt; persistence is deliberately omitted.
@@ -36,9 +44,11 @@ internal object SkipHttp {
     val requests = mutableListOf<Request>()
     private val replies = linkedMapOf<String, Result>()
     fun reply(prefix: String, status: Int, body: String = "") { replies[prefix] = Result(status, body) }
-    fun reset() { requests.clear(); replies.clear() }
+    var onRequest: (suspend (String) -> Unit)? = null
+    fun reset() { requests.clear(); replies.clear(); onRequest = null }
     suspend fun request(method: String, urlString: String, headers: Map<String, String> = emptyMap()): Result {
         requests += Request(method, urlString, headers.toMap())
+        onRequest?.invoke(urlString)
         replies.entries.firstOrNull { urlString.startsWith(it.key) }?.let { return it.value }
         // The two always-selected IMDb legs may fail softly when a test isolates another provider.
         if (urlString.startsWith("https://skip.vortx.tv/skip?") ||

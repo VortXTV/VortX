@@ -1,6 +1,8 @@
 package com.vortx.android.engine
 
+import android.content.SharedPreferences
 import com.vortx.android.config.RemoteConfig
+import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -8,6 +10,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sync.SessionOwnerSnapshot
+import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
@@ -50,6 +53,18 @@ class VortxRankingShadowTest {
         override fun delta(handle: Long): String = error("Unexpected delta")
     }
 
+    @Test fun displayedArchiveIsNotASecondRankingCandidate() = runBlocking {
+        val archive = EngineState.parseStreamGroups("""{"streams":[{"content":{"type":"Ready","content":[
+            {"rarUrls":null,"url":"https://fixture.invalid/denied"}]}}]}""").single().streams.single()
+        val fake = Fake { reply("0", "1") }
+        val shadow = VortxRankingShadow({ true }, fake, {})
+        shadow.compare(this, input(listOf(first, archive))) { true }?.join()
+        assertEquals(0, fake.opens)
+        shadow.compare(this, input(listOf(first, archive, second))) { true }?.join()
+        assertEquals(1, fake.opens)
+        assertEquals(2, JSONObject(fake.requests.single()).getJSONArray("streams").length())
+    }
+
     @Test fun offAndStaleDoNoNativeWork() = runBlocking {
         val fake = Fake { good }
         val reports = mutableListOf<String>()
@@ -64,10 +79,12 @@ class VortxRankingShadowTest {
         assertTrue(reports.isEmpty())
     }
 
-    @Test fun remoteOptInAloneCannotStartDiagnostics() = runBlocking {
+    @Test fun comparisonsRequireBothOptInsAndRespectRollback() = runBlocking {
         val snapshot = RemoteConfig::class.java.getDeclaredField("snapshot").apply { isAccessible = true }
         val validate = RemoteConfig::class.java.getDeclaredMethod("validate", JSONObject::class.java).apply { isAccessible = true }
         val original = RemoteConfig.current()
+        val prefs = DiagnosticsLog::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val previous = prefs.get(DiagnosticsLog)
         val fake = Fake { good }
         try {
             val config = JSONObject().put("features", JSONObject().put(VortxRankingShadow.FLAG_KEY, true)
@@ -79,7 +96,33 @@ class VortxRankingShadowTest {
             assertFalse(shadow.enabled())
             assertNull(shadow.compare(this, input()) { true })
             assertEquals(0, fake.opens)
+
+            prefs.set(DiagnosticsLog, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+                check(method.name == "getBoolean" && args?.first() == DiagnosticsLog.PROBE_KEY)
+                true
+            })
+            assertEquals(VortxRankingShadow.Mode.GRADE, shadow.mode())
+            fun applyFeatures(features: JSONObject) {
+                snapshot.set(RemoteConfig, validate.invoke(RemoteConfig, JSONObject().put("features", features)))
+            }
+            for (primary in listOf(true, false)) {
+                val flags = JSONObject().put("sourceOrderPolicy", primary)
+                applyFeatures(flags)
+                assertNull(shadow.mode())
+                assertNull(shadow.compare(this, input()) { true })
+                applyFeatures(flags.put(VortxRankingShadow.GRADE_KEY, true))
+                assertNull(shadow.mode())
+                applyFeatures(flags.put(VortxRankingShadow.FLAG_KEY, false))
+                assertNull(shadow.mode())
+            }
+            val compare = JSONObject().put(VortxRankingShadow.FLAG_KEY, true)
+            applyFeatures(compare)
+            assertEquals(VortxRankingShadow.Mode.LEGACY, shadow.mode())
+            applyFeatures(compare.put(VortxRankingShadow.GRADE_KEY, false))
+            assertEquals(VortxRankingShadow.Mode.LEGACY, shadow.mode())
+            assertEquals(0, fake.opens)
         } finally {
+            prefs.set(DiagnosticsLog, previous)
             snapshot.set(RemoteConfig, original)
         }
     }
@@ -137,6 +180,11 @@ class VortxRankingShadowTest {
     @Test fun gradeSendsOnlyClosedTokensAndConservativeInstantEvidence() = runBlocking {
         val examples = listOf(
             "720p 2160 seeds The Web HDTV" to "720p HDTV",
+            "720p 1080 seeds {2160p} AMZN.WEB" to "720p WEB-DL",
+            "Film.1080.BluRay 720 MiB" to "1080p BluRay",
+            "UHD 720 × 576" to "576p",
+            "540p 7 seeders 2160 peers" to "540p",
+            "AMZN.WEB.2560x1440_DV" to "1440p WEB-DL DV",
             "The Web 1440p Blu-Ray DV HDR10+ Atmos HEVC" to "1440p BluRay DV HDR10+ Atmos HEVC",
             "UHD 720×576 WebRip AV1" to "576p WebRip AV1",
             "960x540 web.dl h264" to "540p WEB-DL H.264",
@@ -152,7 +200,7 @@ class VortxRankingShadowTest {
             "1080p" to "1080p",
         )
         val sources = examples.mapIndexed { index, (title, _) ->
-            (if (index < 8) first else instant).copy(title = title, addon = "unshared", description = "private",
+            (if (index < 13) first else instant).copy(title = title, addon = "unshared", description = "private",
                 requestHeaders = mapOf("unused" to "private"), accountConfirmedCacheRevision = 123L)
         }
         val fake = Fake { """{"kind":"compare_streams","version":1,"order":[${sources.indices.joinToString()}]}""" }
@@ -168,7 +216,7 @@ class VortxRankingShadowTest {
         })
         val cached = request.getJSONArray("cached")
         assertEquals(sources.indices.map { it == sources.lastIndex }, (0 until cached.length()).map { cached.get(it) })
-        assertTrue(reports.single().startsWith("source_grade compared=14 agreeing=14 rejected=0 "))
+        assertTrue(reports.single().startsWith("source_grade compared=19 agreeing=19 rejected=0 "))
     }
 
     @Test fun gradeRejectsMalformedOrUnsupportedRepliesWithoutRetryOrDataInProbe() = runBlocking {
@@ -400,6 +448,83 @@ class VortxRankingShadowTest {
         assertEquals(listOf(instant, direct), captured.flatMap { it.streams })
         assertEquals(baseline, observed)
         assertSame(baseline.best, observed.best)
+    }
+
+    @Test fun oversizedMixedPagesNeedAtLeastTwoNonTrailerRowsToReportASkip() = runBlocking {
+        val previous = StreamRanking.reading()
+        val fake = Fake { error("A mixed oversized page must not query a prefix") }
+        try {
+            for (grade in listOf(false, true)) {
+                val reports = mutableListOf<String>()
+                val shadow = VortxRankingShadow({ true }, fake, reports::add, gradeEnabled = { grade })
+                for (playable in 0..2) {
+                    val trailers = List(65 - playable) { StreamSource("clip-$it", "two", "Trailer", ytId = "clip-$it") }
+                    val files = List(playable) { instant.copy(id = "file-$it", url = "private-$it") }
+                    val raw = listOf(StreamGroup("two", trailers + files))
+                    var accepted = emptyList<StreamGroup>()
+                    val observed = SourceListModel.assemble(raw, emptyList(), emptyList(), emptyList(), emptyList(),
+                        SourceListModel.Context(), onEligible = { accepted = it })
+                    assertEquals(65, observed.groups.sumOf { it.streams.size })
+                    assertEquals(playable, observed.groups.sumOf { it.streams.count { row -> !row.isYouTubeTrailer } })
+                    val sample = VortxRankingShadow.capture(accepted, observed.groups,
+                        checkNotNull(PlaybackOwnerEpoch.capture()), checkNotNull(shadow.mode()), MediaType.MOVIE, null)
+                    sample?.let {
+                        var currentReads = 0
+                        shadow.compare(this, it) { ++currentReads == 1 }?.join()
+                        shadow.compare(this, it) { true }?.join()
+                    }
+                    assertEquals(if (playable == 2) 1 else 0, reports.size)
+                }
+                assertEquals(if (grade) "source_grade skipped=over_limit" else "source_order skipped=over_limit", reports.single())
+            }
+            assertEquals(0, fake.opens)
+        } finally {
+            StreamRanking.installReading(previous)
+        }
+    }
+
+    @Test fun wholeBatchesKeepTheLatePreferredReleaseAndOnlyReportOversizeAfterPublication() = runBlocking {
+        val reports = mutableListOf<String>()
+        val fake = Fake { error("A skipped comparison must not reach the runtime") }
+        var consent = true
+        val shadow = VortxRankingShadow({ consent }, fake, reports::add, gradeEnabled = { true })
+        val previous = StreamRanking.reading()
+        try {
+            for (count in listOf(63, 64, 65, 112)) {
+                val preferred = instant.copy(id = "last", title = "2160p BluRay", url = "private-preferred")
+                val rows = List(count - 1) { instant.copy(id = "row-$it", title = "720p", url = "private-$it") } + preferred
+                val raw = listOf(StreamGroup(instant.addon, rows))
+                fun assemble(observe: ((List<StreamGroup>) -> Unit)?) = SourceListModel.assemble(
+                    raw, emptyList(), emptyList(), emptyList(), emptyList(), SourceListModel.Context(), onEligible = observe)
+                val baseline = assemble(null)
+                var captured = emptyList<StreamGroup>()
+                val observed = assemble { captured = it }
+                assertEquals(baseline, observed)
+                assertSame(preferred, observed.best)
+                assertEquals(count, observed.groups.sumOf { it.streams.size })
+                val owner = checkNotNull(PlaybackOwnerEpoch.capture())
+                val sample = checkNotNull(VortxRankingShadow.capture(captured, observed.groups, owner,
+                    VortxRankingShadow.Mode.GRADE, MediaType.MOVIE, null))
+                assertSame(observed.groups, sample.displayed)
+                if (count <= 64) {
+                    assertEquals(count, sample.eligible.sumOf { it.streams.size })
+                    assertFalse(sample.overLimit)
+                } else {
+                    assertTrue(sample.overLimit && sample.eligible.isEmpty())
+                    shadow.compare(this, sample) { true }?.join()
+                    shadow.compare(this, sample) { false }?.join()
+                    consent = false
+                    shadow.compare(this, sample) { true }?.join()
+                    consent = true
+                    PlaybackOwnerEpoch.invalidate()
+                    shadow.compare(this, sample) { true }?.join()
+                }
+            }
+            assertEquals(listOf("source_grade skipped=over_limit", "source_grade skipped=over_limit"), reports)
+            assertEquals(0, fake.opens)
+        } finally {
+            StreamRanking.installReading(previous)
+        }
     }
 
     @Test fun explicitAddonOrderPreservesRowsAndPickWithoutComparison() {

@@ -1,10 +1,12 @@
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
-import type { LiveChannelLookup } from "./liveGuide";
+import { mountReceiver, observeOutput, type ReceiverSource } from "./playerReceiver";
+import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
-import { chapterAt, createKeySeek } from "./playerSeek";
+import { mountFrameSave, scrubFrames } from "./scrubFrames";
+import { chapterAt, createKeySeek, editingKey, playerKey, sameKey, type PlayerKey } from "./playerSeek";
 import { resolveShoulder, type ControllerInputEvent } from "./gamepad";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
@@ -13,7 +15,7 @@ import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./p
 import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
 import { savedMoments, type MomentSource } from "./savedMoments";
-import { viewerStorageChanged } from "./viewerLocal";
+import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 import { captionEditor, captionRows, sample } from "./captionStyle";
 import { mountCaptions } from "./captionRenderer";
 import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
@@ -102,8 +104,16 @@ const TIMING_NOTICE_MS = NOTICE_SECONDS * 1000;
 /** A known segment in seconds. Its kind controls the skip button label, not playback completion. */
 export interface SkipSegment {
   kind: "intro" | "recap" | "credits" | "preview";
+  manualOnly?: boolean;
   start: number;
   end: number;
+}
+
+interface OfferedSubtitle {
+  slot: number;
+  label: string;
+  loading: boolean;
+  choose: () => Promise<void>;
 }
 
 export interface PlayerControlsCtx {
@@ -114,11 +124,16 @@ export interface PlayerControlsCtx {
   speedMemory?: SpeedMemory;
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  liveProgramme?: (now: number) => LiveGuideProgramme | null | undefined;
   animationSource?: () => Hls | null;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
+  canPreviewFrame?: () => boolean;
+  canSaveFrame?: () => boolean;
+  receiverSource?: ReceiverSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
+  refreshSkipTiming?: (force: boolean) => SkipSegment[] | undefined;
   /** Show a Next Episode affordance (series with a following episode). */
   hasNextEpisode?: boolean;
   /** Play the next episode. */
@@ -136,8 +151,9 @@ export interface PlayerControlsCtx {
     tracks: TextTrack[];
     reason: string;
     series?: { remember?: () => boolean; forget?: () => boolean };
+    offered?: OfferedSubtitle[];
     matches?: ReadonlyMap<TextTrack, {
-      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined;
+      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined; streamSlot?: number;
     }>;
   };
   onRemoveSubtitle?: (track: TextTrack) => boolean;
@@ -150,10 +166,12 @@ export interface PlayerControlsCtx {
 }
 
 export interface PlayerController {
+  readonly host: HTMLElement;
+  readonly video: HTMLVideoElement;
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
   isPrompting(): boolean;
-  retireAnimation(): void;
+  retirePicture(): void;
   holdKey(event: KeyboardEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
@@ -213,11 +231,11 @@ function fmt(sec: number): string {
   return (h ? `${h}:` : "") + `${mm}:${String(s).padStart(2, "0")}`;
 }
 
-function menuItems(rows: Array<{ label: string; value: string; active: boolean; detail?: string }>, action: string, disabled = false): string {
+function menuItems(rows: Array<{ label: string; value: string; active: boolean; detail?: string; busy?: boolean }>, action: string, disabled = false): string {
   return rows
     .map(
       (r) =>
-        `<button class="pl-menu-item${r.detail ? " pl-menu-two" : ""}${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}>${escapeHtml(r.label)}` +
+        `<button class="pl-menu-item${r.detail ? " pl-menu-two" : ""}${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}${r.busy ? ' aria-disabled="true"' : ""}>${escapeHtml(r.label)}` +
         (r.detail ? `<span class="pl-menu-detail">${escapeHtml(r.detail)}</span>` : "") + "</button>",
     )
     .join("");
@@ -230,19 +248,23 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let previewTime: number | null = null;
   let previewSource: string | undefined;
   let disposed = false;
+  // pause() and load() can queue events after the next source has reused the same control IDs.
+  const mediaListeners: [string, EventListener][] = [];
+  const onMedia = (type: string, listener: EventListener, options?: AddEventListenerOptions) => {
+    video.addEventListener(type, listener, options);
+    mediaListeners.push([type, listener]);
+  };
   let openMenu: "settings" | "subs" | null = null;
   let sleepTimer = 0;
   let sleepMins = 0;
   let autoMuted = false; // set when the player muted itself for autoplay (drives the tap-for-sound scrim)
   let skipSegments = ctx.skipSegments ?? []; // replaced post-mount via the controller (fetched off the gesture path)
 
-  const remotePlayback = (video as unknown as { remote?: { state?: string } }).remote;
-  const canCast = typeof remotePlayback === "object" && remotePlayback !== null && "watchAvailability" in (remotePlayback as object);
-
   const stageRoot = document.createElement("div");
   stageRoot.className = "pl-stage";
   stageRoot.id = "pl-stage";
   stageRoot.innerHTML = `
+      <div class="pl-touch-seek" id="pl-touch-seek" aria-hidden="true" hidden></div>
       <div class="pl-touch-volume" id="pl-touch-volume" aria-hidden="true" hidden></div>
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
       <div class="pl-toptint" aria-hidden="true"></div>
@@ -286,7 +308,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-bottom">
         <div class="pl-seek" id="pl-seek" role="slider" tabindex="0" aria-label="Seek" aria-keyshortcuts="ArrowLeft ArrowRight" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" title="Seek (Left/Right Arrow)">
           <div class="pl-seek-track"><div class="pl-seek-buffered" id="pl-buffered"></div><div class="pl-seek-played" id="pl-played"></div><div class="pl-seek-handle" id="pl-handle"></div></div>
-          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">0:00</div>
+          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true" style="max-width:100%;overflow:hidden;text-overflow:ellipsis"><canvas id="pl-frame" width="0" height="0" hidden></canvas><span id="pl-tip-label">0:00</span></div>
         </div>
         <div class="pl-bar">
           <button class="pl-icon" id="pl-play" aria-label="Play/pause" aria-keyshortcuts="Space K" title="Play/pause (Space/K)"></button>
@@ -300,7 +322,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
           <button class="pl-icon" id="pl-subs-btn" aria-label="Subtitles" aria-haspopup="true" aria-keyshortcuts="C T" title="Subtitles (C toggles preferred track; T opens menu)">${icon("subtitles") || "CC"}</button>
           <button class="pl-icon" id="pl-snap" aria-label="Save frame">${icon("camera") || "▣"}</button>
           <button class="pl-icon" id="pl-settings-btn" aria-label="Playback settings" aria-haspopup="true" aria-keyshortcuts="I" title="Playback settings (I; Escape closes menus)">${icon("settings") || "⚙"}</button>
-          ${canCast ? `<button class="pl-icon" id="pl-cast" aria-label="Cast">${icon("cast") || "▶"}</button>` : ""}
+          <button class="pl-icon" id="pl-cast" aria-label="Cast" hidden disabled>${icon("cast") || "▶"}</button>
           <button class="pl-icon" id="pl-pip" aria-label="Picture in picture" aria-keyshortcuts="P" title="Picture in picture (P)">${icon("pip") || "⧉"}</button>
           <button class="pl-icon" id="pl-fs" aria-label="Fullscreen" aria-keyshortcuts="F" title="Fullscreen (F)">${icon("fullscreen") || "⤢"}</button>
         </div>
@@ -321,9 +343,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
+  const touchSeek = $("pl-touch-seek")!;
   const touchVolume = $("pl-touch-volume")!;
   touchVolume.hidden = !getSettings().verticalSwipes;
-  const picture = (target: EventTarget | null) => target === stage || (target === touchVolume && !touchVolume.hidden);
+  const picture = (target: EventTarget | null) => target === stage ||
+    (target === touchSeek && !touchSeek.hidden) || (target === touchVolume && !touchVolume.hidden);
   // OK launches from a still-mounted button on TV. Start on a neutral surface so the next key
   // reaches playback, while buttons and sliders keep their own keys when focused deliberately.
   stage.tabIndex = -1;
@@ -335,6 +359,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const buffered = $("pl-buffered")!;
   const handle = $("pl-handle")!;
   const tip = $("pl-tip")!;
+  const tipLabel = $("pl-tip-label")!;
+  const frameOwner = ctx.canPreviewFrame || ctx.canSaveFrame ? viewerLocal("saved-moments") : null;
+  const frames = frameOwner && ctx.momentSource && ctx.canPreviewFrame && !ctx.live
+    ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, {
+      ...ctx.momentSource, current: () => frameOwner.current() && !!ctx.canPreviewFrame?.(),
+    }) : undefined;
   const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
@@ -362,7 +392,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   }
 
   // ---- play/pause ----
+  const mounted = () => !disposed && stage.isConnected && video.isConnected !== false;
+  const ownsVideo = () => mounted() && (ctx.canSeek?.() ?? true);
   const togglePlay = () => {
+    if (!ownsVideo()) return;
     if (video.paused || video.ended) void video.play().catch(() => undefined);
     else video.pause();
   };
@@ -379,13 +412,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   $("pl-play")!.addEventListener("click", togglePlay);
   $("pl-bigplay")!.addEventListener("click", togglePlay);
-  $("pl-rew")!.addEventListener("click", () => (video.currentTime = Math.max(0, video.currentTime - ctx.skipStep)));
-  $("pl-ff")!.addEventListener("click", () => (video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep)));
+  $("pl-rew")!.addEventListener("click", () => {
+    if (ownsVideo()) video.currentTime = Math.max(0, video.currentTime - ctx.skipStep);
+  });
+  $("pl-ff")!.addEventListener("click", () => {
+    if (ownsVideo()) video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep);
+  });
 
   // ---- seek (preview locally, commit only on release) ----
-  const canSeek = () => !disposed && stage.isConnected && video.isConnected !== false && !document.hidden && !openMenu &&
+  const canSeek = () => !document.hidden && !openMenu &&
     (previewTime === null || previewSource === video.src) &&
-    earBar.hidden && $("pl-still")?.hidden !== false && (ctx.canSeek?.() ?? true);
+    earBar.hidden && $("pl-still")?.hidden !== false && ownsVideo();
   const pointerTime = (clientX: number) => {
     const { width, left } = seek.getBoundingClientRect();
     const fraction = (clientX - left) / width;
@@ -412,13 +449,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     buffered.style.width = `${(end / d) * 100}%`;
     seek.setAttribute("aria-valuemax", String(Math.floor(d)));
     seek.setAttribute("aria-valuenow", String(Math.floor(time)));
-    seek.setAttribute("aria-valuetext", previewTime === null ? fmt(time) : `Preview ${tip.textContent}`);
+    seek.setAttribute("aria-valuetext", previewTime === null ? fmt(time) : `Preview ${tipLabel.textContent}`);
   };
   const showTip = (time: number) => {
     const segment = skipSegments.find(s => time >= s.start && time < s.end);
     const label = chapterAt(video, time) || (segment ? skipLabel(segment.kind).replace(/^Skip /, "") : "");
     const fraction = time / video.duration;
-    setText(tip, label ? `${fmt(time)} · ${label}` : fmt(time));
+    frames?.show(time);
+    setText(tipLabel, label ? `${fmt(time)} · ${label}` : fmt(time));
     tip.style.left = `${fraction * 100}%`;
     tip.style.transform = `translateX(-${fraction * 100}%)`;
   };
@@ -430,15 +468,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       showTip(time);
     } else {
       previewSource = undefined;
-      setText(tip, fmt(video.currentTime));
+      frames?.hide();
+      setText(tipLabel, fmt(video.currentTime));
       if (!disposed) show();
     }
-    setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tip.textContent}` : "");
+    setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tipLabel.textContent}` : "");
     tip.style.opacity = time === null ? "" : "1";
     renderProgress();
   };
-  const keys = createKeySeek(video, () => scrubPointer === null && canSeek(), preview);
+  const keys = createKeySeek(video, () => scrubPointer === null && !holdFrom && canSeek(), preview);
   function cancelSeek(): boolean {
+    if (holdFrom?.swipe && holdFrom.dragging) { endHold(); return true; }
     if (scrubPointer === null) return keys.cancel();
     const pointer = scrubPointer;
     scrubPointer = null;
@@ -447,7 +487,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   }
   seek.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.isPrimary === false || scrubPointer !== null || !canSeek()) return;
+    if (e.button !== 0 || e.isPrimary === false || holdFrom || scrubPointer !== null || !canSeek()) return;
     const time = pointerTime(e.clientX);
     if (time === null) return;
     keys.cancel();
@@ -472,6 +512,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const lost = (e: PointerEvent) => { if (e.pointerId === scrubPointer) cancelSeek(); };
   seek.addEventListener("pointercancel", lost);
   seek.addEventListener("lostpointercapture", lost);
+  seek.addEventListener("pointerleave", () => { if (previewTime === null) frames?.hide(); });
   const outsideSeek = (e: Event) => { if (!seek.contains(e.target as Node)) cancelSeek(); };
   stage.addEventListener("click", outsideSeek, true);
   document.addEventListener("focusin", outsideSeek);
@@ -479,7 +520,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("pagehide", cancelSeek);
   document.addEventListener("visibilitychange", cancelSeek);
   const cancelSeekEvents = ["emptied", "seeking", "ended", "loadstart", "durationchange"];
-  for (const event of cancelSeekEvents) video.addEventListener(event, cancelSeek);
+  for (const event of cancelSeekEvents) onMedia(event, cancelSeek);
 
   // ---- volume ----
   const volSlider = $<HTMLInputElement>("pl-vol")!;
@@ -498,8 +539,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       /* best-effort */
     }
   };
-  $("pl-mute")!.addEventListener("click", () => (video.muted = !video.muted));
+  $("pl-mute")!.addEventListener("click", () => {
+    if (ownsVideo()) video.muted = !video.muted;
+  });
   volSlider.addEventListener("input", () => {
+    if (!ownsVideo()) return;
     video.volume = Number(volSlider.value);
     video.muted = video.volume === 0;
   });
@@ -576,17 +620,30 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
 
   // ---- fullscreen / pip / cast ----
-  $("pl-fs")!.addEventListener("click", () => {
+  const fullscreen = $("pl-fs")!, pip = $("pl-pip")!;
+  const fullscreenAvailable = () => document.fullscreenEnabled !== false &&
+    typeof host.requestFullscreen === "function" && typeof document.exitFullscreen === "function";
+  const pipAvailable = () => document.pictureInPictureEnabled && !video.disablePictureInPicture &&
+    typeof video.requestPictureInPicture === "function" && typeof document.exitPictureInPicture === "function";
+  fullscreen.hidden = !fullscreenAvailable();
+  pip.hidden = !pipAvailable();
+  fullscreen.addEventListener("click", () => {
+    if (!canSeek() || !fullscreenAvailable()) return;
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     else void host.requestFullscreen().catch(() => undefined);
   });
-  $("pl-pip")!.addEventListener("click", () => {
-    if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => undefined);
-    else if (document.pictureInPictureEnabled) void video.requestPictureInPicture().catch(() => undefined);
+  pip.addEventListener("click", () => {
+    if (!canSeek() || !pipAvailable()) return;
+    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
+    else void video.requestPictureInPicture().catch(() => undefined);
   });
-  $("pl-cast")?.addEventListener("click", () => {
-    (video as unknown as { remote?: { prompt?: () => Promise<void> } }).remote?.prompt?.().catch(() => undefined);
-  });
+  const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
+    () => canSeek() && scrubPointer === null && previewTime === null, () => flash("Receiver unavailable"));
+  const frameSave = mountFrameSave(video, $<HTMLButtonElement>("pl-snap")!,
+    frameOwner && ctx.canSaveFrame ? () => frameOwner.current() && !!ctx.canSaveFrame?.() : undefined,
+    () => canSeek() && scrubPointer === null && previewTime === null, message => flash(message));
+  const refreshOutput = () => { frameSave?.refresh(); frames?.clear(); receiver.refresh(); };
+  const offReceiver = onProfilesChange(refreshOutput);
 
   // ---- next episode ----
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
@@ -655,20 +712,33 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let shownSkip = "";
   const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
+    if (!skipBtn || !mounted()) return;
+    skipSegments = ctx.refreshSkipTiming?.(false) ?? skipSegments;
     renderStay();
-    if (!skipBtn) return;
     const t = video.currentTime;
-    activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
-    const step = advanceAutoSkip(autoSkip, {
+    const atPlayhead = () => skipSegments.find(s => t >= s.start && t < s.end - 0.5) ?? null;
+    activeSeg = atPlayhead();
+    const evaluate = () => advanceAutoSkip(autoSkip, {
       mediaId: ctx.title,
       segment: activeSeg,
       position: t,
       duration: video.duration,
       playbackActive: playbackActive(),
       // Follow the actual segment on screen, but never auto-seek underneath the preview.
-      delaySeconds: previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
+      delaySeconds: activeSeg?.manualOnly || previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
         ? 0 : getSettings().autoSkipDelaySeconds,
     });
+    let step = evaluate();
+    if (step.decision.kind === "skip") {
+      if (!ownsVideo()) return;
+      const current = ctx.refreshSkipTiming?.(true);
+      if (current) {
+        skipSegments = current;
+        activeSeg = atPlayhead();
+        step = evaluate();
+        renderStay();
+      }
+    }
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
       video.currentTime = step.decision.targetSeconds;
@@ -699,7 +769,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   /** Cancel a running countdown for the segment playback is in. False when none is running. */
   const cancelCountdown = (): boolean => {
-    if (!activeSeg || !skipCancel || skipCancel.hidden) return false;
+    if (!activeSeg || !skipCancel || skipCancel.hidden || !ownsVideo()) return false;
     const hadFocus = document.activeElement === skipCancel;
     keepAutoSkip(cancelAutoSkip(autoSkip, activeSeg));
     renderSkip();
@@ -707,9 +777,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
   skipBtn?.addEventListener("click", () => {
-    if (activeSeg) {
-      keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
-      video.currentTime = activeSeg.end;
+    if (!ownsVideo()) return;
+    if (activeSeg && !skipBtn.hidden) {
+      const pressed = activeSeg.kind;
+      skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
+      const current = skipSegments.find(s => s.kind === pressed && video.currentTime >= s.start && video.currentTime < s.end);
+      if (!current) { renderSkip(); return; }
+      keepAutoSkip(completeAutoSkip(autoSkip, current));
+      video.currentTime = current.end;
     }
     renderSkip();
   });
@@ -718,8 +793,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     cancelCountdown();
   });
   // A seek the viewer makes starts any countdown again from where playback lands.
-  video.addEventListener("seeking", () => {
-    keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
+  onMedia("seeking", () => {
+    if (ownsVideo()) keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
   });
 
   // ---- still watching? ----
@@ -729,9 +804,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const stillWatching = createStillWatchingGuard({
     settings: () => ({ enabled: getSettings().stillWatchingPrompt, afterEpisodes: getSettings().stillWatchingAfterEpisodes }),
     now: () => Date.now(),
-    isPlaying: playbackActive,
+    isPlaying: () => playbackActive() && ownsVideo(),
     pause: () => video.pause(),
-    resume: () => void video.play().catch(() => undefined),
+    resume: () => { if (ownsVideo()) void video.play().catch(() => undefined); },
     show: (reason) => {
       endHold();
       cancelSeek();
@@ -786,6 +861,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   unmuteBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (!ownsVideo()) return;
     video.muted = false;
     if (video.volume === 0) video.volume = 1;
     hideUnmute();
@@ -806,6 +882,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   let audioChoices: (() => void)[] = [];
   let subtitleChoices: TextTrack[] = [];
+  let offeredFiles: OfferedSubtitle[] = [];
   let seriesButtons: { remember?: () => boolean; forget?: () => boolean } | undefined;
   const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
   // Remove only this read-only section. Rebuilding the menu would detach the focused TV control.
@@ -824,6 +901,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const allowScaling = (source: SourceRowFacts | null | false | undefined) => !!source &&
     !source.pills.some(p => /HDR|^DV$/i.test(p)) && !!scaling?.available() && speed.current();
   const checkSource = () => {
+    refreshOutput();
     scaling?.retire();
     const section = settingsMenu.querySelector(".pl-source-details");
     if (!section || ctx.sourcePresentation?.()) return;
@@ -832,6 +910,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   window.addEventListener?.("vortx:addons-changed", checkSource);
   window.addEventListener?.("vortx:profile-changed", checkSource);
+  let restarted = false;
+  let offered: LiveGuideProgramme | null | undefined;
+  const livePosition = (now: number, programme: LiveGuideProgramme | null | undefined) =>
+    programme !== undefined && !disposed && ctx.live && !sourceRetired && stage.isConnected && !document.hidden &&
+      (ctx.canSeek?.() ?? true) && video.isConnected !== false ? liveDVR(video, hls, programme, now) : undefined;
   const buildSettingsMenu = () => {
     const focused = focusedItem(settingsMenu);
     const sections: string[] = [];
@@ -839,6 +922,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (source) {
       sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
         <div class="sb-sample">${sourceBadgeSummary(getSettings(), source)}</div></div>`);
+    }
+    if (ctx.live && (ctx.liveProgramme || ctx.liveChannel)) {
+      const now = Date.now();
+      offered = ctx.liveProgramme?.(now);
+      const position = livePosition(now, offered);
+      if (restarted && position) {
+        sections.push('<button class="pl-menu-item" role="menuitem" data-action="player-live-edge">Return to live</button>');
+      } else if (position?.restart !== undefined && offered) {
+        sections.push('<button class="pl-menu-item" role="menuitem" data-action="player-live-restart">Restart programme · ' +
+          escapeHtml(offered.title) + '</button>');
+      } else {
+        sections.push('<div class="pl-menu-h">Programme restart unavailable for this source</div>');
+      }
     }
     shownMoments = moments?.() ?? null;
     if (shownMoments) {
@@ -944,6 +1040,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (next < 0) focused.action = "player-subtitle";
     }
     subtitleChoices = tracks;
+    offeredFiles = selection?.offered ?? [];
+    if (focused?.action === "player-subtitle-stream" && !offeredFiles.some(row => row.slot === Number(focused.value))) {
+      const next = tracks.findIndex(track => selection?.matches?.get(track)?.streamSlot === Number(focused.value));
+      focused.action = "player-subtitle";
+      focused.value = String(next);
+    }
+    const offered = offeredFiles.map(row =>
+      menuItems([{ label: row.label, value: String(row.slot), active: false, busy: row.loading,
+        detail: row.loading ? "Loading…" : "This source" }], "player-subtitle-stream")).join("");
     seriesButtons = selection?.series;
     const series = (seriesButtons?.remember
       ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-remember">Remember this subtitle for this series<span class="pl-menu-detail">On this device. Uses your preferences if unavailable.</span></button>'
@@ -990,7 +1095,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
       : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
+      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${offered}${tracks.length || offeredFiles.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       legacy + timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1088,6 +1193,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       $("pl-still-stop")?.focus();
       return true;
     }
+    if (pinch) { endHold(); return true; }
     if (cancelSeek()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
@@ -1100,7 +1206,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || editingKey(e)) return;
     // A key sent to a hidden button may reveal the bar, but must not also navigate.
     if ((e.key === "Enter" || e.key === " " || e.key === "Select") && stage.classList.contains("pl-hidden") &&
         channelButtons.some(({ button }) => button === e.target)) {
@@ -1118,10 +1224,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       e.stopImmediatePropagation();
       return;
     }
-    const typingTarget = e.target instanceof HTMLElement &&
-      (e.target.isContentEditable || (typeof e.target.matches === "function" && e.target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
     if (e.key !== "Escape") {
-      if (!typingTarget && navigateSurface(e)) {
+      if (navigateSurface(e)) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -1129,9 +1233,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     if (e.repeat || dismissSurface()) {
       e.preventDefault();
-      e.stopImmediatePropagation();
-    } else if (typingTarget) {
-      // A text field may consume Escape locally; do not let main.ts close the whole player behind it.
       e.stopImmediatePropagation();
     }
   };
@@ -1145,7 +1246,28 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const value = btn.dataset.value ?? "";
     // A keyboard or remote activation is a click with no pointer detail.
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
-    if (action === "player-moment-add" || action === "player-moment-seek" || action === "player-moment-remove") {
+    if (action === "player-live-edge" || action === "player-live-restart") {
+      if (disposed || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
+      const now = Date.now();
+      const programme = ctx.liveProgramme?.(now);
+      const position = livePosition(now, programme);
+      const back = action === "player-live-edge";
+      const target = back && restarted ? position?.live :
+        !back && programme && programme === offered ? position?.restart : undefined;
+      if (target === undefined) {
+        buildSettingsMenu();
+        flash("This live window has changed.");
+        return;
+      }
+      try {
+        video.currentTime = target;
+        restarted = !back;
+        closeMenus();
+        $("pl-settings-btn")?.focus();
+      } catch {
+        flash("This source cannot seek there.");
+      }
+    } else if (action === "player-moment-add" || action === "player-moment-seek" || action === "player-moment-remove") {
       if (disposed || !shownMoments || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
       const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
       const success = shownMoments.act(kind, Number(value));
@@ -1160,7 +1282,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (settingsMenu.querySelector<HTMLElement>('[data-action="player-moment-add"]') ?? $("pl-settings-btn"))?.focus();
     } else if (action === "player-animation") {
       if (disposed || !scaling || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
-      if (scaling.active() || allowScaling(ctx.sourcePresentation?.())) scaling.toggle();
+      if (scaling.active() || allowScaling(ctx.sourcePresentation?.())) {
+        resetZoom();
+        scaling.toggle();
+      }
       buildSettingsMenu();
     } else if (action === "player-quality" && hls) {
       scaling?.stop();
@@ -1192,6 +1317,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const saved = (remember ? seriesButtons?.remember : seriesButtons?.forget)?.();
       showTimingNotice(saved ? (remember ? "Series choice saved." : "Series choice removed.") : "Could not update this series choice.");
       buildSubsMenu();
+    } else if (action === "player-subtitle-stream") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
+      const file = offeredFiles.find(row => row.slot === Number(value));
+      if (!file || file.loading) return;
+      void file.choose();
     } else if (action === "player-subtitle" || action === "player-subtitle-remove") {
       if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
       const track = subtitleChoices[Number(value)];
@@ -1207,11 +1337,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         buildSubsMenu();
         return;
       } else ctx.onSelectSubtitle(track);
+      checkZoomOutput();
       closeMenus();
     } else if (action === "player-subtitle-file") {
       closeMenus();
       subtitleFileInput?.click();
     } else if (action === "player-aspect") {
+      resetZoom();
       scaling?.stop();
       const fit = value === "cover" || value === "fill" ? value : "contain";
       video.style.objectFit = fit;
@@ -1304,28 +1436,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     noticeEl.textContent = message;
     show(); // reveal the chrome so the notice is visible immediately
   };
-  $("pl-snap")!.addEventListener("click", () => {
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      if (!canvas.width || !canvas.height) return;
-      canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob((blob) => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `vortx-frame-${Math.floor(video.currentTime)}s.png`;
-        a.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }, "image/png");
-      flash("Frame saved");
-    } catch {
-      // A canvas tainted by a non-CORS source can't be exported (browser security).
-      flash("Frame grab isn't available for this source");
-    }
-  });
 
   // ---- stage tap / double-tap gestures ----
   // Desktop (fine pointer): click on the bare backdrop toggles play, double-click toggles fullscreen -
@@ -1335,7 +1445,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let lastTap = 0;
   let tapTimer = 0;
   const seekBy = (delta: number) => {
-    video.currentTime = Math.min(video.duration || Infinity, Math.max(0, video.currentTime + delta));
+    if (!onDemand() || !canGesture() || !Number.isFinite(delta)) return;
+    video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + delta));
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
   stage.addEventListener("click", (e) => {
@@ -1378,7 +1489,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- auto-hide ----
   const show = () => {
-    stage.classList.remove("pl-hidden");
+    if (stage.classList.contains("pl-hidden")) {
+      stage.classList.remove("pl-hidden");
+      renderer.controlsChanged();
+    }
     window.clearTimeout(hideTimer);
     if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
   };
@@ -1391,6 +1505,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     clearChannelPreview();
     window.clearTimeout(hideTimer);
     stage.classList.add("pl-hidden");
+    renderer.controlsChanged();
     return true;
   };
   hideActiveControls = hideNow;
@@ -1418,6 +1533,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const syncSpeed = (starting = false) => {
     if (disposed) return;
     const ready = onDemand() && speedCurrent();
+    touchSeek.hidden = !ready;
     if (ready === speedReady && !(starting && ready && heldRate === null)) return;
     speedReady = ready;
     endHold();
@@ -1459,24 +1575,70 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
 
-  // A single press can become a speed hold or a vertical volume drag, never both. The right-side
-  // surface leaves menus, sliders, the left half and pinch zoom to their normal browser behavior.
+  // Lock a touch to one action. The opt-in right-side volume surface takes priority.
+  // A horizontal drag previews one skip step per tenth of the picture's width.
   const ratePill = $("pl-rate")!;
   const rateStatus = $("pl-rate-status")!;
   let holdTimer = 0;
   let holdFrom: {
     id: number; x: number; y: number; volume: number | null; dragging: boolean; height: number;
+    contact?: { target: HTMLElement; src: string };
+    swipe?: { start: number; secondsPerPixel: number; src: string; duration: number };
   } | null = null;
   let heldRate: number | null = null;
-  let heldCode = "";
+  let heldKey: PlayerKey | null = null;
   let suppressClick = false;
   const canGesture = () => previewTime === null && scrubPointer === null && canSeek() && speed.current() && !video.ended;
   const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
+  // Scaling the video element would also scale any browser-rendered captions. Keep those
+  // at their original size, including when the browser starts showing a track after a pinch.
+  type Contact = { id: number; x: number; y: number; target: HTMLElement };
+  let pinch: { fingers: Contact[]; span: number; src: string; scale: number } | null = null;
+  let zoom = 1;
+  const applyZoom = (scale: number) => { video.style.scale = scale === 1 ? "" : String(scale); };
+  const captionPlaneClear = () => {
+    try {
+      return !Array.from(video.textTracks).some(track =>
+        track.mode === "showing" && ["captions", "subtitles", "forced"].includes(track.kind));
+    } catch { return false; }
+  };
+  const zoomable = (src: string) => {
+    if (!src || src !== video.src || !canGesture() || !onDemand() || video.seeking ||
+        (video.readyState ?? 0) < 2 || document.pictureInPictureElement === video || scaling?.active()) return false;
+    return zoomOutput.local() && captionPlaneClear();
+  };
+  const finishZoom = (commit: boolean) => {
+    const gesture = pinch;
+    if (!gesture) return;
+    pinch = null;
+    if (commit && zoomable(gesture.src)) zoom = gesture.scale;
+    applyZoom(zoom);
+    ratePill.hidden = true;
+    for (const { target, id } of gesture.fingers) {
+      if (target.hasPointerCapture?.(id)) target.releasePointerCapture(id);
+    }
+  };
+  const resetZoom = () => {
+    finishZoom(false);
+    if (zoom !== 1) { zoom = 1; applyZoom(zoom); }
+  };
+  const zoomOutput = observeOutput(video, resetZoom);
+  const checkZoomOutput = () => {
+    if ((pinch || zoom !== 1) && (!zoomOutput.local() || !captionPlaneClear())) resetZoom();
+  };
+  const zoomTrackEvents = ["addtrack", "change"];
+  for (const event of zoomTrackEvents) video.textTracks?.addEventListener?.(event, checkZoomOutput);
   const endHold = () => {
+    finishZoom(false);
     window.clearTimeout(holdTimer);
-    if (holdFrom && (holdFrom.dragging || heldRate !== null)) suppressClick = true;
+    const press = holdFrom;
+    if (press && (press.dragging || heldRate !== null)) suppressClick = true;
     holdFrom = null;
-    heldCode = "";
+    if (press?.swipe && press.dragging) {
+      if (touchSeek.hasPointerCapture?.(press.id)) touchSeek.releasePointerCapture(press.id);
+      preview(null);
+    }
+    heldKey = null;
     ratePill.hidden = true;
     if (heldRate === null) return;
     const restored = setRate(video, heldRate);
@@ -1501,31 +1663,55 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     rateStatus.textContent = pill.accessibility;
   };
   // The letter H may live on a different physical key. Its label may change before release.
-  const physicalCode = (e: KeyboardEvent) => e.code === "Unidentified" ? "" : e.code;
   const holdKey = (e: KeyboardEvent) => {
-    if (heldRate !== null || holdFrom || !canGesture() || !speedAvailable()) return false;
-    heldCode = physicalCode(e);
+    if (heldRate !== null || holdFrom || pinch || !canGesture() || !speedAvailable()) return false;
+    heldKey = playerKey(e);
     startHold();
     return true;
   };
   const releaseKey = (e: KeyboardEvent) => {
     if (holdFrom || heldRate === null) return;
-    const code = physicalCode(e);
-    if (heldCode && code ? code === heldCode : e.key?.toLowerCase() === "h") endHold();
+    if (heldKey && sameKey(heldKey, e)) endHold();
   };
   const onHoldDown = (e: PointerEvent) => {
-    if (holdFrom || heldRate !== null) endHold();
+    const first = holdFrom;
+    const pair = first && first.contact && !first.dragging && heldRate === null && e.isPrimary === false &&
+      e.pointerType === "touch" && e.pointerId !== first.id && picture(e.target) && zoomable(first.contact.src);
+    if (first || pinch || heldRate !== null) endHold();
+    if (pair && first?.contact) {
+      suppressClick = true;
+      window.clearTimeout(tapTimer);
+      lastTap = 0;
+      const span = Math.hypot(first.x - e.clientX, first.y - e.clientY);
+      if (!Number.isFinite(span) || span < 12) return;
+      pinch = { span, src:first.contact.src, scale:zoom, fingers:[
+        { id:first.id, x:first.x, y:first.y, target:first.contact.target },
+        { id:e.pointerId, x:e.clientX, y:e.clientY, target:e.target as HTMLElement },
+      ] };
+      try {
+        for (const {target, id} of pinch.fingers) {
+          target.setPointerCapture(id);
+          if (target.hasPointerCapture?.(id) === false) return endHold();
+        }
+      } catch { endHold(); }
+      return;
+    }
     if (e.isPrimary === false) return;
     // Hiding Stay here on press can retarget the release click to the bare picture.
     suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
     if (!picture(e.target) || e.button !== 0 || !canGesture()) return;
-    const swipe = e.pointerType === "touch" && e.target === touchVolume;
+    const volume = e.pointerType === "touch" && e.target === touchVolume;
+    const width = e.pointerType === "touch" && e.target === touchSeek && onDemand()
+      ? stage.getBoundingClientRect().width : 0;
+    const swipe = width > 0 && Number.isFinite(video.currentTime) && Number.isFinite(ctx.skipStep) && ctx.skipStep > 0
+      ? { start: video.currentTime, secondsPerPixel: ctx.skipStep * 10 / width, src: video.src, duration: video.duration } : undefined;
     const speedAllowed = speedAvailable();
-    if (!speedAllowed && !swipe) return;
-    const target = swipe ? touchVolume : stage;
+    if (!speedAllowed && !swipe && !volume) return;
+    const target = volume ? touchVolume : swipe ? touchSeek : stage;
     holdFrom = {
       id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false,
-      volume: swipe ? video.volume : null, height: swipe ? stage.getBoundingClientRect().height : 0,
+      contact: e.pointerType === "touch" ? { target: e.target as HTMLElement, src: video.src } : undefined,
+      volume: volume ? video.volume : null, height: volume ? stage.getBoundingClientRect().height : 0, swipe,
     };
     if (!speedAllowed) return;
     holdTimer = window.setTimeout(() => {
@@ -1539,6 +1725,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }, HOLD_DELAY_MS);
   };
   const onHoldMove = (e: PointerEvent) => {
+    if (pinch) {
+      const finger = pinch.fingers.find(point => point.id === e.pointerId);
+      if (!finger) return;
+      if (!zoomable(pinch.src) || finger.target.hasPointerCapture?.(finger.id) === false) return endHold();
+      finger.x = e.clientX;
+      finger.y = e.clientY;
+      const [a, b] = pinch.fingers;
+      const span = Math.hypot(a.x - b.x, a.y - b.y);
+      if (!Number.isFinite(span)) return endHold();
+      pinch.scale = Math.min(3, Math.max(1, zoom * span / pinch.span));
+      applyZoom(pinch.scale);
+      ratePill.textContent = Math.round(pinch.scale * 100) + "%";
+      ratePill.hidden = false;
+      return;
+    }
     const press = holdFrom;
     if (!press || press.id !== e.pointerId || heldRate !== null) return;
     const dy = press.y - e.clientY;
@@ -1546,11 +1747,24 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!press.dragging) {
       if (Math.hypot(dx, dy) <= HOLD_SLOP_PX) return;
       window.clearTimeout(holdTimer);
-      if (press.volume === null || press.height <= 0 || Math.abs(dy) <= Math.abs(dx)) return endHold();
-      try { touchVolume.setPointerCapture(e.pointerId); } catch { return endHold(); }
+      if (press.swipe ? Math.abs(dx) <= Math.abs(dy) :
+          press.volume === null || press.height <= 0 || Math.abs(dy) <= Math.abs(dx)) return endHold();
+      const target = press.swipe ? touchSeek : touchVolume;
+      try {
+        target.setPointerCapture(e.pointerId);
+        if (target.hasPointerCapture?.(e.pointerId) === false) return endHold();
+      } catch { return endHold(); }
       press.dragging = true;
       lastTap = 0;
       window.clearTimeout(tapTimer);
+    }
+    if (press.swipe) {
+      const { start, secondsPerPixel, src, duration } = press.swipe;
+      const time = start + dx * secondsPerPixel;
+      if (!canSeek() || !speed.current() || !onDemand() || src !== video.src || duration !== video.duration ||
+          video.seeking || video.ended || !Number.isFinite(time)) return endHold();
+      preview(Math.max(0, Math.min(duration, time)));
+      return;
     }
     if (press.volume === null) return;
     if (!canGesture() || touchVolume.hidden) return endHold();
@@ -1569,7 +1783,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     ratePill.hidden = false;
   };
   const releasePointer = (e: PointerEvent) => {
-    if (holdFrom && e.pointerId === holdFrom.id) endHold();
+    if (pinch?.fingers.some(point => point.id === e.pointerId)) {
+      finishZoom(e.type === "pointerup");
+      return;
+    }
+    const press = holdFrom;
+    if (!press || e.pointerId !== press.id) return;
+    const commit = press.swipe && press.dragging && e.type === "pointerup" && canSeek() && speed.current() &&
+      onDemand() && press.swipe.src === video.src && press.swipe.duration === video.duration &&
+      !video.seeking && !video.ended && touchSeek.hasPointerCapture?.(press.id) !== false ? previewTime : null;
+    endHold();
+    if (commit !== null) video.currentTime = commit;
   };
   const focusChanged = (e: FocusEvent) => { if (e.target !== stage) endHold(); };
   stage.addEventListener("pointerdown", onHoldDown);
@@ -1581,7 +1805,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stage.addEventListener("pointercancel", releasePointer);
   stage.addEventListener("lostpointercapture", releasePointer);
   const stopEvents = ["ended", "emptied", "error", "loadstart", "seeking", "waiting"];
-  for (const event of stopEvents) video.addEventListener(event, endHold);
+  const zoomResets = ["emptied", "error", "loadstart", "enterpictureinpicture"];
+  for (const event of zoomResets) onMedia(event, resetZoom);
+  for (const event of stopEvents) onMedia(event, endHold);
   document.addEventListener("keyup", releaseKey, true);
   document.addEventListener("focusin", focusChanged);
   document.addEventListener("visibilitychange", endHold);
@@ -1692,8 +1918,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderChannels();
   };
   if (ctx.liveChannel) {
-    video.addEventListener("playing", showChannels);
-    for (const event of [...stopEvents, "pause"]) video.addEventListener(event, hideChannels);
+    onMedia("playing", showChannels);
+    for (const event of [...stopEvents, "pause"]) onMedia(event, hideChannels);
   }
 
   // ---- buffering spinner ----
@@ -1703,15 +1929,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- bind video events ----
   const onTime = () => {
+    checkZoomOutput();
     if (onDemand() !== speedReady || (speedReady && (speed.normal !== null || heldRate !== null) && !speed.current())) syncSpeed();
     if (previewTime !== null && !canSeek()) cancelSeek();
     if (previewTime === null) renderProgress();
     renderTime();
     renderSkip();
   };
-  video.addEventListener("timeupdate", onTime);
-  video.addEventListener("progress", renderProgress);
-  video.addEventListener("seeked", renderStay);
+  onMedia("timeupdate", onTime);
+  onMedia("progress", renderProgress);
+  onMedia("seeked", renderStay);
   const refreshMoments = () => {
     if (!disposed && moments && openMenu === "settings") {
       momentNotice = "";
@@ -1720,6 +1947,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    if (!speedCurrent()) resetZoom();
     renderChannels();
     refreshMoments();
     const wasReady = speedReady;
@@ -1729,7 +1957,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const refreshViewer = (event: StorageEvent) => {
     if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
-        event.key?.startsWith("vortx.web.addon-order.")) scaling?.retire();
+        event.key?.startsWith("vortx.web.addon-order.")) {
+      refreshOutput();
+      scaling?.retire();
+    }
     if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
     if (event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.addon-order.")) renderChannels();
     if (!viewerStorageChanged(event)) return;
@@ -1738,12 +1969,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderer.refresh();
   };
   window.addEventListener?.("storage", refreshViewer);
-  video.addEventListener("loadedmetadata", refreshSpeed);
+  onMedia("loadedmetadata", refreshSpeed);
   // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
-  video.addEventListener("playing", () => syncSpeed(true), { once: true });
+  onMedia("playing", () => syncSpeed(true), { once: true });
   window.addEventListener?.("vortx:profile-changed", refreshSpeed);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
+    refreshOutput();
     scaling?.retire();
     refreshSpeed();
   });
@@ -1751,42 +1983,42 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const afterAdmission = () => queueMicrotask(refreshMoments);
   const momentEvents = ["durationchange", "resize", "error", "emptied", "ended"];
   if (moments) {
-    for (const event of momentEvents) video.addEventListener(event, refreshMoments);
-    video.addEventListener("playing", afterAdmission);
-    video.addEventListener("seeked", afterAdmission);
+    for (const event of momentEvents) onMedia(event, refreshMoments);
+    onMedia("playing", afterAdmission);
+    onMedia("seeked", afterAdmission);
   }
-  video.addEventListener("durationchange", () => {
+  onMedia("durationchange", () => {
     syncSpeed();
     renderStay();
     renderProgress();
     renderTime();
   });
-  video.addEventListener("play", () => {
+  onMedia("play", () => {
     renderPlay();
     show();
   });
-  video.addEventListener("pause", () => {
+  onMedia("pause", () => {
     endHold();
     renderPlay();
     show();
   });
-  video.addEventListener("volumechange", () => {
+  onMedia("volumechange", () => {
     renderVolume();
     // A manual unmute (or the media becoming audible again) retires the tap-to-unmute pill.
     if (!video.muted) hideUnmute();
   });
-  video.addEventListener("ratechange", () => {
+  onMedia("ratechange", () => {
     renderTime();
     if (openMenu === "settings") buildSettingsMenu();
   });
-  video.addEventListener("waiting", onWaiting);
-  video.addEventListener("playing", onPlaying);
-  video.addEventListener("canplay", onPlaying);
+  onMedia("waiting", onWaiting);
+  onMedia("playing", onPlaying);
+  onMedia("canplay", onPlaying);
 
   // Identity only, polled once a frame. Check the viewer and source at the actual press below.
   const gamepadTarget = () => {
     if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
-        previewTime !== null || scrubPointer !== null || holdFrom || heldRate !== null) return null;
+        previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
     if (timing.earOpen()) return earBar;
@@ -1873,13 +2105,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
 
   return {
+    host, video,
     gamepadTarget,
     gamepad,
     isPrompting: stillWatching.isPrompting,
     holdKey,
     stepSpeed,
     seekKey: keys.press,
-    retireAnimation() { scaling?.retire(); },
+    retirePicture() { frameSave?.hide(); scaling?.retire(); },
     setHls(next: Hls | null) {
       if (hls && next !== hls) scaling?.retire();
       hls = next;
@@ -1925,15 +2158,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      for (const [type, listener] of mediaListeners) video.removeEventListener(type, listener);
+      mediaListeners.length = 0;
       scaling?.dispose();
       hideChannels();
       for (const release of releaseChannelButtons) release();
-      video.removeEventListener("playing", showChannels);
-      for (const event of [...stopEvents, "pause"]) video.removeEventListener(event, hideChannels);
       cancelSeek();
       keys.dispose();
       stage.removeEventListener("click", outsideSeek, true);
-      for (const event of cancelSeekEvents) video.removeEventListener(event, cancelSeek);
       document.removeEventListener("focusin", outsideSeek);
       window.removeEventListener?.("blur", cancelSeek);
       window.removeEventListener?.("pagehide", cancelSeek);
@@ -1947,7 +2179,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.removeEventListener("pointerdown", noteStillHere);
       document.removeEventListener("keydown", noteStillHere);
       endHold();
-      for (const event of stopEvents) video.removeEventListener(event, endHold);
+      resetZoom();
+      zoomOutput.dispose();
+      for (const event of zoomTrackEvents) video.textTracks?.removeEventListener?.(event, checkZoomOutput);
       document.removeEventListener("keyup", releaseKey, true);
       document.removeEventListener("focusin", focusChanged);
       document.removeEventListener("visibilitychange", endHold);
@@ -1955,15 +2189,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.removeEventListener?.("pagehide", endHold);
       offSpeed();
       offMoments?.();
-      if (moments) {
-        for (const event of momentEvents) video.removeEventListener(event, refreshMoments);
-        video.removeEventListener("playing", afterAdmission);
-        video.removeEventListener("seeked", afterAdmission);
-      }
       window.removeEventListener?.("storage", refreshViewer);
       window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
+      offReceiver();
+      receiver.dispose();
+      frames?.dispose();
+      frameSave?.dispose();
       renderer.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
       window.removeEventListener?.("vortx:profile-changed", checkSource);

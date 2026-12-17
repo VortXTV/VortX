@@ -11,10 +11,18 @@ private actor Origin {
     enum Fault: CaseIterable {
         case insecure, credentials, loopback, loop, badStatus, missingRange, differentRange
         case noValidator, weakValidator, html, badMedia, truncated, tooLong, changed, compressed
+        case ambiguousType, foldedType, foldedLocation, emptySubtype, conflictingLength
     }
     var calls: [PinnedHTTPClient.Request] = []
     var revokeDuringBody = false
     var switched = false
+    var busy = false
+    private var stallCount = 0
+    private var released = false
+    private(set) var stalled = 0
+    private(set) var cancelled = 0
+    func stall(_ count: Int) { stallCount = count; released = false }
+    func release() { released = true }
     var useDate = false
     var dateAge = 0
     var playlist = false
@@ -30,6 +38,7 @@ private actor Origin {
     init(_ fault: Fault? = nil) { self.fault = fault }
     func revoke() { valid = false }
     func replace() { fault = .changed; switched = true }
+    func busy(_ value: Bool) { busy = value }
 
     var stream: CommunityStreamGateway.StreamOperation {
         get {
@@ -43,6 +52,18 @@ private actor Origin {
                        _ head: @Sendable (PinnedHTTPClient.ResponseHead) async throws -> Void,
                        _ body: @Sendable (Data) async throws -> Void) async throws {
         calls.append(req)
+        if stallCount > 0 {
+            stallCount -= 1
+            stalled += 1
+            defer { stalled -= 1 }
+            do {
+                for _ in 0..<500 where !released { try await Task.sleep(nanoseconds: 5_000_000) }
+            } catch {
+                cancelled += 1
+                throw error
+            }
+            guard released else { throw URLError(.timedOut) }
+        }
         guard req.url == source || req.url == target || req.url == redirected else { throw URLError(.unsupportedURL) }
         if req.url == source {
             var location = playlist ? "https://delivery.example/playlist.m3u8" : target.absoluteString
@@ -52,9 +73,20 @@ private actor Origin {
             case .insecure: location = "http://delivery.example/video.mkv"
             case .loopback: location = "https://127.0.0.1/video.mkv"
             case .loop: location = source.absoluteString
+            case .foldedLocation:
+                let wire = "HTTP/1.1 302 Found\r\nLocation: \(location)\r\nLocation: /other\r\n\r\n"
+                guard let response = try PinnedHTTPClient.decodeHead(Data(wire.utf8), limits: .init()) else {
+                    throw URLError(.badServerResponse)
+                }
+                try await head(response.head)
+                return
             default: break
             }
             try await head(.init(statusCode: 302, headers: ["location": location]))
+            return
+        }
+        if busy {
+            try await head(.init(statusCode: 503, headers: [:]))
             return
         }
         let range = req.headers["Range"]!.dropFirst(6).split(separator: "-").compactMap { Int($0) }
@@ -64,6 +96,7 @@ private actor Origin {
             "content-type": "video/x-matroska", "content-length": String(bytes.count),
             "content-range": "bytes \(first)-\(last)/\(content.count)", "etag": tag,
         ]
+        if redirected != nil { fields["content-type"] = "video/mp4; codecs=\"avc1, mp4a\"" }
         if useDate {
             fields.removeValue(forKey: "etag")
             fields["last-modified"] = "Sun, 06 Nov 1994 08:49:37 GMT"
@@ -80,6 +113,10 @@ private actor Origin {
         case .tooLong: bytes.append(0)
         case .changed: if first != 0 || switched { fields["etag"] = "\"different\"" }
         case .compressed: fields["content-encoding"] = "gzip"
+        case .ambiguousType: fields["content-type"] = "video/mp4, text/html"
+        case .foldedType: fields["content-type"] = "video/mp4; charset=utf-8, text/html"
+        case .emptySubtype: fields["content-type"] = "video/"
+        case .conflictingLength: fields["transfer-encoding"] = "chunked"
         default: break
         }
         try await head(.init(statusCode: fault == .badStatus ? 200 : 206, headers: fields))
@@ -218,9 +255,18 @@ private enum NextVideoBufferTests {
         tick(822)
         try await settle()
         let prepared = slot.take(key)
-        check(prepared != nil && slot.take(key) == nil, "single use")
+        check(prepared != nil, "current generation can pass its receipt to playback")
+        func renewedReceipt() async throws -> NextVideoPreloader.Ready {
+            tick(822)
+            try await settle()
+            return slot.take(key)!
+        }
         check(slot.open(prepared, episode: "episode-3", source: source) == nil, "wrong episode")
         check(slot.open(prepared, episode: key.episode, source: target) == nil, "wrong URL")
+        let countBeforeHandoff = viewer.opens
+        tick(822)
+        try await settle()
+        check(viewer.opens == countBeforeHandoff, "a delayed tick cannot warm the handed-off episode again")
         let local = slot.open(prepared, episode: key.episode, source: key.source)!
         check(slot.openingInput(matching: target) == nil, "a redirect is not a buffered remux input")
         check(slot.openingInput(matching: nil) == nil, "a normal retry does not consume the opening")
@@ -240,19 +286,41 @@ private enum NextVideoBufferTests {
         check(consume(key.source) == local && input.adopted, "the plain remuxer gets exactly the mounted file")
         check(consume(key.source) == nil, "no implicit reuse on retry")
         slot.didLoad(local)
+        check(slot.open(prepared, episode: key.episode, source: key.source) == nil,
+              "a copied receipt cannot mount a second transport")
+        check(slot.take(key) == nil, "single use")
         check(slot.openingInput(matching: local) == nil, "a mounted input is no longer an opening")
         let started = try await get(local, "0-10")
         check(started.1 == 206, "adopted generation is independent of the old preparation")
         gateway.invalidateCommunity()
         check(try await get(local, "0-1").1 == 206, "provider refresh kept active playback")
-        let refused = slot.open(prepared, episode: key.episode, source: key.source)!
+        let refused = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
+        let discarded = slot.openingInput(matching: refused)!
         slot.discardOpening()
+        check(discarded.takeForAether(active: true, source: key.source, headers: nil, live: false,
+                                     audioSidecar: nil) == nil, "captured input cannot revive a discarded opening")
+        let changed = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
+        let staleInput = slot.openingInput(matching: changed)!
+        viewer.valid = false
+        check(staleInput.takeForAether(active: true, source: key.source, headers: nil, live: false,
+                                  audioSidecar: nil) == nil, "owner must still match at actual Aether claim")
+        slot.discardOpening()
+        viewer.valid = true
+        let held = try await renewedReceipt()
+        slot.invalidate()
+        check(slot.open(held, episode: key.episode, source: key.source) == nil,
+              "revoked receipt cannot mount even at identical episode and source")
         check(try await get(refused, "0-1").1 == 404, "rejected candidate removed")
         check(try await get(local, "0-1").1 == 206, "rejected candidate kept previous playback")
         slot.didLoad(nil)
         let gone = try await get(local, "0-10")
         check(gone.1 == 404, "next load retired the previous file")
-        let remount = slot.open(prepared, episode: key.episode, source: key.source)!
+        let older = try await renewedReceipt()
+        slot.update(other, position: 822, duration: 1000, eligible: false, expectedSize: nil,
+                    allow: { true }, current: { true })
+        check(slot.open(older, episode: key.episode, source: key.source) == nil,
+              "a changed episode generation revokes an unopened same-URL handoff")
+        let remount = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
         let attached = slot.openingInput(matching: remount)!
         check(attached.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
                             plainRemux: true, localMount: true) == remount, "local input adopted")
@@ -260,7 +328,9 @@ private enum NextVideoBufferTests {
         check(try await get(remount, "0-1").1 == 206, "mounted HLS can keep reading the input")
         attached.retire()
         check(try await get(remount, "0-1").1 == 404, "internal audio or seek remount releases its input")
-        let aether = slot.open(prepared, episode: key.episode, source: key.source)!
+        let accepted = try await renewedReceipt()
+        let reads = await origin.calls.count
+        let aether = slot.open(accepted, episode: key.episode, source: key.source)!
         let direct = slot.openingInput(matching: aether)!
         func consumeDirect(_ source: URL, active: Bool = true, headers: [String: String]? = nil,
                            live: Bool = false, sidecar: URL? = nil) -> URL? {
@@ -277,6 +347,7 @@ private enum NextVideoBufferTests {
                           plainRemux: true, localMount: true) == nil, "no remux reuse after direct playback")
         slot.didLoad(aether)
         check(try await get(aether, "0-1").1 == 206, "Aether input survives the handoff")
+        check(await origin.calls.count == reads, "reading the prepared Aether prefix opens no second origin request")
         tick(835)
         try await settle()
         slot.didLoad(nil)
@@ -306,7 +377,7 @@ private enum NextVideoBufferTests {
         progress(true, true)
         progress(false, true)
         progress(true, true)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0..<200 where discontinuity.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         check(viewer.opens == before + 1 && discontinuity.take(key) != nil,
               "transient buffering tick does not abandon the only opener")
         progress(true, true)
@@ -390,7 +461,128 @@ private enum NextVideoBufferTests {
         gateway.stop()
     }
 
+    @MainActor private static func directMovies() async throws {
+        let movie = URL(string: "https://addon.example/next.MP4")!
+        let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: movie)
+        let brand = Data([0,0,0,16]) + Data("ftypisom".utf8) + Data(count: 4)
+        let media = Data([0,0,0,16]) + Data("mdat".utf8) + Data(count: 8)
+        let index = Data([0,0,0,20]) + Data("moov".utf8) + Data(count: 12)
+        let fragment = Data([0,0,0,8]) + Data("moof".utf8)
+        let video = brand + media + index
+        var unknown = brand
+        unknown.replaceSubrange(8..<12, with: "avif".utf8)
+        let cases: [(Data, String, Bool)] = [
+            (video, "video/mp4", true), (brand + index + media, "application/octet-stream", true),
+            (video, "video/x-matroska", false), (content, "video/mp4", false),
+            (unknown + index + media, "video/mp4", false), (brand + media, "video/mp4", false),
+            (video + index, "video/mp4", false), (video + fragment, "video/mp4", false),
+            (video + Data([0,0,0,255]), "video/mp4", false)
+        ]
+        for (bytes, type, valid) in cases {
+            let viewer = Viewer()
+            let slot = NextVideoPreloader(prepare: { url, size, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: size, stream: { request, head, body in
+                    precondition(request.url == movie && request.headers["Range"] == "bytes=0-8388607")
+                    try await head(.init(statusCode: 206, headers: [
+                        "content-type": type, "content-length": String(bytes.count),
+                        "content-range": "bytes 0-\(bytes.count - 1)/\(bytes.count)"
+                    ]))
+                    try await body(bytes)
+                }, current: current)
+            })
+            defer { slot.stop() }
+            slot.update(key, position: 640, duration: 1000, eligible: true, expectedSize: Int64(bytes.count),
+                        allow: { true }, current: { viewer.valid })
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            guard let local = slot.open(slot.take(key), episode: key.episode, source: key.source),
+                  let input = slot.openingInput(matching: local) else { check(false, "missing movie receipt"); continue }
+            func take(_ url: URL = movie, headers: [String:String]? = nil, live: Bool = false,
+                      sidecar: URL? = nil, device: Bool = true) -> URL? {
+                input.takeForDirectMovie(source: url, headers: headers, live: live, audioSidecar: sidecar, localMount: device)
+            }
+            check(!input.ownsDirectMovie(source: movie, transport: local), "an offer alone cannot enable PiP")
+            check(take(target) == nil && take(headers: ["X-User": "test"]) == nil && take(live: true) == nil &&
+                  take(sidecar: target) == nil && take(device: false) == nil, "direct movie metadata must match")
+            check(take() == (valid ? local : nil) && input.adopted == valid, "movie format and index verified")
+            guard valid else { continue }
+            slot.didLoad(local)
+            let (received, response) = try await URLSession.shared.data(from: local)
+            check(response.mimeType == "video/mp4" && received == bytes, "AVPlayer receives typed movie data")
+            check(take() == nil && input.ownsDirectMovie(source: movie, transport: local), "exact receipt is one-use")
+            check(!input.ownsDirectMovie(source: target, transport: local) &&
+                  !input.ownsDirectMovie(source: movie, transport: target), "neither end can be substituted")
+            viewer.valid = false
+            check(!input.ownsDirectMovie(source: movie, transport: local), "retired viewer cannot change outputs")
+            viewer.valid = true
+            input.retire()
+            check(!input.ownsDirectMovie(source: movie, transport: local) && input.adopted, "retired mount loses output authority")
+            check(try await get(local, "0-1").1 == 404, "direct movie released on replacement")
+        }
+    }
+
+    @MainActor private static func competingReads() async throws {
+        let origin = Origin(), gateway = CommunityStreamGateway.shared
+        let video = try await load(origin)
+        let local = try video.mount(on: gateway, current: { true })
+        defer { gateway.retireBufferedFile(local) }
+        let pending = Origin()
+        await pending.stall(1)
+        let preparation = Task { try? await load(pending) }
+        await origin.stall(3)
+        let readers = (0..<3).map { _ in Task { try? await get(local, "64-79") } }
+        for _ in 0..<200 {
+            let active = await origin.stalled
+            if active == 3, await pending.stalled == 1 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        check(await origin.stalled == 3, "three live readers reached the origin")
+        check(await pending.stalled == 1, "one pending opening reached the origin")
+        let extra = Origin()
+        _ = try? await load(extra)
+        check(await extra.calls.isEmpty, "a saturated opening budget makes no extra connection")
+        check(try await get(local, "0-8").0 == content.prefix(9), "cached bytes do not need a connection")
+        check(await pending.stalled == 1, "a cache hit never cancels a network transfer")
+        check(try await get(local, "90-99").0 == content[90...99], "active seek gets the pending slot")
+        check(await pending.cancelled == 1, "seek retired the pending transfer first")
+        check(await origin.cancelled == 0, "the other active reads were not displaced")
+        await pending.release()
+        await origin.release()
+        _ = await preparation.value
+        for reader in readers { check(await reader.value?.0 == content[64...79], "live read completed") }
+        let other = try await load(extra)
+        let otherURL = try other.mount(on: gateway, current: { true })
+        defer { gateway.retireBufferedFile(otherURL) }
+        await origin.stall(4)
+        let seeks = (0..<4).map { _ in Task { try? await get(local, "100-119") } }
+        for _ in 0..<200 {
+            if await origin.stalled == 4 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        check(await origin.stalled == 4, "all four slots become reusable")
+        _ = try? await get(otherURL, "72-90")
+        check(await extra.calls.count == 3, "another player cannot cut off unrelated reads")
+        check(try await get(local, "76-79").0 == content[76...79], "a new seek retires its own oldest read")
+        check(await origin.cancelled == 1, "one superseded request was cancelled")
+        await origin.release()
+        for seek in seeks { _ = await seek.value }
+    }
+
     @MainActor private static func edgeCases() async throws {
+        for url in ["https://localhost./file", "https://local.media.local./file",
+                    "https://delivery.example/file?token=" + String(repeating: "a", count: 32 * 1024)] {
+            let origin = Origin()
+            await origin.signed(URL(string: url)!)
+            check((try? await load(origin)) == nil, "invalid or oversized destination")
+            check(await origin.calls.count == 1, "no transfer to an excluded destination")
+        }
+        let signed = Origin()
+        let exact = URL(string: "https://delivery.example/Part%2F1.mp4?signature=x%2By,z%20w&flag=one&flag=two")!
+        await signed.signed(exact)
+        _ = try await load(signed)
+        let signedReads = await signed.calls
+        check(signedReads.map(\.url) == [source, exact, exact], "a signed delivery is never rewritten")
+        check(signedReads.allSatisfy { $0.headers["Cookie"] == nil && $0.headers["Authorization"] == nil },
+              "a delivery never inherits browser or account credentials")
         let interrupted = Origin()
         await interrupted.revokeAfterHead()
         check((try? await load(interrupted)) == nil, "revoked between chunks")
@@ -435,7 +627,7 @@ private enum NextVideoBufferTests {
                 _ = try await load(origin)
                 check(false, "accepted \(fault)")
             } catch { check(true, "rejected \(fault)") }
-            if [.insecure, .credentials, .loopback, .loop].contains(fault) {
+            if [.insecure, .credentials, .loopback, .loop, .foldedLocation].contains(fault) {
                 check(await origin.calls.count == 1, "contacted a rejected redirect")
             }
         }
@@ -484,11 +676,24 @@ private enum NextVideoBufferTests {
               && continuation.headers["If-Range"] == tag, "continue only missing bytes with the same validator")
         let span = try await get(local, "60-71")
         check(span.0 == content.subdata(in: 60..<72), "overlapping range")
+        await origin.busy(true)
+        _ = try? await get(local, "88-99")
+        await origin.busy(false)
+        check(try await get(local, "0-8").0 == content.prefix(9), "a busy origin does not retire proven bytes")
+        check(try await get(local, "88-99").0 == content[88...99], "a transient failure allows a fresh seek")
         await origin.replace()
         do {
             let changed = try await get(local, "88-99")
             check(changed.1 >= 400, "changed bytes delivered")
         } catch { check(true, "truncated changed response") }
+        let hits = await origin.calls.count
+        check(try await get(local, "0-8").1 >= 400, "a changed file invalidates the cached prefix")
+        check(try await get(local, "-12").1 >= 400, "a changed file invalidates the cached tail")
+        _ = try? await get(local, "90-109")
+        check(await origin.calls.count == hits, "a rejected file never reopens on a later seek")
+        let stale = try? video.mount(on: gateway, current: { true })
+        check(stale == nil, "a rejected opening cannot be mounted on a fresh route")
+        if let stale { gateway.retireBufferedFile(stale) }
         await origin.revoke()
         let after = try await get(local, "0-8")
         check(after.1 >= 400, "old viewer cannot reuse even a local hit")
@@ -496,6 +701,8 @@ private enum NextVideoBufferTests {
         let retired = try await get(local, "0-8")
         check(retired.1 == 404, "explicit removal")
         try await edgeCases()
+        try await directMovies()
+        try await competingReads()
         try await sessions()
         try await socketDeadlines()
         if failures > 0 { exit(1) }

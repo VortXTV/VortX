@@ -15,7 +15,22 @@ import Foundation
 
 // MARK: - Minimal CoreModels dependencies (mirrors SearchIdleStateContractTests' stub block)
 
-enum DebridService: String { case torBox }
+enum DebridService: String, CaseIterable { case torBox }
+
+/// No installed origins in this ranking fixture. A persisted binding cannot
+/// become a standalone stream merely because no matching add-on is attached.
+#if !VORTX_GUARDED_METADATA_PRESENTATION
+@MainActor final class CoreBridge {}
+#endif
+@MainActor extension CoreBridge {
+    static let shared = CoreBridge()
+    func installedDebridGeneration() -> UUID? { nil }
+    func installedDebridChoice(for transport: String, generation: UUID) -> InstalledDebridAccess.Selection? { nil }
+    func restoredDebridID(slot: String?, service: DebridService) -> UUID? {
+        slot == nil ? nil : InstalledDebridAccess.unresolved
+    }
+}
+
 struct DebridEpisode { let season: Int; let episode: Int; var sourceFilename: String? = nil }
 
 enum LastStreamStore {
@@ -24,6 +39,7 @@ enum LastStreamStore {
         let url: String
         let type: String
         let debridService: String?
+        var debridOrigin: String? = nil
         let infoHash: String?
         let linkSavedAt: Date?
         let debridTorrentId: Int?
@@ -37,7 +53,7 @@ enum LastStreamStore {
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool, installedServiceID: UUID?) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         throw StubError.unavailable
     }
 }
@@ -114,6 +130,7 @@ protocol SourcePrefsReading {
     var excludeRegex: NSRegularExpression? { get }
     var includeRegex: NSRegularExpression? { get }
     var excludeTerms: [String] { get }
+    var patternTerms: [String] { get }
     var includeTerms: [String] { get }
     var preferTerms: [String] { get }
     var avoidBehavior: String { get }
@@ -144,6 +161,7 @@ struct StubPrefs: SourcePrefsReading, Sendable {
     var excludeRegex: NSRegularExpression? = nil
     var includeRegex: NSRegularExpression? = nil
     var excludeTerms: [String] = []
+    var patternTerms: [String] = []
     var includeTerms: [String] = []
     var preferTerms: [String] = []
     var avoidBehavior = "hide"
@@ -231,7 +249,8 @@ private let aioDirect = stream(#"{"url":"https://cdn.invalid/aio.mkv","name":"AI
 /// The aggregator group carrying ONLY a bare trailer: present in the list, but not a real arrival.
 private let bareTrailer = stream(#"{"ytId":"abc123XYZ","name":"Trailer"}"#)
 /// A 1080p WEB raw torrent (movie file idx 0), for the torrent-order branch of the no-wanted path.
-private let cometTorrent1080 = stream(#"{"infoHash":"deadbeefdeadbeef","name":"Comet 1080p WEB"}"#)
+private let cometTorrent1080 = stream(#"{"infoHash":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","fileIdx":0,"name":"Comet 1080p WEB"}"#)
+private let unselectedTorrent1080 = stream(#"{"infoHash":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","name":"Comet 1080p WEB"}"#)
 /// A 720p direct stream: playable, but does NOT match the 1080p remembered quality.
 private let direct720 = stream(#"{"url":"https://cdn.invalid/x-720p.mkv","name":"Provider 720p WEB"}"#)
 
@@ -344,7 +363,11 @@ enum BingeSourceMemoryRaceContractTests {
                "fixture: the rival is a playable non-torrent, non-trailer stream")
         expect(cometDirect1080.isTorrent == false && cometTorrent1080.isTorrent,
                "fixture: the torrent variant classifies as a torrent, the direct one does not")
-        expect(cometTorrent1080.playableURL != nil, "fixture: a movie torrent resolves a playable (file-0) URL")
+        expect(cometTorrent1080.fileIdx == 0 && cometTorrent1080.playableURL?.lastPathComponent == "0",
+               "fixture: an explicit movie file index zero resolves that exact file")
+        expect(unselectedTorrent1080.isTorrent && unselectedTorrent1080.needsMovieFile &&
+               unselectedTorrent1080.fileIdx == nil && unselectedTorrent1080.playableURL == nil,
+               "fixture: a movie without a selected member cannot silently play file zero")
         expect(bareTrailer.isYouTubeTrailer && bareTrailer.playableURL != nil,
                "fixture: the bare trailer is playable BUT flagged a YouTube trailer (must not count as arrival)")
         expect(StreamRanking.continuityBonus(cometDirect1080, hint: hint1080) > 0,
@@ -480,8 +503,11 @@ enum BingeSourceMemoryRaceContractTests {
         let callerSource = callerPaths.compactMap { try? String(contentsOfFile: $0, encoding: .utf8) }
             .joined(separator: "\n")
         let collector = (try? String(contentsOfFile: "app/SourcesShared/EpisodeSourceCollection.swift", encoding: .utf8)) ?? ""
+        let expiry = "ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline"
+        let usesExpiry = collector.contains("deadlineExpired: \(expiry))")
+            || (collector.contains("let expired = \(expiry)\n") && collector.contains("deadlineExpired: expired)"))
         expect(callerSource.components(separatedBy: "EpisodeSourceCollection.collect(").count - 1 == 7
-               && collector.contains("deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline")
+               && usesExpiry
                && collector.contains("let auxiliaryDeadline = min(deadline,"),
                "caller clock: episode/CW/refind collection uses an owned absolute settlement deadline")
         expect(!callerSource.contains("secondsSinceFirstPlayable"),

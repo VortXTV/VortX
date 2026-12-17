@@ -11,7 +11,8 @@ class ProtectedReferenceTest {
     private var requests = 0
     private val capable = ReferenceDevice(true, true, true)
 
-    private fun trial(id: Long = 1) = ReferenceTrial(id, { age }, { current })
+    private fun trial(id: Long = 1, retained: () -> Boolean = { true }) =
+        ReferenceTrial(id, { age }, { current }, retained)
 
     private fun approval(request: JSONObject): JSONObject {
         requests++
@@ -111,6 +112,40 @@ class ProtectedReferenceTest {
         assertFalse(next.presentable())
     }
 
+    @Test fun aLostDisplayOrOwnerRetiresRepliesKeysAndPresentationEvenIfItReturns() {
+        for (change in listOf("display", "owner", "error", "expired", "viewer")) {
+            for (stage in listOf("request", "reply", "keys", "presentation")) {
+                current = true
+                age = 1
+                var valid = true
+                val attempt = trial {
+                    if (!valid) when (change) {
+                        "error" -> error("Output no longer available")
+                        "expired" -> age = 120_000
+                        "viewer" -> current = false
+                    }
+                    valid || (change != "display" && change != "owner")
+                }
+                assertTrue(attempt.authorise("viewer", capable, ::approval))
+                if (stage != "request") assertTrue(attempt.beginLicence())
+                if (stage == "presentation") assertTrue(attempt.keysLoaded())
+                valid = false
+                val accepted = when (stage) {
+                    "request" -> attempt.beginLicence()
+                    "reply" -> attempt.live()
+                    "keys" -> attempt.keysLoaded()
+                    else -> attempt.presentable()
+                }
+                assertFalse("$change allowed $stage", accepted)
+                valid = true
+                current = true
+                age = 1
+                assertFalse(attempt.live())
+                assertFalse(attempt.presentable())
+            }
+        }
+    }
+
     @Test fun mediaCannotChooseAnotherAssetOrALicenceService() {
         val base = REFERENCE_MPD.substringBeforeLast('/') + "/"
         assertTrue(referenceMedia(REFERENCE_MPD))
@@ -139,6 +174,9 @@ class ProtectedReferenceTest {
         assertTrue(host.contains("session.playlistUpdates.value == availability"))
         assertTrue(host.contains("SecureFlagPolicy.SecureOn") && host.contains("setSecure(true)"))
         assertTrue(host.contains("session.resolve(it, owner)"))
+        val retained = host.substringAfter("private val trial = ReferenceTrial(").substringBefore("fun live()")
+        assertTrue(retained.contains("secureDisplay(displays, display)"))
+        assertTrue(retained.contains("admittedOwner?.let(session::retainsPlaybackOwner) == true"))
         assertTrue(host.contains("trial.keysLoaded()") && host.contains("onDrmKeysLoaded("))
         for (action in listOf("local.play()", "local.setVideoSurfaceView(surface)")) {
             assertTrue(host.indexOf(action) > host.indexOf("trial.keysLoaded()"))

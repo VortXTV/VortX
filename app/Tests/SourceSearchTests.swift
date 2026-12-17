@@ -60,6 +60,15 @@ private func index(_ rows: [SearchFixture.Row]) -> SourceQuickFilterPolicy.Index
 
 private func checkQueries(_ fixture: SearchFixture, _ rows: [SearchFixture.Row], _ failures: inout Failures) {
     let index = index(rows)
+    for (text, summary) in [
+        (" --- ", ""),
+        ("Dölby Vision 2160p Kes kes", "(dv or dovi or dolbyvision) and (4k or 2160 or 2160p) and kes…"),
+        ("HDR10", "(hdr10 or hdr10plus)"), ("hdr10+", "hdr10plus…"),
+        ("a b c d e", "a… and b… and c… +2"),
+        (String(repeating: "a", count: 200), String(repeating: "a", count: 24) + "…"),
+    ] {
+        failures.check(text, "explanation", SourceSearch.Query(text).explanation, summary)
+    }
     let documents = rows.map { row in
         SourceSearch.document(addon: row.addon, stream: row.stream,
                               qualityLabel: StreamRanking.qualityLabel(row.stream),
@@ -124,6 +133,12 @@ private func checkSelection(_ rows: [SearchFixture.Row], _ failures: inout Failu
     var session = SourceQuickFilterPolicy.Session()
     session.install(index, resetSelection: true, cachedHashes: [], cachedUsenetURLs: [])
     session.select(Selection(range: .dv, search: .init("atmos")), cachedHashes: [], cachedUsenetURLs: [])
+    failures.check("session", "first query defers missing documents", session.isPreparing, true)
+    let searched = index.prepared(for: session.selection, reportedTags: { _ in
+        preconditionFailure("an indexed chip result must not reparse reported tags")
+    })!
+    session.install(searched, resetSelection: false, cachedHashes: [], cachedUsenetURLs: [])
+    failures.check("session", "prepared query", session.isPreparing, false)
     failures.check("session", "search and range", session.groups.map(\.id),
                    ["r01-lantern-4k-remux", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"].filter { id in rows.contains { $0.id == id } })
     session.install(index, resetSelection: false, cachedHashes: [], cachedUsenetURLs: [])

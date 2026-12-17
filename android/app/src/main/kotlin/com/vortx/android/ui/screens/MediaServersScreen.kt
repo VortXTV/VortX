@@ -48,6 +48,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.engine.ServerEditionHistory
 import com.vortx.android.engine.ServerEditionTrial
 import com.vortx.android.mediaserver.serverProfileEligible
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -78,7 +79,9 @@ import com.vortx.android.ui.theme.vortxGlassRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -173,14 +176,28 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
                 Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger))
             }
 
-            if (adding == null && servers.any { !it.needsReauth && it.id !in refused }) {
-                ServerEditionSwitch(viewer, boundary)
+            if (adding == null) {
+                val hasServer = servers.any { !it.needsReauth && it.id !in refused }
+                val posters by MediaServerRepository.homePosters.collectAsState()
+                ServerEditionRow(
+                    title = "Look up server posters on Home",
+                    detail = "Use Cinemeta for posters by IMDb ID. Turn this off to keep server titles without poster lookups.",
+                    checked = posters.enabled,
+                    enabled = hasServer,
+                ) { MediaServerRepository.setHomePosters(viewer, boundary, it) }
+                ServerEditionSwitch(viewer, boundary, hasServer)
             }
 
             servers.forEach { record ->
                 ServerCard(
                     record = record,
                     refusal = refused[record.id],
+                    watchSetting = {
+                        if (record.kind == MediaServerKind.JELLYFIN && !record.needsReauth &&
+                            record.id !in refused && adding == null) {
+                            ServerWatchSwitch(viewer, boundary, record)
+                        }
+                    },
                     onBrowse = if (adding != null || record.needsReauth || record.id in refused) null else ({
                         val native = (appContext as? com.vortx.android.VortXApplication)?.catalogRepository as?
                             com.vortx.android.engine.NativeCatalogRepository
@@ -246,19 +263,69 @@ private fun serverEditionPermission(
 }
 
 @Composable
-private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long) {
+private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long, hasServer: Boolean) {
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return
-    val mount = ProfileStore.sharedOrNull()?.pickerRoster?.value?.mount ?: return
+    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return
+    val mount = roster.mount
     val permission = remember(viewer, boundary, mount) {
         serverEditionPermission(app, viewer, boundary, WeakReference(mount))
     }
     val trial = ServerEditionTrial.local
     // Capture the rendered identity. A queued click must not read a newer choice from the delegate.
     val expected = trial.state.collectAsState().value
-    val checked = trial.checked(expected)
-    val enabled = expected.available && permission(null)
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun current() = scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+        viewer.current() && permission(roster.activeID) && trial.state.value === expected
+    val history = MediaServerRepository.editionHistory
+    val account = remember(roster) { runCatching { "account.${UUID.fromString(roster.account.id)}" }.getOrNull() }
+    var busy by remember(permission, roster) { mutableStateOf(history != null && account != null) }
+    var grant by remember(permission, roster) { mutableStateOf<ServerEditionHistory.Grant?>(null) }
+    var failed by remember(permission, roster) { mutableStateOf(false) }
+    if (history != null && account != null) {
+        LaunchedEffect(permission, roster) {
+            grant = withContext(Dispatchers.IO) { history.grant(account, roster.activeID) }
+            busy = false
+        }
+        val rendered = grant
+        if (!hasServer && rendered == null) return
+        ServerEditionRow(
+            "Remember server versions on this device",
+            if (failed) "Couldn’t update this setting. Try again."
+            else "Save this profile’s chosen file and resume point across app restarts. Turning this off clears them.",
+            checked = rendered != null,
+            enabled = !busy && (expected.available || rendered != null) && permission(roster.activeID),
+        ) { next ->
+            if (!busy && current() && (expected.available || !next)) {
+                busy = true
+                scope.launch {
+                    failed = !withContext(Dispatchers.IO) {
+                        history.change(account, roster.activeID, rendered, next) {
+                            scope.isActive && permission(roster.activeID) && trial.state.value === expected
+                        }
+                    }
+                    if (!failed && next) trial.change(expected, null)
+                    grant = withContext(Dispatchers.IO) { history.grant(account, roster.activeID) }
+                    busy = false
+                }
+            }
+        }
+    }
+    if (grant == null && hasServer) {
+        ServerEditionRow(
+            stringResource(R.string.server_edition_resume_title),
+            stringResource(if (expected.available) R.string.server_edition_resume_detail
+                else R.string.server_edition_resume_unavailable),
+            checked = trial.checked(expected), enabled = !busy && expected.available && permission(null),
+        ) { next ->
+            if (!busy && current()) trial.change(expected, if (next) permission else null)
+        }
+    }
+}
+
+@Composable
+private fun ServerEditionRow(title: String, detail: String, checked: Boolean, enabled: Boolean,
+                             onCheckedChange: (Boolean) -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val colors = VortXTheme.colors
     Row(
@@ -267,23 +334,14 @@ private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long) {
             .onFocusChanged { focused = it.isFocused }
             .vortxGlassRow(focused = focused)
             .then(if (focused) Modifier.border(2.dp, colors.accent, VortXShapes.card) else Modifier)
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch) { next ->
-                if (scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-                    viewer.current() && permission(null)) {
-                    trial.change(expected, if (next) permission else null)
-                }
-            }
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(VortXTheme.spacing.md),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.server_edition_resume_title), style = VortXTheme.type.cardTitle)
-            Text(
-                stringResource(if (expected.available) R.string.server_edition_resume_detail
-                    else R.string.server_edition_resume_unavailable),
-                style = VortXTheme.type.label.copy(color = colors.textSecondary),
-            )
+            Text(title, style = VortXTheme.type.cardTitle)
+            Text(detail, style = VortXTheme.type.label.copy(color = colors.textSecondary))
         }
         Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
@@ -307,7 +365,37 @@ private fun AddSection(hasServers: Boolean, onPick: (MediaServerKind) -> Unit) {
 }
 
 @Composable
-private fun ServerCard(record: MediaServerRecord, refusal: Int?, onBrowse: (() -> Unit)?, onRemove: () -> Boolean) {
+private fun ServerWatchSwitch(viewer: ServerSettingsViewer, boundary: Long, record: MediaServerRecord) {
+    val preference = remember(viewer, boundary, record) {
+        MediaServerRepository.watchPreference(record.id, viewer, boundary)
+    } ?: return
+    var grant by remember(preference) { mutableStateOf(preference.grant()) }
+    val shown = grant
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+            .vortxGlassRow(focused = focused)
+            .toggleable(value = shown != null, role = Role.Switch) { enabled ->
+                if (scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && viewer.current()) {
+                    grant = preference.change(shown, enabled)
+                }
+            }.padding(VortXTheme.spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Sync watched status", style = VortXTheme.type.cardTitle)
+            Text("While you play a matching file, sync watched and unwatched changes both ways for this profile on this device. Resume positions stay separate.",
+                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+        }
+        Switch(checked = shown != null, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun ServerCard(record: MediaServerRecord, refusal: Int?, watchSetting: @Composable () -> Unit,
+                       onBrowse: (() -> Unit)?, onRemove: () -> Boolean) {
     val colors = VortXTheme.colors
     var confirmRemove by remember { mutableStateOf(false) }
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -331,6 +419,7 @@ private fun ServerCard(record: MediaServerRecord, refusal: Int?, onBrowse: (() -
             } else if (record.needsReauth || refusal == 401) {
                 Text("Sign in again to use this server.", style = VortXTheme.type.label.copy(color = colors.danger))
             }
+            watchSetting()
             if (confirmRemove) {
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Chip(

@@ -14,15 +14,15 @@ import UIKit
         let owner: UUID
         let url: URL
         let title: String
-        let position: Double
-        let duration: Double
-        let paused: Bool
+        let episode: GoogleCastEpisode?
+        let transport: () -> (position: Double, duration: Double, paused: Bool)?
         let torrent: Bool
         let selectedServer: URL?
         let nativeBase: URL?
         let isCurrent: () -> Bool
         let caption: GoogleCastCaptionPolicy.Selection
         let currentCaption: () -> GoogleCastCaptionPolicy.Selection
+        let preview: InfuseSelectedCaption?
         let takeOver: () -> Void
         let progress: (Double, Double) -> Void
         let returnLocal: (Double, Bool) -> Void
@@ -38,6 +38,8 @@ import UIKit
         var message: String?
         var caption = GoogleCastCaptionPolicy.Action.off
         var choosingCaption = false
+        var approval: GoogleCastLoadApproval?
+        var verifyingPreview = false
     }
     @Published private(set) var state = State()
     private var item: Item?
@@ -45,6 +47,9 @@ import UIKit
     private var client: GCKRemoteMediaClient?
     private var bindingGeneration = UUID()
     private var captionRequest: GCKRequest?
+    private static let publicTrackID = 1
+    private var sharedAddress: String?
+    private var allowsCaptions = false
     private var captionDeadline: TimeInterval?
     private var loadRequest: GCKRequest?
     private var loadRequestBinding: UUID?
@@ -142,7 +147,10 @@ import UIKit
             do {
                 let probe = CastMediaProbe(selectedServer: item.selectedServer, torrent: item.torrent,
                                            localTorrentBase: item.nativeBase)
-                var (url, type) = try await probe.prepare(item.url)
+                let (prepared, mime, allowsCaptions) = try await probe.prepare(item.url) { [weak self] in
+                    self?.generation == generation && self?.item?.isCurrent() == true
+                }
+                var url = prepared, type = mime
                 try Task.checkCancellation()
                 guard self.generation == generation, item.isCurrent() else { return }
                 if let nativeBase = item.nativeBase {
@@ -153,12 +161,13 @@ import UIKit
                     guard self.generation == generation, item.isCurrent() else { relay.stop(); return }
                 }
                 self.preparedURL = url; self.preparedType = type
-                if let session = GCKCastContext.sharedInstance().sessionManager.currentCastSession {
-                    self.bind(session); self.loadExplicitItem()
+                self.allowsCaptions = allowsCaptions
+                if let session = GCKCastContext.sharedInstance().sessionManager.currentCastSession,
+                   self.pendingSession == nil || self.pendingSession === session {
+                    self.bind(session); self.offerLoad()
                 }
-                // The supplied GCKUICastButton already owns the permission/device picker action.
-                // If it is still choosing, didStart binds the session once selection completes. If
-                // selection finished before preflight, currentCastSession above loads it now.
+                // Discovery can return an already connected device. Only the named
+                // receiver confirmation below authorises a load, even in that case.
             } catch is CancellationError {
                 if self.generation == generation { self.finish(resumeLocal: false, stopReceiver: false, message: nil) }
             } catch {
@@ -177,6 +186,8 @@ import UIKit
         // the preceding binding, while successful ACKs retain their existing pause-generation fence.
         clearCaptionRequest()
         bindingGeneration = UUID()
+        state.approval = nil
+        state.verifyingPreview = false
         pendingSession = nil; resumeCandidate = nil
         policy.resume()
         if client !== session.remoteMediaClient {
@@ -187,21 +198,102 @@ import UIKit
         boundSession = session
         state.device = session.device.friendlyName ?? "Google Cast"
     }
-    private func loadExplicitItem() {
-        guard !loadIssued, let item, item.isCurrent(), let url = preparedURL, let type = preparedType, let client else { return }
-        let metadata = GCKMediaMetadata(metadataType: .movie)
+    private func canSendVideo(to session: GCKCastSession) -> Bool {
+        let device = session.device
+        return GoogleCastFormatPolicy.canSendVideo(audioOut: device.hasCapabilities(.audioOut),
+                                                   videoOut: device.hasCapabilities(.videoOut))
+    }
+
+    private func offerLoad() {
+        guard !loadIssued, let item, item.isCurrent(), preparedURL != nil, preparedType != nil,
+              let session = boundSession, let client, session.remoteMediaClient === client,
+              session === GCKCastContext.sharedInstance().sessionManager.currentCastSession else { return }
+        guard canSendVideo(to: session) else {
+            finish(resumeLocal: false, stopReceiver: false,
+                   message: "This device only supports audio. Choose a TV or another video receiver.")
+            return
+        }
+        let preview = item.preview.flatMap { choice -> UUID? in
+            guard allowsCaptions, choice.proof.allowsCast, choice.proof.usable(at: Date().timeIntervalSinceReferenceDate),
+                  item.caption == .shared(choice.id), item.currentCaption() == item.caption else { return nil }
+            return choice.id
+        }
+        state.approval = .init(owner: item.owner, binding: bindingGeneration, preview: preview)
+    }
+
+    private func permitsLoad(_ approval: GoogleCastLoadApproval, sharing: Bool) -> Bool {
+        guard !loadIssued, state.approval == approval, let item, item.isCurrent(), let session = boundSession,
+              let client, let loadDeadline, Date() < loadDeadline, UIApplication.shared.applicationState == .active
+        else { return false }
+        let selected: UUID?
+        if case let .shared(id) = item.currentCaption() { selected = id } else { selected = nil }
+        return canSendVideo(to: session) && approval.permits(owner: item.owner, binding: bindingGeneration,
+            currentSession: session === GCKCastContext.sharedInstance().sessionManager.currentCastSession,
+            currentClient: session.remoteMediaClient === client, selected: selected, sharing: sharing)
+    }
+
+    func confirmLoad(_ approval: GoogleCastLoadApproval, sharing: Bool) {
+        guard state.approval == approval, !state.verifyingPreview else { return }
+        guard permitsLoad(approval, sharing: sharing) else { retire(); return }
+        guard sharing else { loadExplicitItem(approval, subtitle: nil); return }
+        guard let preview = item?.preview, preview.id == approval.preview, allowsCaptions else { retire(); return }
+        state.verifyingPreview = true
+        preparation = Task { [weak self] in
+            guard let self else { return }
+            let subtitle = await preview.release(consent: true, current: {
+                self.permitsLoad(approval, sharing: true)
+            }, forCast: true)
+            guard !Task.isCancelled, self.state.approval == approval else { return }
+            guard let subtitle, self.permitsLoad(approval, sharing: true) else {
+                self.finish(resumeLocal: false, stopReceiver: false,
+                            message: "The receiver or selected subtitles changed. Nothing was sent. Choose Cast again.")
+                return
+            }
+            self.loadExplicitItem(approval, subtitle: subtitle)
+        }
+    }
+
+    func cancelLoad(_ approval: GoogleCastLoadApproval) {
+        guard state.approval == approval else { return }
+        retire()
+    }
+
+    private func loadExplicitItem(_ approval: GoogleCastLoadApproval, subtitle: ExternalSubtitle?) {
+        guard permitsLoad(approval, sharing: subtitle != nil), let item, let transport = item.transport(),
+              let url = preparedURL, let type = preparedType, let client else { retire(); return }
+        let metadata = GCKMediaMetadata(metadataType: item.episode == nil ? .movie : .tvShow)
         metadata.setString(item.title, forKey: kGCKMetadataKeyTitle)
-        // No artwork/subtitle URLs are implicitly exported; each can contain separate private or local data.
+        if let season = item.episode?.season { metadata.setInteger(season, forKey: kGCKMetadataKeySeasonNumber) }
+        if let episode = item.episode?.episode { metadata.setInteger(episode, forKey: kGCKMetadataKeyEpisodeNumber) }
+        // No artwork, provider tracks or local files are exported.
         let media = GCKMediaInformationBuilder(contentURL: url)
         media.streamType = .buffered; media.contentType = type; media.metadata = metadata
         media.customData = ["vortxLoad": item.owner.uuidString]
         let options = GCKMediaLoadOptions()
-        options.playPosition = item.position.isFinite ? min(604800, max(0, item.position)) : 0
-        options.autoplay = !item.paused
-        policy.begin(owner: item.owner, position: options.playPosition, duration: item.duration)
-        loadPauseGeneration = policy.requestPaused(item.paused)
-        state.position = policy.confirmedPosition; state.duration = policy.duration; state.paused = item.paused
+        if let subtitle {
+            guard let preview = item.preview, preview.proof.allowsCast, subtitle.url == preview.proof.url,
+                  subtitle.isFresh(at: Date().timeIntervalSinceReferenceDate),
+                  let track = GCKMediaTrack(identifier: Self.publicTrackID, contentIdentifier: subtitle.url.absoluteString,
+                      contentType: "text/vtt", type: .text, textSubtype: .subtitles, name: "Selected captions",
+                      languageCode: preview.proof.language, customData: nil) else {
+                finish(resumeLocal: false, stopReceiver: false, message: "Could not share these captions. Choose Cast again.")
+                return
+            }
+            sharedAddress = subtitle.url.absoluteString
+            media.mediaTracks = [track]
+            options.activeTrackIDs = [NSNumber(value: Self.publicTrackID)]
+        }
+        options.playPosition = transport.position.isFinite ? min(604800, max(0, transport.position)) : 0
+        // Keep the receiver silent while its caption catalog catches up with the video.
+        options.autoplay = !transport.paused && subtitle == nil
+        policy.begin(owner: item.owner, position: options.playPosition, duration: transport.duration,
+                     sharingCaption: subtitle != nil)
+        loadPauseGeneration = policy.requestPaused(!options.autoplay)
+        state.position = policy.confirmedPosition; state.duration = policy.duration; state.paused = transport.paused
+        guard permitsLoad(approval, sharing: subtitle != nil) else { retire(); return }
         loadIssued = true
+        state.approval = nil; state.verifyingPreview = false
+        loadDeadline = Date().addingTimeInterval(GoogleCastStartPolicy.loadTimeout)
         let requestBinding = bindingGeneration
         let request = client.loadMedia(media.build(), with: options)
         loadRequest = request; loadRequestBinding = requestBinding; request.delegate = self
@@ -221,6 +313,10 @@ import UIKit
         transportRequestBinding = requestBinding
         transportRequest?.delegate = self
     }
+    func seek(by seconds: Double) {
+        guard let target = policy.relativeTarget(by: seconds) else { return }
+        seek(to: target)
+    }
     func seek(to position: Double) {
         guard let client = currentCommandClient(), policy.seek(position) else { return }
         let options = GCKMediaSeekOptions(); options.interval = policy.resumePosition
@@ -229,7 +325,11 @@ import UIKit
         // Do not persist the requested target as observed receiver progress.
     }
     private func currentCommandClient() -> GCKRemoteMediaClient? {
-        guard state.owned, let item, item.isCurrent(), let session = boundSession,
+        guard state.owned else { return nil }
+        return clientForCurrentLoad()
+    }
+    private func clientForCurrentLoad() -> GCKRemoteMediaClient? {
+        guard loadIssued, let item, item.isCurrent(), let session = boundSession,
               let client, let status = client.mediaStatus,
               [.playing, .paused, .buffering].contains(status.playerState),
               policy.permitsReceiverCommand(
@@ -238,8 +338,7 @@ import UIKit
                 onBoundClient: session.remoteMediaClient === client) else { return nil }
         return client
     }
-    // Receiver-native captions need no sidecar fetch. Preserve active audio/video and never
-    // send subtitle metadata, even if a local add-on happens to have the same language.
+    // A shared file is active only after the receiver echoes the exact track in this load.
     private func captionAction(_ item: Item, status: GCKMediaStatus,
                                current: GoogleCastCaptionPolicy.Selection) -> GoogleCastCaptionPolicy.Action {
         guard current != .off else { return .off }
@@ -247,6 +346,11 @@ import UIKit
               let active = status.activeTrackIDs, active.count <= tracks.count,
               active.allSatisfy({ NSNumber(value: $0.intValue) == $0 }) else { return .unavailable }
         let catalog = tracks.map { track -> GoogleCastCaptionPolicy.Track in
+            if let sharedAddress, track.identifier == Self.publicTrackID,
+               track.type == .text, track.textSubtype == .subtitles, track.contentType == "text/vtt",
+               track.contentIdentifier == sharedAddress {
+                return .init(id: track.identifier, kind: .shared)
+            }
             let nativeCaption = (track.textSubtype == .subtitles || track.textSubtype == .captions)
                 && (track.contentIdentifier?.isEmpty ?? true)
             return .init(id: track.identifier, kind: track.type != .text ? .other : nativeCaption ? .caption : .text,
@@ -284,9 +388,49 @@ import UIKit
     }
 
     func stopCasting() { finish(resumeLocal: true, stopReceiver: true, message: nil) }
+    private func rejectSharedLoad() {
+        finish(resumeLocal: false, stopReceiver: true,
+               message: "The receiver did not confirm the selected captions and playback position. Playback stays on this device.")
+    }
+    private func finishUnconfirmedCaption(at uptime: TimeInterval) -> Bool {
+        guard let deadline = policy.initialCaptionDeadline, let item else { return false }
+        let changed = policy.initialCaptionPaused.map { item.transport()?.paused != $0 } == true
+        guard changed || uptime >= deadline || item.currentCaption() != item.caption ||
+              loadDeadline.map({ Date() >= $0 }) == true else { return false }
+        rejectSharedLoad()
+        return true
+    }
+    private func sharedLoadReady(_ caption: GoogleCastCaptionPolicy.Action, item: Item, status: GCKMediaStatus,
+                                 client: GCKRemoteMediaClient, at uptime: TimeInterval) -> Bool {
+        guard policy.initialCaptionDeadline != nil else { return true }
+        guard let local = item.transport() else { rejectSharedLoad(); return false }
+        switch policy.initialCaptionStep(caption, localPosition: local.position, localPaused: local.paused,
+            receiverPosition: client.approximateStreamPosition(), receiverPaused: status.playerState == .paused, at: uptime) {
+        case .wait: return false
+        case .transfer: return true
+        case .reject: rejectSharedLoad(); return false
+        case let .align(position, paused):
+            guard clientForCurrentLoad() === client, let current = client.mediaStatus, current.playerState == .paused,
+                  captionAction(item, status: current, current: item.currentCaption()) == .active else {
+                rejectSharedLoad()
+                return false
+            }
+            let options = GCKMediaSeekOptions()
+            options.interval = position
+            options.resumeState = paused ? .pause : .play
+            transportPauseGeneration = policy.requestPaused(paused)
+            pauseAckStatusSequence = nil
+            let requestBinding = bindingGeneration
+            transportRequest = client.seek(with: options)
+            transportRequestBinding = requestBinding
+            transportRequest?.delegate = self
+            return false
+        }
+    }
     private func finishExpiredReconnect(at uptime: TimeInterval) -> Bool {
         guard policy.reconnectExpired(at: uptime) else { return false }
-        finish(resumeLocal: true, stopReceiver: false,
+        // A delayed resume callback can run ahead of the timer while a staged Play is in flight.
+        finish(resumeLocal: true, stopReceiver: policy.initialCaptionDeadline != nil,
                message: "The resumed receiver did not confirm this video. Continuing locally.")
         return true
     }
@@ -307,9 +451,10 @@ import UIKit
         let uptime = ProcessInfo.processInfo.systemUptime
         // Expiry wins even when a matching status arrives on this same tick. Weak candidate loss
         // and repeated callbacks cannot extend the policy's original monotonic attempt.
-        if finishExpiredReconnect(at: uptime) { return }
+        if finishUnconfirmedCaption(at: uptime) || finishExpiredReconnect(at: uptime) { return }
         bindResumedCandidate(at: uptime)
         if !receivedPlayableState, let deadline = loadDeadline, Date() >= deadline {
+            if state.approval != nil { retire(); return }
             let message = GoogleCastStartPolicy.timeout(
                 attemptedConnection: pendingSession != nil || boundSession != nil, loadIssued: loadIssued)
             finish(resumeLocal: true, stopReceiver: true, message: message)
@@ -349,13 +494,16 @@ import UIKit
             return
         }
         guard [.playing, .paused, .buffering].contains(status.playerState) else { return }
+        let caption = captionAction(item, status: status, current: item.currentCaption())
         if !state.owned {
+            let uptime = ProcessInfo.processInfo.systemUptime
             guard GoogleCastStartPolicy.canTransfer(playing: status.playerState == .playing,
-                paused: status.playerState == .paused, currentReceipt: policy.owner == item.owner) else { return }
+                paused: status.playerState == .paused, currentReceipt: policy.owner == item.owner),
+                !finishUnconfirmedCaption(at: uptime),
+                sharedLoadReady(caption, item: item, status: status, client: client, at: uptime) else { return }
             state.owned = true; state.connecting = false
             item.takeOver()
         }
-        let caption = captionAction(item, status: status, current: item.currentCaption())
         if state.caption != caption { state.caption = caption }
         if state.choosingCaption, caption == .active || caption == .off || caption == .unavailable {
             clearCaptionRequest()
@@ -382,7 +530,8 @@ import UIKit
         let returnPlaying = playLocally ?? !(policy.pendingPaused ?? state.paused)
         let currentSession = GCKCastContext.sharedInstance().sessionManager.currentCastSession
         let echoedOwner = (client?.mediaStatus?.mediaInformation?.customData as? [String: Any])?["vortxLoad"] as? String
-        let mayStopReceiver = loadIssued && boundSession === currentSession && echoedOwner == oldItem?.owner.uuidString
+        let mayStopReceiver = loadIssued && boundSession === currentSession && client != nil
+            && currentSession?.remoteMediaClient === client && echoedOwner == oldItem?.owner.uuidString
         // Before a receiver echoes our load, cancel the local request. A session whose media has been
         // replaced by another sender never grants us authority to stop that sender's new media.
         generation = UUID(); preparation?.cancel(); preparation = nil
@@ -392,7 +541,8 @@ import UIKit
         // through that exact session's client. It must never stop replacement media from another sender.
         let retirementSession = resumeCandidate ?? boundSession
         let retirementClient = resumeCandidate?.remoteMediaClient ?? client
-        if stopReceiver, loadIssued, (!owned && !mayStopReceiver) || resumeCandidate != nil,
+        let watchLateEcho = !owned && (!mayStopReceiver || policy.initialCaptionPaused == false)
+        if stopReceiver, loadIssued, watchLateEcho || resumeCandidate != nil,
            let oldItem, let retirementSession, let retirementClient {
             if client !== retirementClient, !retiredLoads.values.contains(where: { $0.client === retirementClient }) { retirementClient.add(self) }
             retiredLoads[oldItem.owner] = RetiredLoad(session: retirementSession, client: retirementClient,
@@ -403,6 +553,7 @@ import UIKit
         retireRequestCallbacks()
         boundSession = nil; pendingSession = nil; resumeCandidate = nil
         item = nil; preparedURL = nil; preparedType = nil; loadIssued = false; receivedPlayableState = false; seekingUntil = nil
+        sharedAddress = nil; allowsCaptions = false
         loadDeadline = nil
         policy.retire(); state = State(message: message)
         if stopReceiver, mayStopReceiver { GCKCastContext.sharedInstance().sessionManager.endSessionAndStopCasting(true) }
@@ -423,6 +574,7 @@ import UIKit
         loadPauseGeneration = nil; transportPauseGeneration = nil; pauseAckStatusSequence = nil
         previousLoad?.delegate = nil; previousTransport?.delegate = nil
         previousLoad?.cancel()
+        if !state.owned { previousTransport?.cancel() }
     }
     func requestDidComplete(_ request: GCKRequest) {
         if loadRequest === request {
@@ -458,7 +610,9 @@ import UIKit
             if Date() >= retired.expires || owner == retired.owner.uuidString && status?.playerState == .idle {
                 retiredLoads.removeValue(forKey: key)
                 if client !== retired.client, !retiredLoads.values.contains(where: { $0.client === retired.client }) { retired.client.remove(self) }
-            } else if owner == retired.owner.uuidString, Date() >= retired.nextStopAttempt {
+            } else if owner == retired.owner.uuidString, Date() >= retired.nextStopAttempt,
+                      retired.session === GCKCastContext.sharedInstance().sessionManager.currentCastSession,
+                      retired.session.remoteMediaClient === retired.client {
                 retired.client.stop()
                 retired.nextStopAttempt = Date().addingTimeInterval(5)
                 retiredLoads[key] = retired
@@ -472,14 +626,16 @@ import UIKit
     }
     func sessionManager(_ sessionManager: GCKSessionManager, willStart session: GCKSession) {
         guard item?.isCurrent() == true, !loadIssued else { return }
+        state.approval = nil; state.verifyingPreview = false
         pendingSession = session
     }
     func sessionManager(_ sessionManager: GCKSessionManager, didStart session: GCKSession) {
         guard !loadIssued, let session = session as? GCKCastSession, session === sessionManager.currentCastSession,
               pendingSession == nil || pendingSession === session, item?.isCurrent() == true else { return }
-        bind(session); loadExplicitItem()
+        bind(session); offerLoad()
     }
     func sessionManager(_ sessionManager: GCKSessionManager, willResume session: GCKSession) {
+        if !loadIssued, state.approval != nil { retire(); return }
         guard loadIssued, let session = session as? GCKCastSession, item?.isCurrent() == true else { return }
         // This is an actual GCKSessionManagerListener callback. Tracking the attempt grants no media
         // authority: didResume readiness and the echoed load UUID are both required before bind.
@@ -487,6 +643,7 @@ import UIKit
         state.suspended = true; policy.suspend(at: ProcessInfo.processInfo.systemUptime)
     }
     func sessionManager(_ sessionManager: GCKSessionManager, didResume session: GCKSession) {
+        if !loadIssued, state.approval != nil { retire(); return }
         guard loadIssued, let session = session as? GCKCastSession, session === sessionManager.currentCastSession,
               let item, item.isCurrent() else { return }
         let resumedClient = session.remoteMediaClient
@@ -506,6 +663,7 @@ import UIKit
         // Resume observes the matching receipt; it never reloads from a stale local playhead.
     }
     func sessionManager(_ sessionManager: GCKSessionManager, didSuspend session: GCKSession, with reason: GCKConnectionSuspendReason) {
+        if !loadIssued, session === boundSession { retire(); return }
         guard loadIssued, session === boundSession else { return }
         state.suspended = true; policy.suspend(at: ProcessInfo.processInfo.systemUptime)
     }

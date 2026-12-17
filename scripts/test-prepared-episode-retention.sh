@@ -52,3 +52,20 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   app/SourcesShared/PreparedEpisodePickStore.swift \
   "$test_dir/PendingStart.swift" -o "$test_dir/pending-start"
 "$test_dir/pending-start"
+
+# Compile the prepared player and overlay reads with distinct in-memory positions.
+{
+  cat app/Tests/PreparedEpisodeResumeTests.swift
+  echo 'private extension Player {'
+  sed -n '/^    private func localPreparedResumeOffset(/,/^    }$/p' app/SourcesTV/TVPlayerView.swift
+  echo '}'
+  echo 'private extension ProfileStore {'
+  sed -n '/^    func resumeOffset(for meta: PlaybackMeta)/,/^    }$/p' app/SourcesShared/Profiles.swift
+  echo '}'
+  echo 'private enum EpisodePlaybackIdentity {'
+  sed -n '/^    static func savedResumeTargetsDifferentEpisode(/,/^    }$/p' app/SourcesShared/CoreModels.swift
+  echo '}'
+} > "$test_dir/PreparedResume.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+  "$test_dir/PreparedResume.swift" -o "$test_dir/prepared-resume"
+"$test_dir/prepared-resume"

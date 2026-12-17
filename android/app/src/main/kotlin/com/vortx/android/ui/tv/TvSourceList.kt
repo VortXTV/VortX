@@ -6,6 +6,7 @@ import com.vortx.android.ui.badges.LocalBadgeArt
 import com.vortx.android.ui.badges.SourceBadge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +45,8 @@ import com.vortx.android.debrid.TorBoxWaitRow
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.usenet.RepairOptIn
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
@@ -76,7 +79,6 @@ import androidx.tv.material3.Surface
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
-import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.SourceSearchQuery
@@ -87,12 +89,13 @@ import com.vortx.android.sources.SourcePressKey
 import com.vortx.android.ui.components.AnimeReleasePicker
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
-import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
+import com.vortx.android.ui.components.rememberSourceCountRevision
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -227,16 +230,17 @@ private fun TvSourceListContent(
     val appContext = LocalContext.current.applicationContext
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
-    val facetIndex = remember(groups) { SourceQuickFilterIndex(groups, ::sourceSearchFacts) }
-    val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
-        facetIndex.matchingGroups(quickFilters, currentCacheRevision)
-    }
+    val facetIndex = rememberSourceFilterSession(quickFilterScope, groups, currentCacheRevision)
+    val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+    val matches = result.orEmpty()
     var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
-    val copies = remember(matches) { serverCopyGroups(matches) }
+    val copies = remember(facetIndex, matches) { serverCopyGroups(matches) }
     val serverCount = copies.sumOf { it.streams.size }
-    val listed = if (serverOnly) copies else matches
-    val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
-    val facetGroups = library?.filter?.displayed(listed) ?: listed
+    val listed = if (serverOnly) copies else result
+    val library = if (serverOnly) null else key(facetIndex) {
+        rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+    }
+    val facetGroups = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.
     var jumpGroupKey by remember { mutableStateOf<String?>(null) }
@@ -309,12 +313,14 @@ private fun TvSourceListContent(
     // A late section jump adds at most one 40-row window to the normal global render budget.
     val window = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { rows ->
         val sorted = tvSortedStreamsInGroup(rows, sort)
-        animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
+        val ordered = animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
+        library?.filter?.promote(ordered) ?: ordered
     }
     val items = if (serverOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
     val firstRow = items.firstOrNull { it is TvSourceItem.Row } as? TvSourceItem.Row
-    val preview = remember(firstRow, reading) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
+    val countRevision = rememberSourceCountRevision(currentCacheRevision)
+    val preview = remember(firstRow, reading, countRevision) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
     SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = preview?.second)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
         if (groupKeys[index] in collapsed) 0 else group.streams.size
@@ -381,6 +387,7 @@ private fun TvSourceListContent(
             }
             TvSourceControlsRow(
                 groups = groups,
+                comparisonGroups = facetGroups,
                 anime = anime?.takeUnless { resolving || serverOnly },
                 sort = sort,
                 onSortChange = onSortChange,
@@ -404,14 +411,15 @@ private fun TvSourceListContent(
                 },
             )
         }
-        Text(
+        if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        else Text(
             text = (if (serverOnly) "Server copies" else "List filters") +
                 " · $facetCount of $total sources · $shownRows of $expandableTotal shown. Range/codec are provider-reported; " +
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
-        library?.let { it.filter.Control(it.check, tv = true, onManual = onLibraryCheck) }
-        if (facetCount == 0) Text(
+        library?.let { it.filter.Control(tv = true, visible = listed != null, onManual = onLibraryCheck) }
+        if (result != null && facetCount == 0) Text(
             text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
             else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
             else "No sources match these list filters. Choose All or Reset list filters.",
@@ -420,7 +428,7 @@ private fun TvSourceListContent(
         // These tabs scroll to a section in the complete ordered list; selecting an add-on never filters
         // away its neighbors or changes the user's installed add-on order.
         val sections = if (serverOnly) copies.count { it.streams.isNotEmpty() } else groups.size
-        if (sections > 1) {
+        if (result != null && sections > 1) {
             TvSourceSectionTabs(
                 groups = facetGroups,
                 serverOnly = serverOnly,
@@ -433,10 +441,11 @@ private fun TvSourceListContent(
         TvSourceResultsList(
             items = items,
             animeMatches = anime?.matches,
+            countRevision = countRevision,
             preview = preview,
             releases = releases,
             listState = listState,
-            total = facetCount,
+            total = facetCount.takeIf { result != null },
             best = best.takeUnless { serverOnly },
             resolving = resolving,
             failure = failure,
@@ -458,6 +467,9 @@ private fun TvSourceListContent(
             onPlay = onPlay,
             onPlayWithEngine = onPlayWithEngine,
             onDownload = onDownload,
+            onRecover = libraryModel?.let { model ->
+                { source -> if (onLibraryCheck()) model.offerRecovery(source) }
+            },
             onPin = onPin,
             onUnpin = onUnpin,
             modifier = Modifier.fillMaxWidth().weight(1f),
@@ -498,10 +510,11 @@ private fun TvSourceSectionTabs(
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
     animeMatches: AnimeReleaseMatches?,
+    countRevision: Any,
     preview: Pair<TvSourceItem.Row, SourceRowFacts>?,
     releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
-    total: Int,
+    total: Int?,
     best: StreamSource?,
     resolving: Boolean,
     failure: String?,
@@ -521,6 +534,7 @@ private fun TvSourceResultsList(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    onRecover: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     modifier: Modifier,
@@ -564,7 +578,7 @@ private fun TvSourceResultsList(
     ) {
         item(key = "sources-count") {
             Text(
-                text = "Sources · $total",
+                text = if (total == null) stringResource(R.string.player_sources) else "Sources · $total",
                 style = VortXTheme.type.sectionTitle,
                 modifier = Modifier.padding(bottom = VortXTheme.spacing.xs),
             )
@@ -624,14 +638,16 @@ private fun TvSourceResultsList(
                 is TvSourceItem.Row -> {
                     val menuKey = tvSourceRowId(entry)
                     val pinned = pin.resolved
-                        ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
+                        ?.let { SourcePinStore.matches(entry.source, entry.pinOrigin, it) } == true
                     Column(modifier = if (reveal?.first == i && reveal?.second == entry.groupKey) Modifier.focusRequester(revealFocus) else Modifier,
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
+                            countRevision = countRevision,
                             previewFacts = preview?.takeIf { it.first == entry }?.second,
                             release = StreamRanking.releaseLabel(entry.source, releases) ?: animeMatches?.label(entry.source),
                             pinned = pinned,
+                            canPin = entry.pinOrigin != null,
                             resolving = resolving,
                             pin = pin,
                             entryNoun = entryNoun,
@@ -642,6 +658,7 @@ private fun TvSourceResultsList(
                             onPlay = { pressed(menuKey, it); onPlay(it) },
                             onPlayWithEngine = { source, engine -> pressed(menuKey, source); onPlayWithEngine(source, engine) },
                             onDownload = onDownload,
+                            onRecover = onRecover,
                             onPin = onPin,
                             onUnpin = onUnpin,
                             onFocused = onFocused,
@@ -856,6 +873,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
 @Composable
 private fun TvSourceControlsRow(
     groups: List<StreamGroup>,
+    comparisonGroups: List<StreamGroup>,
     anime: AnimeReleasePicker?,
     sort: String,
     onSortChange: (String) -> Unit,
@@ -874,7 +892,8 @@ private fun TvSourceControlsRow(
     // The picker is a session filter over the sources currently assembled for this title.  Keep the
     // settings list as a label fallback only: iterating it here used to advertise every configured
     // language (including languages no add-on returned) and left the TV menu out of sync with the phone.
-    val audioLanguageOptions = detailAudioLanguageOptions(groups)
+    val audioLanguageOptions = remember(groups) { detailAudioLanguageOptions(groups) }
+    val tiers = remember(groups) { StreamRanking.tiers(groups) }
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() },
@@ -885,7 +904,6 @@ private fun TvSourceControlsRow(
         if (anime != null) item(key = "anime-list") {
             TvFilterChip(label = "Anime list", selected = anime.matches != null, onClick = anime.open)
         }
-        val tiers = StreamRanking.tiers(groups)
         if (tiers.isNotEmpty()) {
             item(key = "quality-picker") {
                 Box {
@@ -966,6 +984,7 @@ private fun TvSourceControlsRow(
         item(key = "source-quick-filters") {
             SourceQuickFilterControls(
                 filters = quickFilters,
+                comparisonGroups = comparisonGroups,
                 onChange = onQuickFiltersChange,
                 button = { label, selected, click -> TvFilterChip(label = label, selected = selected, onClick = click) },
             )
@@ -1026,11 +1045,13 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    countRevision: Any,
     previewFacts: SourceRowFacts?,
     // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
     // the caller from the list state it renders.
     release: String?,
     pinned: Boolean,
+    canPin: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
     entryNoun: String,
@@ -1041,198 +1062,221 @@ private fun TvSourceDepthRow(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    onRecover: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     onFocused: () -> Unit,
 ) = key(SourcePressKey(source)) {
     val colors = VortXTheme.colors
-    val art = LocalBadgeArt.current
-    // One reading per row, recomputed only when the source or the installed preference reading changes.
-    val reading = StreamRanking.reading()
-    val facts = previewFacts ?: remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
-    val cached = facts.showsCached
-    val seeders = facts.seeders
-    val size = facts.size
-    // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
-    // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant, Pinned and the remembered
-    // release stay a state; the label replaces the badge texts, so the release is spoken here.
-    val spokenLabel = remember(source, facts) {
-        sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
-    }
-    val route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else LocalTorrentLabel.current(source)
-    val spokenState = listOfNotNull(
-        route,
-        "Instant".takeIf { cached },
-        "Pinned".takeIf { pinned },
-        release?.let(::sourceRowSpokenRelease),
-    ).joinToString(", ")
-    var focused by remember { mutableStateOf(false) }
-    Box {
-        Surface(
-            onClick = { onPlay(source) },
-            onLongClick = onOpenMenu,
-            enabled = !resolving,
-            modifier = Modifier
-                .fillMaxWidth()
-                .semantics {
-                    contentDescription = spokenLabel
-                    if (spokenState.isNotEmpty()) stateDescription = spokenState
-                }
-                .onFocusChanged {
-                    focused = it.isFocused
-                    if (it.isFocused) onFocused()
-                },
-            shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
-            colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.control,
-                contentColor = colors.textPrimary,
-                focusedContainerColor = colors.control,
-                focusedContentColor = colors.textPrimary,
-                disabledContainerColor = colors.control,
-            ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
-            border = ClickableSurfaceDefaults.border(
-                focusedBorder = Border(
-                    border = BorderStroke(2.dp, colors.accentBright),
-                    shape = VortXShapes.control,
+    val notice = source.archiveNotice
+    if (notice != null) {
+        var focused by remember { mutableStateOf(false) }
+        Text(notice, color = if (focused) colors.accentBright else colors.textSecondary,
+            modifier = Modifier.fillMaxWidth().onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }.focusable().padding(12.dp))
+    } else {
+        val art = LocalBadgeArt.current
+        // One reading per row, recomputed only when the source or the installed preference reading changes.
+        val reading = StreamRanking.reading()
+        val facts = previewFacts ?: remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
+        val cached = facts.showsCached
+        val seeders = facts.seeders
+        val size = facts.size
+        // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
+        // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant, Pinned and the remembered
+        // release stay a state; the label replaces the badge texts, so the release is spoken here.
+        val spokenLabel = remember(source, facts) {
+            sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
+        }
+        val route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else LocalTorrentLabel.current(source)
+        val spokenState = listOfNotNull(
+            route,
+            "Instant".takeIf { cached },
+            "Pinned".takeIf { pinned },
+            release?.let(::sourceRowSpokenRelease),
+        ).joinToString(", ")
+        var focused by remember { mutableStateOf(false) }
+        Box {
+            Surface(
+                onClick = { onPlay(source) },
+                onLongClick = onOpenMenu,
+                enabled = !resolving,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        contentDescription = spokenLabel
+                        if (spokenState.isNotEmpty()) stateDescription = spokenState
+                    }
+                    .onFocusChanged {
+                        focused = it.isFocused
+                        if (it.isFocused) onFocused()
+                    },
+                shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
+                colors = ClickableSurfaceDefaults.colors(
+                    containerColor = colors.control,
+                    contentColor = colors.textPrimary,
+                    focusedContainerColor = colors.control,
+                    focusedContentColor = colors.textPrimary,
+                    disabledContainerColor = colors.control,
                 ),
-            ),
-        ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
-                tvSourceReleaseText(source, compact)?.let { releaseText ->
-                    Text(text = releaseText, style = VortXTheme.type.body)
-                }
-                // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
-                // in the facts tail below, never here).
-                val metaLine = listOfNotNull(
-                    source.addon,
-                    size,
-                    seeders?.let { StreamRanking.seedersText(it) },
-                ).joinToString("  ·  ")
-                if (art != null) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(top = 2.dp),
-                    ) {
-                        facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
-                        Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textSecondary),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
-                        size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
-                        seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
+                scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+                border = ClickableSurfaceDefaults.border(
+                    focusedBorder = Border(
+                        border = BorderStroke(2.dp, colors.accentBright),
+                        shape = VortXShapes.control,
+                    ),
+                ),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    tvSourceReleaseText(source, compact)?.let { releaseText ->
+                        Text(text = releaseText, style = VortXTheme.type.body, modifier = Modifier.clearAndSetSemantics {})
                     }
-                } else if (facts.quality != null || metaLine.isNotBlank()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 2.dp),
-                    ) {
-                        facts.quality?.let { quality ->
-                            TvSourceBadge(
-                                text = quality,
-                                tint = colors.control,
-                                onTint = colors.textPrimary,
-                                edge = colors.accent,
-                            )
-                            Spacer(Modifier.width(8.dp))
+                    // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
+                    // in the facts tail below, never here).
+                    val metaLine = listOfNotNull(
+                        source.addon,
+                        size,
+                        seeders?.let { StreamRanking.seedersText(it) },
+                    ).joinToString("  ·  ")
+                    if (art != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) {
+                            facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
+                            Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
+                            size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
+                            seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
                         }
-                        Text(
-                            text = metaLine,
-                            style = VortXTheme.type.label.copy(color = colors.textSecondary),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                    }
-                }
-                route?.let { Text(it, style = VortXTheme.type.label, maxLines = 1) }
-                // Ranker-derived badges: the remembered usenet release, the Cached "Instant" mark, a Pinned mark,
-                // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
-                // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a
-                // focused row.
-                if (release != null || cached || pinned || facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
-                        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
-                        modifier = Modifier.padding(top = 6.dp),
-                    ) {
-                        // What this device remembers about a usenet release leads the line, as a neutral pill.
-                        if (release != null) {
-                            TvSourceBadge(
-                                text = release,
-                                tint = colors.control,
-                                onTint = colors.textPrimary,
-                            )
-                        }
-                        if (cached && art != null) {
-                            SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
-                        } else if (cached) {
-                            TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.textPrimary)
-                        }
-                        if (pinned) {
-                            TvSourceBadge(text = "Pinned", tint = colors.control, onTint = colors.accentBright)
-                        }
-                        if (art != null) {
-                            facts.pills.forEach { pill ->
-                                SourceBadge(art, "pill", pill, spokenByRow = true) {
-                                    TvSourceBadge(pill, colors.control, colors.textSecondary)
-                                }
+                    } else if (facts.quality != null || metaLine.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) {
+                            facts.quality?.let { quality ->
+                                TvSourceBadge(
+                                    text = quality,
+                                    tint = colors.control,
+                                    onTint = colors.textPrimary,
+                                    edge = colors.accent,
+                                )
+                                Spacer(Modifier.width(8.dp))
                             }
-                            facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
-                        } else facts.pills.forEach { pill ->
-                            TvSourceBadge(
-                                text = pill,
-                                tint = colors.control,
-                                onTint = colors.textSecondary,
-                            )
-                        }
-                        if (art == null && facts.tvTail.isNotEmpty()) {
                             Text(
-                                text = facts.tvTailLine,
+                                text = metaLine,
                                 style = VortXTheme.type.label.copy(color = colors.textSecondary),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.align(Alignment.CenterVertically),
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                        }
+                    }
+                    route?.let { Text(it, style = VortXTheme.type.label, maxLines = 1) }
+                    // Ranker-derived badges: the remembered usenet release, the Cached "Instant" mark, a Pinned mark,
+                    // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
+                    // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a
+                    // focused row.
+                    if (release != null || cached || pinned || facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+                            modifier = Modifier.padding(top = 6.dp),
+                        ) {
+                            // What this device remembers about a usenet release leads the line, as a neutral pill.
+                            if (release != null) {
+                                TvSourceBadge(
+                                    text = release,
+                                    tint = colors.control,
+                                    onTint = colors.textPrimary,
+                                )
+                            }
+                            if (cached && art != null) {
+                                SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
+                            } else if (cached) {
+                                TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.textPrimary)
+                            }
+                            if (pinned) {
+                                TvSourceBadge(text = "Pinned", tint = colors.control, onTint = colors.accentBright)
+                            }
+                            if (art != null) {
+                                facts.pills.forEach { pill ->
+                                    SourceBadge(art, "pill", pill, spokenByRow = true) {
+                                        TvSourceBadge(pill, colors.control, colors.textSecondary)
+                                    }
+                                }
+                                facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
+                            } else facts.pills.forEach { pill ->
+                                TvSourceBadge(
+                                    text = pill,
+                                    tint = colors.control,
+                                    onTint = colors.textSecondary,
+                                )
+                            }
+                            if (art == null && facts.tvTail.isNotEmpty()) {
+                                Text(
+                                    text = facts.tvTailLine,
+                                    style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
-        // The long-press menu starts with explicit, one-launch player choices for THIS source, then retains
-        // the existing offline-download and pin actions.
-        DropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
-            PlayerLaunchPolicy.sourceChoices(source, MpvEngineFactory.isBundled).forEach { choice ->
+            // The long-press menu starts with explicit, one-launch player choices for THIS source, then retains
+            // the existing offline-download and pin actions.
+            DropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
+                PlayerLaunchPolicy.sourceChoices(source, MpvEngineFactory.isBundled).forEach { choice ->
+                    DropdownMenuItem(
+                        text = { Text("Play with ${choice.label}") },
+                        onClick = { onDismissMenu(); onPlayWithEngine(source, choice.preference) },
+                    )
+                }
                 DropdownMenuItem(
-                    text = { Text("Play with ${choice.label}") },
-                    onClick = { onDismissMenu(); onPlayWithEngine(source, choice.preference) },
+                    text = {
+                        Text(if (source.isMediaServer) "Check offline availability"
+                            else "Download for offline · " + StreamRanking.downloadSizeHint(source))
+                    },
+                    onClick = { onDismissMenu(); onDownload(source) },
                 )
-            }
-            DropdownMenuItem(
-                text = {
-                    Text(if (source.isMediaServer) "Why downloading is unavailable"
-                        else "Download for offline · " + StreamRanking.downloadSizeHint(source))
-                },
-                onClick = { onDismissMenu(); onDownload(source) },
-            )
-            DropdownMenuItem(
-                text = { Text("Pin for this $entryNoun") },
-                onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },
-            )
-            DropdownMenuItem(
-                text = { Text("Pin everywhere") },
-                onClick = { onDismissMenu(); onPin(source, SourcePinScope.GLOBAL) },
-            )
-            if (pin.hasEntry) {
-                DropdownMenuItem(
-                    text = { Text("Unpin this $entryNoun") },
-                    onClick = { onDismissMenu(); onUnpin(SourcePinScope.ENTRY) },
-                )
-            }
-            if (pin.hasGlobal) {
-                DropdownMenuItem(
-                    text = { Text("Unpin everywhere") },
-                    onClick = { onDismissMenu(); onUnpin(SourcePinScope.GLOBAL) },
-                )
+                val repair = RepairOptIn.local.state.collectAsStateWithLifecycle().value
+                if (onRecover != null && RepairOptIn.local.current(repair) && RepairOptIn.offers(source)) {
+                    DropdownMenuItem(
+                        text = { Text("Repair a local download…") },
+                        onClick = {
+                            onDismissMenu()
+                            if (RepairOptIn.local.current(repair)) onRecover(source)
+                        },
+                    )
+                }
+                if (canPin) {
+                    DropdownMenuItem(
+                        text = { Text("Pin for this $entryNoun") },
+                        onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Pin everywhere") },
+                        onClick = { onDismissMenu(); onPin(source, SourcePinScope.GLOBAL) },
+                    )
+                }
+                if (pin.hasEntry) {
+                    DropdownMenuItem(
+                        text = { Text("Unpin this $entryNoun") },
+                        onClick = { onDismissMenu(); onUnpin(SourcePinScope.ENTRY) },
+                    )
+                }
+                if (pin.hasGlobal) {
+                    DropdownMenuItem(
+                        text = { Text("Unpin everywhere") },
+                        onClick = { onDismissMenu(); onUnpin(SourcePinScope.GLOBAL) },
+                    )
+                }
             }
         }
     }

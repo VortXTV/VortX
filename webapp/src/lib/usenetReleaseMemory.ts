@@ -1,3 +1,4 @@
+import { hasArchive } from "./archiveSource";
 import type { Stream } from "./types";
 
 // What this browser remembers about usenet releases an add-on serves as direct links: a link that could not
@@ -62,7 +63,7 @@ const USENET_MARK = /(?<![a-z0-9])(?:usenet|nzb|newznab|easynews)(?![a-z0-9])/;
 
 /** A direct HTTP(S) link an add-on serves from usenet (its name or title says so). */
 export function isUsenetDirect(stream: Stream): boolean {
-  if (!stream.url || !/^https?:\/\//i.test(stream.url)) return false;
+  if (hasArchive(stream) || !stream.url || !/^https?:\/\//i.test(stream.url)) return false;
   const text = [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]
     .filter(Boolean)
     .join(" ")

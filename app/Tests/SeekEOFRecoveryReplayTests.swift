@@ -37,6 +37,8 @@ struct Superseded { var pending = Pending() }
     var currentTime = 2499.0, loadErrorMsg = ""
     var autoRetryTask: Task<Void,Never>?, loadTimeout: Task<Void,Never>?, recoveryDeadline: Task<Void,Never>?
     var completionEvidence = PlaybackCompletionEvidence<Int>()
+    var skipTimingPending = false
+    var skipTimeline = FixtureTimeline()
     var pendingAdvance: Pending?, supersededAdvance: Superseded?, uncommittedIdentityBlocked = false
     var ordinaryMidPlayCalls = 0, ordinaryStartupCalls = 0, hops = 0, overlays = 0
     var alternateAvailable = true, hoppedResume: Double?
@@ -161,6 +163,14 @@ struct Superseded { var pending = Pending() }
         check(!naturalTV.rejectPrematureEOFIfNeeded(loadToken: 2)
                 && naturalTV.disarmedOwners.isEmpty && naturalTV.bingePrefetchArm != nil,
               "a normal TV end keeps the next episode for the handoff")
+        let unresolved = SharedChrome(); seed(unresolved, position: 2598)
+        unresolved.skipTimingPending = true
+        check(unresolved.rejectPrematureEOFIfNeeded(loadToken: 2),
+              "unresolved skip markers do not discard the final ten seconds")
+        let protectedTV = TVChrome(); seed(protectedTV, position: 2598)
+        protectedTV.skipTimeline.protectedUntil = 2605
+        check(protectedTV.rejectPrematureEOFIfNeeded(loadToken: 2) && protectedTV.disarmedOwners == [2],
+              "an unfinished protected scene cannot auto-advance on a truncated TV source")
         let missingSharedDuration = SharedChrome(); seed(missingSharedDuration, position: 2498.579, duration: nil)
         check(missingSharedDuration.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated)
                 && missingSharedDuration.overlays == 1 && missingSharedDuration.ordinaryMidPlayCalls == 0,

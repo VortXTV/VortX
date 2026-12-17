@@ -7,7 +7,7 @@ import Foundation
 /// effectively impossible; this file is the escape hatch.
 enum DiagnosticsLog {
     private static let queue = DispatchQueue(label: "stremiox.diaglog", qos: .utility)
-    private static let byteLimit: UInt64 = 512 * 1024
+    private static let byteLimit = 512 * 1024
 
     // Caches, not Documents: the tvOS sandbox DENIES writes to Documents on real
     // hardware (seen live: "deny(1) file-write-create .../Documents/diagnostics.log").
@@ -46,7 +46,7 @@ enum DiagnosticsLog {
     /// consumed: the always-on breadcrumb remains available for device-pairing retrieval and later exports.
     static func snapshot() -> DiagnosticsLogSnapshot {
         queue.sync {
-            let bytes = (try? Data(contentsOf: fileURL)) ?? Data()
+            let bytes = (try? DiagnosticLogFile.tail(of: fileURL, limit: byteLimit).data) ?? Data()
             return DiagnosticsLogSnapshot(contents: String(decoding: bytes, as: UTF8.self))
         }
     }
@@ -77,18 +77,99 @@ enum DiagnosticsLog {
     }
 
     private static func append(_ line: String) {
-        guard let data = line.data(using: .utf8) else { return }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            try? data.write(to: fileURL)
+        try? DiagnosticLogFile.append(Data(line.utf8), to: fileURL, limit: byteLimit, keep: 384 * 1024)
+    }
+}
+
+/// The owning channel serializes access. Offsets and limits are bytes, never character counts.
+enum DiagnosticLogFile {
+    struct Tail {
+        let data: Data
+        let isWholeFile: Bool
+    }
+
+    static func tail(of url: URL, limit: Int) throws -> Tail {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        // Look one byte behind the window so a record starting exactly at the cut survives.
+        let length = Int(min(size, UInt64(limit) + 1))
+        try handle.seek(toOffset: size - UInt64(length))
+        let bytes = try handle.read(upToCount: length) ?? Data()
+        guard bytes.count == length else { throw CocoaError(.fileReadUnknown) }
+        let first = length > limit ? (bytes.firstIndex(of: 0x0A).map { $0 + 1 } ?? length) : 0
+        let end = bytes.lastIndex(of: 0x0A).map { $0 + 1 } ?? 0
+        guard first < end else { return Tail(data: Data(), isWholeFile: size == 0) }
+        let whole = first == 0 && end == length
+        return Tail(data: whole ? bytes : bytes.subdata(in: first..<end), isWholeFile: whole)
+    }
+
+    /// Only complete, already scrubbed records enter this file. A partial crash write is
+    /// discarded before the next append, never joined to the next timestamp.
+    static func append(_ line: Data, to url: URL, limit: Int, keep: Int) throws {
+        guard line.last == 0x0A, line.count <= limit else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            try line.write(to: url, options: .atomic)
             return
         }
-        guard let handle = try? FileHandle(forWritingTo: fileURL) else { return }
+        let handle = try FileHandle(forUpdating: url)
         defer { try? handle.close() }
-        if let size = try? handle.seekToEnd(), size > byteLimit {
-            // Dumb rotation: start over rather than juggling partial truncation.
-            try? handle.truncate(atOffset: 0)
+        let size = try handle.seekToEnd()
+        let room = limit - line.count
+        if size <= UInt64(room) {
+            if size == 0 { try handle.write(contentsOf: line); return }
+            try handle.seek(toOffset: size - 1)
+            if try handle.read(upToCount: 1)?.first == 0x0A {
+                try handle.write(contentsOf: line)
+                return
+            }
         }
-        try? handle.write(contentsOf: data)
+        let retained = size > UInt64(room) ? min(keep, room) : room
+        var next = try tail(of: url, limit: retained).data
+        next.append(line)
+        try next.write(to: url, options: .atomic)
+    }
+}
+
+/// Staged shares are disposable after one day. Never treat a Finder export, cache file or
+/// an ambiguous legacy file in the temporary root as our staged copy.
+enum DiagnosticExportFiles {
+    private static let prefix = "vortx-diag-"
+    private static let filename = "vortx-diag.log"
+
+    static func stage(_ data: Data, in root: URL) throws -> URL {
+        let directory = root.appendingPathComponent(prefix + UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let destination = directory.appendingPathComponent(filename)
+        do {
+            try data.write(to: destination, options: .atomic)
+            return destination
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            _ = rmdir(directory.path)
+            throw error
+        }
+    }
+
+    static func expire(in root: URL, now: Date = Date()) {
+        let files = FileManager.default
+        let cutoff = now.addingTimeInterval(-24 * 60 * 60)
+        guard let entries = files.enumerator(at: root, includingPropertiesForKeys: nil,
+                                             options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
+        for case let folder as URL in entries {
+            let name = folder.lastPathComponent
+            guard name.hasPrefix(prefix),
+                  let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+                  name == prefix + id.uuidString.lowercased(),
+                  let dir = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  dir.isDirectory == true, dir.isSymbolicLink == false else { continue }
+            let file = folder.appendingPathComponent(filename)
+            guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]),
+                  info.isRegularFile == true, info.isSymbolicLink == false,
+                  let date = info.contentModificationDate, date < cutoff else { continue }
+            try? files.removeItem(at: file)
+            _ = rmdir(folder.path) // Only if empty. Never recursively remove other files.
+        }
     }
 }
 

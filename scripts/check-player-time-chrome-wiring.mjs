@@ -45,13 +45,25 @@ check(horizontal.includes('case .timeLabel:') && horizontal.includes('PlayerTVBa
 const activate = section(tv, 'private func activate(_ c: Control)', '/// Seed the skip editor');
 check(/case \.timeLabel:[^\n]*PlayerTimeChrome\.cycleMode\(\)/.test(activate), 'TV: Select on the label moves to the next mode');
 check(tv.includes('case .timeLabel: return "time-label"'), 'TV: VoiceOver has a time label target');
-check(tv.includes('PlayerTimeLabelCore.copy["LABEL_HINT"]'), 'TV: VoiceOver says what selecting the label does');
+check(tv.includes('PlayerTimeChrome.text("LABEL_HINT")'), 'TV: VoiceOver says what selecting the label does');
 check(tv.includes('id: "status.clock"'), 'TV: VoiceOver can read the clock');
 
 // iPhone, iPad and Mac: the label observes the playback clock and cycles on a tap or a click; Ends at follows the
 // rate; the clock sits under the top bar; press and hold plays faster with a pill and a tap of haptics; the
 // iPad pointer can hold; the Mac scroll wheel seeks.
 const phone = read('app/Sources/PlayerScreen.swift');
+const controlLabels = section(tv, 'private func controlAccessibilityLabel(', 'private func remoteAccessibilityFocus(');
+check(controlLabels.includes('PlayerTimeChrome.seek(-seekStepSeconds)') && controlLabels.includes('PlayerTimeChrome.seek(seekStepSeconds)'),
+  'TV: VoiceOver announces the configured seek step in both directions');
+check(controlLabels.includes('PlayerTimeChrome.control("Resume playback")') && controlLabels.includes('PlayerTimeChrome.control("Hide party chat")'),
+  'TV: computed playback and chat controls use the current app language');
+check(phone.includes('.accessibilityLabel(PlayerTimeChrome.seek(delta))') &&
+      phone.includes('label: PlayerTimeChrome.seek(-(Double(seekStep) ?? 10))') &&
+      phone.includes('label: PlayerTimeChrome.seek(Double(seekStep) ?? 10)'),
+  'iOS and Mac: every seek button describes its actual step');
+check(phone.includes('PlayerTimeChrome.control("Show player controls")') && phone.includes('PlayerTimeChrome.control("Enter Picture in Picture")'),
+  'iOS and Mac: controls use the current app language');
+
 check(!phone.includes('endsAtClock'), 'iOS and Mac: the fixed-rate Ends at line is gone');
 const bottom = section(phone, 'private struct PlayerBottomTimeline:', 'private struct PlayerSkipEditorSection:');
 check((bottom.match(/PlayerCyclingTimeLabel\(clock: clock, readout: readout\)/g) || []).length === 2,
@@ -119,6 +131,7 @@ for (const key of ['timeLabelMode', 'showClock']) {
 }
 check(!tvSettings.includes('PlayerTimeLabelCore.Keys.holdSpeed'), 'Apple TV Settings: no hold speed row without a hold');
 const phoneSettings = read('app/SourcesiOS/iOSSettingsView.swift');
+check(phoneSettings.includes('PlayerTimeLabelCore.holdPill(speed, words: .device).text).tag(speed)'), 'iPhone, iPad and Mac Settings use the same hold label as the player');
 for (const key of ['timeLabelMode', 'showClock', 'holdSpeed']) {
   check(phoneSettings.includes(`@AppStorage(PlayerTimeLabelCore.Keys.${key})`), `iPhone, iPad and Mac Settings: ${key} row`);
 }

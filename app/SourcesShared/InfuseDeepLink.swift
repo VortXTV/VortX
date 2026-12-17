@@ -97,7 +97,7 @@ enum InfuseDeepLink {
 }
 
 /// A short-lived, explicitly released public address. No player file, add-on or local
-/// selection URL can be substituted for the viewer's independently checked WebVTT.
+/// selection URL can be substituted for the viewer's independently checked file.
 struct ExternalSubtitle: Equatable, Sendable {
     let url: URL
     private let verifiedAt: TimeInterval
@@ -112,11 +112,16 @@ struct ExternalSubtitle: Equatable, Sendable {
 
 /// Only viewer-entered static caption addresses. The pinned anonymous fetch, not this
 /// syntax check, establishes public DNS and HTTPS reachability on both reads.
-struct InfusePublicWebVTT: Sendable {
+struct PublicCaptionProof: Sendable {
     static let byteLimit = 1_048_576
     let url: URL
     private let digest: Data
     private let received: TimeInterval
+    let allowsCast: Bool
+
+    var isWebVTT: Bool { url.pathExtension == "vtt" }
+    var title: String { isWebVTT ? "Public WebVTT" : "Public SRT" }
+    var language: String { String(url.lastPathComponent.prefix { $0 != "." }) }
 
     static func address(_ raw: String) -> URL? {
         guard raw.utf8.count <= 240, raw.hasPrefix("https://"),
@@ -124,11 +129,12 @@ struct InfusePublicWebVTT: Sendable {
               let host = url.host, raw == "https://" + host + url.path,
               host.range(of: #"\A(?:[a-z][a-z0-9-]{0,22}[a-z0-9]?\.){1,4}[a-z]{2,16}\z"#,
                          options: .regularExpression) != nil,
+              !host.hasSuffix(".ts.net"),
               !host.split(separator: ".").contains(where: { $0.hasPrefix("xn--") || $0.hasSuffix("-") }),
               let suffix = host.split(separator: ".").last,
               !["localhost", "local", "localdomain", "internal", "home", "lan", "invalid", "arpa",
                 "test", "example", "onion", "corp", "private"].contains(String(suffix)),
-              url.path.range(of: #"\A/(?:captions/|subtitles/)?(?:tt[0-9]{1,12}/(?:s[0-9]{1,3}e[0-9]{1,4}/)?)?[a-z]{2,3}(?:\.forced)?\.vtt\z"#,
+              url.path.range(of: #"\A/(?:captions/|subtitles/)?(?:tt[0-9]{1,12}/(?:s[0-9]{1,3}e[0-9]{1,4}/)?)?[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?(?:\.(?:forced|sdh|cc))?\.(?:vtt|srt)\z"#,
                              options: .regularExpression) != nil else { return nil }
         return url
     }
@@ -137,26 +143,41 @@ struct InfusePublicWebVTT: Sendable {
         guard Self.address(url.absoluteString) == url, status == 200, received.isFinite,
               (1...Self.byteLimit).contains(data.count),
               let type = headers["content-type"]?.lowercased().replacingOccurrences(of: " ", with: ""),
-              ["text/vtt", "text/vtt;charset=utf-8"].contains(type),
               !headers.keys.contains(where: {
                   ["set-cookie", "www-authenticate", "location", "content-location", "authorization",
                    "content-encoding", "refresh"].contains($0.lowercased())
               }),
+              !headers.contains(where: { name, value in
+                  name.lowercased() == "cache-control" &&
+                      (value.lowercased().contains("private") || value.lowercased().contains("no-store"))
+              }),
               headers["vary"].map({ $0.lowercased() == "accept-encoding" }) ?? true,
-              let text = String(data: data, encoding: .utf8), text.hasPrefix("WEBVTT\n\n") || text.hasPrefix("WEBVTT\r\n\r\n"),
+              let text = String(data: data, encoding: .utf8),
               text.contains(" --> "), !text.contains("<"), !text.contains("\\"), !text.contains("/"),
               !text.contains("#EXT"), !text.contains("{"), !text.utf8.contains(0),
               text.range(of: #"[A-Za-z][A-Za-z0-9+.-]{1,24}:"#,
                          options: .regularExpression) == nil else { return nil }
+        if url.pathExtension == "vtt" {
+            guard ["text/vtt", "text/vtt;charset=utf-8"].contains(type),
+                  text.hasPrefix("WEBVTT\n\n") || text.hasPrefix("WEBVTT\r\n\r\n") else { return nil }
+        } else {
+            guard ["application/x-subrip", "text/srt"].contains(where: { type == $0 || type == $0 + ";charset=utf-8" }),
+                  text.replacingOccurrences(of: "\r\n", with: "\n").range(of: #"\A[0-9]{1,6}\n[0-9]{2}:[0-5][0-9]:[0-5][0-9],[0-9]{3} --> [0-9]{2}:[0-5][0-9]:[0-5][0-9],[0-9]{3}\n"#,
+                             options: .regularExpression) != nil else { return nil }
+        }
         self.url = url
+        self.allowsCast = url.pathExtension == "vtt" && headers["access-control-allow-origin"] == "*"
+            && headers["access-control-allow-credentials"] == nil
         self.digest = Data(SHA256.hash(data: data))
         self.received = received
     }
 
     func usable(at now: TimeInterval) -> Bool { (0...600).contains(now - received) }
 
-    func release(verified: Self, consent: Bool, current: Bool, now: TimeInterval) -> ExternalSubtitle? {
+    func release(verified: Self, consent: Bool, current: Bool, now: TimeInterval,
+                 forCast: Bool = false) -> ExternalSubtitle? {
         guard consent, current, usable(at: now), verified.received >= received,
+              !forCast || (allowsCast && verified.allowsCast),
               url.absoluteString == verified.url.absoluteString, digest == verified.digest else { return nil }
         let subtitle = ExternalSubtitle(url: url, verifiedAt: verified.received)
         return subtitle.isFresh(at: now) ? subtitle : nil

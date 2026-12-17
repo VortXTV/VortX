@@ -82,8 +82,8 @@ class SourceLimits private constructor(private val rules: Map<SourceRule, Interv
             }
             is SourceMeasurement.Swarm -> {
                 if (!source.isTorrent || source.isMediaServer || source.vortxProvider != null || source.nativePlaybackToken != null ||
-                    !fact.hash.equals(source.infoHash, ignoreCase = true) ||
-                    nowMs - fact.observedMs !in 0L until SWARM_WINDOW_MS) return true
+                    source.accountConfirmedCacheRevision != null || !fact.hash.equals(source.infoHash, ignoreCase = true) ||
+                    fact.observedMs < 0L || nowMs < fact.observedMs || nowMs - fact.observedMs >= SWARM_WINDOW_MS) return true
                 rules[SourceRule(SourceMeasure.SEEDS)]?.accepts(fact.seeders) != false &&
                     rules[SourceRule(SourceMeasure.AGE)]?.accepts(fact.ageSeconds, 86_400L) != false
             }

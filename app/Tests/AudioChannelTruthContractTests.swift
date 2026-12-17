@@ -1,8 +1,10 @@
 // Focused source contract for produced-vs-source audio channel truth.
 //
+//   mkdir -p app/build
 //   xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-//     app/Tests/AudioChannelTruthContractTests.swift -o /tmp/audio-channel-truth-contract \
-//     && /tmp/audio-channel-truth-contract
+//     app/Tests/AudioChannelTruthContractTests.swift -o app/build/audio-channel-truth-contract \
+//     && app/build/audio-channel-truth-contract
+// An optional app directory argument checks the same contract against another registered worktree.
 
 import Foundation
 
@@ -10,7 +12,8 @@ import Foundation
 enum AudioChannelTruthContractTests {
     static func main() throws {
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let app = tests.deletingLastPathComponent()
+        let app = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? tests.deletingLastPathComponent()
         let player = app.appendingPathComponent("Sources/Player")
 
         let protocolSource = try source(app.appendingPathComponent("SourcesShared/VortXEngineProtocol.swift"))
@@ -18,6 +21,8 @@ enum AudioChannelTruthContractTests {
         let engine = try source(player.appendingPathComponent("AVPlayerEngine.swift"))
         let mpvEngine = try source(player.appendingPathComponent("MPVMetalViewController.swift"))
         let engineContract = try source(player.appendingPathComponent("PlayerEngine.swift"))
+        let metadata = try source(player.appendingPathComponent("PlaybackMetadataFacts.swift"))
+        let pills = try source(player.appendingPathComponent("PlaybackMetadataPills.swift"))
         let playerScreen = try source(app.appendingPathComponent("Sources/PlayerScreen.swift"))
         let tvPlayer = try source(app.appendingPathComponent("SourcesTV/TVPlayerView.swift"))
 
@@ -126,44 +131,62 @@ enum AudioChannelTruthContractTests {
             message: "libmpv must keep produced output-channel truth unknown")
 
         let surfaces = [
-            (
-                name: "PlayerScreen",
-                source: playerScreen,
-                switchEnd: "/// AVPlayer-only START watchdog",
-                sourceResetEnd: "/// Target-only latches move",
-                episodeResetEnd: "/// Switch the playing source in place"
-            ),
-            (
-                name: "TVPlayerView",
-                source: tvPlayer,
-                switchEnd: "/// Show a brief player toast",
-                sourceResetEnd: "@discardableResult",
-                episodeResetEnd: "/// Device-local resume"
-            ),
+            (name: "PlayerScreen", source: playerScreen, switchMethod: "switchPlayerEngine"),
+            (name: "TVPlayerView", source: tvPlayer, switchMethod: "performPlayerEngineSwitch"),
         ]
+        require(section(engine, from: "func stopForMPVFallback()", to: "\n    }"),
+                containsInOrder: ["stop()", "return receipt"],
+                message: "AVPlayer fallback must stop the outgoing engine")
+        let selectedAudio = section(
+            engine, from: "func playbackMetadataFacts()", to: "private func retireBadgeMetadata()")
+        require(selectedAudio, containsInOrder: [
+            "let summary = mediaSummary()",
+            "let audioCurrent = PlaybackMetadataFacts.audioSelectionMatches(",
+            "audioSelected: audioCurrent",
+            "audioChannels: !audioCurrent ? 0 : (summary.audioChannels > 0",
+            "? summary.audioChannels : (audioCacheOwned ? badgeNativeAudioChannels : 0)",
+        ], message: "badges must prefer produced channels for the same selected audio row")
+        require(metadata, containsInOrder: [
+            "if audioSelected {",
+            "(1...64).contains(audioChannels)",
+            #"parts.append("\(audioChannels)ch")"#,
+            #"id: "audio", text: text"#,
+        ], message: "only known channel counts should appear on the selected audio badge")
+        require(pills, containsInOrder: ["ForEach(pills)", "Text(pill.text)"],
+                message: "the player must display the shared channel badge")
+        require(playerScreen, containsInOrder: [
+            "struct PlayerTouchHeader", "PlaybackMetadataPills(pills: metadataPills)",
+            "private var touchHeader: PlayerTouchHeader", "metadataPills: metadataPills",
+        ], message: "the iPhone header receives and displays the same audio labels as the desktop player")
         for surface in surfaces {
             require(
                 surface.source,
                 containsInOrder: [
                     "@State private var audioChannels = 0",
+                    "@State private var metadataPills: [PlaybackMetadataPill] = []",
+                    "case MPVProperty.trackList:",
                     "audioChannels = summary?.audioChannels ?? 0",
-                    "audioChannels > 0 ? \" \\(audioChannels)ch\" : \"\"",
+                    "refreshMetadataFacts(loadToken: loadToken)",
+                    "private func refreshMetadataFacts(loadToken:",
+                    "loadToken == coordinator.player?.activeLoadToken",
+                    "callbackBelongsToCommittedMedia(loadToken)",
+                    "metadataPills = (coordinator.player?.playbackMetadataFacts() ?? PlaybackMetadataFacts()).pills",
+                    "PlaybackMetadataPills(pills: metadataPills)",
                 ],
                 message: "both Apple player surfaces must render the active produced channel count")
             require(
-                surface.source,
+                section(surface.source, from: "private func clearCachedAudioOutputTruth()", to: "\n    }"),
                 containsInOrder: [
-                    "private func clearCachedAudioOutputTruth()",
                     "audioCodec = \"\"",
                     "audioChannels = 0",
-                    "metadataLine = computeMetadataLine()",
+                    "metadataPills = []",
                 ],
                 message: "\(surface.name) must synchronously remove prior produced audio truth")
 
             let loadBoundary = section(
                 surface.source,
                 from: "private func loadIntoPlayer(",
-                to: "private func startLoadTimeout()")
+                to: "\n    }")
             require(
                 loadBoundary,
                 containsInOrder: [
@@ -176,11 +199,11 @@ enum AudioChannelTruthContractTests {
             let demotion = section(
                 surface.source,
                 from: "private func demoteAVPlayerToMPV",
-                to: "private func switchPlayerEngine")
+                to: "\n    }")
             require(
                 demotion,
                 containsInOrder: [
-                    "coordinator.player?.stop()",
+                    "retiringAVPlayer.stopForMPVFallback()",
                     "clearCachedAudioOutputTruth()",
                     "avEngineFailed = true",
                 ],
@@ -188,21 +211,21 @@ enum AudioChannelTruthContractTests {
 
             let manualSwitch = section(
                 surface.source,
-                from: "private func switchPlayerEngine",
-                to: surface.switchEnd)
+                from: "private func \(surface.switchMethod)(",
+                to: "\n    }")
             require(
                 manualSwitch,
                 containsInOrder: [
                     "coordinator.player?.stop()",
                     "clearCachedAudioOutputTruth()",
-                    "manualEngineAVPlayer = toAVPlayer",
+                    "manualEngineAVPlayer = toAether ? nil : toAVPlayer",
                 ],
                 message: "\(surface.name) must clear prior output truth before a manual engine swap")
 
             let sourceReset = section(
                 surface.source,
                 from: "private func resetRuntimeForIssuedSourceSwitch",
-                to: surface.sourceResetEnd)
+                to: "\n    }")
             require(
                 sourceReset,
                 containsInOrder: [
@@ -213,7 +236,7 @@ enum AudioChannelTruthContractTests {
             let episodeReset = section(
                 surface.source,
                 from: "private func resetRuntimeForIssuedEpisode",
-                to: surface.episodeResetEnd)
+                to: "\n    }")
             require(
                 episodeReset,
                 containsInOrder: [

@@ -383,6 +383,43 @@ private typealias VortXSyncManager = Manager
             await worker.value
             expect(host.uploadsStarted == attempt, "the delayed background worker must not start a second merge")
         }
+        // An earlier backup can finish within its limit yet leave almost no time for
+        // the add-on revision. Only the second acknowledgement may authorise history.
+        let overlap = WorkerHost()
+        let viewer = overlap.credentialAuthority.capture()
+        overlap.holdUploads = 2
+        let preceding = Task { await overlap.syncUp(credentialCapture: viewer) }
+        await settle { overlap.heldUploads == 1 }
+        let following = Task {
+            await overlap.confirmOwnerAddonUpload(credentialCapture: viewer, waitLimit: .milliseconds(900))
+        }
+        await settle { overlap.waits == 1 }
+        expect(overlap.waits == 1, "the import waits for the existing backup")
+        try? await Task.sleep(for: .milliseconds(550))
+        overlap.answerHeldUpload()
+        _ = await preceding.value
+        await settle { overlap.heldUploads == 1 }
+        expect(overlap.heldUploads == 1 && overlap.uploads == 1, "the previous backup cannot confirm the import")
+        try? await Task.sleep(for: .milliseconds(550))
+        overlap.answerHeldUpload()
+        let confirmed = await following.value
+        expect(confirmed == .completed && overlap.uploads == 2 && overlap.uploadsStarted == 2 &&
+               !overlap.nativeDurablePushPending, "a busy account still gets time to back up the new add-ons")
+
+        let leaving = WorkerHost()
+        let login = leaving.credentialAuthority.capture()
+        leaving.holdUploads = 1
+        let inFlight = Task { await leaving.syncUp(credentialCapture: login) }
+        await settle { leaving.heldUploads == 1 }
+        let cancelled = Task { await leaving.confirmOwnerAddonUpload(credentialCapture: login) }
+        await settle { leaving.waits == 1 }
+        cancelled.cancel()
+        let stopped = await cancelled.value
+        expect(stopped == .failed && leaving.waits == 0 && leaving.heldUploads == 1 &&
+               leaving.uploadsStarted == 1, "leaving while another backup runs retires only the import")
+        leaving.answerHeldUpload()
+        _ = await inFlight.value
+
         let refused = WorkerHost()
         refused.refuseUploads = 1
         let failed = await refused.confirmOwnerAddonUpload(credentialCapture: refused.credentialAuthority.capture())

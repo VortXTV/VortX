@@ -60,5 +60,6 @@ internal fun ConfiguredUsenetServersSettingsScreen(
     val context = LocalContext.current.applicationContext
     val keys = remember(context) { DebridKeys(context) }
     val store = remember(keys) { UsenetProviderStore(context, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner) }
-    UsenetServersSettingsScreen(store = store, onBack = onBack, modifier = modifier, showDownloadRepair = showDownloadRepair)
+    UsenetServersSettingsScreen(store = store, onBack = onBack, modifier = modifier,
+        showDownloadRepair = showDownloadRepair && remember(context) { localRecoveryPicker(context) })
 }

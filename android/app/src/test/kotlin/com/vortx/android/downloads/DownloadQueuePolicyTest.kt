@@ -422,6 +422,49 @@ class DownloadQueuePolicyTest {
         assertEquals(listOf("a", "b", "c"), original)
     }
 
+    @Test
+    fun concurrentTransfersKeepOneReserveAndCountEachRemainderOnce() {
+        val mib = 1_048_576L
+        val margin = 200 * mib
+        val incoming = rec("new", DownloadState.DOWNLOADING).copy(bytesTotal = 60 * mib, transferGeneration = "new")
+        for (workers in 1..5) {
+            val active = (1 until workers).map { incoming.copy(id = "$it", transferGeneration = "g$it", bytesDone = 20 * mib) }
+            val generations = (active + incoming).associate { it.id to it.transferGeneration!! }
+            val needed = margin + (60 + 40 * (workers - 1)) * mib
+            fun short(free: Long) = DownloadQueuePolicy.hasStorageShortfall(
+                incoming, active + incoming, generations, emptySet(), emptyMap(), free, margin,
+            )
+            assertFalse("exact headroom for $workers transfers", short(needed))
+            assertTrue("one byte short for $workers transfers", short(needed - 1))
+        }
+    }
+
+    @Test
+    fun onlyCurrentReservationsReduceTheBudgetAndPeerCacheSurvivesUntilTeardown() {
+        val incoming = rec("new", DownloadState.DOWNLOADING).copy(bytesTotal = 60, transferGeneration = "g")
+        val old = incoming.copy(id = "old", transferGeneration = "prev")
+        fun short(other: DownloadRecord = old, current: String = "prev", restore: Boolean = false,
+                  recovery: Long? = null, free: Long = 300) = DownloadQueuePolicy.hasStorageShortfall(
+            incoming, listOf(other), mapOf("old" to current, "other" to "recovery"),
+            if (restore) setOf("old") else emptySet(),
+            recovery?.let { mapOf("recovery" to it) }.orEmpty(), free, 200,
+        )
+        assertTrue(short())
+        assertFalse(short(old.copy(bytesDone = 20)))
+        assertTrue(short(old.copy(bytesDone = 20, remoteURL = PeerDownload.MARKER)))
+        assertFalse(short(current = "retry"))
+        assertFalse(short(old.copy(state = DownloadState.PAUSED)))
+        assertFalse(short(old.copy(state = DownloadState.FAILED)))
+        assertFalse(short(old.copy(state = DownloadState.QUEUED)))
+        assertFalse(short(old.copy(state = DownloadState.COMPLETED)))
+        assertFalse(short(old.copy(transferGeneration = null)))
+        assertTrue(short(old.copy(transferGeneration = null), restore = true))
+        assertTrue(short(current = "retry", recovery = 41))
+        assertFalse(short(current = "retry", recovery = 40))
+        assertTrue(short(old.copy(bytesTotal = Long.MAX_VALUE), free = Long.MAX_VALUE))
+        assertTrue(short(old.copy(bytesTotal = 0)))
+    }
+
     // MARK: hasStorageShortfall (the resumed-transfer math)
 
     @Test

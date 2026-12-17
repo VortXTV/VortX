@@ -176,8 +176,8 @@ test("the player controls own the guard and its accessible dialog; the player ha
   assert.match(controls, /aria-label="Continue watching"/);
   assert.match(controls, /atEpisodeEnd\(next: \(\) => void\): void;/);
   const player = readFileSync(new URL("./player.ts", import.meta.url), "utf8");
-  assert.match(player, /video\.addEventListener\("ended", \(\) => \{[\s\S]*?advanceAfterEnded\(\);[\s\S]*?\}\);/);
-  assert.match(player, /function advanceAfterEnded\(\): void \{/);
+  assert.match(player, /video\.addEventListener\("ended", \(\) => \{[\s\S]*?advanceAfterEnded\(admitted\);[\s\S]*?\}\);/);
+  assert.match(player, /function advanceAfterEnded\(admitted: \(\) => boolean\): void \{/);
   assert.doesNotMatch(player, /sessionOptions\.onNextEpisode\?\.\(\);/, "the end of an episode no longer rolls on unasked");
 });
 

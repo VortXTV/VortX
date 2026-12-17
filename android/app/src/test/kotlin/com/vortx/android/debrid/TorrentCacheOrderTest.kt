@@ -1,6 +1,9 @@
 package com.vortx.android.debrid
 
 import com.vortx.android.model.StreamSource
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.usenet.AddonUsenetRoutes
+import com.vortx.android.usenet.AddonUsenetSelection
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
@@ -66,6 +69,31 @@ class TorrentCacheOrderTest {
         }
     }
 
+    @Test fun providerQueriesAreRestrictedByInstallationEvenForEqualHashesAndLabels() {
+        var live = true
+        fun row(slot: String, hash: String, allowed: DebridService) = StreamSource(
+            "duplicate", "Same", "Film", isTorrent = true, infoHash = hash,
+            sourceInstallation = SourceInstallation(slot, AddonUsenetSelection(slot,
+                AddonUsenetRoutes(services = setOf(allowed)), { live })))
+        val shared = "a".repeat(40)
+        val other = "b".repeat(40)
+        val a = row("a", shared, first)
+        val b = row("b", shared, third)
+        val separate = row("c", other, third)
+        val plan = TorrentRoutePlan(configured, mapOf(shared to setOf(first, third)),
+            listOf(first, second, third), false, { null }) { true }
+        assertEquals(first, plan.service(shared, a))
+        assertEquals(third, plan.service(shared, b))
+        val batch = TorrentProbeBatch(listOf(a, b, separate))
+        assertTrue(batch.hashes(first).isEmpty())
+        assertEquals(listOf(other), batch.hashes(third))
+        assertTrue(batch.hashes(second).isEmpty())
+        live = false
+        assertFalse(batch.current())
+        assertNull(plan.label(a))
+        assertNull(plan.label(b))
+    }
+
     @Test fun labelsAreLocalPlainRouteNamesAndRevokeWithTheirExactObservation() {
         var current = true
         val plan = TorrentRoutePlan(configured, mapOf(hash to setOf(first, third)), listOf(third, second, first),
@@ -88,7 +116,9 @@ class TorrentCacheOrderTest {
         val series = plan(true)
         for (selected in TorrentRoutePlan.PeerRoute.entries) {
             route = selected
-            assertEquals(selected.label, movie.label(torrent))
+            assertNull(movie.label(torrent))
+            assertEquals(selected.label, movie.label(torrent.copy(fileIdx = 0)))
+            assertEquals(selected.label, movie.label(torrent.copy(fileIdx = 3)))
             assertNull(movie.label(torrent.copy(fileIdx = -1)))
             assertNull(series.label(torrent))
             assertNull(series.label(torrent.copy(fileIdx = -1)))
@@ -97,6 +127,22 @@ class TorrentCacheOrderTest {
         }
         route = null
         assertNull(movie.label(torrent))
+    }
+
+    @Test fun aMovieNeedsAnIndexAndTheSameOwnerBeforeAndAfterReadingAPeerRoute() {
+        var live = true
+        var reads = 0
+        val plan = TorrentRoutePlan(emptyList(), emptyMap(), emptyList(), false, {
+            reads++
+            live = false
+            TorrentRoutePlan.PeerRoute.EMBEDDED
+        }) { live }
+        assertNull(plan.label(torrent))
+        assertEquals(0, reads)
+        assertNull(plan.label(torrent.copy(fileIdx = 0)))
+        assertEquals(1, reads)
+        assertNull(plan.label(torrent.copy(fileIdx = 3)))
+        assertEquals(1, reads)
     }
 
     @Test fun exactLiveOwnerProfileCredentialAndTorrentAreRequired() {

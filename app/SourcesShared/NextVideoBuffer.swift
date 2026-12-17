@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A one-load handoff from an owned opening to a local player or remuxer.
 /// No caller can construct one from an arbitrary final URL or HLS playlist.
@@ -6,11 +7,19 @@ import Foundation
 final class NextVideoInput {
     private let source: URL
     fileprivate let url: URL
+    private let directMP4: Bool
     private(set) var adopted = false
+    private var directMount = false
+    private var current: (@MainActor () -> Bool)?
+    private var mayClaim: (@MainActor (NextVideoInput) -> Bool)?
 
-    fileprivate init(source: URL, url: URL) {
+    fileprivate init(source: URL, url: URL, directMP4: Bool, current: @escaping @MainActor () -> Bool,
+                     mayClaim: @escaping @MainActor (NextVideoInput) -> Bool) {
         self.source = source
         self.url = url
+        self.directMP4 = directMP4
+        self.current = current
+        self.mayClaim = mayClaim
     }
 
     func take(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
@@ -25,14 +34,33 @@ final class NextVideoInput {
         return claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
     }
 
+    func takeForDirectMovie(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
+                            localMount: Bool) -> URL? {
+        guard localMount, directMP4,
+              let transport = claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
+        else { return nil }
+        directMount = true
+        return transport
+    }
+
+    func ownsDirectMovie(source: URL?, transport: URL) -> Bool {
+        directMount && source == self.source && transport == url && current?() == true
+    }
+
     private func claim(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?) -> URL? {
         guard !adopted, source == self.source, headers?.isEmpty ?? true, !live, audioSidecar == nil else { return nil }
+        // An engine may still hold this object after a newer opening or profile took over.
+        let permits = mayClaim
+        mayClaim = nil
+        guard permits?(self) == true else { return nil }
         adopted = true
         return url
     }
 
     // A seek or audio change can remount inside AVPlayer without going through the screen.
     func retire() {
+        mayClaim = nil
+        current = nil
         #if !CINEMA_UI_SMOKE_RENDERER
         if adopted { CommunityStreamGateway.shared.retireBufferedFile(url) }
         #endif
@@ -66,6 +94,49 @@ final class NextVideoBuffer: Sendable {
     private typealias Head = PinnedHTTPClient.ResponseHead
     private typealias Sink = @Sendable (Data) async throws -> Void
     private enum Refusal: Error { case invalid, expired, redirect(String) }
+    private static let maximumURLBytes = PinnedHTTPClient.Limits().maximumHeaderBytes
+
+    // Share the four upstream slots across mounts and preparation. A new seek may
+    // replace a pending opening or an older seek of its own file. Never queue
+    // speculative work or evict another player's active stream.
+    private struct Transfer: Sendable {
+        let id: UUID
+        let playback: ObjectIdentifier?
+        let work: Task<Void, Error>
+        var replacing: Bool
+    }
+    private static let active = OSAllocatedUnfairLock(initialState: [Transfer]())
+
+    private static func withConnection(playback: ObjectIdentifier?,
+                                       _ read: @escaping @Sendable () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        let work = try active.withLock { transfers in
+            var retiring: Task<Void, Error>?
+            if transfers.count >= 4 {
+                guard let playback,
+                      let victim = transfers.firstIndex(where: { !$0.replacing && $0.playback == nil }) ??
+                        transfers.firstIndex(where: { !$0.replacing && $0.playback == playback }) else { throw Refusal.expired }
+                retiring = transfers.remove(at: victim).work
+            }
+            let task = Task { [retiring] in
+                if let retiring {
+                    retiring.cancel()
+                    _ = await retiring.result
+                    // Don't chain up more replacements behind a stalled cancellation.
+                    active.withLock { slots in
+                        if let index = slots.firstIndex(where: { $0.id == id }) { slots[index].replacing = false }
+                    }
+                }
+                try Task.checkCancellation()
+                try await read()
+            }
+            transfers.append(Transfer(id: id, playback: playback, work: task, replacing: retiring != nil))
+            return task
+        }
+        defer { active.withLock { $0.removeAll { $0.id == id } } }
+        try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+    }
 
     static func inWindow(position: Double, duration: Double) -> Bool {
         NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
@@ -74,6 +145,13 @@ final class NextVideoBuffer: Sendable {
     private struct File: Equatable, Sendable {
         let length: Int
         let validator: String?
+        let mediaType: String
+
+        // Range replies can alternate between a specific type and octet-stream.
+        // The file identity for joins and renewal remains the validator plus length.
+        static func == (lhs: File, rhs: File) -> Bool {
+            lhs.length == rhs.length && lhs.validator == rhs.validator
+        }
 
         // Use a strong entity tag, or a modification time sufficiently older
         // than the server's Date to account for clock skew (RFC 9110, 8.8.2.2).
@@ -96,10 +174,28 @@ final class NextVideoBuffer: Sendable {
             return modified
         }
 
+        // Content-Type is single-valued. The pinned client joins repeated
+        // fields with a comma, which is valid only inside a quoted parameter.
+        private static func singleMediaType(_ value: String) -> Bool {
+            var quoted = false, escaped = false
+            for character in value {
+                if escaped { escaped = false }
+                else if quoted && character == "\\" { escaped = true }
+                else if character == "\"" { quoted.toggle() }
+                else if character == "," && !quoted { return false }
+            }
+            return !quoted
+        }
+
         init(_ head: Head, requested: Range<Int>, expectedSize: Int64?) throws {
             let headers = head.headers
-            let type = (headers["content-type"] ?? "").lowercased().split(separator: ";").first
-            guard head.statusCode == 206, let type, type.hasPrefix("video/") || type == "application/octet-stream",
+            guard let media = headers["content-type"], Self.singleMediaType(media) else { throw Refusal.invalid }
+            let type = media.lowercased()
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?
+                .trimmingCharacters(in: .whitespaces)
+            guard head.statusCode == 206, headers["transfer-encoding"] == nil, let type,
+                  type == "application/octet-stream" ||
+                    (type.hasPrefix("video/") && PinnedHTTPClient.isHTTPToken(String(type.dropFirst(6)))),
                   (headers["content-encoding"] ?? "identity").lowercased() == "identity",
                   let field = headers["content-range"], let slash = field.lastIndex(of: "/"),
                   let size = Int(field[field.index(after: slash)...]), size > requested.lowerBound,
@@ -108,6 +204,7 @@ final class NextVideoBuffer: Sendable {
             guard field == "bytes \(requested.lowerBound)-\(end - 1)/\(size)",
                   headers["content-length"] == String(end - requested.lowerBound) else { throw Refusal.invalid }
             length = size
+            mediaType = type
             validator = Self.condition(headers)
             // One complete response never needs to be joined to another.
             guard validator != nil || (requested.lowerBound == 0 && end == size) else { throw Refusal.invalid }
@@ -119,16 +216,64 @@ final class NextVideoBuffer: Sendable {
     private let file: File
     private let start: Data
     private let end: Data
+    fileprivate let directMP4: Bool
     private let stream: Stream?
+    private let available = OSAllocatedUnfairLock(initialState: true)
     var byteCount: Int { start.count + end.count }
 
-    private init(delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
+    private init(source: URL, delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
         self.delivery = delivery
         self.expires = Self.deliveryExpiry(delivery)
         self.file = file
         self.start = start
         self.end = end
+        self.directMP4 = source.pathExtension.lowercased() == "mp4"
+            && (file.mediaType == "video/mp4" || file.mediaType == "application/octet-stream")
+            && Self.hasMovieBoxes(start: start, end: end, length: file.length)
         self.stream = stream
+    }
+
+    // The local URL has no extension. Only advertise MP4 after checking a movie brand,
+    // index and media in the bytes we already hold. Jump over payloads by box size,
+    // never fetch extra headers and let the original URL handle anything ambiguous.
+    private static func hasMovieBoxes(start: Data, end: Data, length: Int) -> Bool {
+        var offset = 0, movie = false, media = false
+        for _ in 0..<64 {
+            let data: Data
+            let index: Int
+            if offset < start.count {
+                data = start
+                index = offset
+            } else {
+                data = end
+                index = offset - (length - end.count)
+            }
+            guard index >= 0, index <= data.count - 8 else { return false }
+            let box = String(decoding: data[(index + 4)..<(index + 8)], as: UTF8.self)
+            var size = data[index..<(index + 4)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            if size == 1 {
+                guard index <= data.count - 16 else { return false }
+                size = data[(index + 8)..<(index + 16)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                guard size > 16 else { return false }
+            }
+            guard size >= 8, size <= UInt64(length - offset) else { return false }
+            if offset == 0 {
+                guard box == "ftyp", size >= 16, size % 4 == 0, start.count >= 16 else { return false }
+                let brand = String(decoding: start[8..<12], as: UTF8.self)
+                guard ["isom", "mp41", "mp42", "iso2", "iso3", "iso4", "iso5", "iso6", "avc1", "M4V "].contains(brand)
+                else { return false }
+            } else if box == "moov" {
+                guard !movie, size > 16 else { return false }
+                movie = true
+            } else if box == "mdat" {
+                media = size > 8
+            } else if box == "moof" || box == "ftyp" || box == "pssh" {
+                return false
+            }
+            offset += Int(size)
+            if offset == length { return movie && media }
+        }
+        return false
     }
 
     // A redirect may resolve to a signed CDN link with a shorter lifetime
@@ -175,9 +320,13 @@ final class NextVideoBuffer: Sendable {
     }
 
     private static func admitted(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
-        url.fragment == nil && !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) &&
-        JSProviderURLPolicy.default.isAllowed(url)
+        guard url.absoluteString.utf8.count <= maximumURLBytes,
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty, host != "localhost", !host.hasSuffix(".localhost"), !host.hasSuffix(".local")
+        else { return false }
+        return url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
+            url.fragment == nil && !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) &&
+            JSProviderURLPolicy.default.isAllowed(url)
     }
 
     // The same representation must supply the opening, index and every later
@@ -210,28 +359,42 @@ final class NextVideoBuffer: Sendable {
     }
 
     private static func read(_ url: URL, range: Range<Int>, expectedSize: Int64?, expected: File?,
-                             stream: Stream?, current: @escaping Current, sink: Sink? = nil) async throws -> (File, Data) {
+                             stream: Stream?, current: @escaping Current, sink: Sink? = nil,
+                             owner: NextVideoBuffer? = nil) async throws -> (File, Data) {
         guard !Task.isCancelled, await current() else { throw Refusal.expired }
         let part = Part()
         let request = request(url, range, file: expected)
         let receiveHead: @Sendable (Head) async throws -> Void = { head in
             guard !Task.isCancelled, await current() else { throw Refusal.expired }
-            try await part.accept(head, range: range, expectedSize: expectedSize, expected: expected)
+            do {
+                try await part.accept(head, range: range, expectedSize: expectedSize, expected: expected)
+            } catch {
+                // Once the delivery no longer matches, its old index and opening must not
+                // survive as cache hits. A timeout or busy server alone proves no change.
+                if expected != nil, (200...399).contains(head.statusCode) || [401, 403, 404, 410, 416].contains(head.statusCode) {
+                    owner?.available.withLock { $0 = false }
+                }
+                throw error
+            }
         }
         let receiveBody: Sink = { bytes in
             guard !Task.isCancelled, await current() else { throw Refusal.expired }
             try await part.accept(bytes, sink: sink)
         }
-        if let stream {
-            try await stream(request, receiveHead, receiveBody)
-        } else {
-            var limits = PinnedHTTPClient.Limits()
-            // A resolver may have started a transfer even if its reply was lost.
-            limits.retryAfterSend = expected != nil
-            if expected == nil { limits.idleTimeout = limits.timeout }
-            limits.maximumStreamBytes = range.count
-            try await PinnedHTTPClient.stream(request, limits: limits, current: current,
-                                              onHead: receiveHead, onBody: receiveBody)
+        try await withConnection(playback: sink == nil ? nil : owner.map(ObjectIdentifier.init)) {
+            guard !Task.isCancelled, await current() else { throw Refusal.expired }
+            if let stream {
+                try await stream(request, receiveHead, receiveBody)
+            } else {
+                var limits = PinnedHTTPClient.Limits()
+                // A resolver may have started a transfer even if its reply was lost.
+                limits.retryAfterSend = expected != nil
+                if expected == nil { limits.idleTimeout = limits.timeout }
+                limits.maximumStreamBytes = range.count
+                try await PinnedHTTPClient.stream(request, limits: limits, current: current,
+                                                  onHead: receiveHead, onBody: receiveBody)
+            }
+            try Task.checkCancellation()
         }
         guard !Task.isCancelled, await current() else { throw Refusal.expired }
         return try await part.finish()
@@ -248,7 +411,11 @@ final class NextVideoBuffer: Sendable {
                 (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
                                                expected: nil, stream: stream, current: current)
             } catch Refusal.redirect(let location) {
-                guard let next = URL(string: location, relativeTo: url)?.absoluteURL else { throw Refusal.invalid }
+                // A comma may be signed into a URL. A folded field separator
+                // must never be percent-encoded into a different destination.
+                guard location.utf8.count <= maximumURLBytes,
+                      !location.contains(", "), !location.contains(",\t"),
+                      let next = URL(string: location, relativeTo: url)?.absoluteURL else { throw Refusal.invalid }
                 url = next
                 continue
             }
@@ -263,7 +430,7 @@ final class NextVideoBuffer: Sendable {
                 end = try await read(url, range: tailOffset..<file.length, expectedSize: expectedSize,
                                      expected: file, stream: stream, current: current).1
             }
-            return NextVideoBuffer(delivery: url, file: file, start: start, end: end, stream: stream)
+            return NextVideoBuffer(source: source, delivery: url, file: file, start: start, end: end, stream: stream)
         }
         throw Refusal.invalid
     }
@@ -273,15 +440,20 @@ final class NextVideoBuffer: Sendable {
     fileprivate func revalidate(current: @escaping Current) async throws {
         guard file.length > byteCount else { return }
         let check = try await Self.read(delivery, range: 0..<16, expectedSize: Int64(file.length),
-                                        expected: file, stream: stream, current: current).1
-        guard check.elementsEqual(start.prefix(16)) else { throw Refusal.invalid }
+                                        expected: file, stream: stream, current: current, owner: self).1
+        guard check.elementsEqual(start.prefix(16)) else {
+            available.withLock { $0 = false }
+            throw Refusal.invalid
+        }
     }
 
     func mount(on gateway: CommunityStreamGateway, current: @escaping Current) throws -> URL {
+        guard available.withLock({ $0 }) else { throw Refusal.invalid }
         let route = CommunityStreamGateway.BufferedFile { [self] live in
             { [self] request, head, body in
                 try await serve(method: request.method, field: request.headers["Range"],
-                                current: { await current() && live() }, head: head, body: body)
+                                current: { [self] in await current() && live() && available.withLock { $0 } },
+                                head: head, body: body)
             }
         }
         return try gateway.registerBufferedFile(upstream: delivery, file: route)
@@ -312,7 +484,7 @@ final class NextVideoBuffer: Sendable {
             ]))
             return
         }
-        var headers = ["content-type": "application/octet-stream", "content-length": String(range.count),
+        var headers = ["content-type": directMP4 ? "video/mp4" : "application/octet-stream", "content-length": String(range.count),
                        "accept-ranges": "bytes", "cache-control": "no-store"]
         if field != nil { headers["content-range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(file.length)" }
         try await head(.init(statusCode: field == nil ? 200 : 206, headers: headers))
@@ -323,7 +495,7 @@ final class NextVideoBuffer: Sendable {
         let missing = range.clamped(to: start.count..<tailOffset)
         if !missing.isEmpty {
             _ = try await Self.read(delivery, range: missing, expectedSize: Int64(file.length), expected: file,
-                                    stream: stream, current: current, sink: body)
+                                    stream: stream, current: current, sink: body, owner: self)
         }
         let suffix = range.clamped(to: tailOffset..<file.length)
         if !suffix.isEmpty {
@@ -356,6 +528,7 @@ final class NextVideoPreloader {
     typealias Prepare = @MainActor @Sendable (URL, Int64?, @escaping NextVideoBuffer.Current) async throws -> NextVideoBuffer
 
     struct Ready {
+        fileprivate let ticket = UUID()
         fileprivate let key: Key
         fileprivate let issued: Date
         fileprivate var checked: Date
@@ -386,6 +559,7 @@ final class NextVideoPreloader {
     private var task: Task<Void, Never>?
     private var attempt: Key?
     private var ready: Ready?
+    private var handoff: (key: Key, ticket: UUID)?
     private var opening: NextVideoInput?
     private var active: URL?
     var busy: Bool { task != nil }
@@ -403,6 +577,13 @@ final class NextVideoPreloader {
 
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
                 authorized: @escaping Owner = { true }, allow: () -> Bool, current: @escaping Owner) {
+        if let handoff {
+            if handoff.key == key {
+                if !current() || !authorized() { self.handoff = nil }
+                return
+            }
+            self.handoff = nil
+        }
         if attempt != nil && attempt != key { invalidate() }
         guard attempt == nil || (authorized() && current()) else {
             task?.cancel()
@@ -422,7 +603,8 @@ final class NextVideoPreloader {
             if let window = ready.renewWithin(at: checked, remaining: remaining) {
                 guard remaining <= window, permitted(), allow() else { return }
                 self.ready = nil
-                begin(key, expectedSize: expectedSize, permitted: permitted, current: current, previous: ready.video)
+                begin(key, position: position, duration: duration, expectedSize: expectedSize,
+                      permitted: permitted, current: current, previous: ready.video)
                 return
             }
             guard age >= maxAge - 120, ready.canContinue(at: checked) else { return }
@@ -444,16 +626,28 @@ final class NextVideoPreloader {
         guard attempt == nil, permitted(), allow() else { return }
         attempt = key
         DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
-        begin(key, expectedSize: expectedSize, permitted: permitted, current: current, previous: nil)
+        begin(key, position: position, duration: duration, expectedSize: expectedSize,
+              permitted: permitted, current: current, previous: nil)
     }
 
-    private func begin(_ key: Key, expectedSize: Int64?, permitted: @escaping Owner,
-                       current: @escaping Owner, previous: NextVideoBuffer?) {
+    private func begin(_ key: Key, position: Double, duration: Double, expectedSize: Int64?,
+                       permitted: @escaping Owner, current: @escaping Owner, previous: NextVideoBuffer?) {
         let started = now()
         task = Task(priority: .utility) { [weak self, prepare] in
             defer { if !Task.isCancelled { self?.task = nil } }
             do {
-                guard !Task.isCancelled, permitted() else { return }
+                let admitted = !Task.isCancelled && permitted()
+                guard admitted else { return }
+                #if canImport(VortxEngine)
+                if SourceDecisions.warmingEnabled {
+                    // Both player shells have excluded live and same-episode requests before begin.
+                    let retry = previous != nil
+                    let proceed = await Task.detached(priority: .utility) {
+                        SourceDecisions.warm(position: position, duration: duration, retry: retry, current: admitted)
+                    }.value
+                    guard proceed, !Task.isCancelled, permitted() else { return }
+                }
+                #endif
                 let video = try await prepare(key.source, expectedSize, { await permitted() })
                 if let previous {
                     let same = await Task.detached(priority: .utility) { video.sameOpening(as: previous) }.value
@@ -476,12 +670,15 @@ final class NextVideoPreloader {
     }
 
     func take(_ key: Key?) -> Ready? {
-        defer { invalidate() }
-        guard let ready, key == ready.key, fresh(ready) else { return nil }
-        return ready
+        let candidate = ready
+        invalidate()
+        guard let candidate, key == candidate.key, fresh(candidate) else { return nil }
+        handoff = (candidate.key, candidate.ticket)
+        return candidate
     }
 
     func invalidate() {
+        handoff = nil
         task?.cancel()
         task = nil
         ready = nil
@@ -489,11 +686,21 @@ final class NextVideoPreloader {
     }
 
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? {
-        guard let ready, episode == ready.key.episode, source == ready.key.source, fresh(ready) else { return nil }
+        // A copied value or another preloader must not open the prepared transport twice.
+        guard let ready, ready.ticket == handoff?.ticket, episode == ready.key.episode,
+              source == ready.key.source else { return nil }
+        handoff = nil
+        guard fresh(ready) else { return nil }
         discardOpening()
         let current = ready.current
         guard let url = try? ready.video.mount(on: .shared, current: { await current() }) else { return nil }
-        opening = NextVideoInput(source: source, url: url)
+        opening = NextVideoInput(source: source, url: url, directMP4: ready.video.directMP4, current: { [weak self] in
+            guard let self, opening?.url == url || active == url else { return false }
+            return current()
+        }) { [weak self] candidate in
+            guard let self else { return false }
+            return opening === candidate && fresh(ready)
+        }
         return url
     }
 

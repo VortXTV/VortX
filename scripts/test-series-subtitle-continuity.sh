@@ -12,6 +12,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/Sources/Player/MPVTrack.swift \
   app/Sources/Player/TrackSelector.swift \
+  app/Sources/Player/AutomaticCaptionChoice.swift \
   app/Sources/Player/SeriesSubtitleContinuity.swift \
   app/SourcesShared/SeriesSubtitleMemory.swift \
   app/SourcesShared/SeriesSourceSticky.swift \

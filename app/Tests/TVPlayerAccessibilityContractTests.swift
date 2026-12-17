@@ -84,8 +84,8 @@ check.require(
     "every asynchronous panel snapshot is stabilized and restores the focused semantic row"
 )
 check.require(
-    bridge.contains("if reconnecting { return \"Reconnecting playback\" }")
-        && bridge.contains("return \"Loading season \\(pending.meta.season ?? 0), episode \\(pending.meta.episode ?? 0)\""),
+    bridge.contains("if reconnecting { return PlayerTimeChrome.control(\"Reconnecting playback\") }")
+        && bridge.contains("return PlayerTimeLabelCore.Words.device.loading(season: pending.meta.season ?? 0, episode: pending.meta.episode ?? 0)"),
     "episode loading and playback recovery publish status announcements"
 )
 

@@ -13,6 +13,13 @@ import Foundation
 
 // MARK: - Value stubs for the catalog types FeaturedHeroItem's seed builders read
 
+enum CoreStream {
+    struct Trailer: Decodable, Sendable {
+        let ytId: String?
+        let url: String?
+    }
+}
+
 struct CoreDescriptor {
     let transportUrl: String
     let providesMeta: Bool

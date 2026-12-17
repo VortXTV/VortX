@@ -931,3 +931,47 @@ final class UpdateChecker: ObservableObject {
         }
     }
 }
+
+extension UpdateChecker.Release {
+    /// Display only. Never parse package links or build identity from the summary.
+    var notesPreview: String {
+        var firstChanges: [String] = [], others: [String] = [], headings: [String] = [], prose: [String] = []
+        var seen: Set<String> = []
+        var firstInSection = true
+        var inCode = false
+        for line in notes.prefix(16_384).split(whereSeparator: \.isNewline) {
+            var text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("```") || text.hasPrefix("~~~") { inCode.toggle(); continue }
+            guard !inCode, !text.hasPrefix("<"), !text.hasPrefix(">"), !text.hasPrefix("|") else { continue }
+            let heading = text.hasPrefix("#")
+            if heading { firstInSection = true }
+            let change = ["- ", "* ", "• ", "+ "].contains { text.hasPrefix($0) }
+            if change { text.removeFirst(2) }
+            text = text.trimmingCharacters(in: CharacterSet(charactersIn: "#* ")).replacingOccurrences(of: "**", with: "")
+            // Badges, table-of-contents links and trailing issue references aren't change text.
+            if let link = text.range(of: "]("), let bracket = text[..<link.lowerBound].lastIndex(of: "[") {
+                text = text[..<bracket].trimmingCharacters(in: .whitespaces)
+            }
+            guard !text.isEmpty, !text.hasPrefix("["), !text.hasPrefix("!"), !text.contains("://"),
+                  !text.contains("]("), !text.contains("<!--"), text.contains(where: { $0.isLetter || $0.isNumber || $0.isSymbol }) else { continue }
+            let lower = text.lowercased()
+            guard !(heading && lower.hasPrefix("vortx ")), !lower.hasPrefix("build "),
+                  !["jump to a section", "release notes", "what's new", "new", "fixed", "changed"].contains(lower) else { continue }
+            if text.count > 96 { text = String(text.prefix(95)) + "…" }
+            guard text.utf8.count <= 1536, seen.insert(text.lowercased()).inserted else { continue }
+            if change {
+                if firstInSection { firstChanges.append(text) }
+                else if others.count < 2 { others.append(text) }
+                firstInSection = false
+                if firstChanges.count == 3 { break }
+            } else if heading {
+                if headings.count < 3 { headings.append(text) }
+            } else if prose.count < 3 {
+                prose.append(text)
+            }
+        }
+        let lines = firstChanges.isEmpty ? (headings.isEmpty ? prose : headings) : firstChanges + others
+        if lines.count == 1 { return lines[0] }
+        return lines.prefix(3).map { "• " + $0 }.joined(separator: "\n")
+    }
+}

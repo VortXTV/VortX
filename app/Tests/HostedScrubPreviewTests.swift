@@ -1,6 +1,7 @@
 // Compile with -D TRICKPLAY_E2E_POLICY_TESTING, CommunityTrickplay.swift and HostedScrubPreview.swift.
 // All responses are synthetic. Never reach a server or the viewer's settings.
 import Foundation
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -15,10 +16,30 @@ enum HostedScrubPreviewTests {
             precondition(HostedScrubPreview.origin(invalid) == nil)
         }
         guard let origin = HostedScrubPreview.origin(endpoint + "/") else { fatalError("Expected HTTPS origin") }
+        typealias Edition = HostedScrubPreview.Edition
+        let hash = "0123456789ABCDEF", torrent = "0123456789ABCDEF0123456789abcdef01234567"
+        guard let direct = Edition(torrent: false, videoHash: hash, videoSize: 123456789),
+              let otherSize = Edition(torrent: false, videoHash: hash, videoSize: 123456788),
+              let otherHash = Edition(torrent: false, videoHash: "0123456789abcde0", videoSize: 123456789),
+              let pack = Edition(torrent: true, infoHash: torrent, fileIdx: 2),
+              let adjacent = Edition(torrent: true, infoHash: torrent, fileIdx: 3) else { fatalError("Missing file evidence") }
+        for unknown in [Edition(torrent: false), Edition(torrent: false, videoHash: hash),
+                        Edition(torrent: false, videoSize: 123), Edition(torrent: false, videoHash: hash, videoSize: 0),
+                        Edition(torrent: false, videoHash: hash + "0", videoSize: 123),
+                        Edition(torrent: false, videoHash: "0000000000000000", videoSize: 123),
+                        Edition(torrent: false, videoHash: "/123456789ABCDEF", videoSize: 123),
+                        Edition(torrent: false, videoHash: hash, videoSize: 123, infoHash: torrent, fileIdx: 2),
+                        Edition(torrent: true, infoHash: torrent), Edition(torrent: true, infoHash: torrent, fileIdx: -1),
+                        Edition(torrent: true, infoHash: torrent, fileIdx: Int.max),
+                        Edition(torrent: true, infoHash: String(repeating: "0", count: 40), fileIdx: 1),
+                        Edition(torrent: true, infoHash: "not a torrent", fileIdx: 2)] {
+            precondition(unknown == nil, "Ambiguous or malformed evidence must not make a preview request possible")
+        }
         func make(_ id: String = "tt1234567", video: String = "tt1234567", type: String = "movie",
-                  season: Int? = nil, episode: Int? = nil, duration: Double = 60) -> HostedScrubPreview? {
+                  season: Int? = nil, episode: Int? = nil, duration: Double = 60,
+                  edition: Edition = direct) -> HostedScrubPreview? {
             HostedScrubPreview(origin: origin, type: type, id: id, video: video,
-                               season: season, episode: episode, duration: duration)
+                               season: season, episode: episode, duration: duration, edition: edition)
         }
         guard let film = make(),
               let show = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2) else {
@@ -45,7 +66,7 @@ enum HostedScrubPreviewTests {
         precondition(!accepts(200, headers: ["Content-Length": "25"]))
         precondition(!accepts(200, headers: ["Content-Range": "bytes 0-23/24"]))
 
-        let vtt = """
+        let unbound = """
         WEBVTT
 
         00:00:00.000 --> 00:00:30.000
@@ -54,6 +75,45 @@ enum HostedScrubPreviewTests {
         00:00:30.000 --> 00:01:00.000
         2.jpg#xywh=160,0,160,90
         """
+        func fixtureJPEG(_ red: CGFloat) -> Data {
+            let jpeg = NSMutableData()
+            let context = CGContext(data: nil, width: 320, height: 90, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            context.setFillColor(red: red, green: 0, blue: 0, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 320, height: 90))
+            let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+            precondition(CGImageDestinationFinalize(destination))
+            return jpeg as Data
+        }
+        let bytes = fixtureJPEG(0), otherCut = fixtureJPEG(1)
+        let fileID = "bff779b8c136aa7003c05b00a491086a6d1f6097ba2c083d1136a338e58941e8"
+        let packID = "677cf68ca9a777f1921d3d6147df641e4955e2cf36b59b8545b14cd9a78874dd"
+        let jpegID = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let note = "NOTE VORTX-EDITION-V1 \(fileID) \(jpegID)"
+        let vtt = unbound.replacingOccurrences(of: "WEBVTT", with: "WEBVTT\n\n" + note)
+        precondition(show.parse(Data(unbound.utf8)) == nil,
+                     "Equal-length cuts are indistinguishable without edition proof")
+        for invalid in [note + "\n\n" + note, note + "\nline", note + " ", "NOTE VORTX-EDITION-V1 " + fileID,
+                        note.replacingOccurrences(of: jpegID, with: String(repeating: "g", count: 64)),
+                        note.replacingOccurrences(of: "V1", with: "V2")] {
+            precondition(show.parse(Data(vtt.replacingOccurrences(of: note, with: invalid).utf8)) == nil)
+        }
+        for edition in [otherSize, otherHash, pack] {
+            let different = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2, edition: edition)!
+            precondition(different != show && different.manifest == show.manifest && different.sprite == show.sprite)
+            let refused = await different.fetch(current: { true }) { url, _ in
+                precondition(url == show.manifest, "An edition mismatch must stop before JPEG transfer")
+                return Data(vtt.utf8)
+            }
+            precondition(refused == nil)
+        }
+        let packVTT = Data(vtt.replacingOccurrences(of: fileID, with: packID).utf8)
+        let exact = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2, edition: pack)!
+        let other = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2, edition: adjacent)!
+        precondition(exact.parse(packVTT) != nil && other.parse(packVTT) == nil)
+        precondition(show.parse(Data(vtt.replacingOccurrences(of: "\n", with: "\r\n").utf8)) != nil)
+        print("PASS  Equal-duration file hash, byte count, pack selector, mandatory edition claim and unchanged routes")
         guard let index = show.parse(Data(vtt.utf8)) else { fatalError("Expected two tiles") }
         precondition(index.cues.count == 2 && index.accepts(width: 320, height: 90))
         precondition(!index.accepts(width: Int.max, height: 90) && !index.accepts(width: 319, height: 90))
@@ -68,17 +128,13 @@ enum HostedScrubPreviewTests {
         }
         precondition(show.parse(Data(repeating: 0x20, count: TrickplayDownloadBudget.indexBytes + 1)) == nil)
 
-        let jpeg = NSMutableData()
-        let context = CGContext(data: nil, width: 320, height: 90, bitsPerComponent: 8, bytesPerRow: 0,
-                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-        let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
-        precondition(CGImageDestinationFinalize(destination))
-        let bytes = jpeg as Data
         let manifest = Data(vtt.utf8)
         let sheet = await show.fetch(current: { true }) { url, _ in url == show.manifest ? manifest : bytes }
         precondition(sheet?.crop(at: 30)?.width == 160 && sheet?.crop(at: 60) == nil)
-        let mismatch = Data(vtt.replacingOccurrences(of: "160", with: "150").utf8)
+        let staleSheet = await show.fetch(current: { true }) { url, _ in url == show.manifest ? manifest : otherCut }
+        precondition(staleSheet == nil, "A valid same-grid JPEG from another cut must not render")
+        let mismatch = Data(vtt.replacingOccurrences(of: "160,", with: "150,").utf8)
+        print("PASS  Rejected a different valid JPEG with the exact same grid")
         let wrongGrid = await show.fetch(current: { true }) { url, _ in url == show.manifest ? mismatch : bytes }
         precondition(wrongGrid == nil)
         let invalidIndex = await show.fetch(current: { true }) { url, _ in
@@ -138,7 +194,9 @@ enum HostedScrubPreviewTests {
             for gate in ["HostedPreviewConsent.shared.grant != nil", "downloadedPlayback == nil", "!isTrailer",
                          "callbackBelongsToCommittedMedia(load)", "assetSanityAttempt.isAccepted(owner: load)",
                          "automaticHistoryDuration(owner: load)", "playbackMutationTarget.stillOwnsCurrentContext",
-                         "episodeGeneration: episodeSwitchGeneration", "sourceGeneration: sourceSwitchGeneration"] {
+                         "episodeGeneration: episodeSwitchGeneration", "sourceGeneration: sourceSwitchGeneration",
+                         "curDebridRef == nil", "curSourceStream?.hostedPreviewEdition(playing: curURL ?? url",
+                         "edition: edition"] {
                 precondition(body.contains(gate), "Missing player ownership check in \(file)")
             }
         }
@@ -147,6 +205,7 @@ enum HostedScrubPreviewTests {
             precondition(settings.contains("HostedPreviewSettings()") && settings.contains("Community scrub previews"))
         }
         let consent = try read("SourcesShared/HostedPreviewSettings.swift")
+        precondition(consent.contains("NOTE VORTX-EDITION-V1") && consent.contains("SHA-256"))
         precondition(!consent.contains("UserDefaults") && !consent.contains("@AppStorage"))
         precondition(consent.contains("!profile.isKids") && consent.contains("Viewer.current() == viewer"))
         let client = try read("SourcesShared/HostedScrubPreview.swift")
@@ -156,7 +215,9 @@ enum HostedScrubPreviewTests {
         }
         precondition(!client.contains("VXProbe") && !client.contains("Authorization"))
         let store = try read("SourcesShared/ScrubThumbnails.swift")
-        for gate in ["grant.viewer.target == target", "current() == claim", "claim.localKey == localCacheKey",
+        for gate in ["playableURL(isEpisode: isEpisode)?.absoluteString == mountedURL.absoluteString",
+                     "mediaServerSelectionID == nil", "vortxProvider == nil", "nzbUrl == nil", "edition: edition",
+                     "grant.viewer.target == target", "current() == claim", "claim.localKey == localCacheKey",
                      "captureDurations.duration(for: claim.source) == claim.preview.duration",
                      "hostedFrameToken != showToken", "if !showHostedCrop(at: time) { show(time: time) }"] {
             precondition(store.contains(gate))

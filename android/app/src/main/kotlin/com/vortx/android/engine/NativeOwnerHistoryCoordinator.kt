@@ -3,6 +3,9 @@ package com.vortx.android.engine
 import java.util.UUID
 import org.json.JSONObject
 
+// Zero means the device cannot supply a usable wall clock.
+internal fun ownerHistorySeconds(millis: Long = System.currentTimeMillis()) = (millis / 1000L).coerceAtLeast(0L)
+
 /** Owned exclusively by the existing Session serialization lane. No queue, fetch or fallback. */
 internal class NativeOwnerHistoryCoordinator private constructor(
     val scope: VortxAccountScope, private val bindings: NativeOwnerHistoryBindings,
@@ -107,6 +110,8 @@ internal class NativeOwnerHistoryCoordinator private constructor(
         internal var accepted = false
         private var retirement: Boolean? = null
         private var sourceChanged = false
+        internal var watchClockWarning = false
+            private set
         private val actions = mutableListOf<Pair<ByteArray, Long>>()
         private var localReplacement: ByteArray? = null
         private val retainedReplacement = linkedMapOf<String, ByteArray>()
@@ -143,9 +148,11 @@ internal class NativeOwnerHistoryCoordinator private constructor(
         internal fun merge() {
             usable(); val p = requireNotNull(peer)
             val reply = response(verifier.merging {
-                native.request(request("merge", fence, mapOf("document" to p.native, "peer" to p.capabilities)), 0, verifier.callback)
+                native.request(request("merge", fence, mapOf("document" to p.native, "peer" to p.capabilities)),
+                    ownerHistorySeconds(), verifier.callback)
             })
             require(reply.text("kind") == "source_candidate"); verifier.advance(reply, fence, true)
+            watchClockWarning = reply["watchOrderUnresolved"]?.contentEquals("true".toByteArray()) == true
             fence = captureNative(native, verifier); sourceChanged = true; refresh(true)
         }
         fun dispatch(action: ByteArray, now: Long): ByteArray {

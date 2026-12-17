@@ -30,9 +30,7 @@ private struct MacSettingsTypography: ViewModifier {
 private struct DiagnosticLogTransfer: Transferable {
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .plainText) { _ in
-            let destination = FileManager.default.temporaryDirectory
-                .appendingPathComponent("vortx-diag.log")
-            try VXDiagExport.exportBody().write(to: destination, options: .atomic)
+            let destination = try DiagnosticExportFiles.stage(VXDiagExport.exportBody(), in: FileManager.default.temporaryDirectory)
             return SentTransferredFile(destination)
         }
     }
@@ -63,6 +61,7 @@ struct iOSSettingsView: View {
     @ObservedObject private var pinStore = SourcePinStore.shared
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @State private var serverOnline: Bool?
+    @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Settings search query. Empty shows the full settings tree; a non-empty query filters the sections
     /// below to those whose title or any of their row keywords contain it (case-insensitive substring).
     @State private var settingsQuery = ""
@@ -422,7 +421,7 @@ struct iOSSettingsView: View {
             // body's type-check budget (b176 gate; mirrored here to keep this body cheap too). The
             // equality guard inside capturePlayback keeps a switch's own reload() echo from
             // becoming a roster edit unless it genuinely materializes new values.
-            .onValueChange(of: sourcePrefs.rankingSignature) { _ in ProfileStore.shared.capturePlayback() }
+            .onValueChange(of: sourcePrefs.playbackSignature) { _ in ProfileStore.shared.capturePlayback() }
             // Appearance is per-profile (accent + OLED chrome + text size, all mirrored into
             // ThemeManager); fold each change back into the active profile so it survives a
             // switch/relaunch, same as tvOS RootTabView. Without the accent/oled captures, the
@@ -452,12 +451,11 @@ struct iOSSettingsView: View {
                         try? await Task.sleep(for: .seconds(12))
                         continue
                     }
-                    let online = await StremioServer.isOnline()
+                    let online = await refreshServerStatus()
                     guard !Task.isCancelled else { return }
                     #if os(macOS)
                     refreshMacRestartFailure()
                     #endif
-                    serverOnline = effectiveDirectLinksOnly ? nil : online
                     try? await Task.sleep(for: .seconds(online ? 12 : 3))
                 }
             }
@@ -1035,7 +1033,7 @@ struct iOSSettingsView: View {
                 get: { PlayerTimeLabelCore.parseHoldSpeed(holdSpeed) },
                 set: { holdSpeed = $0 })) {
                 ForEach(PlayerTimeLabelCore.holdSpeedChoices, id: \.self) { speed in
-                    Text(PlayerTimeLabelCore.holdPill(speed).text).tag(speed)
+                    Text(PlayerTimeLabelCore.holdPill(speed, words: .device).text).tag(speed)
                 }
             }
             Text(PlayerTimeChrome.text("SETTING_HOLD_SPEED_DESCRIPTION"))
@@ -1526,7 +1524,7 @@ struct iOSSettingsView: View {
                     .font(.system(.footnote, design: .monospaced))
                     .foregroundStyle(.secondary)
                 PushLink {
-                    ServerConfigView { Task { serverOnline = await StremioServer.isOnline() } }
+                    ServerConfigView { Task { await refreshServerStatus() } }
                 } label: {
                     Label("Configure server", systemImage: "server.rack")
                 }
@@ -1954,14 +1952,18 @@ struct iOSSettingsView: View {
             guard !Task.isCancelled else { return }
             refreshMacRestartFailure()
             guard !effectiveDirectLinksOnly, !StremioServer.isCustom else { return }
-            let online = await StremioServer.isOnline()
+            await refreshServerStatus(embeddedOnly: true)
             guard !Task.isCancelled else { return }
             refreshMacRestartFailure()
-            guard !effectiveDirectLinksOnly, !StremioServer.isCustom else { return }
-            serverOnline = online
         }
     }
     #endif
+
+    @MainActor @discardableResult private func refreshServerStatus(embeddedOnly: Bool = false) async -> Bool {
+        await StremioServer.refreshStatus(serverStatusOwner, enabled: {
+            !effectiveDirectLinksOnly && (!embeddedOnly || !StremioServer.isCustom)
+        }) { serverOnline = $0 }
+    }
 
     private var serverColor: Color {
         if effectiveDirectLinksOnly { return Theme.Palette.textTertiary }
@@ -2160,6 +2162,15 @@ struct iOSSettingsView: View {
                 #else
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 #endif
+            if let preference = AddonSubtitleHearingToggle(core: core) {
+                preference.id(profiles.activeID).tint(Theme.Palette.accent)
+                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
+                    #if os(macOS)
+                    .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
+                    #else
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    #endif
+            }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else.
             Toggle(SubtitleTimingContract.S_NAME.text, isOn: $autoSubtitleTiming)
                 .tint(Theme.Palette.accent)
@@ -2522,7 +2533,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                   "top shelf", "tv home screen", "home screen", "continue watching",
                                   "quick view", "quick-view", "title preview"]
         case .audioSubtitle: return ["audio language", "fallback audio", "subtitle language", "fallback subtitle",
-                                     "subtitles", "forced", "match audio to subtitle"]
+                                     "subtitles", "forced", "match audio to subtitle", "SDH", "CC", "captions"]
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]

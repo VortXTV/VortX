@@ -50,6 +50,13 @@ private enum TrickplayLocalReadCancellationTests {
         let disk = TrickplayFrameDiskStore(directory: directory)
         let (recent, recentData) = frame(210)
         let (_, oldData) = frame(40)
+        for invalid in [-1.0, .infinity, .nan, 1e16, .greatestFiniteMagnitude] {
+            cache.store(image: recent, data: recentData, for: "invalid", time: invalid)
+            let result = await read(cache, key: "invalid", time: invalid)
+            expect(result == nil, "invalid scrub must complete without reading a different frame")
+            expect(cache.exactMemoryImage(for: "invalid", time: 0) == nil,
+                "invalid capture must not overwrite the first frame")
+        }
         // The downloaded watch left only disk frames; this session has two recent resident captures.
         try disk.write(oldData, mediaKey: "episode-a", bucket: 10)
         cache.store(image: recent, data: recentData, for: "episode-a", time: 600)

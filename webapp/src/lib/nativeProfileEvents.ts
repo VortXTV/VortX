@@ -1,4 +1,5 @@
 import { canonicalProfileID, type ProfileEdit } from "./nativeProfileEditTypes";
+import { PROFILE_BADGE_FIELDS } from "./sourceBadgeSettings";
 
 /** The additive, immutable dashboard profile-edit carrier understood by native v2 clients. */
 export const PROFILE_EDIT_EVENTS_SCHEMA_VERSION = 2 as const;
@@ -63,7 +64,7 @@ const HOST_PROFILE_FIELDS = new Set(["avatar", "playback"]);
 const WIRE_MAX_CLOCK = Number.MAX_SAFE_INTEGER - 1;
 const HOST_MAX_CLOCK = Number.MAX_SAFE_INTEGER - 1;
 const NATIVE_PROFILE_FIELDS = new Set(["name", "familyEdit", "pin", "deleted", "disabledAddons", "settings"]);
-const NATIVE_SETTINGS_FIELDS = new Set(["accent", "oled", "textScale", "isKids", "avatar", "playback"]);
+const NATIVE_SETTINGS_FIELDS = new Set(["accent", "oled", "textScale", "isKids", "avatar", "playback", ...PROFILE_BADGE_FIELDS]);
 const SAFE_PLAYBACK_FIELDS = new Set([
   "audioLang", "subtitleLang", "forced", "subFont", "subSize", "subColor", "subBackground", "subSizeScale",
   "useAddonOrder", "sourceTypeOrder", "safetyMode", "instantOnly", "hideDeadTorrents", "hdrOnly", "excludeAV1",
@@ -386,6 +387,12 @@ export function observedNativeProfileClock(doc: Record<string, any>): number {
       if (!isObject(profile)) continue;
       const fieldClocks = isObject(profile.fieldClocks) ? profile.fieldClocks : null;
       if (fieldClocks) for (const clock of Object.values(fieldClocks)) maximum = maxClock(clock, maximum);
+      // Older readers recognise a closed fieldClocks enum. Badge clocks therefore
+      // live beside it. Source metadata and unrelated numbers never advance time.
+      const badges = profile.badgeClocks;
+      if (isObject(badges)) for (const key of PROFILE_BADGE_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(badges, key)) maximum = maxClock(badges[key], maximum);
+      }
     }
   }
   for (const groupName of ["addons", "libraries"]) {

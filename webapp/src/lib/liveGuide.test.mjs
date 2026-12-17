@@ -24,6 +24,68 @@ const MINUTE = 60_000;
 const NOW = 1_800_000_000_000;
 const channel = (id, name, type = "tv", addonBase = "https://a.example/manifest.json") => ({ id, type, name, addonBase });
 
+test("restart needs an exact programme and the current provider's DVR range", () => {
+  const slot = { id: "ev", title: "News", start: NOW, end: NOW + 60 * MINUTE };
+  const next = { ...slot, id: "next", start: slot.end, end: slot.end + MINUTE };
+  const now = NOW + 10 * MINUTE;
+  const pick = (list, time = now) => guide.restartProgramme(list, "station", time);
+  assert.equal(pick([slot, next]), slot);
+  assert.equal(pick(programmes([
+    { id: "one", title: "News", released: "2027-01-15T13:30:00+05:30" },
+    { id: "two", title: "Sport", released: "2027-01-15T09:00:00Z" },
+  ]))?.start, NOW, "offsets are parsed as absolute instants");
+  assert.equal(pick([slot]), undefined);
+  assert.equal(pick([slot, next, slot]), undefined);
+  assert.equal(pick([{...slot, id:"station"}, next]), undefined);
+  assert.equal(pick([slot, next], slot.end), undefined);
+  const seek = (from, to, at = now) => guide.restartOffset(slot, from, to, at);
+  assert.equal(seek(NOW - MINUTE, now - 5000), 60);
+  assert.equal(seek(NOW, now - 30000), 0);
+  assert.equal(seek(NOW + 1, now), undefined);
+  assert.equal(seek(NOW, now + 1), undefined);
+  assert.equal(seek(NOW, now - 30001), undefined);
+  assert.equal(seek(NOW, slot.end, slot.end), undefined);
+  assert.equal(seek(NOW, NaN), undefined);
+});
+
+test("DVR requires a continuous live clock, keeps the media offset and rejects a stale click", () => {
+  const slot = { id: "ev", title: "News", start: NOW, end: NOW + 60 * MINUTE };
+  const now = NOW + 600_000;
+  const fragments = [
+    { start: 111, duration: 300, cc: 1, programDateTime: NOW - 10_000 },
+    { start: 411, duration: 300, cc: 1, programDateTime: NOW + 290_000 },
+  ];
+  const video = { readyState: 4, currentTime: 704, seekable: { length: 1, start: () => 111, end: () => 711 } };
+  const hls = { latestLevelDetails: { live: true, fragments }, liveSyncPosition: 705 };
+  const read = () => guide.liveDVR(video, hls, slot, now);
+  assert.deepEqual(read(), { restart: 121, live: 705 });
+  video.remote = { state: "connecting" };
+  assert.equal(read(), undefined, "do not seek while a receiver is taking playback");
+  video.remote = { state: "disconnected" };
+  video.webkitCurrentPlaybackTargetIsWireless = true;
+  assert.equal(read(), undefined);
+  video.webkitCurrentPlaybackTargetIsWireless = false;
+  fragments[0].cc = 0;
+  assert.equal(read(), undefined);
+  fragments[0].cc = 1;
+  fragments[0].encrypted = true;
+  assert.equal(read(), undefined);
+  fragments[0].encrypted = false;
+  hls.latestLevelDetails.live = false;
+  assert.equal(read(), undefined);
+  hls.latestLevelDetails.live = true;
+  video.seekable.start = () => 135;
+  assert.deepEqual(read(), { restart: undefined, live: 705 });
+  video.seekable.length = 2;
+  assert.equal(read(), undefined);
+  video.seekable.length = 1;
+  video.duration = Infinity;
+  video.getStartDate = () => new Date(NOW - 121_000);
+  assert.deepEqual(guide.liveDVR(video, null, slot, now), { restart: undefined, live: 708 });
+  video.getStartDate = () => new Date(NaN);
+  assert.equal(guide.liveDVR(video, null, slot, now), undefined);
+});
+
 class MemoryStorage {
   constructor() { this.values = new Map(); }
   getItem(key) { return this.values.has(key) ? this.values.get(key) : null; }
@@ -40,18 +102,19 @@ test("live types match Apple and Android, exact tokens only", () => {
   assert.equal(isLiveType("movie"), false);
 });
 
-test("channels are unique by type and id, in catalog order, logo before poster", () => {
+test("channels are unique within each provider, in catalog order, logo before poster", () => {
   const list = channelsFrom([
     { addonBase: "https://a.example/manifest.json", items: [
       { id: "1", type: "tv", name: "One", logo: "https://a.example/1.png", poster: "https://a.example/p1.png" },
       { id: "2", type: "tv", name: "Two", poster: "https://a.example/p2.png" },
     ] },
+    { addonBase: "https://a.example/manifest.json", items: [{ id: "1", type: "tv", name: "Same provider" }] },
     { addonBase: "https://b.example/manifest.json", items: [
       { id: "1", type: "tv", name: "One again" },
       { id: "1", type: "channel", name: "Other one" },
     ] },
   ]);
-  assert.deepEqual(list.map((c) => `${channelKey(c.type, c.id)} ${c.name}`), ["tv|1 One", "tv|2 Two", "channel|1 Other one"]);
+  assert.deepEqual(list.map((c) => `${channelKey(c.type, c.id)} ${c.name}`), ["tv|1 One", "tv|2 Two", "tv|1 One again", "channel|1 Other one"]);
   assert.equal(list[0].logo, "https://a.example/1.png");
   assert.equal(list[1].logo, "https://a.example/p2.png");
   assert.equal(list[2].addonBase, "https://b.example/manifest.json");
@@ -285,4 +348,24 @@ test("a storage that throws (private mode, full quota) never breaks Live TV", ()
   const prefs = new LivePrefs(broken, "A", NOW);
   prefs.toggleFavourite("tv|1");
   assert.equal(prefs.isFavourite("tv|1"), true, "kept for this visit");
+});
+
+test("overlapping station keys are opaque, stay with providers, and leave old ambiguous history unresolved", () => {
+  const a = { addonBase:"https://a.invalid/private-a/manifest.json", items:[{ type:"tv", id:"same", name:"A" }] };
+  const b = { addonBase:"https://b.invalid/private-b/manifest.json", items:[{ type:"tv", id:"same", name:"B" }] };
+  const list = channelsFrom([a, b, a]);
+  const keys = list.map(guide.keyOf);
+  assert.equal(new Set(keys).size, 2);
+  assert.equal(keys.every(key => /^station\.[a-f0-9]{64}$/.test(key)), true);
+  assert.equal(LiveChannelNumbers.numbers(list).get(keys[1]), 2);
+  assert.deepEqual(LiveLibraryPolicy.channels(["tv|same"], list), []);
+  const prefs = new LivePrefs(new MemoryStorage(), "A", NOW);
+  prefs.toggleFavourite("tv|same");
+  prefs.toggleFavourite(keys[1]);
+  const [only] = channelsFrom([b]);
+  prefs.toggleFavourite(only.stationKey, only.legacyKey);
+  assert.deepEqual(prefs.favourites, [], "removing the single visible favourite clears both aliases");
+  assert.deepEqual(LiveLibraryPolicy.channels(["tv|same"], channelsFrom([b])).map(x=>x.name), ["B"]);
+  assert.deepEqual(LiveLibraryPolicy.channels(keys, channelsFrom([b,a])).map(x=>x.name), ["A","B"]);
+  assert.deepEqual(LiveLibraryPolicy.channels([keys[1]], channelsFrom([a])), []);
 });

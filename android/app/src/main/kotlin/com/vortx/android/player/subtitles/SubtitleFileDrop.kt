@@ -9,9 +9,8 @@ import java.util.Locale
  * for a file picked from the subtitle list. Nothing here touches the network or storage.
  */
 internal object SubtitleFileDrop {
-    /** The file name endings a drop takes: the subtitle formats [ViewerSubtitleFile.load] reads (as Apple's
-     *  `dropExtensions`). */
-    val EXTENSIONS: Set<String> = setOf("srt", "vtt", "ass", "ssa")
+    /** The subtitle formats [ViewerSubtitleFile.load] reads, including local SAMI sidecars. */
+    val EXTENSIONS: Set<String> = setOf("srt", "vtt", "ass", "ssa", "smi", "sami")
 
     /** The most dropped items looked at; the first one named like a subtitle file is taken. */
     const val MAX_ITEMS = 8
@@ -24,6 +23,7 @@ internal object SubtitleFileDrop {
     private val MAY_BE_SUBTITLE_TYPES = setOf(
         "application/x-subrip", "application/srt", "text/srt", "text/x-srt", "text/vtt",
         "text/x-ssa", "text/x-ass", "application/x-ssa", "application/x-ass",
+        "application/x-sami", "application/sami", "application/x-smi", "text/sami", "text/x-sami", "text/smi",
         "application/octet-stream", "text/plain", "text/uri-list",
     )
 

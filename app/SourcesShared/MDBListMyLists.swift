@@ -12,8 +12,7 @@ import UIKit
 ///   Only the choice of which lists to show is kept, as `MDBListUserLists.shownListsKey` (device-local).
 /// - Nothing is fetched until the viewer picks a list, and nothing at all on a Kids profile.
 /// - The requests are the viewer's own small daily MDBList allowance, shared with ratings. Key edits settle for a
-///   moment before they count, syncs and profile switches that keep the same key read nothing
-///   (`MDBListUserLists.credentialChange`), and rows are read again by themselves only when the app comes back
+///   moment before they count, syncs with the same viewer and key read nothing, and rows refresh on return
 ///   to the foreground, at most every half hour.
 /// - Every request goes to api.mdblist.com through `MDBListURLSessionTransport`, which refuses redirects.
 /// - A key change (typed, cleared, or a different account's key after a profile switch) drops every row at
@@ -48,6 +47,18 @@ final class MDBListMyListsModel: ObservableObject {
     private let transport: any MDBListTransport
     private let defaults: UserDefaults
     private var keyFingerprint: String?
+    private var boundViewer: String?
+    private static func currentViewer() -> String? {
+        let profiles = ProfileStore.shared
+        guard !profiles.needsPicker, let profile = profiles.active, !profile.isKids,
+              !ProfileStore.activeIsKids() else { return nil }
+        return MDBListUserLists.viewerScope(account: ApiKeys.shared.owner.storageNamespace, profile: profile.id)
+    }
+
+    private static func currentFingerprint() -> String? {
+        try? MDBListUserLists.usableKey(ApiKeys.mdblistKey()).map(MDBListUserLists.keyFingerprint).get()
+    }
+
     /// The last full read of the rows, or the last automatic attempt, so a failing service is not asked again
     /// on every return to the app.
     private var lastRowsRefresh: Date?
@@ -63,28 +74,41 @@ final class MDBListMyListsModel: ObservableObject {
     init(transport: any MDBListTransport = MDBListURLSessionTransport(), defaults: UserDefaults = .standard) {
         self.transport = transport
         self.defaults = defaults
-        shownIDs = MDBListUserLists.decodeShownLists(defaults.string(forKey: MDBListUserLists.shownListsKey))
+        boundViewer = Self.currentViewer()
+        shownIDs = MDBListUserLists.choices(defaults.string(forKey: MDBListUserLists.shownListsKey), viewer: boundViewer)
     }
 
     /// Begin following key and profile changes and paint the chosen rows. Safe to call more than once.
     func start() {
         guard !started else { return }
         started = true
+        // Retire the old owner immediately. Only the new lookup waits for typing to settle.
+        ApiKeys.shared.$mdblist.dropFirst().sink { [weak self] incoming in
+            guard let self, let old = self.keyFingerprint else { return }
+            let next = try? MDBListUserLists.usableKey(incoming).map(MDBListUserLists.keyFingerprint).get()
+            if next != old || self.boundViewer != Self.currentViewer() {
+                self.dropEverything()
+                self.shownIDs = []
+                self.phase = .idle
+            }
+        }.store(in: &observers)
         // The key field writes on every keystroke: wait until typing stops, so a half typed key is never sent.
         ApiKeys.shared.$mdblist
             .dropFirst()
             .debounce(for: Self.keyEditSettle, scheduler: DispatchQueue.main)
-            .removeDuplicates()
             .sink { [weak self] _ in
                 // `@Published` emits before the new key is stored; read it once the setter finishes.
                 Task { @MainActor in self?.credentialsChanged() }
             }
             .store(in: &observers)
-        ProfileStore.shared.$activeID
+        let profiles = ProfileStore.shared
+        profiles.$activeID.combineLatest(profiles.$profiles, profiles.$pickedThisLaunch)
             .dropFirst()
-            .removeDuplicates()
             .sink { [weak self] _ in
-                Task { @MainActor in self?.credentialsChanged() }
+                Task { @MainActor in
+                    guard let self, self.boundViewer != Self.currentViewer() else { return }
+                    self.credentialsChanged()
+                }
             }
             .store(in: &observers)
         NotificationCenter.default.publisher(for: Self.foregroundNotification)
@@ -120,12 +144,14 @@ final class MDBListMyListsModel: ObservableObject {
 
     /// Show or hide one list. Hiding drops its row at once with no request; showing reads only that list.
     func setShown(_ id: Int, _ shown: Bool) {
-        guard id > 0 else { return }
+        guard boundViewer != nil, boundViewer == Self.currentViewer(), keyFingerprint != nil,
+              keyFingerprint == Self.currentFingerprint(), lists.contains(where: { $0.id == id }),
+              shown != isShown(id), !shown || remainingSlots > 0 else { return }
         var next = shownIDs.filter { $0 != id }
         if shown { next.append(id) }
-        shownIDs = next
-        defaults.set(MDBListUserLists.encodeShownLists(next), forKey: MDBListUserLists.shownListsKey)
+        saveChoices(next)
         if !shown {
+            loadingRows.remove(id)
             rows[id] = nil
             publishRows()
             return
@@ -138,24 +164,36 @@ final class MDBListMyListsModel: ObservableObject {
 
     // MARK: - Work
 
-    /// A sync, key edit or profile switch. Only a real change of key reads anything
-    /// (see `MDBListUserLists.credentialChange`).
+    private func saveChoices(_ ids: [Int]) {
+        guard let boundViewer, boundViewer == Self.currentViewer() else { return }
+        let key = MDBListUserLists.shownListsKey
+        defaults.set(MDBListUserLists.updatingChoices(defaults.string(forKey: key), viewer: boundViewer, ids: ids), forKey: key)
+        shownIDs = ids
+    }
+
+    @discardableResult private func bindViewer() -> Bool {
+        let next = Self.currentViewer()
+        guard boundViewer != next else { return false }
+        dropEverything()
+        keyFingerprint = nil
+        boundViewer = next
+        shownIDs = MDBListUserLists.choices(defaults.string(forKey: MDBListUserLists.shownListsKey), viewer: next)
+        phase = ProfileStore.activeIsKids() ? .kids : .idle
+        return true
+    }
+
     private func credentialsChanged() {
-        let kids = ProfileStore.activeIsKids()
-        let current: String? = kids
-            ? nil
-            : try? MDBListUserLists.usableKey(ApiKeys.mdblistKey()).map(MDBListUserLists.keyFingerprint).get()
-        let change = MDBListUserLists.credentialChange(previous: keyFingerprint, current: current, isKids: kids,
-                                                       hasShownLists: !shownIDs.isEmpty, pickerOpen: pickerOpen)
-        if change.dropRows { dropEverything() }
-        // On Kids nothing is kept, so the first change back reads the chosen rows again.
+        let moved = bindViewer()
+        guard boundViewer != nil else { return }
+        let current = Self.currentFingerprint()
+        guard moved || keyFingerprint != current || (lists.isEmpty && phase == .idle) else { return }
+        if keyFingerprint != nil && keyFingerprint != current { saveChoices([]) }
+        dropEverything()
         keyFingerprint = current
-        if kids {
-            phase = .kids
-        } else if change.reload {
+        shownIDs = MDBListUserLists.choices(defaults.string(forKey: MDBListUserLists.shownListsKey), viewer: boundViewer)
+        phase = .idle
+        if pickerOpen || !shownIDs.isEmpty {
             schedule(lists: true, rows: .all, throttled: false)
-        } else if change.dropRows {
-            phase = .idle
         }
     }
 
@@ -172,6 +210,11 @@ final class MDBListMyListsModel: ObservableObject {
     }
 
     private func schedule(lists fetchLists: Bool, rows rowMode: RowMode, throttled: Bool) {
+        bindViewer()
+        guard boundViewer != nil else {
+            phase = ProfileStore.activeIsKids() ? .kids : .failed(.missingKey)
+            return
+        }
         if throttled {
             let now = Date()
             guard MDBListUserLists.shouldAutoRefresh(lastRefresh: lastRowsRefresh, now: now,
@@ -181,35 +224,31 @@ final class MDBListMyListsModel: ObservableObject {
         work?.cancel()
         generation += 1
         let ticket = generation
+        loadingRows = []
         work = Task { @MainActor [weak self] in
             await self?.run(ticket: ticket, fetchLists: fetchLists, rowMode: rowMode)
         }
     }
 
-    private func isCurrent(_ ticket: Int) -> Bool { ticket == generation && !Task.isCancelled }
+    private func isCurrent(_ ticket: Int) -> Bool {
+        ticket == generation && !Task.isCancelled && boundViewer != nil && boundViewer == Self.currentViewer()
+            && keyFingerprint == Self.currentFingerprint()
+    }
 
     private func run(ticket: Int, fetchLists: Bool, rowMode: RowMode) async {
-        if ProfileStore.activeIsKids() {
-            rows = [:]
-            publishRows()
-            phase = .kids
-            return
-        }
+        guard ticket == generation, !Task.isCancelled, boundViewer != nil, boundViewer == Self.currentViewer() else { return }
         let key: String
         switch MDBListUserLists.usableKey(ApiKeys.mdblistKey()) {
         case .success(let usable):
             key = usable
         case .failure(let failure):
             keyFingerprint = nil
-            rows = [:]
-            lists = []
-            quota = nil
-            publishRows()
-            phase = .failed(failure)
+            revoke(failure)
             return
         }
         let fingerprint = MDBListUserLists.keyFingerprint(key)
         if fingerprint != keyFingerprint {
+            if keyFingerprint != nil { saveChoices([]) }
             rows = [:]
             lists = []
             quota = nil
@@ -225,9 +264,9 @@ final class MDBListMyListsModel: ObservableObject {
             case .success(let page):
                 lists = page.lists
                 let shown = MDBListUserLists.effectiveShown(stored: shownIDs, available: lists.map(\.id))
-                if shown != shownIDs {
-                    shownIDs = shown
-                    defaults.set(MDBListUserLists.encodeShownLists(shown), forKey: MDBListUserLists.shownListsKey)
+                // A legacy device-wide array belongs to the first viewer who verifies membership.
+                if shown != shownIDs || defaults.string(forKey: MDBListUserLists.shownListsKey)?.first == "[" {
+                    saveChoices(shown)
                 }
                 quota = page.quota
                 rowFailure = nil
@@ -237,8 +276,7 @@ final class MDBListMyListsModel: ObservableObject {
                 quota = Self.spent(quota, failure)
                 // A refused key or account can no longer read these lists; a busy or offline moment can.
                 if failure == .invalidKey || failure == .forbidden {
-                    rows = [:]
-                    publishRows()
+                    revoke(failure)
                 }
                 return
             }
@@ -256,35 +294,54 @@ final class MDBListMyListsModel: ObservableObject {
         rowFailure = nil
         for id in shown {
             if rowMode == .missing, rows[id] != nil { continue }
-            guard let list = lists.first(where: { $0.id == id }) else { continue }
+            guard isShown(id), let list = lists.first(where: { $0.id == id }) else { continue }
             loadingRows.insert(id)
             let result = await MDBListUserLists.fetchItems(listID: id, key: key, cap: MDBListUserLists.itemCap,
-                                                           transport: transport)
-            guard isCurrent(ticket) else { loadingRows.remove(id); return }
+                                                           transport: transport) {
+                self.isCurrent(ticket) && self.isShown(id)
+            }
+            guard isCurrent(ticket) else { return }
             let failure: MDBListFailure?
             switch result {
             case .success(let read):
                 quota = read.quota ?? quota
-                let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
-                guard isCurrent(ticket) else { loadingRows.remove(id); return }
-                rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)
-                publishRows()
+                if isShown(id), read.partialFailure == nil || rows[id] == nil {
+                    let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
+                    guard isCurrent(ticket) else { return }
+                    if isShown(id) {
+                        rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)
+                        publishRows()
+                    }
+                }
                 failure = read.quota?.remaining == 0 ? .dailyLimit : read.partialFailure
             case .failure(let error):
                 failure = error
             }
             loadingRows.remove(id)
             guard let failure else { continue }
+            let limited = failure == .dailyLimit || failure == .rateLimited
+            let refused = failure == .invalidKey || failure == .forbidden
+            guard limited || refused || isShown(id) else { continue }
             rowFailure = failure
             quota = Self.spent(quota, failure)
-            if failure == .invalidKey || failure == .forbidden {
-                rows = [:]
-                publishRows()
+            if refused {
+                revoke(failure)
                 break
             }
-            if failure == .dailyLimit || failure == .rateLimited { break }
+            if limited { break }
         }
         if rowMode == .all, rowFailure == nil { lastRowsRefresh = Date() }
+    }
+
+    private func revoke(_ failure: MDBListFailure) {
+        saveChoices([])
+        rows = [:]
+        lists = []
+        loadingRows = []
+        quota = nil
+        rowFailure = failure
+        phase = .failed(failure)
+        publishRows()
     }
 
     /// The daily limit means nothing is left today, whatever the last successful answer said.

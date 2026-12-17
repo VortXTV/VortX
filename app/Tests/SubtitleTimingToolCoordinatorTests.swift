@@ -82,6 +82,74 @@ private typealias C = SubtitleTimingContract
     check(delayWrites(player) == ["applyDelay(0.5)"], "the pick is measured from the paused position")
 }
 
+@MainActor private func previewIsReversibleUntilConfirmed() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.nudge(0.5)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    player.runJobs()
+    player.calls = []
+    guard let list = coordinator.linePicker else { check(false, "list available"); return }
+    coordinator.compareLine(1, from: list.presentation)
+    guard let first = coordinator.linePicker?.comparison else { check(false, "comparison available"); return }
+    check(first.text == Fixture.cueList[1].text && first.currentMs == 61_500 && first.adjustedMs == 61_800,
+          "the same cue and the current hand adjustment are the comparison baseline")
+    check(player.calls.isEmpty && coordinator.state == .hand(Fixture.record(0.5, .none)),
+          "inspecting a proposed timing never writes the player, timing memory or community")
+    check(!coordinator.finishComparison(first.id, apply: false) && coordinator.linePicker?.comparison == nil &&
+          coordinator.linePicker?.focus == list.focus && player.calls.isEmpty && coordinator.handSeconds == 0.5,
+          "cancel keeps the exact previous hand timing, focus and pause")
+    coordinator.compareLine(1, from: list.presentation)
+    guard let second = coordinator.linePicker?.comparison else { check(false, "second comparison available"); return }
+    check(first.id != second.id && !coordinator.finishComparison(first.id, apply: true) && player.calls.isEmpty,
+          "a stale button cannot commit a new preview of the same line")
+    coordinator.playbackSeeked()
+    check(!coordinator.finishComparison(second.id, apply: true) && player.calls.isEmpty &&
+          coordinator.linePicker?.comparison == nil, "seeking removes comparison authority")
+    coordinator.playbackPaused(atMs: 62_000, byTool: true)
+    coordinator.compareLine(1, from: list.presentation)
+    check(coordinator.linePicker?.comparison == nil, "a visible row from before the seek cannot return")
+    guard let fresh = coordinator.linePicker else { check(false, "fresh list available"); return }
+    coordinator.compareLine(1, from: fresh.presentation)
+    guard let next = coordinator.linePicker?.comparison else { check(false, "fresh comparison available"); return }
+    check(coordinator.finishComparison(next.id, apply: true) && delayWrites(player) == ["applyDelay(0.8)"] &&
+          coordinator.handSeconds == 0.8, "only Apply writes once and resumes the tool's own pause")
+    check(!coordinator.finishComparison(next.id, apply: true) && delayWrites(player).count == 1,
+          "a second Apply is inert")
+    coordinator.openLineTool(paused: true, positionMs: 605_000)
+    player.runJobs()
+    guard let gap = coordinator.linePicker else { check(false, "gap list available"); return }
+    player.calls = []
+    coordinator.compareLine(1, from: gap.presentation)
+    check(coordinator.linePicker?.comparison == nil && coordinator.handSeconds == 0.8 && delayWrites(player).isEmpty,
+          "a pause far beyond the last spoken line cannot change the current hand adjustment")
+    coordinator.closeTool(.line)
+    coordinator.openLineTool(paused: true, positionMs: 62_500)
+    player.runJobs()
+    guard let final = coordinator.linePicker else { check(false, "last list available"); return }
+    coordinator.compareLine(1, from: final.presentation)
+    guard let old = coordinator.linePicker?.comparison else { check(false, "last comparison available"); return }
+    coordinator.didMount(subtitleKey: "embedded:en:2", kind: .embedded, url: nil, mount: nil)
+    player.calls = []
+    check(!coordinator.finishComparison(old.id, apply: true) && player.calls.isEmpty,
+          "selecting another subtitle invalidates the old comparison")
+
+    let secondPlayer = FakePlayer()
+    let session = makeCoordinator(player)
+    showWithLines(session, player)
+    session.openLineTool(paused: true, positionMs: 62_500)
+    player.runJobs()
+    guard let rows = session.linePicker else { check(false, "session list available"); return }
+    session.compareLine(1, from: rows.presentation)
+    guard let draft = session.linePicker?.comparison else { check(false, "session draft available"); return }
+    session.bind(player.port, player: player)
+    check(session.linePicker?.comparison?.id == draft.id, "refreshing the same player preserves its comparison")
+    session.bind(secondPlayer.port, player: secondPlayer)
+    check(session.linePicker == nil && !session.finishComparison(draft.id, apply: true) && secondPlayer.calls.isEmpty,
+          "the previous player's comparison cannot write to a replacement player")
+}
+
 @MainActor private func aSeekAfterThePauseIsNoAnchor() {
     let player = FakePlayer()
     let coordinator = makeCoordinator(player)
@@ -326,6 +394,7 @@ private typealias C = SubtitleTimingContract
     group("opened while playing, the line tool waits for a pause", openedWhilePlayingWaitsForAPause)
     group("the tool's own pause anchors and a pick resumes", toolPauseAnchorsAndPickResumes)
     group("the viewer's own pause never resumes", viewerPauseNeverResumes)
+    group("line comparison holds the current delay until confirmed", previewIsReversibleUntilConfirmed)
     group("a seek after the pause is no anchor", aSeekAfterThePauseIsNoAnchor)
     group("a seek while open drops the anchor", seekWhileOpenDropsTheAnchor)
     group("the line list follows the file on screen", theListFollowsTheFileOnScreen)

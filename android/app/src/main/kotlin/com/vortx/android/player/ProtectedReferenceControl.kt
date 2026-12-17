@@ -163,12 +163,12 @@ internal class ReferenceRun private constructor(
     }
 
     private fun elapsed() = SystemClock.elapsedRealtime() - tapped
-    private val trial = ReferenceTrial(generation.incrementAndGet(), ::elapsed, viewerCurrent)
     @Volatile private var admittedOwner: VortxNativeOwner? = null
+    private val trial = ReferenceTrial(generation.incrementAndGet(), ::elapsed, viewerCurrent) {
+        secureDisplay(displays, display) && admittedOwner?.let(session::retainsPlaybackOwner) == true
+    }
     fun live() = trial.live()
-    fun beginLicence() = canRequest() && trial.beginLicence()
-    fun canRequest() = trial.live() && secureDisplay(displays, display) &&
-        admittedOwner?.let(session::retainsPlaybackOwner) == true && trial.live()
+    fun beginLicence() = trial.beginLicence()
     private var transport: ReferenceMedia3? = null
     private var player: ExoPlayer? = null
     private var displayed: SurfaceView? = null
@@ -207,7 +207,7 @@ internal class ReferenceRun private constructor(
                 val owner = session.withCurrentRead { it.owner }
                 val accepted = owner.profileID == profile && trial.authorise(profile, device) { session.resolve(it, owner) }
                 if (accepted && session.retainsPlaybackOwner(owner)) admittedOwner = owner
-                accepted && canRequest()
+                accepted && live()
             }.getOrDefault(false)
         }
         if (!supported || !ready(surface)) return stop("This profile, engine or display cannot start the test.")
@@ -249,7 +249,7 @@ internal class ReferenceRun private constructor(
     }
 
     private fun ready(surface: SurfaceView) = !stopped && surface.holder.surface.isValid &&
-        surface.display?.displayId == display.displayId && secureDisplay(displays, display) && trial.live()
+        surface.display?.displayId == display.displayId && trial.live()
 
     fun stop(reason: String = "The test stopped. Check your profile and display.") {
         if (stopped) return

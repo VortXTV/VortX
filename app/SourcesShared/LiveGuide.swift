@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// The TV guide: channels down the side, a few hours of programmes across, built from the schedule each live
 /// channel's add-on already publishes in its meta (`videos`, one per programme, `released` = start time; the
@@ -11,6 +12,36 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable {
     let logo: String?
     /// The add-on transport URL (`.../manifest.json`) whose catalog listed this channel.
     let addonBase: String
+    /// A manifest may contain a credential. Keep it out of navigation, preferences and reminder keys.
+    let stationKey: String
+    fileprivate(set) var legacyKey: String?
+
+    init(id: String, type: String, name: String, logo: String?, addonBase: String) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.logo = logo
+        self.addonBase = addonBase
+        let identity = "\(addonBase.utf16.count):\(addonBase)\(type.utf16.count):\(type)\(id)"
+        stationKey = "station." + Self.digest(identity)
+        legacyKey = "\(type)|\(id)"
+    }
+
+    /// Mixed Live rails also carry sports, events and on-demand titles.
+    var isLinearStation: Bool {
+        ["tv", "channel", "channels", "linear", "iptv", "live"].contains(type.lowercased())
+    }
+
+    static func digest(_ value: String) -> String {
+        let hex = Array("0123456789abcdef".utf8)
+        var result: [UInt8] = []
+        result.reserveCapacity(64)
+        for byte in SHA256.hash(data: Data(value.utf8)) {
+            result.append(hex[Int(byte >> 4)])
+            result.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: result, as: UTF8.self)
+    }
 }
 
 struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
@@ -29,6 +60,12 @@ struct LiveGuideCell: Identifiable, Equatable, Sendable {
     let x: Double
     let width: Double
     var id: String { programme.id }
+}
+
+/// Captured from the same resource as the selected stream. Never persist the provider address.
+struct LiveProgrammeSchedule {
+    let base: String
+    let rows: [LiveGuideProgramme]
 }
 
 enum LiveGuidePolicy {
@@ -116,6 +153,7 @@ enum LiveGuidePolicy {
     /// `<add-on>/meta/<type>/<id>.json` for a channel, or nil when the add-on address is not a manifest URL.
     static func metaURL(for channel: LiveGuideChannel) -> URL? {
         guard channel.addonBase.hasSuffix("/manifest.json"),
+              !channel.addonBase.contains("?"), !channel.addonBase.contains("#"),
               let type = channel.type.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])),
               let id = channel.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) else { return nil }
         let base = String(channel.addonBase.dropLast("manifest.json".count))
@@ -126,9 +164,19 @@ enum LiveGuidePolicy {
     static func channels(from rows: [(base: String, items: [(id: String, type: String, name: String, logo: String?)])]) -> [LiveGuideChannel] {
         var seen = Set<String>()
         var result: [LiveGuideChannel] = []
+        var first: [String: Int] = [:]
         for row in rows {
-            for item in row.items where seen.insert("\(item.type)|\(item.id)").inserted {
-                result.append(LiveGuideChannel(id: item.id, type: item.type, name: item.name, logo: item.logo, addonBase: row.base))
+            for item in row.items {
+                var channel = LiveGuideChannel(id: item.id, type: item.type, name: item.name, logo: item.logo, addonBase: row.base)
+                guard seen.insert(channel.stationKey).inserted else { continue }
+                // An old type/id entry has no provider. Keep it dormant when more than one could claim it.
+                if let key = channel.legacyKey {
+                    if let index = first[key] {
+                        result[index].legacyKey = nil
+                        channel.legacyKey = nil
+                    } else { first[key] = result.count }
+                }
+                result.append(channel)
             }
         }
         return result
@@ -139,6 +187,51 @@ enum LiveGuidePolicy {
         (programmes.first { $0.isOn(at: instant) }, programmes.first { $0.start > instant })
     }
 
+    /// Check raw boundaries before Foundation can round a nonzero fraction down to a second.
+    static func exactProgrammeTime(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return raw.range(of: #"^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)\z"#,
+                         options: .regularExpression) != nil
+    }
+
+    /// A guide's last, estimated hour is for display only. Restart needs a unique occurrence
+    /// and an independently dated following slot on the same provider's channel.
+    static func restartProgramme(in rows: [LiveGuideProgramme], channelID: String, at now: Date) -> LiveGuideProgramme? {
+        let active = rows.filter { $0.isOn(at: now) }
+        guard active.count == 1, let show = active.first, !show.id.isEmpty, show.id != channelID,
+              show.id.lowercased() != "null", show.id == show.id.trimmingCharacters(in: .whitespacesAndNewlines),
+              rows.filter({ $0.id == show.id }).count == 1,
+              show.start.timeIntervalSince1970 > 0, show.start.timeIntervalSince1970.rounded() == show.start.timeIntervalSince1970,
+              show.end.timeIntervalSince1970.rounded() == show.end.timeIntervalSince1970,
+              rows.filter({ $0.start == show.end }).count == 1 else { return nil }
+        return show
+    }
+
+    /// The provider's dated, continuously seekable range must still include the first second.
+    /// A wall clock or a guide entry on its own never implies access to earlier media.
+    static func restartOffset(for show: LiveGuideProgramme, from first: Date, to edge: Date, now: Date) -> TimeInterval? {
+        guard show.isOn(at: now), first.timeIntervalSince1970 > 0, first <= show.start,
+              edge.timeIntervalSince(show.start) >= 1, (0...30).contains(now.timeIntervalSince(edge)) else { return nil }
+        return show.start.timeIntervalSince(first)
+    }
+
+    /// Convert the player's dated media clock to a window of programme dates. A seek back to
+    /// the live presentation uses the provider's recommended latency, never the unbuffered edge.
+    struct SeekWindow {
+        let first: Date
+        let edge: Date
+        let live: Date
+
+        init?(start: Double, position: Double, end: Double, date: Date, recommendedDelay: Double, now: Date) {
+            guard start.isFinite, end.isFinite, end > start, start <= position, position <= end else { return nil }
+            first = date.addingTimeInterval(start - position)
+            edge = date.addingTimeInterval(end - position)
+            guard first.timeIntervalSince1970 > 0, (0...30).contains(now.timeIntervalSince(edge)) else { return nil }
+            let delay = recommendedDelay.isFinite && recommendedDelay > 0 ? recommendedDelay : 3
+            live = edge.addingTimeInterval(-min(delay, (end - start) / 2))
+        }
+    }
+
     /// Capture both neighbours once, in guide order. A changed provider or a reordered row
     /// must never turn a press on the visible station into a request for a different one.
     struct ChannelSteps: Equatable {
@@ -147,33 +240,35 @@ enum LiveGuidePolicy {
         let next: LiveGuideChannel?
 
         func permits(_ station: LiveGuideChannel, in channels: [LiveGuideChannel]) -> Bool {
-            guard let fresh = LiveGuidePolicy.channelSteps(in: channels, type: current.type, id: current.id),
+            guard let fresh = LiveGuidePolicy.channelSteps(in: channels, type: current.type, id: current.id,
+                                                          stationKey: current.stationKey),
                   fresh.current == current else { return false }
             return (station == previous && station == fresh.previous) || (station == next && station == fresh.next)
         }
     }
 
-    static func channelSteps(in channels: [LiveGuideChannel], type: String, id: String) -> ChannelSteps? {
+    static func channelSteps(in channels: [LiveGuideChannel], type: String, id: String,
+                             stationKey: String? = nil, includingSingle: Bool = false) -> ChannelSteps? {
         // The live board may also include events, sports and mixed catalogues. Only
         // explicitly linear stations can be the start or destination of a channel change.
         func station(_ item: LiveGuideChannel) -> Bool {
-            switch item.type.lowercased() {
-            case "tv", "channel", "channels", "linear", "iptv", "live":
-                return !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                    !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            default: return false
-            }
+            item.isLinearStation && !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         // Detail and source selection can reuse metadata by ID alone. Suppress
         // ambiguous neighbours after selection so we never skip over a station.
         func unambiguous(_ item: LiveGuideChannel) -> LiveGuideChannel? {
-            channels.contains(where: { $0.id == item.id && $0.type != item.type }) ? nil : item
+            channels.contains(where: { $0.id == item.id && $0.stationKey != item.stationKey }) ? nil : item
         }
-        guard let index = channels.firstIndex(where: { $0.type == type && $0.id == id }),
-              station(channels[index]), unambiguous(channels[index]) != nil else { return nil }
+        let matches = channels.indices.filter {
+            let item = channels[$0]
+            return item.type == type && item.id == id && (stationKey == nil || item.stationKey == stationKey)
+        }
+        guard matches.count == 1, let index = matches.first, station(channels[index]),
+              stationKey != nil || unambiguous(channels[index]) != nil else { return nil }
         let previous = channels[..<index].last(where: station).flatMap(unambiguous)
         let next = channels[(index + 1)...].first(where: station).flatMap(unambiguous)
-        guard previous != nil || next != nil else { return nil }
+        guard previous != nil || next != nil || includingSingle else { return nil }
         return ChannelSteps(current: channels[index], previous: previous, next: next)
     }
 
@@ -194,54 +289,140 @@ final class LiveGuideModel: ObservableObject {
         case loading
         case loaded([LiveGuideProgramme])
         case unavailable
+
+        func unexpired(at now: Date) -> Schedule? {
+            guard case let .loaded(rows) = self else { return nil }
+            let remaining = rows.filter { $0.end > now }
+            return remaining.isEmpty ? nil : .loaded(remaining)
+        }
+
+        func hasRemaining(at now: Date) -> Bool {
+            guard case let .loaded(rows) = self, let last = rows.last else { return false }
+            return last.end > now
+        }
     }
 
     @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:]
-    private var fetchedAt: [LiveGuideChannel: Date] = [:]
+    private var attempts: [LiveGuideChannel: (at: Date, failed: Bool)] = [:]
+    private var pending: [LiveGuideChannel: UUID] = [:]
     private var queue: [LiveGuideChannel] = []
-    private var running = 0
+    private var jobs: [UUID: Task<Void, Never>] = [:]
     private static let maxConcurrent = 4
     private static let freshFor: TimeInterval = 15 * 60
+    private static let retryAfter: TimeInterval = 30
 
-    private let session: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 15
-        return URLSession(configuration: configuration)
-    }()
+    private let clock: () -> Date
+    private let read: (URLRequest) async throws -> (Data, URLResponse)
+    let current: () -> Bool
+    private let listed: (LiveGuideChannel) -> Bool
+
+    init(current: @escaping () -> Bool, listed: @escaping (LiveGuideChannel) -> Bool = { _ in true },
+         clock: @escaping () -> Date = Date.init,
+         read: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
+        self.current = current
+        self.listed = listed
+        self.clock = clock
+        if let read {
+            self.read = read
+        } else {
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 15
+            let session = URLSession(configuration: configuration)
+            self.read = { try await session.data(for: $0) }
+        }
+    }
 
     /// Asks for `channel`'s schedule; a fresh copy is reused and a request already queued is not repeated.
-    func request(_ channel: LiveGuideChannel, now: Date = Date()) {
-        if let at = fetchedAt[channel], now.timeIntervalSince(at) < Self.freshFor, schedules[channel] != nil { return }
-        if schedules[channel] == .loading { return }
-        schedules[channel] = .loading
+    func request(_ channel: LiveGuideChannel) {
+        guard current() else { retire(); return }
+        guard listed(channel) else { discard(channel); return }
+        guard pending[channel] == nil else { return }
+        let now = clock()
+        if let attempt = attempts[channel] {
+            let interval = attempt.failed ? Self.retryAfter : Self.freshFor
+            if (0..<interval).contains(now.timeIntervalSince(attempt.at)) {
+                if attempt.failed {
+                    let retained = schedules[channel]?.unexpired(at: now) ?? .unavailable
+                    if schedules[channel] != retained { schedules[channel] = retained }
+                    return
+                }
+                if schedules[channel]?.hasRemaining(at: now) == true { return }
+            }
+        }
+        pending[channel] = UUID()
+        let retained = attempts[channel].map { now >= $0.at } == true ? schedules[channel]?.unexpired(at: now) : nil
+        schedules[channel] = retained ?? .loading
         queue.append(channel)
         pump()
     }
 
+    private func discard(_ channel: LiveGuideChannel) {
+        if let id = pending.removeValue(forKey: channel) {
+            jobs[id]?.cancel()
+            queue.removeAll { $0 == channel }
+        }
+        attempts[channel] = nil
+        schedules[channel] = nil
+    }
+
+    /// Leave valid responses cached on a trip into a channel. A cancelled task still
+    /// occupies its slot until the transport unwinds, even if the viewer returns first.
+    func suspendReads() {
+        for job in jobs.values { job.cancel() }
+        for channel in pending.keys where schedules[channel] == .loading { schedules[channel] = nil }
+        queue.removeAll()
+        pending.removeAll()
+    }
+
+    private func retire() {
+        suspendReads()
+        attempts.removeAll()
+        schedules.removeAll()
+    }
+
     private func pump() {
-        while running < Self.maxConcurrent, !queue.isEmpty {
+        while jobs.count < Self.maxConcurrent, !queue.isEmpty {
             let channel = queue.removeFirst()
-            running += 1
-            Task { [weak self] in
-                let schedule = await self?.fetch(channel) ?? .unavailable
+            guard let id = pending[channel] else { continue }
+            jobs[id] = Task { [weak self] in
                 guard let self else { return }
-                self.schedules[channel] = schedule
-                self.fetchedAt[channel] = Date()
-                self.running -= 1
-                self.pump()
+                defer { self.jobs[id] = nil; self.pump() }
+                guard !Task.isCancelled, self.pending[channel] == id else { return }
+                guard self.current() else { self.retire(); return }
+                guard self.listed(channel) else { self.discard(channel); return }
+                let response = await self.fetch(channel)
+                guard !Task.isCancelled, self.pending[channel] == id else { return }
+                guard self.current() else { self.retire(); return }
+                guard self.listed(channel) else { self.discard(channel); return }
+                let finished = self.clock()
+                let result: Schedule = response.hasRemaining(at: finished) ? response : .unavailable
+                self.pending[channel] = nil
+                self.attempts[channel] = (finished, result == .unavailable)
+                // A timeout changes the retry deadline, never the end of an on-air programme.
+                self.schedules[channel] = result == .unavailable
+                    ? self.schedules[channel]?.unexpired(at: finished) ?? .unavailable
+                    : result
             }
         }
     }
 
     private func fetch(_ channel: LiveGuideChannel) async -> Schedule {
         guard let url = LiveGuidePolicy.metaURL(for: channel) else { return .unavailable }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         VortXEdgeAuth.sign(&request)   // no-op except for VortX's own services (the IPTV converter)
-        struct Envelope: Decodable { struct Meta: Decodable { let videos: [LiveGuidePolicy.VideoInput]? }; let meta: Meta? }
-        guard let (data, response) = try? await session.data(for: request),
+        struct Envelope: Decodable {
+            struct Meta: Decodable {
+                let id, type: String?
+                let videos: [LiveGuidePolicy.VideoInput]
+            }
+            let meta: Meta
+        }
+        guard let (data, response) = try? await read(request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else { return .unavailable }
-        let programmes = LiveGuidePolicy.programmes(from: envelope.meta?.videos ?? [])
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              envelope.meta.id.map({ $0 == channel.id }) != false,
+              envelope.meta.type.map({ $0 == channel.type }) != false else { return .unavailable }
+        let programmes = LiveGuidePolicy.programmes(from: envelope.meta.videos)
         return programmes.isEmpty ? .unavailable : .loaded(programmes)
     }
 }

@@ -15,6 +15,7 @@ enum DiagnosticsLog {
 }
 
 struct CoreStream {
+    var communityPlaybackGrant: UUID?
     let isCommunityJavaScriptProvider: Bool
     let requestHeaders: [String: String]?
     let vortxProvider: String?

@@ -250,16 +250,13 @@ enum SubtitleStyle {
     /// setup (as options, before init) and live (as properties). Every option that differs between
     /// font styles appears in both branches, so a live switch fully overwrites the previous one.
     ///
-    /// Size is carried by `sub-scale`, NOT by varying `sub-font-size`: mpv ignores `sub-font-size` for
-    /// BITMAP subtitle tracks (embedded PGS), so the old mapping made every size change a silent no-op
-    /// on built-in subs. `sub-scale` multiplies the whole rendered subtitle (text and bitmap alike), so
-    /// `sub-font-size` stays at the fixed 55px base and the named preset + fine multiplier fold into
-    /// `sub-scale`; for text subs the effective size (base × scale) is byte-for-byte the same value the
-    /// old mapping produced, so nothing about text rendering changes.
+    /// Keep the 55px base and use each track's own scale so bitmap captions also respond to size.
+    /// For primary ASS the renderer distinguishes dialogue from positioned signs. Secondary text
+    /// keeps the player's opposite-edge layout for reading two languages together.
     static var mpvOptions: [(String, String)] { mpvOptions(for: .read(Adjustments())) }
 
     static func mpvOptions(for look: Look) -> [(String, String)] {
-        let scale = (Double(look.baseSize) / 55.0) * safeScale(look.scale)
+        let scale = String(format: "%.3f", (Double(look.baseSize) / 55.0) * safeScale(look.scale))
         let position = look.adjustments.position
         func hex(_ rgb: String, alpha: Double) -> String {
             String(format: "#%02X", Int((255 * alpha).rounded())) + rgb.dropFirst()
@@ -268,7 +265,10 @@ enum SubtitleStyle {
         var opts: [(String, String)] = [
             ("sub-font", mpvFontName(for: look.font)),
             ("sub-font-size", "55"),
-            ("sub-scale", String(format: "%.3f", scale)),
+            ("sub-ass-override", "scale"),
+            ("sub-scale-signs", "no"),
+            ("sub-scale", scale),
+            ("secondary-sub-scale", scale),
             ("sub-color", color),
             ("sub-bold", look.adjustments.bold ? "yes" : "no"),
             ("sub-pos", position.mpv),

@@ -1,9 +1,16 @@
 import Foundation
+
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
+
+// Aether emits began or rejected from the initiating task. An asynchronous landing
+// belongs to the resulting SDK ticket, never to the nearest target on the clock.
+private enum AetherSeekScope {
+    @TaskLocal static var issue: UInt64?
+}
 
 /// `VortXAetherPlayer` behind the runtime boundary the apps load (VortXAetherBridging.swift). The apps find
 /// this class by its Objective-C name, so keep `VortXAetherBridgePlayer` stable.
@@ -15,6 +22,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private var subtitleTask: Task<Void, Never>?
     private var subtitleGeneration: UInt64 = 0
     private var loadGeneration = 0
+    private var seekRevision: UInt64 = 0
     /// Opens only when this generation actually enters its engine load. Cancelling a
     /// completed load Task does not retire the session that Task already opened.
     private var enteredSession = false
@@ -38,8 +46,36 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private init(player: VortXAetherPlayer) {
         self.player = player
         super.init()
+    }
+
+    #if os(iOS) || os(tvOS)
+    private var pictureChanged: ((NSObject?) -> Void)?
+
+    public func observePictureInPicture(_ update: @escaping (NSObject?) -> Void) {
+        pictureChanged = update
+    }
+
+    public func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool {
+        guard !active || acceptsCallbacks else { return false }
+        return player.setPictureInPictureActive(active, controller: controller)
+    }
+    #endif
+    #if os(tvOS)
+    public func refreshPictureInPicture() {
+        guard acceptsCallbacks else { return }
+        player.refreshPictureInPicture()
+    }
+    #endif
+
+    private func wire(generation: Int) {
+        #if os(iOS) || os(tvOS)
+        player.onPictureInPicture = { [weak self, pictureChanged] controller in
+            guard let self, generation == self.loadGeneration, acceptsCallbacks else { return }
+            pictureChanged?(controller)
+        }
+        #endif
         player.onState = { [weak self] state in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             switch state {
             case .idle: self.onState?(.idle, nil)
             case .loading: self.onState?(.loading, nil)
@@ -51,31 +87,31 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
             }
         }
         player.onTime = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onTime?(value)
         }
         player.onDuration = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onDuration?(value)
         }
         player.onBuffering = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onBuffering?(value)
         }
         player.onBufferedPosition = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onBufferedPosition?(value)
         }
         player.onTracksChanged = { [weak self] in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onTracksChanged?()
         }
         player.onFirstFrame = { [weak self] in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onFirstFrame?()
         }
         player.onSubtitleText = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onSubtitleText?(value)
         }
     }
@@ -94,6 +130,11 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     // MARK: Loading and transport
 
     private var nextLoadAdmission: (() -> Bool)?
+    private var nextAudioDelay: (() -> Double)?
+
+    public func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double) {
+        nextAudioDelay = read
+    }
 
     public func authoriseNextLoad(_ current: @escaping () -> Bool) {
         nextLoadAdmission = current
@@ -102,6 +143,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: NSNumber?, autoplay: Bool,
                      completion: @escaping (NSError?) -> Void) {
         let admission = nextLoadAdmission
+        let delay = nextAudioDelay
         cancelLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -111,13 +153,15 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
                 completion(Self.error(.cancelled))
                 return
             }
+            wire(generation: generation)
             enteredSession = true
             loadAdmission = admission
             defer {
                 if generation == loadGeneration, admission?() == false { cancelLoad() }
             }
             do {
-                try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay)
+                try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay,
+                                      audioDelaySeconds: delay?() ?? 0)
                 completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
                 completion(Self.error(.cancelled))
@@ -132,13 +176,19 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     /// completed. No callback may cross the gap before a replacement load enters.
     public func cancelLoad() {
         nextLoadAdmission = nil
+        nextAudioDelay = nil
         cancelSubtitlePreparation()
         loadGeneration &+= 1
+        player.onSeekEvent = nil
         let hadEnteredSession = enteredSession
         enteredSession = false
         loadAdmission = nil
         loadTask?.cancel()
         loadTask = nil
+        #if os(iOS) || os(tvOS)
+        player.onPictureInPicture = nil
+        if hadEnteredSession { pictureChanged?(nil) }
+        #endif
         if hadEnteredSession { player.stop() }
     }
 
@@ -146,17 +196,59 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public func pause() { player.pause() }
     public func stop() { cancelLoad() }
     public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
-        let generation = loadGeneration
+        issueSeek(seconds, exact: exact, outcome: nil, completion: completion)
+    }
+
+    public func seekReporting(to seconds: Double, exact: Bool,
+        outcome: @escaping (VortXAetherSeekPhase, Double, Double) -> Void, completion: (() -> Void)?) {
+        issueSeek(seconds, exact: exact, outcome: outcome, completion: completion)
+    }
+
+    private func issueSeek(_ seconds: Double, exact: Bool,
+        outcome: ((VortXAetherSeekPhase, Double, Double) -> Void)?, completion: (() -> Void)?) {
+        // Keep the last unissued seek in a burst. Do not interrupt a running SDK seek.
+        seekRevision &+= 1
+        let revision = seekRevision, generation = loadGeneration
+        player.onSeekEvent = nil
         Task { [weak self] in
-            guard let self, generation == self.loadGeneration, acceptsCallbacks else { return }
-            await player.seek(to: seconds, exact: exact)
-            guard generation == loadGeneration, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, revision == seekRevision, acceptsCallbacks else { return }
+            if let outcome {
+                var ticket: UInt64?
+                var finished = false
+                player.onSeekEvent = { [weak self] id, phase, target, rendered in
+                    guard let self, !finished, generation == loadGeneration, revision == seekRevision,
+                          acceptsCallbacks else { return }
+                    switch phase {
+                    case .began, .rejected:
+                        guard ticket == nil, AetherSeekScope.issue == revision else { return }
+                        ticket = id
+                    case .stalled, .superseded, .landed:
+                        guard ticket == id else { return }
+                    }
+                    // A stall can still be followed by the same ticket's rendered landing.
+                    if phase != .began && phase != .stalled {
+                        finished = true
+                        player.onSeekEvent = nil
+                    }
+                    outcome(phase, target, rendered)
+                }
+                await AetherSeekScope.$issue.withValue(revision) {
+                    await player.seek(to: seconds, exact: exact)
+                }
+            } else {
+                await player.seek(to: seconds, exact: exact)
+            }
+            guard generation == loadGeneration, revision == seekRevision, acceptsCallbacks else { return }
             completion?()
         }
     }
     public func setRate(_ rate: Double) { player.setRate(rate) }
     public func setVideoSize(_ mode: String) { player.setVideoSize(mode) }
-    public func setAudioDelay(_ seconds: Double) { player.setAudioDelay(seconds) }
+    public var requestedAudioDelaySeconds: Double { acceptsCallbacks ? player.requestedAudioDelaySeconds : 0 }
+    public func setAudioDelay(_ seconds: Double) {
+        guard seconds.isFinite, acceptsCallbacks else { return }
+        player.setAudioDelay(seconds)
+    }
     public var volume: Double {
         get { player.volume }
         set { player.volume = newValue }

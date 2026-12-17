@@ -15,6 +15,8 @@ import com.vortx.android.ui.tv.TvLibraryFocus
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.data.HomeUpdate
+import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.searchPagesForDisplay
 import com.vortx.android.home.BecauseYouWatchedModel
 import com.vortx.android.home.CollectionsHubBrowseState
 import com.vortx.android.home.CollectionsHubCategory
@@ -26,6 +28,8 @@ import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.home.HomeSuggestionSelection
+import com.vortx.android.home.HomeTaste
 import com.vortx.android.home.ImportedCatalogs
 import com.vortx.android.home.ReleaseCalendarModel
 import com.vortx.android.home.ReleaseCalendarOwner
@@ -44,6 +48,8 @@ import com.vortx.android.home.SimklContinueWatchingModel
 import com.vortx.android.home.continueWatchingOwnerIsKnown
 import com.vortx.android.home.matchesContinueWatchingResume
 import com.vortx.android.home.withSelectedContinueWatchingRail
+import com.vortx.android.home.ContinueWatchingRefreshJob
+import com.vortx.android.home.boundContinueWatching
 import com.vortx.android.home.importedCatalogRails
 import com.vortx.android.home.upcomingMetaBases
 import com.vortx.android.home.withBecauseYouWatchedRail
@@ -73,6 +79,7 @@ import com.vortx.android.model.isAdvancedDiscoverSeriesContext
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.search.SearchHistoryStore
+import com.vortx.android.search.SearchViewer
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomLibraryFilter
 import com.vortx.android.ui.randompick.RandomLibraryPickModel
@@ -89,6 +96,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -104,6 +113,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -250,6 +260,9 @@ class HomeViewModel internal constructor(
     private val scope: CoroutineScope get() = scopeOverride ?: viewModelScope
     private var collectJob: Job? = null
     private var personalizedJob: Job? = null
+    private val continueWatchingRefresh = ContinueWatchingRefreshJob()
+    private var publishedPauses: List<MetaItem>? = null
+    private var publishedPauseFailure: String? = null
     /** Monotonic guard for client-side rails; cancellation alone cannot stop a provider that ignores it. */
     private var personalizedGeneration = 0L
     private var baseRows: List<Catalog> = emptyList()
@@ -272,6 +285,10 @@ class HomeViewModel internal constructor(
     private var importedRails: List<Catalog> = importedCatalogs?.catalogs?.value
         ?.let(::importedCatalogRails).orEmpty()
     private val topPicks = TopPicksModel()
+    private val homeSelection = HomeSuggestionSelection()
+    private var suggestionPermit: HomeTaste.Permit? = null
+    private var suggestionJob: Job? = null
+    private var suggestionHistory: List<MetaItem> = emptyList()
     private val releaseCalendar = ReleaseCalendarModel()
     private val releaseOwnerTracker = ReleaseCalendarOwnerTracker(currentReleaseBoundary())
     private val pendingContinueWatchingDismissals = linkedSetOf<ContinueWatchingDismissal>()
@@ -297,6 +314,18 @@ class HomeViewModel internal constructor(
     init {
         load()
         forYouStore?.let { store -> scope.launch { store.state.collectLatest { refreshForYou() } } }
+        railPreferences?.let { prefs ->
+            scope.launch {
+                prefs.taste.revision.combine(prefs.state) { revision, state ->
+                    Triple(revision, HomeRail.TOP_PICKS in state.hidden, HomeRail.BECAUSE_YOU_WATCHED in state.hidden)
+                }.distinctUntilChanged().drop(1).collectLatest {
+                    // No refresh of unrelated tracking, calendar or media services on consent changes.
+                    retireSuggestions()
+                    publishHome()
+                    refreshSuggestions()
+                }
+            }
+        }
         // Hiding For You in Customize Home also hides its invite.
         if (forYouStore != null) railPreferences?.let { prefs -> scope.launch { prefs.state.drop(1).collectLatest { refreshForYou() } } }
         continueWatchingPreferences?.let { preferences ->
@@ -382,6 +411,14 @@ class HomeViewModel internal constructor(
             }
         }
         scope.launch {
+            MediaServerRepository.homePosters.drop(1).collectLatest {
+                mediaServerCatalogs.clear()
+                mediaServerRails = emptyList()
+                publishHome()
+                refreshPersonalizedRails()
+            }
+        }
+        scope.launch {
             MediaServerRepository.configurationBoundary.drop(1).collectLatest {
                 mediaServerRails = mediaServerCatalogs.configurationChanged(mediaServerOwner)
                 publishHome()
@@ -406,9 +443,8 @@ class HomeViewModel internal constructor(
         collectJob?.cancel()
         personalizedJob?.cancel()
         personalizedGeneration += 1
-        becauseYouWatched.clear()
+        retireSuggestions()
         baseRows = emptyList()
-        topPicksItems = emptyList()
         sourceHasRows = false
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
@@ -416,7 +452,6 @@ class HomeViewModel internal constructor(
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
         simklWatchlist = emptyList()
-        becauseYouWatchedRail = null
         mediaServerRails = emptyList()
         pendingContinueWatchingDismissals.clear()
         continueWatchingRollbacks.clear()
@@ -425,13 +460,14 @@ class HomeViewModel internal constructor(
         _state.value = UiState.Loading
         collectJob = scope.launch {
             val reducer = HomeUpdateReducer()
-            // Watchdog: an engine that produces no rails at all (no network AND no cache) must show
-            // the composed error card, never shimmer/black forever. A child job, so cancel-on-reload
-            // covers it too; it no-ops once real data has landed.
+            // A profile change can start a second wait long after the launch timeout.
             launch {
-                delay(EMPTY_TIMEOUT_MS)
-                if (_state.value is UiState.Loading) {
-                    _state.value = UiState.Error("Couldn't load your catalogs. Check your connection and try again.")
+                _state.map { it is UiState.Loading }.distinctUntilChanged().collectLatest { loading ->
+                    if (!loading) return@collectLatest
+                    delay(EMPTY_TIMEOUT_MS)
+                    if (_state.value is UiState.Loading) {
+                        _state.value = UiState.Error("Couldn't load your catalogs. Check your connection and try again.")
+                    }
                 }
             }
             val homeUpdates = railPreferences?.let { preferences ->
@@ -444,9 +480,24 @@ class HomeViewModel internal constructor(
                     _state.value = UiState.Error(error.message ?: "Something went wrong loading your add-ons.")
                 }
                 .collect { (hasRows, update) ->
-                    val reduced = reducer.reduce(update) ?: return@collect
                     val owner = update.owner
                     val previousOwner = renderedOwner
+                    if (owner != previousOwner && owner != repo.continueWatchingOwner()) return@collect
+                    // A disconnected native session has no generation. Revoke the old
+                    // board without rolling back the reducer's last accepted generation.
+                    if (update.authoritative && update.rows.isEmpty() && owner.usesEngineHistory &&
+                        owner.revision == 0L && !continueWatchingOwnerIsKnown(owner, owner.profileId)) {
+                        renderedOwner = null
+                        baseRows = emptyList()
+                        sourceHasRows = false
+                        latestAuthoritativeRows = null
+                        pendingContinueWatchingDismissals.clear()
+                        continueWatchingRollbacks.clear()
+                        clearOwnerPersonalizedRows()
+                        _state.value = UiState.Error("Your profile is unavailable. Reconnect and try again.")
+                        return@collect
+                    }
+                    val reduced = reducer.reduce(update) ?: return@collect
                     // A queued emission remains stamped with the owner/revision it was produced under. Once
                     // a newer revision rendered, never let an older owner overwrite it.
                     if (previousOwner != null && owner.revision < previousOwner.revision) return@collect
@@ -508,6 +559,7 @@ class HomeViewModel internal constructor(
     }
 
     override fun onCleared() {
+        continueWatchingRefresh.clear()
         continueWatchingPreferences?.close()
         collectionsHub?.close()
         curatedCollections?.close()
@@ -517,14 +569,13 @@ class HomeViewModel internal constructor(
     private fun refreshPersonalizedRails() {
         val owner = currentReleaseOwner()
         val historyOwner = repo.continueWatchingOwner()
-        val cwPermit = currentContinueWatchingPermit()
         val generation = ++personalizedGeneration
         if (applyReleaseCalendar(releaseCalendar.activate(owner))) publishHome()
         val rows = baseRows
         personalizedJob?.cancel()
+        // Refresh independently: the calendar and other rails need not wait for artwork.
+        refreshContinueWatchingOnFocus()
         personalizedJob = scope.launch {
-            // Publish service state immediately; it does not wait for unrelated library/provider rails.
-            val selectedWork = async { refreshSelectedContinueWatching(cwPermit, generation) }
             val libraryWork = async { repo.library() }
             val addonsWork = async { repo.installedAddons() }
             val libraryResult = libraryWork.await()
@@ -539,29 +590,25 @@ class HomeViewModel internal constructor(
             if (!requestIsCurrent()) return@launch
             if (libraryResult.isSuccess) forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
             refreshForYou()
-            val topPicksWork = async {
-                topPicks.refresh(continueWatching, library) {
-                    topPicksItems = emptyList()
-                    publishHome()
-                }
-            }
-            val becauseWork = async {
-                becauseYouWatched.refresh(
-                    continueWatching = continueWatching,
-                    library = library,
-                    onInvalidated = {
-                        if (requestIsCurrent()) {
-                            becauseYouWatchedRail = null
-                            publishHome()
-                        }
-                    },
-                    ownerKey = personalizedOwnerKey(historyOwner),
-                )
+            if (libraryResult.isSuccess && historyOwner == renderedOwner) refreshSuggestions(library)
+            else if (suggestionPermit != null) {
+                retireSuggestions()
+                publishHome()
             }
             val traktWork = async { traktRails.refresh() }
             val simklWork = async { simklRails.refresh() }
             val viewer = com.vortx.android.player.PlaybackOwnerEpoch.capture()
-            val mediaServerWork = async { mediaServerCatalogs.refresh() }
+            fun publishServers(rows: List<Catalog>) {
+                if (!requestIsCurrent()) return
+                val serverRows = if (viewer?.isActive == true) mediaServerCatalogs.visibleRails(rows) else emptyList()
+                val changed = serverRows != mediaServerRails || mediaServerOwner !== viewer
+                mediaServerOwner = viewer
+                mediaServerRails = rows
+                if (changed) publishHome()
+            }
+            val mediaServerWork = async {
+                publishServers(mediaServerCatalogs.refresh(::publishServers).rails)
+            }
             val releaseWork = async {
                 val addonsResult = addonsWork.await()
                 if (libraryResult.isFailure || addonsResult.isFailure) return@async null
@@ -581,28 +628,17 @@ class HomeViewModel internal constructor(
                     },
                 )
             }
-            val refreshed = topPicksWork.await()
-            val because = becauseWork.await()
             val upcoming = releaseWork.await()
             val trakt = traktWork.await()
-            selectedWork.await()
             val simkl = simklWork.await()
-            val media = mediaServerWork.await()
+            mediaServerWork.await()
             if (!requestIsCurrent()) return@launch
-            if (refreshed.changed) {
-                topPicksItems = refreshed.items
-            }
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
-            if (because.changed) becauseYouWatchedRail = because.rail
-            val serverRows = if (viewer?.isActive == true) media.rails else emptyList()
-            val serverChanged = serverRows != mediaServerRails || mediaServerOwner !== viewer
-            mediaServerOwner = viewer
-            mediaServerRails = serverRows
             val externalChanged = traktWatchlist != trakt.items || simklWatchlist != simkl.items
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
             if (
-                refreshed.changed || because.changed || serverChanged || upcomingChanged ||
+                upcomingChanged ||
                 trakt.changed || simkl.changed || externalChanged
             ) {
                 publishHome()
@@ -663,14 +699,18 @@ class HomeViewModel internal constructor(
     }
 
     private fun clearSelectedContinueWatching() {
+        continueWatchingRefresh.clear()
+        publishedPauses = null
+        publishedPauseFailure = null
         traktContinueWatching.clear(); simklContinueWatching.clear()
         traktContinueWatchingItems = emptyList(); acceptedContinueWatchingPermit = null; continueWatchingPermitToken = null
         val source = currentContinueWatchingPermit().selection.source
         continueWatchingStatus = if (source == ContinueWatchingSource.LOCAL) null else "Loading ${source.label} Continue Watching…"
     }
 
-    private suspend fun refreshSelectedContinueWatching(permit: ContinueWatchingPermit, generation: Long) {
-        fun current() = generation == personalizedGeneration && permit == currentContinueWatchingPermit()
+    private suspend fun refreshSelectedContinueWatching(permit: ContinueWatchingPermit) {
+        val context = kotlinx.coroutines.currentCoroutineContext()
+        fun current() = context.isActive && permit == currentContinueWatchingPermit()
         if (!current()) return
         val source = permit.selection.source
         if (source == ContinueWatchingSource.LOCAL) {
@@ -695,9 +735,17 @@ class HomeViewModel internal constructor(
             acceptedContinueWatchingPermit = null; continueWatchingPermitToken = null; publishHome()
         }
         val (items, failure) = when (source) {
-            ContinueWatchingSource.TRAKT -> traktContinueWatching.refresh(true).let { it.items to it.errorMessage }
-            ContinueWatchingSource.SIMKL -> simklContinueWatching.refresh(true).let { it.items to it.errorMessage }
+            ContinueWatchingSource.TRAKT -> traktContinueWatching.refresh(true, permit.selection.window).let { it.items to it.errorMessage }
+            ContinueWatchingSource.SIMKL -> simklContinueWatching.refresh(true, permit.selection.window).let { it.items to it.errorMessage }
             else -> emptyList<MetaItem>() to null
+        }
+        if (!current()) return
+        // A page arriving during the cache interval must not recreate every tap admission.
+        // Date windows can shrink as the clock advances, even for the same pause list.
+        if (permit.selection.window.cap != null && acceptedContinueWatchingPermit == permit &&
+            publishedPauses === items && publishedPauseFailure == failure) return
+        val visible = withContext(Dispatchers.Default) {
+            boundContinueWatching(items, permit.selection.window, System.currentTimeMillis())
         }
         if (!current()) return
         val token = continueWatchingPermitToken?.takeIf { acceptedContinueWatchingPermit == permit }
@@ -707,8 +755,10 @@ class HomeViewModel internal constructor(
             com.vortx.android.home.continueWatchingPermitIsCurrent(permit, currentContinueWatchingPermit(), renderedOwner,
                 token, continueWatchingPermitToken) && acceptedContinueWatchingPermit == permit
         }
-        traktContinueWatchingItems = items.map { com.vortx.android.home.continueWatchingItemWithAdmission(it, token, admission) }
-        continueWatchingStatus = failure ?: if (items.isEmpty()) "No titles in progress on ${source.label}." else null
+        publishedPauses = items
+        publishedPauseFailure = failure
+        traktContinueWatchingItems = visible.map { com.vortx.android.home.continueWatchingItemWithAdmission(it, token, admission) }
+        continueWatchingStatus = failure ?: if (visible.isEmpty()) "No titles in progress on ${source.label}." else null
         publishHome()
     }
 
@@ -780,8 +830,22 @@ class HomeViewModel internal constructor(
     /** Home re-entry is a read-only refresh; provider models retain their activities-first throttle. */
     fun refreshContinueWatchingOnFocus() {
         val permit = currentContinueWatchingPermit()
-        val generation = personalizedGeneration
-        scope.launch { refreshSelectedContinueWatching(permit, generation) }
+        val changed = continueWatchingRefresh.permit?.let { it != permit } == true
+        if (changed) clearSelectedContinueWatching()
+        if (!homeOwnerReady(permit)) return
+        if (changed) publishHome()
+        continueWatchingRefresh.start(scope, permit, renderedOwner) { refreshSelectedContinueWatching(permit) }
+    }
+
+    // Auth or profile changes can precede the next Home emission. Retire the old
+    // board now and reject queued pages from it while the new board is loading.
+    private fun homeOwnerReady(permit: ContinueWatchingPermit): Boolean {
+        // Preview has no profile binding. Disconnected sessions are handled before reduction.
+        val profileBound = continueWatchingPreferences != null && permit.owner.usesEngineHistory &&
+            continueWatchingOwnerIsKnown(permit.owner, permit.owner.profileId)
+        if (renderedOwner == permit.owner && (!profileBound || permit.profileId == permit.owner.profileId)) return true
+        if (_state.value is UiState.Success) _state.value = UiState.Loading
+        return false
     }
 
     private fun currentReleaseBoundary() = ReleaseCalendarBoundary(
@@ -811,15 +875,13 @@ class HomeViewModel internal constructor(
         forYouRows?.clear(notify = false)
         personalizedJob?.cancel()
         personalizedGeneration += 1
-        becauseYouWatched.clear()
-        topPicksItems = emptyList()
+        retireSuggestions()
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
         traktWatchlist = emptyList()
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
         simklWatchlist = emptyList()
-        becauseYouWatchedRail = null
         mediaServerRails = emptyList()
     }
 
@@ -830,6 +892,75 @@ class HomeViewModel internal constructor(
         clearSelectedContinueWatching()
         if (clearWatchlist) traktWatchlist = emptyList()
         publishHome()
+    }
+
+    private fun currentSuggestions(): HomeTaste.Permit? {
+        val prefs = railPreferences ?: return null
+        val owner = renderedOwner ?: return null
+        if (pendingContinueWatchingDismissals.any { it.owner == owner }) return null
+        val permit = prefs.taste.permit(owner, prefs.state.value.hidden) ?: return null
+        return permit.takeIf { owner == repo.continueWatchingOwner() }
+    }
+
+    private fun retireSuggestions() {
+        suggestionJob?.cancel()
+        suggestionPermit = null
+        suggestionHistory = emptyList()
+        topPicks.clear()
+        becauseYouWatched.clear()
+        topPicksItems = emptyList()
+        becauseYouWatchedRail = null
+    }
+
+    private fun refreshSuggestions(loaded: List<MetaItem>? = null) {
+        val permit = currentSuggestions()
+        if (suggestionPermit != permit) {
+            retireSuggestions()
+            publishHome()
+        }
+        if (permit == null) return
+        suggestionPermit = permit
+        val history = baseRows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID }?.items.orEmpty()
+        suggestionHistory = history
+        val ownerKey = personalizedOwnerKey(permit.owner)
+        suggestionJob?.cancel()
+        suggestionJob = scope.launch {
+            // The captured epoch retires synchronously at every owner change. Avoid re-reading the
+            // native session for every candidate while still checking it before and after the batch.
+            // This predicate also runs at the actual IO boundary. Read thread-safe liveness only.
+            val prefs = railPreferences ?: return@launch
+            fun current() = isActive && prefs.taste.isLive(permit) &&
+                (HomeRail.TOP_PICKS !in prefs.state.value.hidden) == permit.top &&
+                (HomeRail.BECAUSE_YOU_WATCHED !in prefs.state.value.hidden) == permit.watched
+            if (!current()) return@launch
+            val library = loaded ?: repo.library().getOrNull()?.items
+            if (!current()) return@launch
+            if (library == null || currentSuggestions() != permit) {
+                retireSuggestions()
+                publishHome()
+                return@launch
+            }
+            val top = async {
+                if (!permit.top) return@async emptyList()
+                topPicks.refresh(history, library, ownerKey, ::current) {
+                    if (current()) { topPicksItems = emptyList(); publishHome() }
+                }.items
+            }
+            val watched = async {
+                if (!permit.watched) return@async null
+                becauseYouWatched.refresh(history, library, ownerKey, ::current) {
+                    if (current()) { becauseYouWatchedRail = null; publishHome() }
+                }.rail
+            }
+            val items = top.await()
+            val rail = watched.await()
+            if (!current() || currentSuggestions() != permit) return@launch
+            if (topPicksItems != items || becauseYouWatchedRail != rail) {
+                topPicksItems = items
+                becauseYouWatchedRail = rail
+                publishHome()
+            }
+        }
     }
 
     private fun personalizedOwnerKey(owner: ContinueWatchingOwner): String = buildString {
@@ -846,14 +977,23 @@ class HomeViewModel internal constructor(
 
     private fun publishHome() {
         if (renderedOwner == null) return
+        val permit = currentContinueWatchingPermit()
+        if (!homeOwnerReady(permit)) return
+        // Revoke pending providers before painting a replacement base, even while Library is still loading.
+        if (suggestionPermit != null && (pendingContinueWatchingDismissals.isNotEmpty() ||
+                suggestionHistory != baseRows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID }?.items.orEmpty())) {
+            retireSuggestions()
+        }
         val hasClientRows = continueWatchingStatus != null || topPicksItems.isNotEmpty() || becauseYouWatchedRail != null ||
             traktWatchlist.isNotEmpty() || traktContinueWatchingItems.isNotEmpty() || simklWatchlist.isNotEmpty() || mediaServerRails.isNotEmpty() ||
             importedRails.isNotEmpty() || upcomingEpisodes.isNotEmpty() || upcomingMovies.isNotEmpty() ||
             editorialRails.isNotEmpty() || forYouCatalogs.isNotEmpty()
-        if (!sourceHasRows && !hasClientRows) return
-        val topRows = withTopPicksRail(baseRows, topPicksItems)
-        val becauseRows = withBecauseYouWatchedRail(topRows, becauseYouWatchedRail)
-        val permit = currentContinueWatchingPermit()
+        if (!sourceHasRows && !hasClientRows && _state.value !is UiState.Success) return
+        val ticket = suggestionPermit?.takeIf { it == currentSuggestions() }
+        val picks = if (ticket?.top == true) topPicksItems else emptyList()
+        val watched = if (ticket?.watched == true) becauseYouWatchedRail else null
+        val topRows = withTopPicksRail(baseRows, picks)
+        val becauseRows = withBecauseYouWatchedRail(topRows, watched)
         val local = permit.selection.source == ContinueWatchingSource.LOCAL
         if (local && renderedOwner == permit.owner && acceptedContinueWatchingPermit != permit) {
             acceptedContinueWatchingPermit = permit; continueWatchingPermitToken = java.util.UUID.randomUUID().toString()
@@ -889,7 +1029,14 @@ class HomeViewModel internal constructor(
         // Native admission is the final boundary even for Trakt/Simkl/editorial/server rails.
         // Their presentation items cannot manufacture certification lost before this layer.
         val admitted = renderedOwner?.let { repo.admitClientHomeRows(visibleRows, it).getOrNull() } ?: emptyList()
-        _state.value = UiState.Success(admitted)
+        val visible = if (ticket != null && railPreferences != null && (picks.isNotEmpty() || watched != null)) {
+            val ui = _forYouUi.value
+            val currentInterests = ui.enabled && ui.profileId == ticket.owner.profileId && ui.openingState != null &&
+                ui.openingState == forYouStore?.state?.value
+            homeSelection.applyToAdmitted(ticket, admitted, if (currentInterests) forYouCatalogs else emptyList(),
+                editorialRails, watched?.items?.firstOrNull(), isLive = railPreferences.taste::isLive)
+        } else admitted
+        _state.value = UiState.Success(visible)
     }
 
     /** The profile's synced catalog layout, the same hide and order rule Apple's Home board applies. */
@@ -905,6 +1052,7 @@ class HomeViewModel internal constructor(
         val owner = renderedOwner ?: return
         val target = ContinueWatchingDismissal(owner, item.type, item.id)
         if (!pendingContinueWatchingDismissals.add(target)) return
+        retireSuggestions()
         val current = (_state.value as? UiState.Success)?.data
         if (current != null) {
             captureContinueWatchingRollback(current, target)?.let { continueWatchingRollbacks[target] = it }
@@ -931,6 +1079,7 @@ class HomeViewModel internal constructor(
                 }
                 baseRows = withoutContinueWatchingItems(baseRows, setOf(target), owner)
                 publishHome()
+                refreshSuggestions()
             } else if (pendingContinueWatchingDismissals.remove(target)) {
                 latestAuthoritativeRows?.let { rows ->
                     baseRows = continueWatchingRollbacks.remove(target)
@@ -938,6 +1087,7 @@ class HomeViewModel internal constructor(
                         ?: rows
                 }
                 publishHome()
+                refreshSuggestions()
             }
         }
     }
@@ -1061,6 +1211,7 @@ internal class DiscoverPaginationState {
     }
 
     fun surface(result: DiscoverResult): DiscoverResult {
+        if (result.filters.pageGeneration != null) return result
         val hasNextPage = result.filters.hasNextPage || (!exhausted && result.items.isNotEmpty())
         return result.copy(filters = result.filters.copy(hasNextPage = hasNextPage))
     }
@@ -1086,6 +1237,11 @@ class DiscoverViewModel(
 
     private val _loadingMore = MutableStateFlow(false)
     val loadingMore: StateFlow<Boolean> = _loadingMore.asStateFlow()
+    private val _pageFailed = MutableStateFlow(false)
+    val pageFailed = _pageFailed.asStateFlow()
+    private var automaticPages = 0
+    private data class GridReturn(val type: MediaType, val id: String, val filters: AdvancedDiscoverFilters)
+    private var gridReturn: GridReturn? = null
 
     val advancedFilters: StateFlow<AdvancedDiscoverFilters> = catalogPreferences.filters
 
@@ -1109,7 +1265,11 @@ class DiscoverViewModel(
             repo.ctxUpdates().collect { reconcileSelection() }
         }
         viewModelScope.launch {
-            advancedFilters.drop(1).collectLatest { maybeAutoFillFilteredGrid() }
+            advancedFilters.drop(1).collectLatest {
+                automaticPages = 0
+                gridReturn = null
+                maybeAutoFillFilteredGrid()
+            }
         }
     }
 
@@ -1169,7 +1329,19 @@ class DiscoverViewModel(
         selectJob?.autoFillOnSuccess(token)
     }
 
-    fun retry() = select(null)
+    fun retry() = select(currentRequestJson)
+
+    internal fun rememberGridReturn(item: MetaItem) {
+        if (selectJob?.isActive != true) gridReturn = GridReturn(item.type, item.id, advancedFilters.value)
+    }
+
+    internal fun takeGridReturn(): MetaItem? {
+        val target = gridReturn ?: return null
+        gridReturn = null
+        if (target.filters != advancedFilters.value) return null
+        val result = (_state.value as? UiState.Success)?.data ?: return null
+        return filteredItems(result).firstOrNull { it.type == target.type && it.id == target.id }
+    }
 
     fun setAdvancedFilters(filters: AdvancedDiscoverFilters) = catalogPreferences.setFilters(filters)
 
@@ -1191,34 +1363,31 @@ class DiscoverViewModel(
     /// "Load more" (DESIGN-SYSTEM.md §4 "Discover / Search": "'Load more' (per-catalog skip)"). The
     /// engine APPENDS the next page to the already-loaded catalog, so the returned items already
     /// contain everything loaded so far -- no manual merge needed here.
-    ///
-    /// GROUP 2a (device-verified crash): root-caused to a duplicate poster id across a page boundary
-    /// hitting `LazyVerticalGrid`'s `key = { it.id }` in [com.vortx.android.ui.screens.PosterGrid] --
-    /// fixed at the source in [com.vortx.android.engine.EngineState.parseCatalogWithFilters] (dedupe
-    /// while flattening pages) plus a defense-in-depth dedupe in the grid itself. A caught and
-    /// logged failure here is additional hardening so a genuinely NEW crash mode surfaces as a caught,
-    /// logged error (visible via `adb logcat -s StremioXDiscover`) instead of taking the app down again,
-    /// and captures the next device round's logcat if this was not the only failure mode.
     fun loadMore() {
+        automaticPages = 0
+        requestPage()
+    }
+
+    private fun requestPage() {
         val current = (_state.value as? UiState.Success)?.data ?: return
         if (!current.filters.hasNextPage || _loadingMore.value || selectJob?.isActive == true) return
         val token = pagination.begin(current.items.size)
         _loadingMore.value = true
+        _pageFailed.value = false
         pageJob = viewModelScope.launch {
             var shouldAutoFill = false
             try {
-                repo.discoverNextPage()
-                    .onSuccess { result ->
-                        pagination.settle(token, result)?.let {
-                            _state.value = UiState.Success(it)
-                            shouldAutoFill = true
-                        }
+                val page = current.filters.pageGeneration?.let { repo.discoverNextPage(it) } ?: repo.discoverNextPage()
+                page.onSuccess { result ->
+                    pagination.settle(token, result)?.let {
+                        _state.value = UiState.Success(it)
+                        shouldAutoFill = true
                     }
-                    .onFailure { Log.e(TAG, "loadMore: discoverNextPage failed", it) }
+                }.onFailure { if (pagination.isCurrent(token)) _pageFailed.value = true }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                Log.e(TAG, "loadMore: discoverNextPage threw", error)
+                if (pagination.isCurrent(token)) _pageFailed.value = true
             } finally {
                 if (pagination.isCurrent(token)) _loadingMore.value = false
             }
@@ -1230,8 +1399,10 @@ class DiscoverViewModel(
     private fun maybeAutoFillFilteredGrid() {
         val current = (_state.value as? UiState.Success)?.data ?: return
         val filters = advancedFilters.value
-        if (!filters.isActive || filteredItems(current).size >= filterFillFloor) return
-        loadMore()
+        if (!filters.isActive || filteredItems(current).size >= filterFillFloor ||
+            !current.filters.hasNextPage || _pageFailed.value || _loadingMore.value || automaticPages >= MAX_AUTOMATIC_PAGES) return
+        automaticPages++
+        requestPage()
     }
 
     private fun beginSelection(showLoading: Boolean): Long {
@@ -1254,13 +1425,16 @@ class DiscoverViewModel(
 
     private fun resetPagination() {
         pagination.reset()
+        gridReturn = null
+        automaticPages = 0
+        _pageFailed.value = false
         pageJob?.cancel()
         pageJob = null
         _loadingMore.value = false
     }
 
     private companion object {
-        const val TAG = "StremioXDiscover"
+        const val MAX_AUTOMATIC_PAGES = 4
         const val FILTER_FILL_FLOOR = 18
     }
 }
@@ -1476,6 +1650,8 @@ internal data class SearchScreenState(
     val query: String,
     val content: UiState<List<MetaItem>>,
     val isLoading: Boolean = false,
+    val pageActions: List<SearchPageAction> = emptyList(),
+    val viewerGeneration: Long = 0,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1488,9 +1664,13 @@ class SearchViewModel(
     /// 350ms settle); an IME "Search" submit re-issues the SAME text with `debounce = false` so the search
     /// runs immediately (mirrors Apple's `.onSubmit` skipping the debounce `Task.sleep`). The `debounce`
     /// flag differs, so the flatMapLatest below cancels the pending debounced run and dispatches at once.
-    private data class SearchRequest(val text: String, val debounce: Boolean)
-
-    private val _request = MutableStateFlow(SearchRequest("", debounce = true))
+    private data class SearchRequest(val text: String, val debounce: Boolean, val viewer: SearchViewer?)
+    private val _request = MutableStateFlow(SearchRequest("", true, historyStore.viewer()))
+    private val idle = SearchScreenState("", UiState.Success(emptyList()))
+    private val whileVisible = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0)
+    private val pageRequests = Channel<SearchPageAction>(capacity = 1)
+    private var viewerGeneration = 0L
+    private var dispatched: SearchRequest? = null
     val query: StateFlow<String> = _request
         .map { it.text }
         .stateIn(scopeOverride ?: viewModelScope, SharingStarted.Eagerly, "")
@@ -1501,38 +1681,65 @@ class SearchViewModel(
     private val stateScope = scopeOverride ?: viewModelScope
 
     init {
-        // Per-profile recents: re-read the ACTIVE profile's list whenever the active profile
-        // changes, so switching profiles swaps the recent-searches row to that profile's own terms
-        // (the [SearchHistoryStore] bucket already keys by ProfileStore.activeID). The StateFlow emits
-        // its current value immediately on collect, so the first emission is a harmless no-op reload.
-        ProfileStore.sharedOrNull()?.let { store ->
-            stateScope.launch {
-                store.activeProfile.collect { _history.value = historyStore.load() }
+        // The same profile ID can exist under two accounts. Retire old queries even when the
+        // activity still owns this ViewModel and no Search screen is currently collecting it.
+        stateScope.launch {
+            historyStore.viewers.collect { viewer ->
+                if (_request.value.viewer != viewer) {
+                    viewerGeneration++
+                    dispatched = null
+                    _request.value = SearchRequest("", true, viewer)
+                    pageRequests.tryReceive() // Only one click can be buffered.
+                }
+                _history.value = historyStore.load(viewer)
             }
         }
     }
 
+    // Match StateFlow's equality. A quick edit and undo can be conflated to the same request.
+    private fun current(request: SearchRequest) =
+        request.viewer != null && request == _request.value && request.viewer == historyStore.viewer()
+
     internal val screenState: StateFlow<SearchScreenState> = _request
         .flatMapLatest { request ->
             val rawQuery = request.text
+            val generation = viewerGeneration
+            dispatched = null
             flow {
                 val q = rawQuery.trim()
+                if (!current(request)) {
+                    emit(idle)
+                    return@flow
+                }
                 if (isSearchQueryEligible(q)) {
                     emit(SearchScreenState(rawQuery, UiState.Loading, isLoading = true))
                     // An IME submit re-issues the same text with debounce = false so the search fires now.
                     if (request.debounce) delay(SEARCH_DEBOUNCE_MS)
+                    if (!current(request)) {
+                        emit(idle)
+                        return@flow
+                    }
+                } else {
+                    // An empty native query also revokes the previous ticket. Clear the previous
+                    // viewer’s cards and source actions before waiting for that IO operation.
+                    emit(idle.copy(query = rawQuery))
                 }
+                dispatched = request
                 emitAll(
-                    repo.searchUpdates(q)
-                        .map { (items, isLoading) ->
+                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow()) { mount, profile ->
+                        historyStore.admits(request.viewer, mount, profile)
+                    }
+                        .map { (items, isLoading, actions) ->
+                            if (!current(request)) return@map idle
                             val content = if (isLoading && items.isEmpty()) {
                                 UiState.Loading
                             } else {
                                 UiState.Success(items)
                             }
-                            SearchScreenState(rawQuery, content, isLoading)
+                            SearchScreenState(rawQuery, content, isLoading, actions)
                         }
                         .catch { error ->
+                            if (!current(request)) return@catch emit(idle)
                             emit(
                                 SearchScreenState(
                                     rawQuery,
@@ -1541,30 +1748,25 @@ class SearchViewModel(
                             )
                         },
                 )
-            }
+            }.map { it.copy(viewerGeneration = generation) }
         }
-        .stateIn(
-            stateScope,
-            SharingStarted.WhileSubscribed(5_000),
-            SearchScreenState("", UiState.Success(emptyList())),
-        )
+        .stateIn(stateScope, whileVisible, idle)
 
     val state: StateFlow<UiState<List<MetaItem>>> = screenState
         .map { it.content }
-        .stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), UiState.Success(emptyList()))
+        .stateIn(stateScope, whileVisible, UiState.Success(emptyList()))
 
-    /// The engine's own local-search index (SD-4, Apple `CoreBridge.searchSuggestions` / the `local_search`
-    /// field). Dispatched per query through [CatalogRepository.searchSuggestionUpdates], which loads the
-    /// `LocalSearch` model once and re-runs `Search maxResults 10` on each query -- but ONLY at the engine's
-    /// two-character dispatch gate (the repo returns an empty list below it). Fail-soft: an engine with no
-    /// local-search index (or the offline preview) simply yields an empty list, so client-side suggestions
-    /// still surface. Interleaved ahead of the settled results by [searchSuggestionTitles].
-    private val engineSuggestions: StateFlow<List<CoreSearchSuggestion>> = _request
-        .map { it.text }
-        .distinctUntilChanged()
-        .flatMapLatest { rawQuery -> repo.searchSuggestionUpdates(rawQuery) }
-        .catch { emit(emptyList()) }
-        .stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    // Suggestions use the same viewer and typed text, so submitting during debounce does not
+    // re-read the Library. A failed lookup must not terminate later queries.
+    private val engineSuggestions = _request.map { it.viewer to it.text }.distinctUntilChanged()
+        .flatMapLatest { (viewer, text) ->
+            flow {
+                emit(emptyList<CoreSearchSuggestion>())
+                if (viewer != null && viewer == historyStore.viewer() && isSearchQueryEligible(text.trim())) {
+                    emitAll(repo.searchSuggestionUpdates(text.trim()))
+                }
+            }.catch { emit(emptyList()) }.map { (viewer to text) to it }
+        }
 
     /// As-you-type search suggestions (SD-4). Interleaves the Home board's Continue Watching, the engine's
     /// own local-search index, the current settled results, and the Home catalog titles, matched
@@ -1575,12 +1777,17 @@ class SearchViewModel(
     /// completions from Continue Watching / the board appear before the first engine round-trip.
     val suggestions: StateFlow<List<String>> = combine(
         screenState,
-        repo.homeUpdates()
-            .map<HomeUpdate, HomeUpdate?> { it }
-            .onStart { emit(null) }
-            .catch { emit(null) },
+        _request.map { it.viewer }.distinctUntilChanged().flatMapLatest { viewer ->
+            flow<HomeUpdate?> {
+                emit(null)
+                if (viewer != null && viewer == historyStore.viewer()) emitAll(repo.homeUpdates())
+            }.catch { emit(null) }.map { viewer to it }
+        },
         engineSuggestions,
-    ) { screen, home, engine ->
+    ) { screen, (viewer, home), (engineQuery, engine) ->
+        val request = _request.value
+        if (!current(request) || viewer != request.viewer || screen.query != request.text ||
+            engineQuery != (viewer to screen.query)) return@combine emptyList()
         val rows = home?.rows.orEmpty()
         val continueWatching = rows.firstOrNull { it.id == CONTINUE_WATCHING_ROW_ID }?.items.orEmpty()
         val board = rows.filterNot { it.id == CONTINUE_WATCHING_ROW_ID }.flatMap { it.items }
@@ -1592,30 +1799,58 @@ class SearchViewModel(
             currentResults = results,
             homeBoard = board,
         )
-    }.stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.stateIn(stateScope, whileVisible, emptyList())
+
+    internal fun loadSearchPage(action: SearchPageAction) {
+        val screen = screenState.value
+        if (current(_request.value) && !screen.isLoading && screen.query == _request.value.text && action in screen.pageActions) {
+            pageRequests.trySend(action)
+        }
+    }
 
     fun onQueryChange(value: String) {
-        _request.value = SearchRequest(value, debounce = true)
+        val request = _request.value
+        if (current(request) && request.text != value) _request.value = request.copy(text = value, debounce = true)
     }
 
-    /// An IME "Search" submit (SD-6): re-issue the current text with `debounce = false` so the search runs
-    /// immediately instead of waiting out the 350ms settle. Re-emitting the same text with the flag flipped
-    /// is what makes the flatMapLatest cancel the pending debounced run and dispatch at once.
+    /** Skip only a pending delay. A second IME event must not replace an active or settled batch. */
     fun submitQuery() {
-        _request.value = _request.value.copy(debounce = false)
+        val request = _request.value
+        if (current(request) && request.debounce && request != dispatched && isSearchQueryEligible(request.text.trim())) {
+            _request.value = request.copy(debounce = false)
+        }
     }
 
-    /// Record the CURRENT query in history (mirrors Apple: recorded when a result is actually opened,
-    /// not on every keystroke) and refresh the published list. Called by the screen's `onItem`.
     fun recordHistory() {
-        val q = _request.value.text
-        historyStore.add(q)
-        _history.value = historyStore.load()
+        val request = _request.value
+        if (!current(request)) return
+        historyStore.add(request.text, request.viewer)
+        _history.value = historyStore.load(request.viewer)
     }
 
-    fun clearHistory() {
-        historyStore.clear()
-        _history.value = emptyList()
+    /** Bind each rendered field to its viewer. Delayed input must not act as the next account. */
+    internal fun controls(displayed: SearchScreenState) = Controls(displayed)
+    internal inner class Controls(private val displayed: SearchScreenState) {
+        private fun active() = displayed.viewerGeneration == viewerGeneration && current(_request.value)
+        fun type(text: String) { if (active()) onQueryChange(text) }
+        fun submit() { if (active()) submitQuery() }
+        fun pick(term: String) {
+            if (!active() || displayed.query != _request.value.text ||
+                (term !in history.value && term !in suggestions.value)) return
+            val request = _request.value
+            if (request.text.trim() == term.trim()) submitQuery()
+            else _request.value = request.copy(text = term, debounce = false)
+        }
+        fun open(): Boolean {
+            if (!active() || displayed.query != _request.value.text) return false
+            recordHistory()
+            return active()
+        }
+        fun clear() {
+            if (!active()) return
+            historyStore.clear(_request.value.viewer)
+            _history.value = emptyList()
+        }
     }
 
     private companion object {

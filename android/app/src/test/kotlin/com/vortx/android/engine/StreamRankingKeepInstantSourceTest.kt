@@ -20,6 +20,12 @@ import org.junit.Test
  * qualifies does the automatic pick come back empty so the viewer chooses.
  */
 class StreamRankingKeepInstantSourceTest {
+    private val otherOrigin = requireNotNull(com.vortx.android.sources.SourcePinOrigin.local("vortx.torbox.search"))
+    private fun otherPin(quality: String) = ResolvedPin(
+        SourcePin("Other", quality, "WEB", installation = requireNotNull(otherOrigin.token("viewer"))),
+        SourcePinScope.ENTRY, "viewer",
+    )
+
     private val prefs = SourcePrefsSnapshot.DEFAULT
 
     // The watched add-on answers the next episode with a raw torrent row labelled 1080p first.
@@ -48,6 +54,42 @@ class StreamRankingKeepInstantSourceTest {
     )
 
     @Test
+    fun collapseSharedHandlesOnlyAfterTheEligibleWatchedInstanceWins() {
+        val same = direct.copy(id = "handle#watched", addon = "Aggregator", bingeGroup = peer.bingeGroup,
+            nativePlaybackToken = "watched-row")
+        val rival = direct.copy(id = "handle#other", title = "Show 2160p WEB-DL", bingeGroup = peer.bingeGroup,
+            nativePlaybackToken = "other-row")
+        val alternative = direct.copy(id = "alternative", url = "https://cdn.invalid/other")
+        val pin = otherPin("4K")
+        for (order in listOf(false, true)) {
+            val settings = prefs.copy(useAddonOrder = order)
+            fun candidates(watched: StreamSource, automatic: Boolean): List<StreamSource> {
+                val groups = listOf(StreamGroup("Other", listOf(rival, alternative), pinOrigin = otherOrigin),
+                    StreamGroup("Aggregator", listOf(watched)))
+                return StreamRanking.rankedCandidates(groups, "1080p", pin = pin, sticky = instantSticky,
+                    prefs = settings, automaticBinge = automatic)
+            }
+            val ranked = candidates(same, true)
+            assertEquals(listOf("handle#watched", "alternative"), ranked.map { it.id })
+            assertTrue(ranked.first() === same)
+            assertEquals("watched-row", ranked.first().nativePlaybackToken)
+            assertEquals(rival, candidates(same, false).first())
+            assertEquals(rival, candidates(same.copy(title = "Show 720p"), true).first())
+        }
+    }
+
+    @Test
+    fun retainTheConfirmedInstantRowWhenTheSameHashAlsoNeedsResolution() {
+        val raw = peer.copy(id = "hash#raw")
+        val cached = cachedHash.copy(id = "hash#cached", infoHash = raw.infoHash)
+        val groups = listOf(StreamGroup("Aggregator", listOf(raw, cached)))
+        val ordered = prefs.copy(useAddonOrder = true)
+        assertEquals(listOf(cached), StreamRanking.rankedCandidates(groups, "1080p", sticky = instantSticky,
+            keepInstantSource = true, prefs = ordered))
+        assertEquals(listOf(raw), StreamRanking.rankedCandidates(groups, "1080p", prefs = ordered))
+    }
+
+    @Test
     fun onlyARawUncachedTorrentPlaysPeerToPeer() {
         assertTrue(StreamRanking.isPeerToPeer(peer))
         assertFalse("a hash the debrid service holds cached resolves through debrid", StreamRanking.isPeerToPeer(cachedHash))
@@ -61,9 +103,9 @@ class StreamRankingKeepInstantSourceTest {
         val other = direct.copy(id = "other-4k", title = "Show 2160p WEB-DL", bingeGroup = peer.bingeGroup)
         val wrong = cachedHash.copy(id = "wrong", bingeGroup = "different")
         val lower = cachedHash.copy(id = "low", title = "Show 720p WEB-DL ⚡")
-        val groups = listOf(StreamGroup("Other", listOf(other)),
+        val groups = listOf(StreamGroup("Other", listOf(other), pinOrigin = otherOrigin),
             StreamGroup("Aggregator", listOf(wrong, lower, peer, cachedHash)))
-        val pin = ResolvedPin(SourcePin(addon = "Other", quality = "4K", flavor = "WEB"), SourcePinScope.ENTRY)
+        val pin = otherPin("4K")
         for (order in listOf(false, true)) {
             val settings = prefs.copy(useAddonOrder = order)
             val pick = StreamRanking.best(groups, continuity = "1080p", pin = pin, sticky = instantSticky,
@@ -86,8 +128,8 @@ class StreamRankingKeepInstantSourceTest {
         for (order in listOf(false, true)) {
             val settings = prefs.copy(useAddonOrder = order)
             for (groups in listOf(
-                listOf(StreamGroup("Other", listOf(rival)), StreamGroup("Aggregator", listOf(peer))),
-                listOf(StreamGroup("Aggregator", listOf(peer)), StreamGroup("Other", listOf(rival))),
+                listOf(StreamGroup("Other", listOf(rival), pinOrigin = otherOrigin), StreamGroup("Aggregator", listOf(peer))),
+                listOf(StreamGroup("Aggregator", listOf(peer)), StreamGroup("Other", listOf(rival), pinOrigin = otherOrigin)),
             )) {
                 assertEquals("the watched hash leads, the other add-on stays next, addonOrder=$order",
                     listOf("peer", "rival"), StreamRanking.rankedCandidates(groups, continuity = "1080p",
@@ -95,7 +137,7 @@ class StreamRankingKeepInstantSourceTest {
                         .map { it.id })
                 assertEquals("peer", StreamRanking.best(groups, continuity = "1080p", binge = peer.bingeGroup,
                     sticky = instantSticky, prefs = settings, keepInstantSource = true)?.id)
-                val pin = ResolvedPin(SourcePin(addon = "Other", quality = "1080p", flavor = "WEB"), SourcePinScope.ENTRY)
+                val pin = otherPin("1080p")
                 assertEquals("a pin on another add-on never pulls the binge off the watched release, addonOrder=$order",
                     "peer", StreamRanking.rankedCandidates(groups, continuity = "1080p", binge = peer.bingeGroup,
                         pin = pin, sticky = instantSticky, prefs = settings, keepInstantSource = true).first().id)
@@ -103,12 +145,12 @@ class StreamRankingKeepInstantSourceTest {
             // A hash outside the watched release still follows every non-P2P row.
             val otherHash = peer.copy(id = "other-hash", addon = "Third", infoHash = "7".repeat(40), bingeGroup = "third")
             assertEquals(listOf("rival", "other-hash"), StreamRanking.rankedCandidates(
-                listOf(StreamGroup("Third", listOf(otherHash)), StreamGroup("Other", listOf(rival))),
+                listOf(StreamGroup("Third", listOf(otherHash)), StreamGroup("Other", listOf(rival), pinOrigin = otherOrigin)),
                 continuity = "1080p", sticky = instantSticky, prefs = settings, keepInstantSource = true).map { it.id })
         }
         // The same order through the cold advance's own assembly.
         val state = SourceListModel.assemble(
-            raw = listOf(StreamGroup("Other", listOf(rival)), StreamGroup("Aggregator", listOf(peer))),
+            raw = listOf(StreamGroup("Other", listOf(rival), pinOrigin = otherOrigin), StreamGroup("Aggregator", listOf(peer))),
             torboxStreams = emptyList(), singularityStreams = emptyList(),
             communityJsGroups = emptyList(), mediaServerGroups = emptyList(),
             ctx = SourceListModel.Context(metaId = "show", streamId = "show:1:2", continuity = "1080p",

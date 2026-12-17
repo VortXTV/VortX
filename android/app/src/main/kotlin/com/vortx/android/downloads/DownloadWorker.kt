@@ -53,11 +53,11 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
-        private const val BUFFER_BYTES = 64 * 1024
+        private const val BUFFER_BYTES = DownloadQueuePolicy.READ_BYTES
 
         /** Apple's progress throttle, unchanged: forward a tick at most every ~0.5s AND ~8 MB per record. */
         private const val PROGRESS_MIN_INTERVAL_MS = 500L
-        private const val PROGRESS_MIN_BYTES = 8_000_000L
+        private const val PROGRESS_MIN_BYTES = DownloadQueuePolicy.UPDATE_BYTES
 
         fun request(recordId: String, generation: String) = OneTimeWorkRequestBuilder<DownloadWorker>()
             .setInputData(
@@ -175,6 +175,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 return@withContext Result.success()
             }
             DownloadManager.handleTransferComplete(id, generation, prepared.completedBytes) {
+                peer?.checkCompleteFile()
                 finalize(prepared.partFile, prepared.destination)
             }.requireAccess()
             Result.success()
@@ -189,14 +190,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             DownloadManager.handleTransferStopped(id, generation)
             throw cancellation
         } catch (error: Throwable) {
-            if (peer != null) {
-                DownloadManager.handleTransferStopped(id, generation)
-                return@withContext Result.success()
-            }
-            if (server) {
-                // Never log a server exception or feed it to the automatic retry ladder.
+            if (peer != null || server) {
+                // A one-shot source still needs reselection after the viewer frees space.
                 DownloadManager.handleTransferStopped(id, generation,
-                    "Couldn’t verify access or finish the file. " + ServerDownloads.RESELECT)
+                    DownloadManager.interruptionNotice(error, peer = peer != null))
                 return@withContext Result.success()
             }
             if (isStopped) {
@@ -291,7 +288,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             throw DownloadWriteException("Could not create the Downloads folder", error)
         }
 
-        var existing = if (partFile.isFile) partFile.length() else 0L
+        val existing = if (partFile.isFile) partFile.length() else 0L
         if (DownloadTransferPolicy.shouldFinalizeLocalPartial(record.bytesTotal, existing)) {
             if (!isStopped) {
                 ensureTransferAccess(record.id, generation)
@@ -300,144 +297,54 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             return PreparedDownload(partFile, destination, existing)
         }
 
-        var knownTotal = if (existing > 0) record.bytesTotal else 0L
-        var requestETag = DownloadTransferPolicy.strongETag(record.representationETag)
-        var requestedOffset = DownloadTransferPolicy.resumeOffset(existing, requestETag)
-        if (existing > 0 && requestedOffset == 0L) {
-            Log.w(TAG, "partial has no strong validator for ${record.id}; restarting from 0")
-            resetPartialForFullRestart(record.id, generation, partFile)
-            existing = 0L
-            knownTotal = 0L
-            requestETag = null
-        }
-
-        var connection: HttpURLConnection? = null
-        while (connection == null) {
-            ensureTransferAccess(record.id, generation)
+        val response = ProgressiveDownloadHttp.open(
+            record.headers, existing, record.bytesTotal, record.representationETag,
+            checkAccess = { ensureTransferAccess(record.id, generation) },
+        ) {
             activity?.connecting()
-            val candidate = openConnection(
-                record = record,
-                offset = requestedOffset,
-                ifRangeETag = requestETag?.takeIf { requestedOffset > 0 },
-            )
-            val status = try {
-                candidate.responseCode.also { ensureTransferAccess(record.id, generation) }
-            } catch (error: Throwable) {
-                runCatching { candidate.disconnect() }
-                throw error
+            (URL(record.remoteURL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = true
             }
-            if (status !in 200..299) {
-                val failure = DownloadHttpStatusException(status, candidate.responseMessage.orEmpty())
-                runCatching { candidate.disconnect() }
-                throw failure
-            }
-            if (
-                status == HttpURLConnection.HTTP_PARTIAL &&
-                requestedOffset > 0 &&
-                !DownloadTransferPolicy.canAppendRange(
-                    requestedOffset = requestedOffset,
-                    persistedETag = requestETag,
-                    responseETag = candidate.getHeaderField("ETag"),
-                )
-            ) {
-                Log.w(TAG, "resume validator mismatch for ${record.id}; restarting from 0")
-                runCatching { candidate.disconnect() }
-                resetPartialForFullRestart(record.id, generation, partFile)
-                existing = 0L
-                knownTotal = 0L
-                requestedOffset = 0L
-                requestETag = null
-                continue
-            }
-            connection = candidate
         }
-
-        val activeConnection = requireNotNull(connection)
-        var declaredTotal = 0L
+        val progress = response.progress
+        val declaredTotal = progress.bytesTotal
         try {
-            val status = activeConnection.responseCode
-
-            val responseRange = if (status == HttpURLConnection.HTTP_PARTIAL) {
-                val rawRange = activeConnection.getHeaderField("Content-Range")
-                DownloadTransferPolicy.contentRangeForResume(rawRange, requestedOffset = requestedOffset)
-                    ?: throw ProtocolException(
-                        "Resume response did not start at the requested byte $requestedOffset",
-                    )
-            } else {
-                null
+            if (existing > 0 && progress.bytesDone == 0L) {
+                DownloadManager.detachProgressivePrefix(record.id, generation, existing, declaredTotal) {
+                    try {
+                        RandomAccessFile(partFile, "rw").use { it.setLength(0L) }
+                    } catch (error: Throwable) {
+                        throw DownloadWriteException("Could not reset the partial download", error)
+                    }
+                }.requireAccess()
             }
-
-            // A server that ignores Range answers 200 with the WHOLE body. Appending that onto our partial would
-            // silently corrupt the file (the classic resume bug), so restart from zero instead.
-            val resuming = status == HttpURLConnection.HTTP_PARTIAL && requestedOffset > 0
-            val restartingFromZero = !resuming && existing > 0
-            if (restartingFromZero) {
-                Log.w(TAG, "server ignored Range for ${record.id} (HTTP $status); restarting from 0")
-                resetPartialForFullRestart(record.id, generation, partFile)
-                existing = 0L
-                knownTotal = 0L
-            }
-            val startAt = if (resuming) requestedOffset else 0L
-
-            val responseTotal = DownloadTransferPolicy.representationTotal(
-                contentRange = responseRange,
-                contentLength = activeConnection.getHeaderFieldLong("Content-Length", -1L),
-            )
-            val progress = DownloadTransferPolicy.reconcileProgress(
-                responseTotal = responseTotal,
-                knownTotal = knownTotal,
-                isPartialResponse = status == HttpURLConnection.HTTP_PARTIAL,
-                startAt = startAt,
-            ) ?: throw ProtocolException(
-                "Partial response total $responseTotal did not safely reconcile with known total " +
-                    "$knownTotal at byte $startAt",
-            )
-            declaredTotal = progress.bytesTotal
-            val responseETag = if (resuming) {
-                requestETag
-            } else {
-                DownloadTransferPolicy.strongETag(activeConnection.getHeaderField("ETag"))
-            }
-            // Persist the identity contract before reading the body. Even an unknown-length response needs its ETag
+            // Persist the identity contract before writing the body. Even an unknown-length response needs its ETag
             // recorded now so a process-death retry can prove whether the saved prefix is appendable.
-            val sized = DownloadManager.handleTransferProgress(
+            DownloadManager.handleTransferProgress(
                 id = record.id,
                 generation = generation,
+                checkStorage = true,
             ) {
                 it.copy(
                     bytesTotal = declaredTotal,
                     bytesDone = progress.bytesDone,
-                    representationETag = responseETag,
+                    representationETag = response.eTag,
                 )
             } ?: throw StaleTransferGenerationException()
-            if (declaredTotal > 0) {
-                // The representation total is resume integrity, not cosmetic progress. Persist it the first time it is
-                // learned, and reconcile bytesDone to the actual partial-file offset before storage validation.
-                // Re-check storage now that a real size is known: the up-front preflight in DownloadManager could not
-                // run for a fresh record (bytesTotal == 0), so this is the first point a genuine shortfall is
-                // knowable. Failing here beats writing until the volume fills.
-                if (DownloadManager.storageShortfall(sized)) {
-                    // DownloadOutOfSpaceException, NOT DownloadWriteException: a full volume must fail HONESTLY and
-                    // terminally. Typed as a write failure it would enter the retry-then-park ladder and re-download
-                    // gigabytes on every unlock, failing at the same byte forever.
-                    throw DownloadOutOfSpaceException(
-                        "Not enough storage to save this download. Free up space and try again.",
-                    )
-                }
-            }
-
             activity?.waiting(android.os.SystemClock.elapsedRealtime())
             writeBody(
-                openBody = { activeConnection.inputStream },
+                openBody = response::body,
                 record = record,
                 partFile = partFile,
-                startAt = startAt,
+                startAt = progress.bytesDone,
                 declaredTotal = declaredTotal,
-                responseRange = responseRange,
+                responseRange = response.range,
                 generation = generation,
             )
         } finally {
-            runCatching { activeConnection.disconnect() }
+            response.close()
         }
 
         if (isStopped) return PreparedDownload(partFile, destination, partFile.length())
@@ -452,34 +359,6 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
         validateCompletedPartial(record.id, generation, partFile)
         return PreparedDownload(partFile, destination, actualBytes)
-    }
-
-    /**
-     * Discard a partial representation and its durable identity before a full restart. The file truncation and state
-     * reset are generation-guarded so a superseded worker cannot erase a replacement transfer.
-     */
-    private fun resetPartialForFullRestart(
-        recordId: String,
-        generation: String,
-        partFile: File,
-    ) {
-        DownloadManager.performTransferFileMutation(recordId, generation) {
-            try {
-                RandomAccessFile(partFile, "rw").use { it.setLength(0L) }
-            } catch (error: Throwable) {
-                throw DownloadWriteException("Could not reset the partial download", error)
-            }
-        }.requireAccess()
-        DownloadManager.handleTransferProgress(
-            id = recordId,
-            generation = generation,
-        ) {
-            it.copy(
-                bytesDone = 0L,
-                bytesTotal = 0L,
-                representationETag = null,
-            )
-        } ?: throw StaleTransferGenerationException()
     }
 
     /**
@@ -517,17 +396,17 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val completedBytes: Long,
     )
 
-    /** The foreground confirmation owns this one GET. No Range reuse, redirects or provider retries. */
+    /** One newly confirmed GET. A verified partial may request its exact suffix from the built-in server. */
     private suspend fun transferPeer(record: DownloadRecord, generation: String, permit: PeerDownload): PreparedDownload =
         coroutineScope {
             val job = currentCoroutineContext()
             fun current() = job.isActive && !isStopped && permit.live() &&
                 DownloadManager.ownsTransfer(record.id, generation)
             ensureTransferAccess(record.id, generation)
-            val part = DownloadStore.partFileFor(record)
-            val destination = DownloadStore.fileFor(record)
             DownloadStore.ensureDownloadsDirectoryExists()
-            check(!part.exists() && !destination.exists() && current())
+            val part = permit.checkedPart(DownloadStore.downloadsDirectory())
+            val destination = DownloadStore.fileFor(record)
+            check(current())
             activity?.connecting()
             // Cancel a blocked loopback read on viewer loss, even before another byte arrives.
             val monitor = launch(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
@@ -538,16 +417,14 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 }
             }
             try {
-                permit.transfer(applicationContext.cacheDir, ::current) { response ->
-                    val total = response.body.contentLength()
+                permit.transfer(applicationContext.cacheDir, ::current, part = part) { response ->
+                    val total = permit.range?.totalBytes ?: response.body.contentLength()
                     check(total > 0 && current())
-                    val sized = checkNotNull(DownloadManager.handleTransferProgress(record.id, generation) {
+                    checkNotNull(DownloadManager.handleTransferProgress(record.id, generation, checkStorage = true) {
                         it.copy(bytesTotal = total)
                     })
-                    // Until teardown both the isolated peer cache and the selected partial occupy disk.
-                    check(total <= Long.MAX_VALUE / 2 && !DownloadManager.storageShortfall(sized.copy(bytesTotal = total * 2)))
                     activity?.waiting(android.os.SystemClock.elapsedRealtime())
-                    writeBody({ response.body.byteStream() }, record, part, 0L, total, null, generation)
+                    writeBody({ response.body.byteStream() }, record, part, record.bytesDone, total, permit.range, generation)
                     check(current() && part.length() == total)
                     validateCompletedPartial(record.id, generation, part)
                     PreparedDownload(part, destination, total)
@@ -556,26 +433,6 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 monitor.cancel()
             }
         }
-
-    private fun openConnection(
-        record: DownloadRecord,
-        offset: Long,
-        ifRangeETag: String?,
-    ): HttpURLConnection {
-        val connection = URL(record.remoteURL).openConnection() as HttpURLConnection
-        connection.connectTimeout = CONNECT_TIMEOUT_MS
-        connection.readTimeout = READ_TIMEOUT_MS
-        connection.instanceFollowRedirects = true
-        // The add-on's declared request headers (behaviorHints.proxyHeaders): a CDN behind a header-gated add-on
-        // rejects a request without the right Referer / User-Agent. The player applies the same headers.
-        record.headers?.forEach { (name, value) -> connection.setRequestProperty(name, value) }
-        if (offset > 0) {
-            connection.setRequestProperty("Range", "bytes=$offset-")
-            requireNotNull(ifRangeETag) { "A Range request requires a strong If-Range validator" }
-            connection.setRequestProperty("If-Range", ifRangeETag)
-        }
-        return connection
-    }
 
     /**
      * Stream the body onto the partial file, reporting throttled progress. Uses [RandomAccessFile] positioned at
@@ -606,6 +463,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         var opened: RandomAccessFile? = null
         DownloadManager.performTransferFileMutation(record.id, generation) {
             try {
+                peer?.let { permit ->
+                    check(permit.checkedPart(DownloadStore.downloadsDirectory()) == partFile)
+                    permit.checkBeforeAppend()
+                }
                 opened = RandomAccessFile(partFile, "rw")
             } catch (error: Throwable) {
                 throw DownloadWriteException("Could not open the download file for writing", error)
@@ -619,7 +480,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 // seeking first and truncating second would leave the pointer's position depending on the old length.
                 // This drops any bytes past the resume point (a truncated or corrupt earlier attempt).
                 DownloadManager.performTransferFileMutation(record.id, generation) {
-                    out.setLength(startAt)
+                    if (peer == null) out.setLength(startAt) else check(out.length() == startAt)
                     out.seek(startAt)
                 }.requireAccess()
                 openBody().use { input ->
@@ -632,6 +493,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                         val read = input.read(buffer)
                         if (read < 0) break
+                        if (declaredTotal > 0 && read.toLong() > declaredTotal - written) {
+                            throw ProtocolException("Response exceeded its declared file length")
+                        }
                         if (
                             expectedResponseBytes != null &&
                             read.toLong() > expectedResponseBytes - responseBytes
@@ -641,7 +505,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             )
                         }
                         DownloadManager.performTransferFileMutation(record.id, generation) {
-                            out.write(buffer, 0, read)
+                            val permit = peer
+                            if (permit == null) out.write(buffer, 0, read)
+                            else if (read > 0) permit.append(buffer, read) { out.write(buffer, 0, read) }
                         }.requireAccess()
                         written += read
                         responseBytes += read
@@ -660,11 +526,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                 id = record.id,
                                 generation = generation,
                                 persistIndex = false,
+                                checkStorage = peer != null || total <= 0,
                             ) {
                                 it.copy(bytesDone = written, bytesTotal = if (total > 0) total else it.bytesTotal)
                             } ?: throw StaleTransferGenerationException()
-                            if (peer != null && DownloadManager.storageShortfall(record.copy(
-                                    bytesTotal = total, bytesDone = written))) throw java.io.IOException("Not enough free space.")
                             runCatching {
                                 val fraction = if (total > 0) written.toDouble() / total.toDouble() else -1.0
                                 setForegroundAsync(foregroundInfo(if (peer != null) "Peer download" else record.displayTitle, fraction))
@@ -738,10 +603,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             }
         }.getOrElse { return false }
         if (head.isEmpty()) return true
-        val text = runCatching { String(head, Charsets.UTF_8).trim().lowercase() }.getOrNull() ?: return false
-        return text.startsWith("#extm3u") || text.startsWith("#ext-x-") ||
-            text.startsWith("<!doctype") || text.startsWith("<html") ||
-            text.startsWith("<?xml") || text.startsWith("<head")
+        return ProgressiveDownloadHttp.isDocument(head, head.size)
     }
 }
 

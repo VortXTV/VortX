@@ -34,7 +34,8 @@ function compileRun(name,source,extra=[]) {
 }
 function sdkCheck(file,sdk,target,flags=[]) {
  const sdkPath=execFileSync('xcrun',['--sdk',sdk,'--show-sdk-path'],{encoding:'utf8'}).trim();
- const compile=spawnSync('xcrun',['swiftc','-swift-version','6','-strict-concurrency=complete','-j','1','-num-threads','1','-typecheck',...flags,'-sdk',sdkPath,'-target',target,file],{encoding:'utf8'});
+ const compile=spawnSync('xcrun',['swiftc','-swift-version','6','-strict-concurrency=complete','-j','1','-num-threads','1','-typecheck',...flags,'-sdk',sdkPath,'-target',target,file,
+  path.join(root,'app/SourcesShared/PlayerTimeLabel.swift'),path.join(root,'app/Sources/Player/PlayerTimeChrome.swift')],{encoding:'utf8'});
  fs.writeFileSync(path.join(output,path.basename(file)+'.'+sdk+'.compile.log'),compile.stdout+compile.stderr);
  if(compile.status!==0)throw Error(compile.stderr);
  console.log('REAL_SDK_PRODUCTION_EXTRACT_TYPECHECKED '+sdk);

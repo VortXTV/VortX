@@ -20,7 +20,8 @@ if [[ -n "${VORTX_FFI_HEADER:-}${VORTX_FFI_LIBRARY:-}" ]]; then
   [[ -f "$VORTX_FFI_HEADER" && -f "$VORTX_FFI_LIBRARY" ]]
   cp "$VORTX_FFI_HEADER" "$out/vortx_ffi.h"
   printf '%s\n' 'module VortxEngine { header "vortx_ffi.h" export * }' > "$out/module.modulemap"
-  sources+=(-I "$out" app/SourcesShared/VortxNativeRuntime.swift "$VORTX_FFI_LIBRARY")
+  # The ranking fixture links the native ABI without the embedded server dependencies.
+  sources+=(-D VORTX_NO_EMBEDDED_SERVER -I "$out" app/SourcesShared/VortxNativeRuntime.swift "$VORTX_FFI_LIBRARY")
 else
   sed '/^import VortxEngine$/d;/^struct VortxCABI: /,$d' app/SourcesShared/VortxNativeRuntime.swift > "$out/Runtime.swift"
   sources+=("$out/Runtime.swift")

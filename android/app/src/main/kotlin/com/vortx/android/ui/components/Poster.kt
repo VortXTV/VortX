@@ -92,6 +92,7 @@ fun BoxScope.PosterArt(
     type: String = "movie",
     showRatingBadge: Boolean = true,
     fallbackUrl: String? = null,
+    fallbackIMDb: String? = null,
 ) {
     // Observe the localized-metadata store so a poster override that resolves after first paint re-renders.
     val l10nEntries by LocalizedMetadataStore.entries.collectAsStateWithLifecycle()
@@ -109,10 +110,11 @@ fun BoxScope.PosterArt(
     // The rating badge sits over CLEAN art only: when the active provider will actually bake a rating onto
     // this id's poster, suppress it (no double badge). Placed top-start so it never collides with the
     // watched checkmark (top-end) or the Continue-Watching progress track (bottom).
-    if (showRatingBadge && id != null && id.startsWith("tt")) {
+    if (showRatingBadge && id != null && (id.startsWith("tt") || fallbackIMDb != null)) {
         CardRatingBadge(
             id = id,
             type = type,
+            fallbackIMDb = fallbackIMDb,
             active = if (landscapeCard) PosterArtwork.bakesRatings else !PosterArtwork.bakesRatings(forId = id),
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp).padding(end = 28.dp),
         )
@@ -152,10 +154,11 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
         Badge(label, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp))
     }
     // The wide art here is never baked, so the title's scores ride on it as the live badge.
-    if (item.id.startsWith("tt")) {
+    if (item.id.startsWith("tt") || item.imdbRating != null) {
         CardRatingBadge(
             id = item.id,
             type = item.type.id,
+            fallbackIMDb = item.imdbRating,
             active = PosterArtwork.badgesBackdrops,
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp).padding(end = 28.dp),
         )
@@ -181,7 +184,7 @@ fun RailHeader(title: String, eyebrow: String? = null, modifier: Modifier = Modi
 private const val CONTINUE_WATCHING_ROW_ID = "continue"
 
 internal fun showEmptyCatalogContinuation(catalog: Catalog, nativeMode: Boolean = true): Boolean =
-    nativeMode && catalog.hasNextPage && catalog.items.isEmpty()
+    nativeMode && catalog.hasNextPage && (catalog.items.isEmpty() || catalog.pagePrompt != null)
 
 internal fun posterMenuFor(catalog: Catalog): PosterCardMenu = when {
     catalog.readOnly -> PosterCardMenu.NONE
@@ -207,7 +210,10 @@ fun PosterRail(
     // of ids for a localized-metadata resolve (item 9), a cheap no-op for English / when the feature is off.
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     LaunchedEffect(catalog.items) {
-        if (!catalog.readOnly) LocalizedMetadataStore.resolve(catalog.items.map { it.id })
+        if (!catalog.readOnly) {
+            val ids = catalog.items.mapNotNull { if (it.serverTitleOnly) null else it.id }
+            if (ids.isNotEmpty()) LocalizedMetadataStore.resolve(ids)
+        }
     }
     Column(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -225,7 +231,7 @@ fun PosterRail(
         }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
             androidx.compose.material3.TextButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
-                androidx.compose.material3.Text("Continue catalog")
+                androidx.compose.material3.Text(catalog.pagePrompt?.label ?: "Continue catalog")
             }
         }
         // Measure the actual rail viewport so compact phones/narrow tablets use the compact ladder while
@@ -249,7 +255,7 @@ fun PosterRail(
                 horizontalArrangement = Arrangement.spacedBy(geometry.cardGap.dp),
             ) {
                 itemsIndexed(catalog.items, key = { _, item -> "${item.type.name}|${item.id}" }) { index, item ->
-                    if (onEndReached != null && index == catalog.items.lastIndex) {
+                    if (onEndReached != null && catalog.pagePrompt == null && index == catalog.items.lastIndex) {
                         LaunchedEffect(catalog.engineIndex, catalog.items.size, item.type, item.id) {
                             onEndReached()
                         }
@@ -272,9 +278,10 @@ fun PosterRail(
                         ) ({ onRemoveFromContinueWatching(item) }) else null,
                         onQuickView = onQuickView?.let { quickView -> { quickView(item) } },
                         art = {
-                            if (continueWatching) CinemaLandscapeArt(item)
+                            if (item.serverTitleOnly) DefaultPosterArt(item.name)
+                            else if (continueWatching) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
-                                fallbackUrl = item.background)
+                                fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
                         },
                         cinema = true,
                         landscape = true.takeIf { continueWatching },

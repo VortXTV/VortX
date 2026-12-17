@@ -272,7 +272,7 @@ internal fun CollectionsBrowseScreen(
                         title = item.name,
                         subtitle = listOfNotNull(item.year, item.type.label).joinToString(" · "),
                         onClick = { onItem(item) },
-                        art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+                        art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
                     )
                 }
                 if (state.hasMore || (state.error != null && state.items.isNotEmpty())) {

@@ -241,10 +241,10 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let titleID = SourceIndexIdentity.resolve(roles).titleID
         let target = SourceIndexIdentity.publicationTarget(roles, season: targetSeason, episode: targetEpisode)
         let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: context.seriesID,
-                                                                 videoID: video.id)
+            videoID: video.id, season: video.season, episode: video.episode)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex,
                                         isSignedIn: context.signedInToVortX)
-        mediaServers.refresh(imdb: titleID, season: targetSeason, episode: targetEpisode,
+        mediaServers.refresh(imdb: titleID, season: video.season, episode: targetEpisode,
                              title: context.seriesName, publicationTarget: mediaTarget)
         let auxiliary = await awaitAuxiliarySettlement(torbox: torbox, sourceIndex: sourceIndex,
                                                        mediaServers: mediaServers,
@@ -349,6 +349,6 @@ final class iOSNextEpisodePreparer: ObservableObject {
         return AuxiliarySnapshot(
             torbox: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target) != nil ? torbox.streams : [],
             sourceIndex: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target) != nil ? sourceIndex.streams : [],
-            mediaServers: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget) != nil ? mediaServers.groups : [])
+            mediaServers: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget) != nil ? mediaServers.settledGroups : [])
     }
 }

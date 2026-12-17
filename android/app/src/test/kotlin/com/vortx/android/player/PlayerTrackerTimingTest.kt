@@ -1,0 +1,499 @@
+package com.vortx.android.player
+
+import com.vortx.android.cast.CastConfirmedProgress
+import com.vortx.android.cast.CastSessionCoordinator
+import com.vortx.android.integrations.PlaybackScrobbler
+import com.vortx.android.integrations.TrackerCall
+import com.vortx.android.integrations.TrackerRoute
+import com.vortx.android.model.MediaRef
+import com.vortx.android.model.Playable
+import com.vortx.android.skip.SkipSegment
+import com.vortx.android.skip.SkipTimeline
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlayerTrackerTimingTest {
+    private val movie = Playable("https://fixture.invalid/movie", "Movie")
+    private val resume = PlayerState(positionMs = 850_000L, durationMs = 1_000_000L,
+        startupEvidence = PlaybackStartupEvidence.AWAITING)
+
+    @Test fun backingOutOfAnUnstartedResumeNeverConfirmsAWatch() {
+        for (startup in listOf(PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.UNAVAILABLE))
+            for (buffering in listOf(false, true)) {
+                val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {})
+                timeline.exit(resume.copy(startupEvidence = startup, isBuffering = buffering), movie, viewerExit = true)
+                timeline.close()
+                assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+            }
+    }
+
+    @Test fun backAndDisposalCannotCreditAPendingSeekOrReuseAnEarlierRebuffer() {
+        for (engine in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY))
+            for (buffering in listOf(false, true)) for (viewer in listOf(false, true)) {
+                val before = resume.copy(positionMs = 960_000L, startupEvidence = engine)
+                var live = before
+                val history = mutableListOf<PlayerProgressSnapshot>()
+                val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                    { history.add(it) }, mountedState = { live })
+                timeline.observePresentation(before, rejected = false)
+                live = before.copy(seekRevision = 1, seekPending = true, isBuffering = buffering)
+                timeline.local(before.positionMs, before.durationMs)
+                timeline.exit(before, movie, viewerExit = viewer)
+                assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+                assertTrue(history.isEmpty())
+                assertFalse(live.hasPlaybackReceipt())
+
+                live = live.copy(seekPending = false, isBuffering = true)
+                timeline.exit(before, movie, viewerExit = true)
+                assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+                live = live.copy(positionMs = 300_000L, isBuffering = false)
+                timeline.exit(before, movie, viewerExit = true)
+                assertEquals(30.0, timeline.scrobbleStopProgress(false)!!, 0.001)
+            }
+    }
+
+    @Test fun seekingIntoCreditsDoesNotCertifyTheOptimisticClock() {
+        val live = resume.copy(positionMs = 960_000L, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            seekRevision = 2, seekPending = true)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { live })
+        timeline.exit(live, movie, viewerExit = true)
+        assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    private inner class Session(scope: CoroutineScope) {
+        val calls = mutableListOf<TrackerCall>()
+        val progress = mutableListOf<Pair<TrackerCall, Int>>()
+        val original = PlayerPlaybackSessionKey(1, movie, 0)
+        var key = original
+        var engineMatches = true
+        var admitted = true
+        var current = resume
+        val owner = PlaybackOwnerToken()
+        val timeline = PlayerProgressTimeline("mount", owner, { admitted },
+            { position, duration -> canReportPlayerProgress(movie, position, duration) }, {},
+            mountedState = { current.takeIf { original.ownsPlaybackReceipt(key, engineMatches) } })
+        private val route = TrackerRoute({ true }) { action, body, permit ->
+            if (permit.approve() && permit()) {
+                calls += action
+                if (action != TrackerCall.HISTORY) progress += action to JSONObject(body).getInt("progress")
+            }
+            201
+        }
+        val tracker = lazy { PlaybackScrobbler(scope, MediaRef(false, tmdb = 7), route, route) }
+        init { timeline.tracker = tracker }
+        fun tick(observed: PlayerState = current) {
+            timeline.observePresentation(observed, rejected = !admitted)
+            timeline.updateTracker()
+        }
+        val receiver = Any()
+        private val client = Any()
+        val cast = CastSessionCoordinator { timeline.remote(it.point, it.remoteActive, it.resumePositionMs) }
+        fun connect() {
+            cast.select("mount")
+            check(cast.chooseRoute("mount", "tv", 0))
+            cast.starting(receiver, "tv", 1)
+            val ticket = requireNotNull(cast.started(receiver, client, "tv", 2, receiver))
+            check(cast.begin(ticket, "load", 3, "https://fixture.invalid/cast"))
+        }
+        fun status(percent: Int, playing: Boolean = true, buffering: Boolean = false, receipt: String = "load") {
+            cast.freshStatus(requireNotNull(cast.binding), CastSessionCoordinator.Status(
+                receipt, percent * 10_000L, 1_000_000L, playing, !playing, buffering), 6)
+        }
+        fun back(observed: PlayerState = current) {
+            cast.leavePlayer("mount")
+            timeline.exit(observed, movie, viewerExit = true)
+            timeline.close()
+            if (tracker.isInitialized()) tracker.value.stop(timeline.scrobbleStopPoint(false))
+        }
+    }
+
+    @Test fun durationAndIntentCannotOpenEitherTrackerBeforeStartup() {
+        val session = runBlocking {
+            Session(this).apply {
+                for (state in listOf(resume, resume.copy(isBuffering = true),
+                    resume.copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE))) {
+                    current = state
+                    tick()
+                    tick(state.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME))
+                }
+                back()
+            }
+        }
+        assertFalse(session.tracker.isInitialized())
+        assertTrue(session.calls.isEmpty())
+    }
+
+    @Test fun sameDurationStartsOnceOnReceiptAndHonoursPauseResumeAndStop() {
+        for (receipt in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.AUDIO_ONLY,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT)) {
+            val session = runBlocking {
+                Session(this).apply {
+                    tick()
+                    val ready = resume.copy(startupEvidence = receipt)
+                    for (held in listOf(ready.copy(isPaused = true), ready.copy(hasError = true),
+                        ready.copy(isBuffering = true), ready.copy(hasEnded = true),
+                        ready.copy(engineFallbackReason = EngineFallbackReason.AUDIO_OUTPUT_FAILED),
+                        ready.copy(durationMs = 1_000L))) {
+                        current = held
+                        tick()
+                    }
+                    assertFalse(tracker.isInitialized())
+                    current = ready
+                    admitted = false
+                    tick()
+                    assertFalse(tracker.isInitialized())
+                    admitted = true
+                    tick()
+                    tick()
+                    current = ready.copy(isPaused = true)
+                    tick()
+                    current = ready
+                    tick()
+                    back()
+                    tick()
+                }
+            }
+            assertEquals(listOf(TrackerCall.START, TrackerCall.PAUSE, TrackerCall.START, TrackerCall.STOP),
+                session.calls.filter { it != TrackerCall.HISTORY })
+            assertEquals(1, session.calls.count { it == TrackerCall.HISTORY })
+        }
+    }
+
+    @Test fun staleReceiptCannotStartOrPromoteAfterAnEngineOrSourceChange() {
+        val previous = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val replacements = listOf<Session.() -> Unit>(
+            { key = original.copy(revision = 1) }, { key = original.copy(outerSessionId = 2) },
+            { key = original.copy(playable = movie.copy()) }, { engineMatches = false },
+            { current = resume }, { owner.retire() },
+        )
+        for (replace in replacements) for (alreadyStarted in listOf(false, true)) {
+            val session = runBlocking {
+                Session(this).apply {
+                    current = previous
+                    if (alreadyStarted) tick()
+                    replace()
+                    tick(previous)
+                    back(previous)
+                }
+            }
+            val expected = if (alreadyStarted && session.owner.isActive) listOf(TrackerCall.START, TrackerCall.STOP)
+                else if (alreadyStarted) listOf(TrackerCall.START) else emptyList()
+            assertEquals(expected, session.calls)
+            assertTrue(session.timeline.scrobbleStopProgress(false) in listOf(null, 0.0))
+        }
+    }
+
+    @Test fun receiverCanStartBeforeTheLocalEngineAndKeepsItsOwnPosition() {
+        val s = runBlocking {
+            Session(this).apply {
+                tick()
+                connect()
+                status(90, receipt = "unrelated")
+                status(90, buffering = true)
+                status(40, playing = false)
+                assertFalse(tracker.isInitialized())
+                status(44)
+                status(44)
+                status(45, playing = false)
+                status(45, playing = false)
+                status(46)
+                status(85)
+                status(99, playing = false, buffering = true)
+                back()
+                back()
+            }
+        }
+        assertEquals(listOf(TrackerCall.START to 44, TrackerCall.PAUSE to 45, TrackerCall.START to 46,
+            TrackerCall.STOP to 85), s.progress)
+        assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+    }
+
+    @Test fun unadmittedOrPausedOnlyReceiverNeverOpensTheTracker() {
+        for (change in listOf<Session.() -> Unit>({ owner.retire() }, { engineMatches = false },
+            { key = original.copy(revision = 1) }, { admitted = false }, { status(90, playing = false) })) {
+            val s = runBlocking {
+                Session(this).apply {
+                    tick()
+                    connect()
+                    change()
+                    if (cast.point == null) status(85)
+                    back()
+                }
+            }
+            assertFalse(s.tracker.isInitialized())
+            assertTrue(s.calls.isEmpty())
+        }
+    }
+
+    @Test fun handbackNeverRestartsAtTheOldLocalPositionAndWakesOnAcknowledgement() {
+        for (paused in listOf(false, true)) for (acknowledge in listOf(false, true)) {
+            val s = runBlocking {
+                Session(this).apply {
+                    current = resume.copy(positionMs = 100_000L,
+                        startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+                    tick()
+                    connect()
+                    status(11)
+                    current = current.copy(isPaused = true)
+                    tick()
+                    status(85, playing = !paused)
+                    cast.ended(receiver)
+                    val engine = Any()
+                    val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                    current = current.copy(isPaused = false)
+                    tick()
+                    fun accept() = timeline.acknowledgeLocalResume(ticket, engine, "mount", current,
+                        current.positionMs, current.durationMs, current.isBuffering)
+                    assertFalse(accept())
+                    if (acknowledge) {
+                        current = current.copy(positionMs = 850_000L)
+                        assertTrue(accept())
+                    }
+                    back()
+                }
+            }
+            val expected = mutableListOf(TrackerCall.START to 10)
+            if (paused) {
+                expected += TrackerCall.PAUSE to 85
+                if (acknowledge) expected += TrackerCall.START to 85
+            }
+            expected += TrackerCall.STOP to 85
+            assertEquals("paused=$paused ack=$acknowledge", expected, s.progress)
+            assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+        }
+    }
+
+    @Test fun confirmedCreditsCommandCanNavigateWithoutUsingItsOldMpvClockAsAWatch() {
+        val credits = SkipSegment(SkipSegment.Kind.CREDITS, 890.0, 1000.0)
+        val before = resume.copy(positionMs = 900_000L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        var live = before.copy(hasEnded = true, seekPending = true, seekTargetMs = before.durationMs, seekRevision = 1)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { live })
+        assertTrue(timeline.admitsEnd(live))
+        val markers = SkipTimeline(listOf(credits), 0.0)
+        assertTrue(isJunkPlayerEof(live.positionMs, live.durationMs, movie))
+        assertFalse(timeline.completedCreditsSkip(live, markers, false))
+        timeline.issuedSkip(before, live, credits)
+        assertTrue(timeline.completedCreditsSkip(live, markers, false))
+        assertFalse(timeline.completedCreditsSkip(live, markers, true))
+        assertFalse(timeline.completedCreditsSkip(live, markers.copy(protectedUntil = 970.0), false))
+        assertFalse(timeline.completedCreditsSkip(live, markers.copy(segments = emptyList()), false))
+        live = live.copy(seekRevision = 2)
+        assertFalse(timeline.completedCreditsSkip(live, markers, false))
+        timeline.finish(live.positionMs, live.durationMs)
+        assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    @Test fun seekingStraightToEndDoesNotCertifyTheRequestedTime() {
+        var live = resume.copy(positionMs = 1_000_000L, hasEnded = true, seekRevision = 1, seekPending = true,
+            startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { live })
+        assertFalse(timeline.admitsEnd(live))
+        live = live.copy(seekTargetMs = 300_000L)
+        assertFalse(timeline.admitsEnd(live))
+        live = live.copy(seekTargetMs = live.durationMs)
+        assertTrue(timeline.admitsEnd(live))
+        timeline.finish(live.positionMs, live.durationMs)
+        assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+        val ended = live.copy(seekPending = false)
+        live = ended.copy(hasEnded = false, seekRevision = 2, positionMs = 300_000L)
+        assertFalse(timeline.admitsEnd(ended))
+        live = ended.copy(seekRevision = 2)
+        assertFalse(timeline.admitsEnd(ended))
+        assertTrue(timeline.admitsEnd(live))
+        timeline.finish(live.positionMs, live.durationMs)
+        assertEquals(100.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    @Test fun aViewerSeekSupersedesTheCastReturnOnlyAfterTheLocalClockSettles() {
+        val s = runBlocking {
+            Session(this).apply {
+                current = resume.copy(positionMs = 100_000L, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+                connect()
+                status(30)
+                cast.ended(receiver)
+                val engine = Any()
+                val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                current = current.copy(positionMs = 300_000L, seekRevision = 1, seekPending = true)
+                fun accept(sample: PlayerState) = timeline.acknowledgeLocalResume(ticket, engine, "mount", sample,
+                    sample.positionMs, sample.durationMs, sample.isBuffering)
+                ticket.issued(current)
+                val first = current.copy(seekPending = false)
+                assertFalse(accept(current))
+                current = first.copy(positionMs = 600_000L)
+                assertFalse(accept(current))
+                current = current.copy(seekLoad = 2, seekRevision = 3)
+                assertFalse(accept(current))
+                current = first.copy(seekPending = true)
+                current = current.copy(positionMs = 600_000L, seekRevision = 2)
+                assertFalse(accept(current))
+                current = current.copy(seekPending = false)
+                assertFalse(accept(first))
+                assertTrue(accept(current))
+                timeline.local(current.positionMs, current.durationMs)
+                back()
+            }
+        }
+        assertEquals(60.0, s.timeline.scrobbleStopProgress(false)!!, 0.0)
+    }
+
+    @Test fun aHandbackStillUsesItsConfirmedLandingWhenPlaybackOutrunsTheCollector() {
+        for (immediateExit in listOf(true, false)) runBlocking {
+            Session(this).apply {
+                current = resume.copy(positionMs = 100_000L, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+                connect()
+                status(30)
+                cast.ended(receiver)
+                val engine = Any()
+                val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                current = current.copy(positionMs = 300_000L, seekRevision = 1, seekPending = true, seekTargetMs = 300_000L)
+                ticket.issued(current)
+                current = current.copy(positionMs = 304_000L, seekPending = false, seekLandingMs = 302_100L)
+                if (!immediateExit) assertTrue(timeline.acknowledgeLocalResume(ticket, engine, "mount", current,
+                    current.positionMs, current.durationMs, current.isBuffering))
+                back()
+                assertEquals(30.4, timeline.scrobbleStopProgress(false)!!, 0.001)
+            }
+        }
+    }
+
+    @Test fun staleReceiverUpdatesCannotPromoteAnOutgoingTracker() {
+        val s = runBlocking {
+            Session(this).apply {
+                tick()
+                connect()
+                status(11)
+                key = original.copy(revision = 1)
+                status(85)
+                back()
+            }
+        }
+        assertEquals(listOf(TrackerCall.START to 11, TrackerCall.STOP to 11), s.progress)
+        assertFalse(TrackerCall.HISTORY in s.calls)
+    }
+
+    @Test fun matchingPositionBeforeLocalStartupStillKeepsTheConfirmedReceiverClock() {
+        val s = runBlocking {
+            Session(this).apply {
+                tick()
+                connect()
+                status(85)
+                cast.ended(receiver)
+                val engine = Any()
+                val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                current = current.copy(isPaused = true)
+                assertFalse(timeline.acknowledgeLocalResume(ticket, engine, "mount", current,
+                    current.positionMs, current.durationMs, current.isBuffering))
+                back()
+            }
+        }
+        assertEquals(listOf(TrackerCall.START to 85, TrackerCall.STOP to 85), s.progress)
+        assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+    }
+
+    @Test fun backDuringARebufferCanOnlyKeepTheExactPresentedReceipt() {
+        val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val waiting = ready.copy(isBuffering = true)
+        for (last in listOf(waiting, waiting.copy(positionMs = 960_000), waiting.copy(durationMs = 990_000),
+            waiting.copy(startupEvidence = PlaybackStartupEvidence.AWAITING), waiting.copy(hasError = true))) {
+            val s = runBlocking {
+                Session(this).apply {
+                    current = ready
+                    tick()
+                    current = last
+                    tick()
+                    back()
+                }
+            }
+            assertEquals(if (last == waiting) 85 else 0, s.progress.last().second)
+            assertEquals(last == waiting, TrackerCall.HISTORY in s.calls)
+        }
+    }
+
+    @Test fun remoteProgressRemainsAuthoritativeBeforeLocalStartup() {
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {})
+        timeline.remote(CastConfirmedProgress("mount", 440_000L, 1_000_000L), true, null)
+        timeline.exit(resume, movie, viewerExit = true)
+        timeline.close()
+        assertEquals(44.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+    }
+
+    @Test fun exitingDuringAStoryKeepsTheRealResumePointUntilConfirmedEnd() {
+        val samples = mutableListOf<PlayerProgressSnapshot>()
+        val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            positionMs = 960_000L, isBuffering = false)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+            { samples.add(it) }, mountedState = { ready })
+        timeline.protectStory(1_000_000L, Double.POSITIVE_INFINITY)
+        timeline.exit(ready, movie, viewerExit = true)
+        assertTrue(samples.last().resumeOnly)
+        assertEquals(960_000L, samples.last().positionMs)
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        timeline.finish(ready.positionMs, ready.durationMs)
+        assertFalse(samples.last().resumeOnly)
+        assertEquals(96.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+    }
+
+    @Test fun storyProtectionCannotOutliveItsCutOrTheFinalStory() {
+        for ((duration, until, held) in listOf(Triple(1_000_000L, 965.0, true),
+                Triple(1_000_000L, 960.0, false), Triple(995_000L, 965.0, false))) {
+            val samples = mutableListOf<PlayerProgressSnapshot>()
+            val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                positionMs = 960_000L, isBuffering = false)
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                { samples.add(it) }, mountedState = { ready })
+            timeline.protectStory(duration, until)
+            timeline.exit(ready, movie, viewerExit = true)
+            assertEquals(held, samples.last().resumeOnly)
+        }
+    }
+
+    @Test fun castingBeforeTheLastSceneOnlyRecordsAResumePoint() {
+        val samples = mutableListOf<PlayerProgressSnapshot>()
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+            { samples.add(it) })
+        timeline.protectStory(1_000_000L, 970.0)
+        timeline.remote(CastConfirmedProgress("mount", 960_000L, 1_000_000L), true, null)
+        assertTrue(samples.last().resumeOnly)
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        timeline.remote(CastConfirmedProgress("mount", 980_000L, 1_000_000L), true, null)
+        assertFalse(samples.last().resumeOnly)
+        assertEquals(98.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+    }
+
+    @Test fun storyAtTheEndDoesNotDiscardEarlyTrackerResumePoints() {
+        for (cast in listOf(true, false)) {
+            val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                positionMs = 600_000L, isBuffering = false)
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+                mountedState = { ready })
+            timeline.protectStory(1_000_000L, 970.0)
+            if (cast) timeline.remote(CastConfirmedProgress("mount", 600_000L, 1_000_000L), true, null)
+            else timeline.exit(ready, movie, viewerExit = true)
+            assertEquals(60.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        }
+    }
+
+    @Test fun anAdmittedReceiverCanRoundTheDurationButCannotMissTheStory() {
+        for (receiverDuration in listOf(999_999L, 1_000_001L)) {
+            val samples = mutableListOf<PlayerProgressSnapshot>()
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                { samples.add(it) })
+            timeline.protectStory(1_000_000L, 970.0)
+            timeline.remote(CastConfirmedProgress("mount", 960_000L, receiverDuration), true, null)
+            assertTrue(samples.single().resumeOnly)
+            assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+            timeline.remote(CastConfirmedProgress("mount", 975_000L, receiverDuration), true, null)
+            assertFalse(samples.last().resumeOnly)
+            assertTrue(requireNotNull(timeline.scrobbleStopProgress(false)) > 97.0)
+        }
+    }
+}

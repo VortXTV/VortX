@@ -20,6 +20,49 @@ import com.vortx.android.model.DownloadState
  */
 internal object DownloadQueuePolicy {
 
+    // A body with no declared length is checked again at the next progress publication.
+    // Reserve one full publication interval plus the final read that crosses it.
+    const val UPDATE_BYTES = 8_000_000L
+    const val READ_BYTES = 64 * 1024
+
+    /** Every current job writes to the same app-private volume. Charge one margin for the volume,
+     * ignore stale generations and count the candidate exactly once even when it is already active. */
+    fun hasStorageShortfall(
+        candidate: DownloadRecord,
+        records: List<DownloadRecord>,
+        generations: Map<String, String>,
+        restoring: Set<String>,
+        recoveryBytes: Map<String, Long>,
+        freeBytes: Long,
+        marginBytes: Long,
+    ): Boolean {
+        var remaining = freeBytes.coerceAtLeast(0) - marginBytes.coerceAtLeast(0)
+        fun reserve(bytes: Long): Boolean {
+            if (bytes < 0 || bytes > remaining) return false
+            remaining -= bytes
+            return true
+        }
+        fun reserveFile(row: DownloadRecord): Boolean {
+            val demand = if (row.bytesTotal <= 0) UPDATE_BYTES + READ_BYTES
+            else (row.bytesTotal - row.bytesDone.coerceAtLeast(0)).coerceAtLeast(0)
+            // A local peer needs both an isolated cache and the selected partial until teardown.
+            return reserve(demand) && (row.remoteURL != PeerDownload.MARKER || reserve(demand))
+        }
+        if (!reserveFile(candidate)) return true
+        for (row in records) {
+            if (row.id == candidate.id || row.state != DownloadState.DOWNLOADING) continue
+            if (row.transferGeneration != null) {
+                if (generations[row.id] != row.transferGeneration) continue
+            } else if (row.id !in restoring) continue
+            if (!reserveFile(row)) return true
+        }
+        // Recoveries occupy a slot before they have an index row.
+        for ((id, generation) in generations) {
+            if (id != candidate.id && !reserve(recoveryBytes[generation] ?: continue)) return true
+        }
+        return false
+    }
+
     // MARK: Concurrency cap
 
     /** Clamp a user-chosen concurrency cap into the allowed [range]. Mirrors Apple's `clampConcurrency`. */

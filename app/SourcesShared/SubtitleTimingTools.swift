@@ -271,6 +271,29 @@ struct SubtitleLineList: Hashable, Sendable {
     let handSeconds: Double
 }
 
+/// Both rows describe the same cue on the selected timing base. No player or storage write is
+/// needed to compare them, so cancelling also keeps an existing correction or frame-rate adjustment.
+struct SubtitleLineComparison: Hashable, Sendable {
+    let id = UUID()
+    let index: Int
+    let text: String
+    let currentMs: Int64
+    let adjustedMs: Int64
+    var applyFocused = false
+
+    static var title: String { NSLocalizedString("Compare timing", comment: "Compare one subtitle line") }
+    static var cancelTitle: String { NSLocalizedString("Cancel", comment: "Keep current subtitle timing") }
+    static var applyTitle: String { NSLocalizedString("Apply", comment: "Use adjusted subtitle timing") }
+    var currentText: String { NSLocalizedString("Current", comment: "Current subtitle start") + "  " + Self.time(currentMs) }
+    var adjustedText: String { NSLocalizedString("Adjusted", comment: "Proposed subtitle start") + "  " + Self.time(adjustedMs) }
+
+    private static func time(_ ms: Int64) -> String {
+        let n = ms.magnitude
+        return (ms < 0 ? "−" : "") + String(format: "%02llu:%02llu:%02llu.%03llu",
+                                           n / 3_600_000, n / 60_000 % 60, n / 1000 % 60, n % 1000)
+    }
+}
+
 /// The line picker: the line tool plus the list it shows once anchored. The window of `LINE_WINDOW_S` each
 /// side of the pause shows first, with the nearest line focused; the rest comes into view by scrolling. A
 /// search lists only the shown lines that match it; the line the viewer was on is kept, so clearing the search
@@ -283,6 +306,8 @@ struct SubtitleLinePicker: Hashable, Sendable {
     private(set) var list: SubtitleLineList?
     private(set) var shown: Range<Int> = 0..<0
     private(set) var focus: Int?
+    private(set) var presentation = UUID()
+    private(set) var comparison: SubtitleLineComparison?
     /// The search a remote typed. Touch and pointer surfaces keep their own and ask `listing(query:)`.
     private(set) var query: String
     /// The viewer's own line: the nearest at the pause, then wherever the remote moved. While a search hides
@@ -306,6 +331,7 @@ struct SubtitleLinePicker: Hashable, Sendable {
 
     /// A remote's search: the focus goes to the listed line nearest the viewer's own.
     mutating func search(_ text: String) {
+        guard comparison == nil else { return }
         query = text
         focus = listing.focus
     }
@@ -313,6 +339,7 @@ struct SubtitleLinePicker: Hashable, Sendable {
     var waitsForPause: Bool { tool.waitsForPause }
 
     mutating func listArrived(_ list: SubtitleLineList) {
+        invalidateComparison()
         self.list = list
         place()
     }
@@ -323,11 +350,13 @@ struct SubtitleLinePicker: Hashable, Sendable {
     }
 
     mutating func played() {
+        invalidateComparison()
         tool.played()
         place()
     }
 
     mutating func seeked() {
+        invalidateComparison()
         tool.seeked()
         place()
     }
@@ -335,6 +364,7 @@ struct SubtitleLinePicker: Hashable, Sendable {
     /// Moves the focus by `step` lines within the list, showing the line it lands on; during a search, by
     /// `step` listed lines, never onto a line the search hides.
     mutating func moveFocus(_ step: Int) {
+        guard comparison == nil else { return }
         guard let current = focus, let count = list?.cues.count, count > 0 else { return }
         if SubtitleLineSearch.searches(query) {
             let lines = listing.lines
@@ -367,6 +397,36 @@ struct SubtitleLinePicker: Hashable, Sendable {
         let (shown, overflow) = list.cues[index].startMs.addingReportingOverflow(shift * 100)
         guard !overflow else { return tool.waitsForPause ? nil : .refused(.tooFar) }
         return tool.pick(cueShownStartMs: shown, currentHandSeconds: list.handSeconds)
+    }
+
+    private mutating func invalidateComparison() {
+        comparison = nil
+        presentation = UUID()
+    }
+
+    /// Only a currently listed row can open a comparison. The original tap never commits a change.
+    mutating func compare(_ index: Int) -> SubtitleToolRefusal? {
+        guard comparison == nil, let list, shown.contains(index), list.cues.indices.contains(index),
+              !list.cues[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let outcome = pick(index) else { return nil }
+        if case .refused(let refusal) = outcome { return refusal }
+        guard case .changed(let seconds, _, _) = outcome,
+              let current = SubtitleTimingMath.tenths(fromSeconds: list.handSeconds),
+              let adjusted = SubtitleTimingMath.tenths(fromSeconds: seconds) else { return .tooFar }
+        let cue = list.cues[index]
+        let (before, overflow) = cue.startMs.addingReportingOverflow(current * 100)
+        let (after, late) = cue.startMs.addingReportingOverflow(adjusted * 100)
+        guard !overflow, !late else { return .tooFar }
+        comparison = SubtitleLineComparison(index: index, text: cue.text, currentMs: before, adjustedMs: after)
+        return nil
+    }
+
+    mutating func focusComparison(_ id: UUID, apply: Bool) {
+        if comparison?.id == id { comparison?.applyFocused = apply }
+    }
+
+    mutating func cancelComparison(_ id: UUID) {
+        if comparison?.id == id { comparison = nil }
     }
 
     /// The window around the anchor with the nearest line focused; with no line near the pause, the nearest

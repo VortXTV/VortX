@@ -2507,7 +2507,8 @@ final class ProfileStore: ObservableObject {
 
     /// Saved resume position in seconds (0 = start fresh); series only resume the same episode.
     func resumeOffset(for meta: PlaybackMeta) -> Double {
-        guard let entry = watch[meta.libraryId] else { return 0 }
+        // A missing native position must never borrow the old on-device overlay.
+        guard !CoreBridge.shared.usesNativeProfileState, let entry = watch[meta.libraryId] else { return 0 }
         if EpisodePlaybackIdentity.savedResumeTargetsDifferentEpisode(
             usesSeriesLifecycle: meta.usesSeriesLifecycle,
             savedVideoID: entry.videoId,

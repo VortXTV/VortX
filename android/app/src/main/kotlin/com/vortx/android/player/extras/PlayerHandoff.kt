@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import com.vortx.android.model.Playable
+import java.util.UUID
 
 /**
  * Sending the current stream OUT of the player: the system share sheet and a hand-off to a user-chosen
@@ -144,12 +145,17 @@ object PlayerHandoff {
      */
     fun returnedPositionMs(ok: Boolean, extra: (String) -> Any?, knownDurationMs: Long): Long? {
         if (!ok) return null
-        val duration = ((extra("duration") ?: extra("extra_duration")) as? Number)?.toLong()?.takeIf { it > 0 }
-            ?: knownDurationMs.takeIf { it > 0 }
+        // Both result APIs use whole milliseconds. Never round a float or overflow the
+        // microsecond timestamp used by the renderer.
+        fun milliseconds(raw: Any?): Long? = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> null
+        }?.takeIf { it in 1..(Long.MAX_VALUE / 1000) }
+        val duration = milliseconds(extra("duration") ?: extra("extra_duration")) ?: milliseconds(knownDurationMs)
         val position = if (extra("end_by") == "playback_completion") duration
-        else ((extra("position") ?: extra("extra_position")) as? Number)?.toLong()
-        val usable = position?.takeIf { it >= MIN_START_MS } ?: return null
-        return duration?.let { minOf(usable, it) } ?: usable
+        else milliseconds(extra("position") ?: extra("extra_position"))
+        return position?.coerceAtMost(duration ?: Long.MAX_VALUE)?.takeIf { it >= MIN_START_MS }
     }
 
     private const val MIN_START_MS = 5_000L
@@ -172,3 +178,48 @@ internal data class SubtitleExtras(
     val names: List<String> = emptyList(),
     val localPath: String? = null,
 )
+
+/** A main-thread route for a single mounted player. Registry keys are never saved or reused. */
+internal class ExternalPlayerResults {
+    private var active: String? = null
+    private var unregister: (() -> Unit)? = null
+    private var retired = false
+
+    fun retire() {
+        retired = true
+        release()
+    }
+
+    private fun release() {
+        active = null
+        val close = unregister
+        unregister = null
+        close?.invoke()
+    }
+
+    fun launch(
+        durationMs: Long,
+        current: () -> Boolean,
+        seek: (Long) -> Unit,
+        register: (String, (Boolean, (String) -> Any?) -> Unit) -> (() -> Unit),
+    ) {
+        if (retired || !current()) return
+        release()
+        val key = "external-player-" + UUID.randomUUID()
+        active = key
+        val close = try {
+            register(key) result@{ ok, extra ->
+                if (active != key) return@result
+                release()
+                if (!ok || !current()) return@result
+                val position = try { PlayerHandoff.returnedPositionMs(true, extra, durationMs) }
+                    catch (_: RuntimeException) { null }
+                if (position != null && !retired && active == null && current()) seek(position)
+            }
+        } catch (failure: RuntimeException) {
+            if (active == key) release()
+            throw failure
+        }
+        if (active == key) unregister = close else close()
+    }
+}

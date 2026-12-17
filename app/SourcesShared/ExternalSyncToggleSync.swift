@@ -1,4 +1,19 @@
 import Foundation
+import os
+
+/// A later opt-in cannot revive an in-flight request from an earlier permission.
+struct TrackerPermission: Equatable, Sendable {
+    private static let generations = OSAllocatedUnfairLock(initialState: [String: UUID]())
+    let key: String
+    private let generation: UUID?
+
+    init(_ key: String) {
+        self.key = key
+        generation = Self.generations.withLock { $0[key] }
+    }
+
+    static func revoke(_ key: String) { generations.withLock { $0[key] = UUID() } }
+}
 
 /// Cross-surface carriage for the six Trakt / SIMKL toggles declared in `ExternalSyncToggle`: trakt
 /// scrobble / watchlist / importWatched, simkl scrobble / watchlist / importWatched. Plus the per-service
@@ -170,6 +185,7 @@ enum ExternalSyncToggleSync {
                 // pointlessly write.
                 guard ExternalSyncToggle.isOn(t.key, default: t.defaultOn) != want else { continue }
                 defaults.set(want, forKey: t.key)
+                if t.wire == "scrobble" { TrackerPermission.revoke(t.key) }
                 changed = true
             }
         }

@@ -15,7 +15,7 @@ const mocks = {
     export const close=()=>{globalThis.detailFixture.closed=true;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const installedUrls=()=>[];
+  "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>()=>true;
     export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
@@ -66,6 +66,33 @@ function fixture(meta = movie, streams = async () => []) {
   return globalThis.detailFixture;
 }
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+
+test("only a direct, currently owned file can use a receiver, even before encryption events", async () => {
+  const url = "https://media.invalid/film.mp4";
+  const row = {url, name:"Film 1080p", behaviorHints:{filename:"film.mp4", notWebReady:false}};
+  const f = fixture(movie, async () => [{transportUrl:"a",addonName:"A",streams:[row]}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  const eligible = f.played[0].options.receiverEligible;
+  assert.equal(eligible(url), true);
+  assert.equal(eligible(url+"?other"), false);
+  for (const [key, value] of Object.entries({drm:{},proxyHeaders:{},headers:{},licenseUrl:"private",infoHash:"a".repeat(40)})) {
+    row[key] = value;
+    assert.equal(eligible(url), false, key);
+    delete row[key];
+  }
+  for (const key of ["drm", "proxyHeaders", "requestHeaders"]) {
+    row.behaviorHints[key] = {};
+    assert.equal(eligible(url), false, key);
+    delete row.behaviorHints[key];
+  }
+  assert.equal(eligible(url), true);
+  await openDetail(host, [], "movie", "tt2"); await flush();
+  assert.equal(eligible(url), false);
+  assert.equal(f.played.length, 1);
+  closeDetail();
+});
 
 test("the controller can return to this listing without starting a fallback or closing a newer title", async () => {
   const f = fixture(movie, async () => [group("a"), group("b")]);
@@ -151,12 +178,14 @@ test("closing an episode prevents late sources from appearing on the series over
   closeDetail();
 });
 
-test("source rows show quality, add-on, TORRENT, link, range and audio pills, then the facts line", async () => {
+test("source rows show quality, add-on, TORRENT, link, range and audio pills, then the facts line", async t => {
   // Torrent rows are listed only once the desktop shell's streaming server is known.
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   fixture(movie, async () => [{ transportUrl: "h", addonName: "Harbor <b>", streams: [
     { infoHash: "0000000000000000000000000000000000000009", name: "Harborline",
       description: "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS\n18.4 GB  Seeds 212  Peers 19  Audio: English, Spanish" },
@@ -174,10 +203,10 @@ test("source rows show quality, add-on, TORRENT, link, range and audio pills, th
   };
   inOrder(rows[0], ['<span class="qtag qtag-res">4K</span>', '<span class="badge">HARBOR &lt;B&gt;</span>',
     '<span class="badge badge-torrent">TORRENT</span>', '<span class="qtag">DV</span>', '<span class="qtag">HDR10+</span>',
-    '<span class="qtag">ATMOS 5.1</span>', '<span class="stream-facts">WEB · HEVC · 18.4 GB · 212 seeders · EN ES</span>',
+    '<span class="qtag">ATMOS 5.1</span>', '<span class="stream-facts">WEB · HEVC · 18.4 GB · EN ES</span>',
     '<div class="stream-name">Harborline</div>']);
   assert.doesNotMatch(rows[0], /qtag-cached/);
-  assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, 212 seeders, English, Spanish, Harborline, Saltwater/);
+  assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, English, Spanish, Harborline, Saltwater/);
   // An unknown quality draws no quality pill; a junk word takes the audio pill's place.
   assert.doesNotMatch(rows[1], /qtag-res/);
   inOrder(rows[1], ['<span class="badge">HARBOR &lt;B&gt;</span>', '<span class="qtag">Web link</span>',
@@ -748,17 +777,21 @@ test("the Quality picker offers and plays the preferred release for a flavour", 
   });
 });
 
-test("a source row announces a supported uncached swarm count only with unambiguous positive evidence", async () => {
+test("no web cache miss, provider claim or authored count proves a fresh uncached swarm", async t => {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   await withSettings({},async () => {
     const descriptions = ["Seeders: 1","👤 1402","Uncached Seeds 9 Peers 3","Seeders: 0","Seeders: -1","Seeders: 2.5",
       "👤 1,402","Seeders: 2e5","Seeders: 1000001","👤 3 Seeds: 4","Cached Seeders: 5","⚡ Uncached Seeders: 6",
       "Seeders: 7","Seeders: 8","Seeders: 9","unknown","Seeders: 11","NZB Usenet Seeders: 12",
-      "RealDebrid Seeders: 13","Seeders: 14/12","{cached} Seeders: 15"];
+      "RealDebrid Seeders: 13","Seeders: 14/12","{cached} Seeders: 15","14 seeds","Seeders:\u00a014",
+      "14\u00a0seeders","👤\u00a014","The Bad Seed 2018","The Bad Seeds 2018","1.2k seeders","3e2 seeds"];
     const streams = descriptions.map((description,i) => ({ description, name:"Film 720p", infoHash:i.toString(16).padStart(40,"0") }));
+    Object.assign(streams[1], { cached: false, waitingSeeders: 1402, waitingObservedAt: Date.now() });
     streams[12].infoHash = "invalid";
     streams[13].url = "https://media.invalid/direct";
     streams[14].externalUrl = "https://media.invalid/external";
@@ -769,23 +802,29 @@ test("a source row announces a supported uncached swarm count only with unambigu
     await action("toggle-sources");
     const rows = rowsOf(host.innerHTML);
     assert.equal(rows.length,streams.length);
-    for (const [i,label] of ["1 seeder","1,402 seeders","9 seeders"].entries()) {
+    for (const [i, description] of descriptions.entries()) {
       const row = rows.find(row => row.includes('data-index="'+i+'"'));
-      assert.ok(row.includes('class="stream-facts">'+label+'<'));
-      assert.ok(row.match(/aria-label="([^"]*)"/)[1].includes(label));
-    }
-    for(let i=3;i<streams.length;i++) {
-      const row = rows.find(row => row.includes('data-index="'+i+'"'));
-      assert.doesNotMatch(row,/\d+ seeders?\b/,descriptions[i]);
+      assert.doesNotMatch(row, /\d+ seeders?\b/, description);
+      const speech = row.match(/aria-label="([^"]*)"/)[1];
+      assert.match(speech, /Film 720p/);
+      if (i >= 21 && i <= 24) assert.doesNotMatch(speech, /14/, description);
+      if (i === 25 || i === 26) {
+        assert.ok(speech.includes(description), speech);
+        continue;
+      }
+      if (i === 27 || i === 28) assert.doesNotMatch(speech, /1\.2k|3e2/, description);
+      assert.doesNotMatch(speech, /👤|\b(?:seeds|seeders?)\s*:?\s*[-+]?\d/i, description);
     }
   });
 });
 
-test("seeder evidence cannot span source fields, split numbers or ranges", async () => {
+test("seeder evidence cannot span source fields, split numbers or ranges", async t => {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   await withSettings({},async () => {
     const rows = [
       {name:"Seeders:",title:"2025 Film 720p"}, {title:"👤",description:"47"},
@@ -838,7 +877,7 @@ test("only an exact file and matching release details group on the visible page"
   }
 });
 
-test("a display group cannot straddle a page, exceed an add-on limit, or change a live listing", async () => {
+test("a cross-page group keeps initial rendering bounded, honours limits and skips live listings", async () => {
   const host = new Element();
   const items = Array.from({ length: 42 }, (_, index) => identified(index));
   fixture(movie, async () => [{ ...group("a"), streams: items }]);
@@ -857,5 +896,186 @@ test("a display group cannot straddle a page, exceed an add-on limit, or change 
   await openDetail(host, [], "movie", "tt1"); await flush();
   await action("toggle-sources");
   assert.equal(alternativeCount(host), 0);
+  closeDetail();
+});
+
+test("only the exact active direct source offers its attached caption choices", async t => {
+  t.after(() => closeDetail());
+  const transportUrl = "https://installed.example.org/manifest.json";
+  const installed = { transportUrl, manifest: { name: "Example", id: "example", resources: ["stream"], types: ["movie"] } };
+  const media = "https://media.example.org";
+  const normal = { id: "normal", lang: "fr", url: media + "/dialogue.srt" };
+  const row = { url: media + "/feature.mp4", name: "One", description: "First edition", sources: ["a"],
+    behaviorHints: { filename: "feature.mp4", videoHash: "1234", videoSize: 4200, bingeGroup: "first" },
+    opaque: { kept: 42 }, subtitles: [
+      normal, false, { id: "broken", url: "file:///invalid.srt", lang: "fr" },
+      { id: "signs", lang: "fr", label: "Signs", forced: true, url: media + "/signs.vtt" },
+      { ...normal, url: media + "/duplicate.srt" }, { ...normal, id: "other", lang: "zh-Hant" },
+      { id: "unapproved", lang: "es", url: media + "/extra.srt", headers: { Example: "sample" } },
+    ] };
+  const second = { url: media + "/other.mp4", name: "Other" };
+  const source = { transportUrl, addonName: "Example", streams: [row, second] };
+  const f = fixture(movie, async () => [source]);
+  const before = JSON.stringify(row);
+  f.installed = [transportUrl];
+  browserStorage.setItem("vortx.web.addons.v1", JSON.stringify(f.installed));
+  t.after(() => browserStorage.removeItem("vortx.web.addons.v1"));
+  await openDetail(new Element(), [installed], "movie", "tt1"); await flush();
+  await action("play-best");
+  const choose = f.played[0].options.streamSubtitles;
+  assert.deepEqual(choose(row.url, []).map(s => s.id), ["normal", "signs"]);
+  assert.deepEqual(choose(row.url, [normal]).map(s => s.id), ["signs"]);
+  assert.deepEqual(choose(second.url, []), []);
+  assert.equal(JSON.stringify(row), before, "preserve provider extensions verbatim");
+  for (const key of ["headers", "proxyHeaders", "drm", "licenseUrl"]) {
+    row[key] = {};
+    assert.deepEqual(choose(row.url, []), []);
+    delete row[key];
+  }
+  row.behaviorHints.proxyHeaders = {};
+  assert.deepEqual(choose(row.url, []), []);
+  delete row.behaviorHints.proxyHeaders;
+  closeDetail();
+  assert.deepEqual(choose(row.url, []), []);
+});
+
+test("declared or conflicting protection stays in Sources without opening the file or leaking the declaration", async () => {
+  const url = "https://media.invalid/film.mp4?signature=example";
+  for (const fields of [{ drm: {} }, { behaviorHints: { drm: { type: "unknown" } } },
+    { licenseUrl: "private marker" }, { keySystem: "unknown" }, { encrypted: true },
+    { isDrmProtected: true }, { behaviorHints: { licenseType: "widevine" } },
+    { protected: false, behaviorHints: { contentProtection: "unknown" } }]) {
+    const f = fixture(movie, async () => [{ ...group("a"), streams: [{ url, name: "1080p", ...fields }] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("play-best");
+    assert.equal(f.played.length, 0);
+    assert.match(host.innerHTML, /protected.*another source/i);
+    assert.doesNotMatch(host.innerHTML, /private marker|signature=example/i);
+    await action("toggle-sources");
+    await playRow(host, "a", 0);
+    assert.equal(f.played.length, 0);
+    closeDetail();
+  }
+});
+
+test("the player retains signed clear and ordinary playlist choices and omits protected automatic mirrors", async () => {
+  for (const ext of ["mp4", "m3u8", "mpd"]) {
+    const url = "https://media.invalid/film." + ext + "?signature=drm";
+    const row = { url, name: "Widevine Road 1080p", encrypted: false, behaviorHints: { filename: "drm.mp4" } };
+    const blocked = { ...row, url: "https://media.invalid/second.mp4", drm: true };
+    const f = fixture(movie, async () => [{ ...group("a"), streams: [row, blocked] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    await playRow(host, "a", 0);
+    assert.equal(f.played.length, 1);
+    assert.equal(f.played[0].url, url);
+    assert.deepEqual(f.played[0].options.fallbacks, [url]);
+    closeDetail();
+  }
+});
+
+test("an otherwise matching mirror cannot inherit playback rights", async () => {
+  const primary = identified(0), blocked = identified(1, { drm: { type: "test" } }), allowed = identified(2);
+  const f = fixture(movie, async () => [{ ...group("a"), streams: [primary, blocked, allowed] }]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  await playRow(host, "a", 0);
+  assert.deepEqual(f.played[0].options.fallbacks, [primary.url, allowed.url]);
+  closeDetail();
+});
+
+test("an explicit encryption scheme also requires permission", async () => {
+  const f = fixture(movie, async () => [{ ...group("a"), streams: [identified(0, { encryptionScheme: "cenc" })] }]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  assert.equal(f.played.length, 0);
+  assert.match(host.innerHTML, /protected.*another source/i);
+  closeDetail();
+});
+
+test("ordinary attribution and explicit clear declarations never become protection evidence", async () => {
+  const row = identified(0, { license: "CC-BY", drmFree: true, isProtected: false, drmProtected: false,
+    behaviorHints: { isDrmProtected: false } });
+  const f = fixture(movie, async () => [{ ...group("a"), streams: [row] }]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  assert.equal(f.played[0]?.url, row.url);
+  closeDetail();
+});
+
+test("a nested licence declaration is not ordinary text attribution", async () => {
+  for (const fields of [{ license: { keySystem: "widevine", licenseUrl: "opaque" } },
+    { behaviorHints: { licence: { type: "unknown" } } }]) {
+    const f = fixture(movie, async () => [{ ...group("a"), streams: [identified(0, fields)] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("play-best");
+    assert.equal(f.played.length, 0);
+    assert.match(host.innerHTML, /protected.*another source/i);
+    closeDetail();
+  }
+});
+
+test("even raw archive-only results explain unavailability without Watch, YouTube or torrent fallback", async () => {
+  const rows = ["rarUrls","zipUrls","7zipUrls","tgzUrls","tarUrls"].map(key=>({
+    [key]:null, url:"https://hidden.invalid/film.mp4", name:"hidden", ytId:"aaaaaaaaaaa", fileMustInclude:["["],
+  }));
+  const f = fixture(id=>({...movie(id),trailerStreams:rows}),async()=>[{transportUrl:"a",addonName:"A",streams:rows}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  assert.doesNotMatch(host.innerHTML,/data-action="(?:play-best|play-trailer|play-stream)"|hidden.invalid|only sources found are torrents/);
+  for (const name of ["RAR","ZIP","7z","TGZ","TAR"]) assert.ok(host.innerHTML.includes(name+" archive"));
+  await action("play-best");
+  assert.equal(f.played.length,0);
+  closeDetail();
+});
+
+test("archive conflicts remain separate from neighbouring Watch and fallback choices", async () => {
+  const {isPlayable,isTorrent,continuityFacts,linkAvailability,variantOptions,tiers} = await import("./streamRanking.ts");
+  const {isUsenetDirect} = await import("./usenetReleaseMemory.ts");
+  const {playbackFallbacks} = await import("./streamRanking.ts");
+  const left = {name:"Left 720p",url:"https://example.invalid/left.mp4"};
+  const right = {name:"Right 720p",url:"https://example.invalid/right.mp4"};
+  const row = {name:"Usenet 2160p",url:"https://hidden.invalid/film.mp4",rarUrls:[]};
+  assert.equal(isPlayable(row),false);
+  assert.equal(isTorrent({...row,url:undefined,infoHash:"c".repeat(40)}),false);
+  assert.equal(isUsenetDirect(row),false);
+  assert.equal(linkAvailability(row),null);
+  assert.equal(continuityFacts(row),null);
+  assert.deepEqual(tiers([{streams:[row]}]),[]);
+  assert.deepEqual(variantOptions([{streams:[row]}],"4K"),[]);
+  const f = fixture(movie,async()=>[{transportUrl:"a",addonName:"A",streams:[left,row,right]}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  assert.equal((host.innerHTML.match(/data-action="play-stream"/g)??[]).length,2);
+  assert.match(host.innerHTML,/A · 2 · RAR archive/);
+  await action("play-best");
+  assert.deepEqual(playbackFallbacks([{streams:[left,row,right]}]),[left,right]);
+  assert.deepEqual(f.played[0].options.fallbacks,[left.url], "no automatic switch without continuity evidence");
+  closeDetail();
+});
+
+test("an external placeholder alongside an archive is not reported as torrents only", async () => {
+  fixture(movie,async()=>[{transportUrl:"a",addonName:"A",streams:[{zipUrls:null},{externalUrl:"opaque"}]}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  assert.doesNotMatch(host.innerHTML,/only sources found are torrents/i);
+  assert.match(host.innerHTML,/ZIP archive/);
+  closeDetail();
+});
+
+test("an unavailable preview is bounded and counts even undisplayed archive rows", async () => {
+  const streams = Array.from({length:500},()=>({tarUrls:null}));
+  fixture(movie,async()=>[{transportUrl:"a",addonName:"A",streams}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  assert.equal((host.innerHTML.match(/TAR archive/g)??[]).length,20);
+  assert.match(host.innerHTML,/first 20 of 500/);
   closeDetail();
 });

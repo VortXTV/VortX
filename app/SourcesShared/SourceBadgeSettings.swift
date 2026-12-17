@@ -32,6 +32,7 @@ extension SourceBadgeColours {
 /// Keep the binding owned by the profile it was created for, including a colour
 /// picker that might close after a profile switch. Re-read after a file restore.
 private struct SourceBadgeProfile<Content: View>: View {
+    @ObservedObject private var projection = NativeBadgeProjection.shared
     @ObservedObject private var profiles = ProfileStore.shared
     // Sign-out can leave the fixed owner UUID on screen without republishing the roster.
     @ObservedObject private var account = VortXSyncManager.shared
@@ -46,11 +47,13 @@ private struct SourceBadgeProfile<Content: View>: View {
 
     var body: some View {
         let profile = profiles.sourceBadgeViewer
+        let basis = projection.basis
         content(Binding(get: { choice(profile) }, set: { value in
             guard let profile, profile == ProfileStore.shared.sourceBadgeViewer else { return }
-            saved = (profile, value)
-            SourceBadgeChoice.store(value, profile: profile.key)
+            projection.choose(value, from: choice(profile), viewer: profile, basis: basis)
+            saved = (profile, SourceBadgeChoice.read(profile.key))
         }))
+        .task(id: profile) { projection.reconcile() }
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: RunLoop.main)) { _ in
             guard let profile, profile == ProfileStore.shared.sourceBadgeViewer else { return }
             let next = SourceBadgeChoice.read(profile.key)

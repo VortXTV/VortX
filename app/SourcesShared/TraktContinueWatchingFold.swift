@@ -54,50 +54,13 @@ enum TraktContinueWatchingFold {
     /// 95 percent are excluded because VortX treats that region as completion/credits rather than a useful
     /// resume point.
     static func fold(_ rows: [[String: Any]]) -> [TraktContinueWatchingSeed] {
-        let candidates = rows.compactMap(seed)
-            .sorted {
-                if $0.pausedAt != $1.pausedAt { return $0.pausedAt > $1.pausedAt }
-                return $0.id < $1.id
-            }
-
-        // Trakt can return the same show more than once with different subsets of ids (for
-        // example one row with imdb+tmdb and another with tmdb only).  Dedupe on the complete
-        // identity union, rather than only the selected primary id, so one show still produces
-        // one card and the newest paused episode wins.  Type remains part of the match: a movie
-        // and series are never collapsed merely because they share a TMDB number.
-        var kept: [TraktContinueWatchingSeed] = []
-        for candidate in candidates {
-            let candidateIDs = Set([candidate.id] + (candidate.aliases ?? []))
-            let duplicateIndices = kept.indices.filter { index in
-                let existing = kept[index]
-                return existing.type == candidate.type &&
-                    !candidateIDs.isDisjoint(with: Set([existing.id] + (existing.aliases ?? [])))
-            }
-            guard let duplicateIndex = duplicateIndices.first else {
-                kept.append(candidate)
-                continue
-            }
-            // Preserve the newest row's progress/name/artwork, but accumulate every identity
-            // seen across duplicate rows so transitive A-B-C aliases cannot yield duplicate cards.
-            var winner = kept[duplicateIndex]
-            var aliases: [String] = winner.aliases ?? []
-            aliases.append(candidate.id)
-            aliases.append(contentsOf: candidate.aliases ?? [])
-            for index in duplicateIndices {
-                let duplicate = kept[index]
-                aliases.append(duplicate.id)
-                aliases.append(contentsOf: duplicate.aliases ?? [])
-            }
-            winner.aliases = TraktArtworkPolicy.dedupedAliases(
-                aliases,
-                primary: winner.id
-            )
-            kept[duplicateIndex] = winner
-            // A late bridge row can connect two previously disjoint identities. Keep only the
-            // newest component representative, not a second card with the newly discovered alias.
-            for index in duplicateIndices.dropFirst().reversed() { kept.remove(at: index) }
+        let candidates = ContinueWatchingRows.ordered(rows.compactMap(seed),
+            activity: { $0.pausedAt }, identity: { $0.id }).map(\.element)
+        return ContinueWatchingRows.merge(candidates, type: { $0.type }, ids: { [$0.id] + ($0.aliases ?? []) }) {
+            var winner = $0
+            winner.aliases = $1
+            return winner
         }
-        return kept
     }
 
     private static func seed(_ row: [String: Any]) -> TraktContinueWatchingSeed? {

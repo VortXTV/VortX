@@ -40,11 +40,29 @@ enum SourceOrderComparison {
     /// compare it when the same facts are confirmed in the current credential generation.
     @MainActor static func admission(for cache: DebridCacheAwareness, rankedHashes: Set<String>)
         -> Admission? {
-        guard let mode = activeMode, rankedHashes.count <= 64 else { return nil }
+        guard let mode = activeMode else { return nil }
         let snapshot = cache.confirmedCacheSnapshot
         guard snapshot.hashes == rankedHashes,
               CredentialScopeRegistry.shared.isCurrent(snapshot.capture) else { return nil }
         return Admission(capture: snapshot.capture, mode: mode)
+    }
+
+    /// Preserve a skip on a current, consented page without flattening or sending a prefix.
+    /// The cache snapshot is retained only to recheck ownership at publication.
+    struct Batch: Sendable {
+        let input: Input?
+        let cachedHashes: Set<String>
+
+        init?(groups: [CoreStreamSourceGroup], ranked: [Row], cachedHashes: Set<String>, episode: Bool) {
+            guard ranked.count >= 2 else { return nil }
+            self.cachedHashes = cachedHashes
+            if Input.exceedsLimit(groups, ranked, cachedHashes) {
+                input = nil
+            } else {
+                guard let sample = Input(groups: groups, ranked: ranked, cachedHashes: cachedHashes, episode: episode) else { return nil }
+                input = sample
+            }
+        }
     }
 
     struct Input: Sendable {
@@ -53,9 +71,13 @@ enum SourceOrderComparison {
         let cachedHashes: Set<String>
         let episode: Bool
 
+        fileprivate static func exceedsLimit(_ groups: [CoreStreamSourceGroup], _ ranked: [Row], _ cache: Set<String>) -> Bool {
+            cache.count > 64 || ranked.count > 64 || groups.count > 64 ||
+                groups.reduce(0, { $0 + $1.streams.count }) > 64
+        }
+
         init?(groups: [CoreStreamSourceGroup], ranked: [Row], cachedHashes: Set<String>, episode: Bool) {
-            guard (2...64).contains(ranked.count), groups.count <= 64,
-                  groups.reduce(0, { $0 + $1.streams.count }) <= 64 else { return nil }
+            guard ranked.count >= 2, !Self.exceedsLimit(groups, ranked, cachedHashes) else { return nil }
             for (_, _, stream) in ranked {
                 let fields = [stream.name, stream.description, stream.behaviorHints?.filename, stream.infoHash]
                 guard fields.allSatisfy({ ($0?.utf16.prefix(1025).count ?? 0) <= 1024 }) else { return nil }
@@ -71,8 +93,10 @@ enum SourceOrderComparison {
         let count: Int
         let agreement: Int?
         let milliseconds: UInt64
+        var overLimit = false
 
         var diagnostic: String {
+            if overLimit { return "source order skipped=over_limit" }
             let result = agreement.map { "agreement=\($0)/\(count)" } ?? "rejected"
             return "source order \(result) durationMs=\(milliseconds)"
         }
@@ -80,7 +104,24 @@ enum SourceOrderComparison {
 
     // A single in-memory aggregate for a local probe. VXProbe.log also writes to the system log.
     @MainActor private(set) static var latestGradeReport: Report?
-    @MainActor static func recordGrade(_ report: Report) { latestGradeReport = report }
+    @MainActor private(set) static var oversizedGrades = 0
+    @MainActor static func recordGrade(_ report: Report) {
+        if report.overLimit { oversizedGrades += 1 }
+        latestGradeReport = report
+    }
+
+    @discardableResult
+    @MainActor static func start(_ batch: Batch, mode: Mode,
+                                 current: @escaping @MainActor @Sendable () -> Bool,
+                                 open: @escaping @Sendable () throws -> Connection = openRuntime,
+                                 consume: @escaping @MainActor @Sendable (Report) -> Void) -> Task<Void, Never>? {
+        if let sample = batch.input {
+            return start(sample, mode: mode, current: current, open: open, consume: consume)
+        }
+        guard !Task.isCancelled, current(), activeMode == mode else { return nil }
+        consume(Report(count: 0, agreement: nil, milliseconds: 0, overLimit: true))
+        return nil
+    }
 
     // One comparison across all screens, with no backlog. A slow synchronous query retains its slot
     // until the handle is closed, even if the initiating screen has already gone away.
@@ -223,26 +264,23 @@ enum SourceOrderComparison {
         return tokens.joined(separator: " ")
     }
 
-    /// Emit literals only. A bare number may be a count, and "Web" alone may be title text.
+    /// The release parser stays on the host. Only the fixed grade vocabulary leaves it.
     private static func grade(_ stream: CoreStream, confirmed: Set<String>) -> (title: String, cached: Bool) {
-        let fields = [stream.name, stream.description, stream.behaviorHints?.filename]
-        let text = StreamRanking.stripTemplateBlobs(fields.compactMap { $0 }.joined(separator: " "))
-            .lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+        let text = StreamRanking.signature(stream)
         func has(_ pattern: String) -> Bool { StreamRanking.boundedMatch(text, pattern) }
-        let height = [2160, 1440, 1080, 720, 576, 540, 480].first {
-            has(#"\#($0)p|[0-9]{3,5}\s*[x×]\s*\#($0)p?"#)
+        let quality = StreamRanking.qualityLabel(stream)
+        var tokens = [quality == "4K" ? "2160p" : quality]
+        switch StreamRanking.sourceGrade(text) {
+        case .remux: tokens.append("Remux")
+        case .bluRay: tokens.append("BluRay")
+        case .webDL: tokens.append("WEB-DL")
+        case .webRip: tokens.append("WebRip")
+        case .hdtv: tokens.append("HDTV")
+        case .dvdRip, .tvRip, nil: break
         }
-        var tokens = [height.map { "\($0)p" } ?? (has("4k|uhd") ? "2160p" : "Other")]
-        if has("remux") { tokens.append("Remux") }
-        else if has("blu[ ._-]?ray") { tokens.append("BluRay") }
-        else if has("web[ ._-]?dl") { tokens.append("WEB-DL") }
-        else if has("web[ ._-]?rip") { tokens.append("WebRip") }
-        else if has("hdtv") { tokens.append("HDTV") }
-        if has("dv|dovi|dolby[ ._-]?vision") { tokens.append("DV") }
-        if has(#"hdr10(?:\+|p|plus)"#) { tokens.append("HDR10+") }
-        else if has("hdr10") { tokens.append("HDR10") }
-        else if has("hdr") { tokens.append("HDR") }
-        if has("atmos") { tokens.append("Atmos") }
+        if StreamRanking.isDolbyVisionDisplay(text) { tokens.append("DV") }
+        if let hdr = StreamRanking.hdrTag(text) { tokens.append(hdr) }
+        if StreamRanking.hasAtmos(text) { tokens.append("Atmos") }
         if has(#"hevc|[xh]\.?265"#) { tokens.append("HEVC") }
         else if has("av1") { tokens.append("AV1") }
         else if has(#"[xh]\.?264|avc"#) { tokens.append("H.264") }
@@ -254,9 +292,7 @@ enum SourceOrderComparison {
             cached = !hash.isEmpty && confirmed.contains(hash.lowercased())
         } else {
             cached = stream.url?.contains(where: { !$0.isWhitespace }) == true &&
-                !has(#"(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|available|ready)|cached[\s:=._()\[\]-]+false"#) &&
-                !StreamRanking.matches(text, #"\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#) &&
-                !["⏳", "⬇", "🎟", "❌"].contains(where: { text.contains($0) })
+                !StreamRanking.deniesInstant(stream, text)
         }
         return (tokens.joined(separator: " "), cached)
     }

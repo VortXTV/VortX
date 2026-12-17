@@ -154,6 +154,9 @@ enum SettingsBackup {
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
         "vortx.sync.",
+        // Provider consent belongs to this device. Keep manifest URLs and settings local too,
+        // including the older keys that predate account and profile scoping.
+        "jsProviders.",
         // A local colour overlay. The profile keeps its portable, built-in appearance.
         "vortx.localTheme.v1.",
         // Never move an install identity, legacy unclaimed collection or private
@@ -193,8 +196,11 @@ enum SettingsBackup {
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory), `<prefix><profile id>`. They
         // name this device's profiles, and the account boundary forgets them with this device's playback memory.
         "vortx.streams.savedQuickFilters.",
+        // Pattern consent and exceptions belong to this device and viewer, even on file restore.
+        "vortx.streams.sourceLimits.",
         // Explicitly saved sound preset for a profile on this device only.
         "vortx.audio.savedPreset.",
+        "vortx.preferAddonSDH.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.
@@ -527,11 +533,18 @@ enum SettingsBackup {
         let defaults = UserDefaults.standard
         for (key, value) in pairs {
             let destination = migratedKey(key)
+            let tracking = destination == ExternalSyncToggle.traktScrobble
+                || destination == ExternalSyncToggle.simklScrobble || destination == ExternalSyncToggle.traktCheckin
+            let defaultOn = destination != ExternalSyncToggle.traktCheckin
+            let previous = tracking ? ExternalSyncToggle.isOn(destination, default: defaultOn) : nil
             if profileBadgeKeys.contains(destination) {
                 defaults.set(restoredValue(value, key: destination, previous: defaults.dictionary(forKey: destination),
                                            badgeOwnerPrefix: badgeOwnerPrefix), forKey: destination)
             } else {
                 defaults.set(value, forKey: destination)
+            }
+            if let previous, previous != ExternalSyncToggle.isOn(destination, default: defaultOn) {
+                TrackerPermission.revoke(destination)
             }
         }
         return pairs.count

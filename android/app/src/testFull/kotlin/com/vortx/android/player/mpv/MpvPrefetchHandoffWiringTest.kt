@@ -140,11 +140,12 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `the open of the advanced file records its prefetch verdict on the handoff line`() {
         val loaded = player.substringAfter("MPVLib.Event.FILE_LOADED -> {").substringBefore("MPVLib.Event.VIDEO_RECONFIG")
-        assertTrue(loaded.contains("notePrefetchVerdict()"))
-        val verdict = player.substringAfter("private fun notePrefetchVerdict() {").substringBefore("\n    }\n")
-        assertTrue(verdict.contains("val openMs = loadTimingLedger.sinceIssueMs()"))
-        assertTrue(verdict.contains("BingePrefetchLabel.label(outcome, openMs)"))
-        assertTrue(verdict.contains("BingeHandoffTrace.recorder.notePrefetch(label, owner)"))
+        assertTrue(loaded.contains("notePrefetchVerdict(owner)"))
+        val verdict = player.substringAfter("private fun notePrefetchVerdict(owner: LoadTimingOwner) {").substringBefore("\n    }\n")
+        val requireOwner = verdict.indexOf("takeIf { it.first == owner.generation } ?: return")
+        assertTrue(requireOwner in 0 until verdict.indexOf("prefetchVerdict = null"))
+        assertTrue(verdict.contains("BingePrefetchLabel.label(outcome, owner.elapsedMs)"))
+        assertTrue(verdict.contains("BingeHandoffTrace.recorder.notePrefetch(label, owner.url, owner.mount)"))
     }
 
     @Test fun `prefetch lines name the host and a short hash, never the URL`() {

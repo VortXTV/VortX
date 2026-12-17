@@ -13,7 +13,8 @@ import java.nio.file.StandardCopyOption
 /// One raw remote span, stored unclamped (ms + nullable bounds) so a different rip's duration re-derives
 /// the clamped segment on read instead of baking one file's runtime into the cache. Mirrors Apple
 /// `StoredSpan`.
-data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null)
+data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null,
+                      val releaseMatched: Boolean = false)
 
 /// Tiny disk cache for crowd skip timestamps: hits live 14 days, misses 1 day (the databases grow, so a
 /// missing title is worth re-asking tomorrow but not every single play). The Android analogue of the Apple
@@ -26,6 +27,7 @@ class SkipTimestampStore(private val file: File) {
         val fetchedAt: Long,          // epoch millis (Apple uses a `Date`; ms keeps the TTL math trivial)
         val spans: List<StoredSpan>,
         val introEstimateMs: Int? = null,
+        val storyAware: Boolean = true,
     ) {
         companion object {
             fun miss(): Entry = Entry(System.currentTimeMillis(), emptyList(), null)
@@ -34,6 +36,16 @@ class SkipTimestampStore(private val file: File) {
 
     private val mutex = Mutex()
     private var entries: MutableMap<String, Entry>? = null
+    // Keep a revision only for explicitly edited cuts. A late GET must not undo a submission.
+    private val edits = mutableMapOf<String, Long>()
+
+    internal suspend fun revision(key: String): Long = mutex.withLock { edits[key] ?: 0L }
+
+    internal suspend fun store(entry: Entry, key: String, revision: Long): Boolean = mutex.withLock {
+        if ((edits[key] ?: 0L) != revision) return@withLock false
+        put(entry, key)
+        true
+    }
 
     suspend fun entry(key: String): Entry? = mutex.withLock {
         loadIfNeeded()
@@ -42,7 +54,9 @@ class SkipTimestampStore(private val file: File) {
         e
     }
 
-    suspend fun store(entry: Entry, key: String) = mutex.withLock {
+    suspend fun store(entry: Entry, key: String) = mutex.withLock { put(entry, key) }
+
+    private suspend fun put(entry: Entry, key: String) {
         loadIfNeeded()
         entries?.put(key, entry)
         persist()
@@ -52,6 +66,7 @@ class SkipTimestampStore(private val file: File) {
 
     suspend fun invalidate(key: String) = mutex.withLock {
         loadIfNeeded()
+        edits[key] = (edits[key] ?: 0L) + 1L
         entries?.remove(key)
         persist()
     }
@@ -72,7 +87,8 @@ class SkipTimestampStore(private val file: File) {
                 val map = HashMap<String, Entry>()
                 for (key in root.keys()) {
                     val obj = root.optJSONObject(key) ?: continue
-                    val compatible = key.startsWith("skipdb:v2:") || key.startsWith("customskip:v2:")
+                    val compatible = key.startsWith("skipdb:v3:") || key.startsWith("customskip:v3:") ||
+                        key.startsWith("skipdb:v2:") || key.startsWith("customskip:v2:")
                     obj.toEntry(compatible)?.let { map[key] = it }
                 }
                 map
@@ -118,6 +134,7 @@ class SkipTimestampStore(private val file: File) {
     private fun Entry.toJson(): JSONObject {
         val obj = JSONObject()
         obj.put("fetchedAt", fetchedAt)
+        obj.put("storyAware", storyAware)
         val arr = JSONArray()
         for (span in spans) {
             val s = JSONObject()
@@ -125,6 +142,7 @@ class SkipTimestampStore(private val file: File) {
             if (span.startMs != null) s.put("startMs", span.startMs) else s.put("startMs", JSONObject.NULL)
             if (span.endMs != null) s.put("endMs", span.endMs) else s.put("endMs", JSONObject.NULL)
             span.confidence?.let { s.put("confidence", it) }
+            if (span.releaseMatched) s.put("releaseMatched", true)
             arr.put(s)
         }
         obj.put("spans", arr)
@@ -140,14 +158,15 @@ class SkipTimestampStore(private val file: File) {
         if (spansArr != null) {
             for (i in 0 until spansArr.length()) {
                 val s = spansArr.optJSONObject(i) ?: continue
-                // Direct v2 always writes the effective confidence, even for legacy wire spans.
+                // The direct path always writes the effective confidence, even for legacy wire spans.
                 // A damaged row must not default back to high confidence or become a known miss.
                 if (compatible) {
-                    val kind = SkipSegment.Kind.fromRaw(s.opt("kind") as? String ?: continue) ?: continue
+                    val kind = s.opt("kind") as? String ?: continue
+                    if (kind != "post_credit" && SkipSegment.Kind.fromRaw(kind) == null) continue
                     val start = s.exactMs("startMs") ?: continue
                     val end = if (s.has("endMs") && s.isNull("endMs")) null else s.exactMs("endMs") ?: continue
                     val confidence = (s.opt("confidence") as? Number)?.toDouble()?.takeIf { it in 0.0..1.0 } ?: continue
-                    spans.add(StoredSpan(kind.raw, start, end, confidence))
+                    spans.add(StoredSpan(kind, start, end, confidence, releaseMatched = s.opt("releaseMatched") == true))
                 } else {
                     spans.add(StoredSpan(s.optString("kind"), s.optIntOrNull("startMs"), s.optIntOrNull("endMs")))
                 }
@@ -155,7 +174,8 @@ class SkipTimestampStore(private val file: File) {
             if (compatible && spansArr.length() > 0 && spans.isEmpty()) return null
         }
         val estimate = if (compatible) exactMs("introEstimateMs")?.takeIf { it >= 0 } else optIntOrNull("introEstimateMs")
-        return Entry(fetchedAt = fetchedAt, spans = spans, introEstimateMs = estimate)
+        return Entry(fetchedAt = fetchedAt, spans = spans, introEstimateMs = estimate,
+            storyAware = opt("storyAware") == true)
     }
 
     private fun JSONObject.exactMs(key: String): Int? {

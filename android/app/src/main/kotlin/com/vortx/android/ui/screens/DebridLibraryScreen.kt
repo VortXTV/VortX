@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,6 +30,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,33 +49,28 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.vortx.android.R
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.DebridResolver.CloudIssue
+import com.vortx.android.debrid.DebridResolver.CloudPage
+import com.vortx.android.debrid.DebridResolver.CloudStep
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.model.Playable
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
-/// Settings > Debrid > Your cloud: the Android port of Apple `app/SourcesiOS/DebridLibraryView.swift`.
-///
-/// Browse-your-debrid-cloud: lists what is ALREADY sitting in the user's configured debrid accounts (finished
-/// torrents / stored files on Real-Debrid, AllDebrid, Premiumize, TorBox) and plays a chosen item straight
-/// through the normal player, with NO add-on and NO re-download. Self-contained like the other settings
-/// overlays: it reads the existing [DebridKeys] for configured providers, lists + resolves through a
-/// [DebridCoordinator] built off those keys, and hands the resolved DIRECT url up as a [Playable] to the same
-/// player slot the Downloads screen uses ([onPlay]).
-///
-/// CREDENTIALS: the debrid keys are read ONLY through [DebridKeys] (EncryptedSharedPreferences); this screen
-/// never sees or logs a raw key, and no key is ever placed in a URL path (the resolver puts auth in the
-/// Bearer header / query the same way the Apple client does).
-///
-/// Fail-soft throughout: a provider with no key is simply absent; a provider that errors or returns nothing
-/// hides its section; a resolve that fails shows an inline notice, never a crash.
+/// Debrid Cloud opens from Search on phones and TV. Navigation never resolves a playable link.
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun DebridLibraryScreen(
@@ -81,46 +81,104 @@ fun DebridLibraryScreen(
     initialFocusRequester: FocusRequester? = null,
     tvMode: Boolean = false,
 ) {
-    val context = LocalContext.current.applicationContext
+    val revision by DebridKeys.credentialRevision.collectAsState()
+    // Replacing this scope cancels every outstanding listing and play when the account changes.
+    key(keys, revision) {
+        LibraryContent(keys, onPlay, onBack, modifier, initialFocusRequester, tvMode)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun LibraryContent(
+    keys: DebridKeys,
+    onPlay: (Playable) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier,
+    initialFocusRequester: FocusRequester?,
+    tvMode: Boolean,
+) {
+    val context = LocalContext.current
     val coordinator = remember(keys) { DebridCoordinator(DebridResolver(keys), keys) }
     val scope = rememberCoroutineScope()
-
+    val owner = remember(keys) { keys.ownerToken() }
+    val hasAnyKey = remember(keys) { keys.hasAnyKey() }
     var phase by remember { mutableStateOf(LibraryPhase.IDLE) }
-    var sections by remember { mutableStateOf<List<DebridLibrarySectionUi>>(emptyList()) }
+    val sections = remember { mutableStateMapOf<DebridService, CloudPage>() }
+    val browsing = remember { mutableStateMapOf<DebridService, CloudStep>() }
+    val listState = rememberLazyListState()
+    val target = remember { FocusRequester() }
+    var pending by remember { mutableStateOf<String?>(null) }
+
+    @Composable
+    fun focusFor(row: String): Modifier {
+        if (!tvMode || row != pending) return Modifier
+        LaunchedEffect(row) {
+            target.requestFocus()
+            pending = null
+        }
+        return Modifier.focusRequester(target)
+    }
     var resolvingId by remember { mutableStateOf<String?>(null) }
     var resolveError by remember { mutableStateOf<String?>(null) }
-    val hasAnyKey = keys.hasAnyKey()
 
     suspend fun reload() {
-        if (!hasAnyKey) {
-            sections = emptyList()
-            phase = LibraryPhase.LOADED
-            return
-        }
+        if (!hasAnyKey || phase == LibraryPhase.LOADING || resolvingId != null || browsing.isNotEmpty()) return
         phase = LibraryPhase.LOADING
-        val library = coordinator.cloudLibrary()
-        // DebridService.entries order keeps the sections stable (Real-Debrid first, TorBox last), matching the
-        // Apple DebridService.allCases ordering.
-        sections = DebridService.entries.mapNotNull { service ->
-            library[service]?.takeIf { it.isNotEmpty() }?.let { DebridLibrarySectionUi(service, it) }
-        }
+        sections.clear()
+        resolveError = null
+        val library = coordinator.cloudLibrary(owner)
+        currentCoroutineContext().ensureActive()
+        sections.putAll(library)
         phase = LibraryPhase.LOADED
     }
 
-    // First-appearance load, guarded so re-entry does not re-hit every provider (Apple's loadIfNeeded).
-    LaunchedEffect(Unit) { reload() }
+    LaunchedEffect(owner) { reload() }
 
-    fun play(item: DebridResolver.DebridLibraryItem) {
-        if (resolvingId != null) return
+    fun visible(page: CloudPage) = sections[page.service] === page && keys.isCurrent(page.owner) &&
+        keys.currentCredentialRevision() == page.revision
+
+    fun browse(page: CloudPage, step: CloudStep, stillFocused: () -> Boolean) {
+        if (resolvingId != null || browsing[page.service] != null || !visible(page)) return
+        browsing[page.service] = step
+        resolveError = null
+        scope.launch {
+            try {
+                val result = coordinator.browseCloud(page, step)
+                currentCoroutineContext().ensureActive()
+                if (result == null || !visible(page)) return@launch
+                sections[page.service] = result
+                if (tvMode && stillFocused()) {
+                    val landing = result.landingAfter(page, step)
+                    if (landing != null) {
+                        val before = DebridService.entries.takeWhile { it != page.service }.sumOf { sections[it]?.rowCount ?: 0 }
+                        val header = before + if (resolveError == null) 1 else 2
+                        pending = landing.first
+                        // Compose the destination before asking the remote to focus it.
+                        listState.requestScrollToItem(header + landing.second - 1)
+                    } else {
+                        initialFocusRequester?.requestFocus()
+                    }
+                }
+            } finally {
+                browsing.remove(page.service)
+            }
+        }
+    }
+
+    fun play(page: CloudPage, item: DebridResolver.DebridLibraryItem) {
+        if (resolvingId != null || browsing[page.service] != null || !visible(page)) return
         resolvingId = item.id
         resolveError = null
         scope.launch {
             try {
-                val url = coordinator.resolveLibraryItem(item)
-                // Paste-a-link style launch: a direct URL with no library item to record progress against.
-                onPlay(Playable(url = url, title = item.name, viaStreamingServer = false, isTorrent = false))
-            } catch (error: Exception) {
-                resolveError = "Could not start \"${item.name}\". The file may have expired from your cloud."
+                val url = coordinator.resolveLibraryItem(item, page.owner)
+                currentCoroutineContext().ensureActive()
+                if (visible(page)) onPlay(Playable(url = url, title = item.name, viaStreamingServer = false, isTorrent = false))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (visible(page)) resolveError = context.getString(R.string.debrid_cloud_play_error, item.name)
             } finally {
                 resolvingId = null
             }
@@ -135,7 +193,7 @@ fun DebridLibraryScreen(
         },
         topBar = {
             TopAppBar(
-                title = { Text("Your cloud", style = VortXTheme.type.cardTitle) },
+                title = { Text(stringResource(R.string.debrid_cloud_title), style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(
                         onClick = onBack,
@@ -145,49 +203,101 @@ fun DebridLibraryScreen(
                             Modifier
                         },
                     ) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        Icon(VortXIcons.back, contentDescription = stringResource(R.string.debrid_cloud_back))
                     }
                 },
                 actions = {
                     IconButton(
                         onClick = { scope.launch { reload() } },
-                        enabled = phase != LibraryPhase.LOADING && hasAnyKey,
+                        enabled = phase != LibraryPhase.LOADING && hasAnyKey && resolvingId == null && browsing.isEmpty(),
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh library")
+                        Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.debrid_cloud_refresh))
                     }
                 },
             )
         },
     ) { padding ->
-        Column(
+        LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(VortXTheme.spacing.edge)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+                .padding(horizontal = VortXTheme.spacing.edge),
+            contentPadding = PaddingValues(vertical = VortXTheme.spacing.edge),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            Text(
-                "Play what is already in your debrid account. Finished torrents and stored files stream " +
-                    "instantly, straight from the cloud, no add-on needed.",
-                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
-            )
-
+            item {
+                Text(
+                    stringResource(R.string.debrid_cloud_help),
+                    style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
+                )
+            }
             when {
-                !hasAnyKey -> Placeholder(
-                    title = "No debrid service connected",
-                    message = "Add a Real-Debrid, AllDebrid, Premiumize, or TorBox API key in Settings to " +
-                        "browse and play your cloud.",
-                )
-                phase == LibraryPhase.IDLE || phase == LibraryPhase.LOADING -> LoadingState()
-                sections.isEmpty() -> Placeholder(
-                    title = "Nothing here yet",
-                    message = "When you add torrents or files to your debrid account, they show up here to play.",
-                )
+                !hasAnyKey -> item {
+                    Placeholder(
+                        title = stringResource(R.string.debrid_cloud_no_service),
+                        message = stringResource(R.string.debrid_cloud_connect),
+                    )
+                }
+                phase != LibraryPhase.LOADED -> item { LoadingState() }
+                sections.isEmpty() -> item {
+                    Placeholder(
+                        title = stringResource(R.string.debrid_cloud_empty),
+                        message = stringResource(R.string.debrid_cloud_empty_help),
+                    )
+                }
                 else -> {
-                    resolveError?.let { InlineNotice(it) }
-                    sections.forEach { section ->
-                        ProviderSection(section = section, resolvingId = resolvingId, onPlay = ::play, tvMode = tvMode)
+                    resolveError?.let { item { InlineNotice(it) } }
+                    DebridService.entries.forEach { service ->
+                        val page = sections[service] ?: return@forEach
+                        val loading = browsing[service]
+                        val busy = resolvingId != null || loading != null
+                        item(key = "header:${service.id}") { ProviderHeader(page) }
+                        page.path.lastOrNull()?.let { current ->
+                            item(key = "parent:${service.id}") {
+                                BrowseRow(
+                                    stringResource(R.string.debrid_cloud_parent, current.name), VortXIcons.chevronLeft,
+                                    busy, tvMode, focusFor("parent:${service.id}"), loading == CloudStep.Parent,
+                                ) {
+                                    browse(page, CloudStep.Parent, it)
+                                }
+                            }
+                        }
+                        items(page.folders, key = { "folder:${service.id}:${it.id}" }) { folder ->
+                            val enter = CloudStep.Enter(folder)
+                            BrowseRow(
+                                folder.name, VortXIcons.chevronRight, busy, tvMode,
+                                focusFor("folder:${service.id}:${folder.id}"), loading == enter,
+                            ) {
+                                browse(page, enter, it)
+                            }
+                        }
+                        items(page.items, key = { it.id }) { file ->
+                            LibraryRow(file, resolvingId, busy, { play(page, it) }, tvMode, focusFor(file.id))
+                        }
+                        item(key = "footer:${service.id}") {
+                            when {
+                                page.issue != null -> {
+                                    InlineNotice(when (page.issue) {
+                                        CloudIssue.INTERRUPTED -> stringResource(R.string.debrid_cloud_interrupted)
+                                        CloudIssue.SIGN_IN -> stringResource(R.string.debrid_cloud_sign_in)
+                                        CloudIssue.INCOMPLETE -> stringResource(R.string.debrid_cloud_incomplete)
+                                    })
+                                    page.retry?.let { step ->
+                                        BrowseRow(
+                                            stringResource(R.string.debrid_cloud_retry), VortXIcons.refresh,
+                                            busy, tvMode, focusFor("footer:${service.id}"), loading == step,
+                                        ) { browse(page, step, it) }
+                                    }
+                                }
+                                page.more -> BrowseRow(
+                                    stringResource(R.string.debrid_cloud_more), VortXIcons.chevronDown,
+                                    busy, tvMode, focusFor("footer:${service.id}"), loading == CloudStep.More,
+                                ) { browse(page, CloudStep.More, it) }
+                                page.items.isEmpty() && page.folders.isEmpty() ->
+                                    Text(stringResource(R.string.debrid_cloud_no_files), color = VortXTheme.colors.textSecondary)
+                            }
+                        }
                     }
                 }
             }
@@ -195,61 +305,90 @@ fun DebridLibraryScreen(
     }
 }
 
-/// Loading phase, mirroring Apple's DebridLibraryModel.Phase.
+/** Relative to this provider's heading. The footer is one lazy item even when it has no action. */
+private val CloudPage.fileStart: Int get() = 1 + (if (path.isEmpty()) 0 else 1) + folders.size
+private val CloudPage.rowCount: Int get() = fileStart + items.size + 1
+
+internal fun CloudPage.landingAfter(old: CloudPage, step: CloudStep): Pair<String, Int>? {
+    val footer = "footer:${service.id}" to (rowCount - 1)
+    if (retry != null) return footer
+    if (step == CloudStep.More) {
+        items.getOrNull(old.items.size)?.let { return it.id to (fileStart + old.items.size) }
+        if (more) return footer
+        return items.lastOrNull()?.let { it.id to (fileStart + items.lastIndex) }
+    }
+    if (folders.isNotEmpty()) {
+        val previous = if (step == CloudStep.Parent) old.path.lastOrNull()?.id else null
+        val index = folders.indexOfFirst { it.id == previous }.coerceAtLeast(0)
+        return "folder:${service.id}:${folders[index].id}" to (fileStart - folders.size + index)
+    }
+    items.firstOrNull()?.let { return it.id to fileStart }
+    if (path.isNotEmpty()) return "parent:${service.id}" to 1
+    return footer.takeIf { more }
+}
+
 private enum class LibraryPhase { IDLE, LOADING, LOADED }
 
-/// One provider's slice of the browsable library, grouped for the sectioned list.
-private data class DebridLibrarySectionUi(
-    val service: DebridService,
-    val items: List<DebridResolver.DebridLibraryItem>,
-)
+@Composable
+private fun ProviderHeader(section: CloudPage) {
+    val colors = VortXTheme.colors
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(start = VortXTheme.spacing.xs),
+    ) {
+        Text(section.service.displayName.uppercase(), style = VortXTheme.type.eyebrow.copy(color = colors.textTertiary))
+        Text("${section.items.size}", style = VortXTheme.type.eyebrow.copy(color = colors.textTertiary))
+    }
+}
 
 @Composable
-private fun ProviderSection(
-    section: DebridLibrarySectionUi,
-    resolvingId: String?,
-    onPlay: (DebridResolver.DebridLibraryItem) -> Unit,
-    tvMode: Boolean,
+private fun BrowseRow(
+    title: String, icon: ImageVector, busy: Boolean, tvMode: Boolean,
+    modifier: Modifier, loading: Boolean, onClick: (() -> Boolean) -> Unit,
 ) {
     val colors = VortXTheme.colors
-    Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+    SurfaceCard(modifier = modifier.cloudAction(busy, tvMode, onClick)) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            modifier = Modifier.fillMaxWidth().padding(VortXTheme.spacing.md),
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = VortXTheme.spacing.xs),
         ) {
-            Text(
-                section.service.displayName.uppercase(),
-                style = VortXTheme.type.eyebrow.copy(color = colors.textTertiary),
-            )
-            Text("${section.items.size}", style = VortXTheme.type.eyebrow.copy(color = colors.textTertiary))
-        }
-        section.items.forEach { item ->
-            LibraryRow(item = item, resolvingId = resolvingId, onPlay = onPlay, tvMode = tvMode)
+            if (loading) {
+                CircularProgressIndicator(modifier = Modifier.size(24.dp), color = colors.accent)
+            } else {
+                Icon(icon, contentDescription = null, tint = colors.accent)
+            }
+            Text(title, color = colors.textPrimary, maxLines = 2)
         }
     }
+}
+
+@Composable
+private fun Modifier.cloudAction(busy: Boolean, tvMode: Boolean, onClick: (() -> Boolean) -> Unit): Modifier {
+    val colors = VortXTheme.colors
+    var focused by remember { mutableStateOf(false) }
+    return fillMaxWidth()
+        .onFocusChanged { focused = it.isFocused }
+        .scale(if (tvMode && focused) 1.03f else 1f)
+        .then(if (tvMode && focused) Modifier.border(BorderStroke(2.dp, colors.accentBright), VortXShapes.control) else Modifier)
+        // Keep the focus node mounted while a request runs. Repeated presses cannot start a second read.
+        .clickable(enabled = tvMode || !busy) { if (!busy) onClick { focused } }
 }
 
 @Composable
 private fun LibraryRow(
     item: DebridResolver.DebridLibraryItem,
     resolvingId: String?,
+    busy: Boolean,
     onPlay: (DebridResolver.DebridLibraryItem) -> Unit,
     tvMode: Boolean,
+    modifier: Modifier,
 ) {
     val colors = VortXTheme.colors
     val context = LocalContext.current
-    val busy = resolvingId != null
     val meta = metaLine(context, item)
-    var focused by remember { mutableStateOf(false) }
-    SurfaceCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .onFocusChanged { focused = it.isFocused }
-            .scale(if (tvMode && focused) 1.03f else 1f)
-            .then(if (tvMode && focused) Modifier.border(BorderStroke(2.dp, colors.accentBright), VortXShapes.control) else Modifier)
-            .clickable(enabled = !busy) { onPlay(item) },
-    ) {
+    SurfaceCard(modifier = modifier.cloudAction(busy, tvMode) { onPlay(item) }) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -288,7 +427,7 @@ private fun LoadingState() {
     ) {
         CircularProgressIndicator(modifier = Modifier.size(20.dp), color = colors.accent)
         Text(
-            "Reading your debrid cloud...",
+            stringResource(R.string.debrid_cloud_loading),
             style = VortXTheme.type.body.copy(color = colors.textSecondary),
         )
     }

@@ -272,14 +272,24 @@ class ServerOriginalDownloadTest {
         assertEquals("abcdefgh", restart.toString())
     }
 
-    @Test fun serverOnlyHasTheExplicitPhonePathAndGenerationBoundWorker() {
+    @Test fun serverSharesTheExplicitPhoneAndTvConfirmationAndGenerationBoundWorker() {
         fun read(path: String) = File("src/main/kotlin/com/vortx/android/$path.kt").readText()
         val detail = read("ui/viewmodel/DetailViewModel")
         assertTrue(detail.contains(".serverOriginal(source, episode)"))
         assertTrue(detail.contains("sourceRequestFence.accepts(request"))
         assertTrue(detail.contains("original.current()"))
-        assertTrue(read("ui/screens/DetailScreen").contains("viewModel.confirmServerDownload("))
-        assertFalse(read("ui/tv/TvDetailScreen").contains("confirmServerDownload"))
+        for (screen in listOf("ui/screens/DetailScreen", "ui/tv/TvDetailScreen")) {
+            assertTrue(read(screen).contains("ServerDownloadConfirmation(viewModel)"))
+            assertFalse(read(screen).contains("confirmServerDownload("))
+        }
+        val prompt = read("ui/components/ServerDownloadConfirmation")
+        assertTrue(prompt.contains("viewModel.confirmServerDownload(prompt, resume = prompt.canResume)"))
+        assertTrue(prompt.contains("viewModel.confirmServerDownload(prompt, resume = false)"))
+        assertTrue(prompt.contains("if (!prompt.current()) return"))
+        assertTrue(prompt.contains("cancel.requestFocus()"))
+        assertTrue(detail.contains("_serverDownload.compareAndSet(prompt, null)"))
+        assertFalse(detail.substringAfter("private fun offerServerDownload").substringBefore("val detail =")
+            .contains("UI_MODE_TYPE_TELEVISION"))
         val worker = read("downloads/DownloadWorker")
         assertTrue(worker.indexOf("takeServerPermit(") in 0 until worker.indexOf("val prepared = transfer("))
         assertTrue(read("downloads/DownloadManager").contains("serverPermits.remove(generation)"))

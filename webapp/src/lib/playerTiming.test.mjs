@@ -500,6 +500,8 @@ test("the line search lists only the matching lines, keeps the viewer's line, an
   assert.deepEqual(ui.listed(), []);
   assert.equal(ui.searchStatus().textContent, TIMING_COPY.T_LINE_NO_MATCH, "a search with no match says so");
 
+  box.dispatchEvent(keydown("Escape", { keyCode: 229 }));
+  assert.deepEqual(ui.listed(), [], "IME dismissal leaves the search alone");
   box.dispatchEvent(keydown("Escape"));
   assert.equal(ui.menu.hidden, false, "Escape clears the search first");
   assert.deepEqual(ui.listed(), [0, 1, 2, 3, 4]);

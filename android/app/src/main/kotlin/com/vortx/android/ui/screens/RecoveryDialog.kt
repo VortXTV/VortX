@@ -1,6 +1,7 @@
 package com.vortx.android.ui.screens
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -27,17 +29,35 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.downloads.RecoveryOffer
 import com.vortx.android.usenet.RecoveryInput
+import com.vortx.android.usenet.RepairOptIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private fun recoveryDocument() = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+    addCategory(Intent.CATEGORY_OPENABLE)
+    putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+    type = "*/*"
+}
+
+internal fun localRecoveryPicker(context: Context): Boolean =
+    runCatching { recoveryDocument().resolveActivity(context.packageManager) != null }.getOrDefault(false)
 
 /** Deliberately not saveable. A new screen cannot inherit document access or confirmation. */
 @Composable
 internal fun RecoveryDialog(
     offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
 ) {
+    key(offer) { RecoveryForm(offer, dismiss, confirm) }
+}
+
+@Composable
+private fun RecoveryForm(
+    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
+) {
     val scope = rememberCoroutineScope()
+    val permission = remember(offer) { RepairOptIn.local.state.value }
     var raw by remember { mutableStateOf<Uri?>(null) }
     var parity by remember { mutableStateOf<Uri?>(null) }
     var hash by remember { mutableStateOf("") }
@@ -56,6 +76,7 @@ internal fun RecoveryDialog(
         }
     }
     var error by remember { mutableStateOf<String?>(null) }
+    var checking by remember { mutableStateOf(false) }
     val chooseRaw = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK && !busy) raw = it.data?.data
     }
@@ -63,16 +84,26 @@ internal fun RecoveryDialog(
         if (it.resultCode == Activity.RESULT_OK && !busy) parity = it.data?.data
     }
     fun choose(original: Boolean) {
-        val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-            type = "*/*"
-        }
+        if (checking || busy) return
+        checking = true
         error = null
-        try {
-            if (original) chooseRaw.launch(request) else chooseParity.launch(request)
-        } catch (_: Exception) {
-            error = "The local file picker is unavailable."
+        scope.launch {
+            try {
+                val current = withContext(Dispatchers.IO) { runCatching(offer.current).getOrDefault(false) }
+                if (!current || permission == null || permission.epoch !== offer.authority.epoch ||
+                    permission.account != offer.authority.account || !RepairOptIn.local.current(permission)) {
+                    return@launch dismiss()
+                }
+                if (busy || lifecycle.currentState != Lifecycle.State.RESUMED) return@launch
+                val request = recoveryDocument()
+                try {
+                    if (original) chooseRaw.launch(request) else chooseParity.launch(request)
+                } catch (_: Exception) {
+                    error = "The local file picker is unavailable."
+                }
+            } finally {
+                checking = false
+            }
         }
     }
     LaunchedEffect(offer) {
@@ -86,11 +117,11 @@ internal fun RecoveryDialog(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(offer.title)
                 offer.file.episode?.let { Text("Season ${offer.file.season}, episode $it") }
-                Text("Choose a damaged MP4 or MKV with its original length and one complete PAR2 file from local storage. Each file can be up to 8 MiB.")
-                TextButton(enabled = !busy, onClick = { choose(true) }) {
+                Text(RecoveryInput.requirements)
+                TextButton(enabled = !busy && !checking, onClick = { choose(true) }) {
                     Text(if (raw == null) "Choose damaged video" else "Video selected · Change")
                 }
-                TextButton(enabled = !busy, onClick = { choose(false) }) {
+                TextButton(enabled = !busy && !checking, onClick = { choose(false) }) {
                     Text(if (parity == null) "Choose PAR2 file" else "PAR2 selected · Change")
                 }
                 OutlinedTextField(
@@ -109,7 +140,7 @@ internal fun RecoveryDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !busy && raw != null && parity != null && raw != parity && RecoveryInput.validDigest(hash),
+                enabled = !busy && !checking && raw != null && parity != null && raw != parity && RecoveryInput.validDigest(hash),
                 onClick = {
                     val video = raw ?: return@TextButton
                     val packets = parity ?: return@TextButton

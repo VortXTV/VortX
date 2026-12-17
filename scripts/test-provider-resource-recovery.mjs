@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-// This helper only extracts production declarations and hashes inputs. It never compiles.
+// Compile only the isolated production-declaration fixture, never an application target.
 const taskRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureRoot = path.join(taskRoot, 'app/Tests');
 fs.mkdirSync(path.join(taskRoot, 'app/build'), {recursive:true});
@@ -47,14 +47,18 @@ const modelMarkers = [
   mode === 'baseline' ? 'struct PlayerLoadProvenanceState {' : 'struct PlayerLoadProvenanceState: Sendable {',
   'enum EpisodePlaybackIdentity {', 'struct CoreStream:', 'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:'
 ];
+if (mode === 'current') modelMarkers.push('extension CoreStream {');
 const episodeMarkers = ['struct AppleCWSeriesEpisode:', 'struct AppleCWSeriesInventory:',
   'enum AppleCWSeriesRefreshResult:', 'enum AppleCWSeriesTerminalDecision:', 'enum AppleCWSeriesTerminalPolicy {'];
 const output = path.join(runRoot, mode);
 fs.mkdirSync(output, {recursive: true});
 const extraction = modelMarkers.map(marker => declaration(read('app/SourcesShared/CoreModels.swift'), marker));
 extraction.push(...episodeMarkers.map(marker => declaration(read('app/SourcesShared/AppleCWSeasonRolloverPolicy.swift'), marker)));
+// The resource host uses the runtime error type, not owner-history or storage ABI calls.
+const runtimeSource = 'app/SourcesShared/VortxNativeRuntime.swift';
+if (mode === 'current') extraction.push(declaration(read(runtimeSource), 'enum VortxNativeError:'));
 fs.writeFileSync(path.join(output, 'Models.swift'), 'import Foundation\n' + extraction.join('\n\n') + '\n');
-const inputNames = ['app/SourcesShared/VortxNativeRuntime.swift', 'app/SourcesShared/VortxResourceBridge.swift',
+const inputNames = [...(mode === 'baseline' ? [runtimeSource] : []), 'app/SourcesShared/VortxResourceBridge.swift',
   'app/SourcesShared/VortxResourceProjection.swift', 'app/SourcesShared/TrailerRequest.swift',
   'app/SourcesShared/UsenetStreamValidation.swift', 'app/SourcesShared/ProfileAddonPreferences.swift',
   'app/SourcesShared/DetailMetaRecoveryPolicy.swift'];
@@ -71,14 +75,26 @@ if (mode === 'baseline') {
     if (sha(sources.get(relative)) !== expected) throw new Error(`Baseline hash mismatch: ${relative}`);
   }
 }
+// The historical sources compile without the native ABI. Current sources import it directly.
+const sdkArguments = [];
+const sdkInputs = [];
+if (mode === 'current') {
+  const slice = path.resolve(process.env.VORTX_NATIVE_TEST_SDK_SLICE ||
+    path.join(taskRoot, 'app/Vendor/VortxEngine.xcframework/macos-arm64'));
+  const headers = path.join(slice, 'Headers/vortx');
+  const library = path.join(slice, 'libvortx_ffi.a');
+  sdkInputs.push(path.join(headers, 'vortx_ffi.h'), path.join(headers, 'module.modulemap'), library);
+  sdkArguments.push('-I', headers, library, '-framework', 'Security', '-framework', 'SystemConfiguration',
+    '-lresolv', '-liconv');
+}
 fs.writeFileSync(path.join(output, 'extraction-receipt.json'), JSON.stringify({
   mode, baseline, baselinePins, sourceHead: execFileSync('git', ['-C', taskRoot, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(),
   models: modelMarkers, episodePolicies: episodeMarkers,
-  note: 'Complete production resource models and policies extracted verbatim; complete projection/resource/runtime/trailer sources. Controlled host profile/order stubs; gateway/debrid/runtime preference paths trap. No compiler/network/app/device/account operations.',
+  note: 'Verbatim production model and policy declarations with complete bridge, projection and trailer code. Baseline compiles the pinned runtime. Current extracts the runtime error enum and links the local SDK. Host and transport substitutions are inert.',
   productionHashes: Object.fromEntries([...sources].map(([name, value]) => [name, sha(value)])),
   fixtureHashes: Object.fromEntries(['ProviderResourceHostStubs.swift', 'ProviderResourceRecoveryTests.swift'].map(name => [name, sha(fs.readFileSync(path.join(fixtureRoot, name)))])),
-  compilerInputs: inputs,
-  compilerArguments: ['-j', '2', '-parse-as-library', '-warnings-as-errors', ...inputs, '-o', path.join(output, 'fixture')]
+  compilerInputs: [...inputs, ...sdkInputs],
+  compilerArguments: ['-j', '2', '-parse-as-library', '-warnings-as-errors', ...sdkArguments, ...inputs, '-o', path.join(output, 'fixture')]
 }, null, 2) + '\n');
 process.stdout.write(`Prepared ${mode}: ${output}\n`);
 
@@ -90,7 +106,7 @@ const compilerLog = (compilation.stdout ?? '') + (compilation.stderr ?? '');
 fs.writeFileSync(path.join(output, 'compiler.log'), compilerLog);
 let runtime = null;
 if (compilation.status === 0) {
-  runtime = spawnSync(path.join(output, 'fixture'), mode === 'baseline' ? ['--expect-regression'] : [], {encoding: 'utf8', maxBuffer: 16 * 1024 * 1024});
+  runtime = spawnSync(path.join(output, 'fixture'), mode === 'baseline' ? ['--expect-regression'] : [], {env: {...process.env, NSUnbufferedIO: 'YES'}, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024});
   fs.writeFileSync(path.join(output, 'runtime.log'), (runtime.stdout ?? '') + (runtime.stderr ?? ''));
 }
 const finalInputHashes = Object.fromEntries(receipt.compilerInputs.map(name => [name, fileSHA(name)]));
@@ -105,9 +121,9 @@ fs.writeFileSync(path.join(output, 'result-receipt.json'), JSON.stringify({
   runtimeExitCode: runtime?.status ?? null, runtimeSignal: runtime?.signal ?? null,
   unchangedInputs, inputHashes, finalInputHashes,
   outputHashes: Object.fromEntries(outputs.map(name => [name, fileSHA(path.join(output, name))])),
-  passed, note: 'Generated production-source fixture only. No network, app, physical device, private engine, account or playback acceptance.'
+  passed, note: 'Generated production-source fixture only. No network, app, physical device, live engine, account or playback acceptance.'
 }, null, 2) + '\n');
-process.stdout.write(`${mode}: compiler=${compilation.status}, runtime=${runtime?.status ?? 'not-run'}, unchangedInputs=${unchangedInputs}, accepted=${passed}\n`);
+process.stdout.write(`${mode}: compiler=${compilation.status}, runtime=${runtime?.status ?? runtime?.signal ?? 'not-run'}, unchangedInputs=${unchangedInputs}, accepted=${passed}\n`);
 process.stdout.write((runtime?.stdout ?? compilerLog).slice(-1800));
 if (!passed) process.exitCode = 1;
 

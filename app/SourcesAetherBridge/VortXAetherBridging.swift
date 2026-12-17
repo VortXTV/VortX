@@ -18,6 +18,12 @@ public enum VortXAetherBridgeState: Int {
     case idle, loading, playing, paused, seeking, ended, failed
 }
 
+/// SDK evidence, independent of completion of the async seek call.
+@objc(VortXAetherSeekPhase)
+public enum VortXAetherSeekPhase: Int {
+    case began, landed, stalled, superseded, rejected
+}
+
 /// Error codes the framework reports in `VortXAetherBridgeErrorDomain`.
 @objc(VortXAetherBridgeErrorCode)
 public enum VortXAetherBridgeErrorCode: Int {
@@ -65,11 +71,24 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     var onBufferedPosition: ((Double) -> Void)? { get set }
     var onTracksChanged: (() -> Void)? { get set }
     var onFirstFrame: (() -> Void)? { get set }
+    #if os(iOS) || os(tvOS)
+    /// An opaque system AVKit controller for an actual display layer. Older
+    /// kits without these selectors simply expose no Picture in Picture.
+    @objc optional func observePictureInPicture(_ update: @escaping (NSObject?) -> Void)
+    @objc optional func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool
+    #endif
+    #if os(tvOS)
+    @objc optional func refreshPictureInPicture()
+    #endif
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     var onSubtitleText: ((String?) -> Void)? { get set }
 
     /// Recheck the caller's authority when the next queued load actually enters the engine.
     @objc optional func authoriseNextLoad(_ current: @escaping () -> Bool)
+    /// One admitted retry can carry the viewer's requested offset into the opening options.
+    @objc optional func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double)
+    /// The delay in the session's options. Some output routes cannot apply it immediately.
+    @objc optional var requestedAudioDelaySeconds: Double { get }
 
     /// Opens a source. `startPosition` nil starts at the beginning; `autoplay` false holds the session paused
     /// until `play()`. The completion runs once, with nil on success, or an error in
@@ -83,6 +102,10 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     /// `exact` true lands on `seconds` even on the route that otherwise lands on a nearby keyframe (AV1
     /// decoded in software); use it for a skip past an intro or credits and a chapter jump, not a scrub.
     func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?)
+    /// Optional for older runtime kits. The callback contains the SDK target and, only for
+    /// .landed, rendered position. Both are seconds. Completion is never a landing receipt.
+    @objc optional func seekReporting(to seconds: Double, exact: Bool,
+        outcome: @escaping (VortXAetherSeekPhase, Double, Double) -> Void, completion: (() -> Void)?)
     func setRate(_ rate: Double)
     func setVideoSize(_ mode: String)
     /// Seconds; positive presents audio later than video. The engine clamps to +/-2 s.

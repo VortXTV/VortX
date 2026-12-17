@@ -86,7 +86,7 @@ export function bingePick(
   return pickPreferred(pool, cap, sourceOrder, releases, preferKeywords);
 }
 
-/** Preparation reads listings only. A metered transition also stops any pending automatic choice. */
+/** A metered transition stops both early media loading and automatic playback. */
 export function allowAutomaticPlayback(): boolean {
   if (typeof navigator === "undefined") return true;
   const link = (navigator as Navigator & { connection?: { saveData?: boolean; type?: string } }).connection;

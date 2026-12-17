@@ -11,7 +11,12 @@ engine = Path("app/Sources/Player/AVPlayerEngine.swift").read_text()
 start = engine.index("    var canMountBufferedVideo:")
 stop = engine.index("    private var configuredPreparedRemux:", start)
 fixture = Path("app/Tests/NextVideoRemuxTests.swift").read_text()
-fixture = fixture.replace("    /* ROUTING */", engine[start:stop])
+def method(marker):
+    return engine[engine.index(marker):].split("\n    }", 1)[0] + "\n    }"
+fixture = fixture.replace("    /* ROUTING */", "\n".join([
+    engine[start:stop], method("    private var seekDestinationOwnership:"),
+    method("    private func seekBeforeStart("), method("    var pendingRequestedSourcePositionSeconds:")
+]))
 fallback = Path("app/SourcesShared/PreparedTransportPolicy.swift").read_text()
 fixture += "\n" + fallback[fallback.index("struct PreparedTransportFallback<"):]
 retries = set()
@@ -23,6 +28,18 @@ assert "input: bufferedInput ?? url" in engine
 assert "bufferedInput: bufferedInput" in load
 assert "url: url, headers: headers" in load
 assert "mountedNextVideo = buffered" in load
+movie = load[load.index("} else if !contentIsDolbyVision, !sameLogicalRequest, preparedCandidate == nil,"):]
+assert load.index("beginColdLocalRemuxMount(") < load.index("buffered?.takeForDirectMovie(")
+assert "source: url, headers: headers, live: live, audioSidecar: audioSidecar" in movie
+assert "localMount: canMountDirectMovie(url) && RemoteConfig.snapshot.isFeatureOn(" in movie
+assert "PreparedTransportPolicy.remoteConfigKey" in movie
+assert movie.index("mountedNextVideo = buffered") < movie.index("newAsset = AVURLAsset(url: local")
+assert "AVAssetReferenceRestrictions.forbidAll" in movie
+assert movie.index("newAsset = AVURLAsset(url: url") < movie.index("finishLoadAsset(newAsset, url: url")
+assert "publisher(for: AVAudioSession.routeChangeNotification)" in engine and "movieRouteObservation = nil" in engine
+assert "self?.reconcileMovieOutput(item, loadToken: loadToken)" in engine
+assert load.index("let carriedSeekTarget = pendingRequestedSourcePositionSeconds") < load.index("invalidateSeekRequests()")
+assert "if let carriedSeekTarget { pendingPlaybackIntent?.updateSourceSeconds(carriedSeekTarget) }" in load
 teardown = engine[engine.index("    private func teardownRemux()"):].split("\n    }", 1)[0]
 assert "mountedNextVideo?.retire()" in teardown
 assert "mountedNextVideo?.retire()" in engine[engine.index("    isolated deinit"):]
@@ -66,7 +83,8 @@ for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift
     retries.add(retry + "\n    }")
 assert len(retries) == 1
 Path(sys.argv[1]).write_text(fixture.replace("/* RETRY */", retries.pop()))
-print("Both Apple hosts connect the buffered opening to the local remuxer")
+print("Both Apple hosts connect the buffered opening to direct MP4 and local remux playback")
 PY
-xcrun swiftc -swift-version 6 -parse-as-library "$work/Controller.swift" -o "$work/check"
+xcrun swiftc -swift-version 6 -parse-as-library "$work/Controller.swift" \
+    app/Sources/Player/AVPlayerRecoverySettlementPolicy.swift -o "$work/check"
 "$work/check"

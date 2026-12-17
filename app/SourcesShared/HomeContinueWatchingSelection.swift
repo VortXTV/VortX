@@ -316,10 +316,12 @@ enum HomeContinueWatchingSelection {
                       context.isCurrent(owner: owner) else { return wait(.providerCapability) }
                 let state = SIMKLContinueWatchingShadow.shared.snapshot(context: context, session: session, owner: owner)
                 selection.simklSessionID = session
+                let artwork = TraktArtworkPolicy.CandidateIndex((localItems + (core.library?.catalog ?? [])).map {
+                    .init(id: $0.id, type: $0.type, poster: $0.poster)
+                })
                 selection.items = state.items.map {
                     CoreCWItem(id: $0.id, type: $0.type, name: $0.name,
-                        poster: TraktArtworkPolicy.matchedCandidate(seedID: $0.id, seedAliases: $0.aliases, seedType: $0.type,
-                            candidates: (localItems + (core.library?.catalog ?? [])).map { .init(id: $0.id, type: $0.type, poster: $0.poster) })?.poster,
+                        poster: artwork.match(seedID: $0.id, seedAliases: $0.aliases, seedType: $0.type)?.poster,
                         state: CoreLibState(timeOffset: 0, duration: 0, videoId: $0.videoID, lastWatched: $0.activity))
                 }
                 selection.displayProgress = Dictionary(state.items.compactMap { seed in seed.progress.map { (seed.id, $0) } }, uniquingKeysWith: { first, _ in first })

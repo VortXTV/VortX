@@ -43,27 +43,29 @@ internal class RecoveryOffer(
         if (!consumed.compareAndSet(false, true) || original == parity || !RecoveryInput.validDigest(digest) ||
             !current() || !selection.admit { true }) return false
         val job = currentCoroutineContext()
-        fun read(uri: Uri): ByteArray {
-            require(uri.scheme == "content" && uri.authority in localProviders && job.isActive && current())
-            val fd = checkNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r"))
-            return fd.use {
-                val length = it.length
-                it.createInputStream().use { stream -> RecoveryInput.read(stream, length) { job.isActive && current() } }
-            }
+        fun local(uri: Uri) = uri.scheme == "content" && uri.authority in localProviders
+        if (!local(original) || !local(parity)) return false
+        fun open(uri: Uri): android.content.res.AssetFileDescriptor {
+            check(job.isActive && current())
+            return checkNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r"))
         }
         if (!confirming.compareAndSet(false, true)) return false
         return try {
             DownloadDiscovery.run("debrid", isCurrent = { job.isActive && current() }) {
-                DownloadManager.recoverCopy(this) {
+                DownloadManager.recoverCopy(this) { acceptsLength ->
                     // Two bounded inputs, one returned buffer and room for the local index.
                     val vm = Runtime.getRuntime()
                     check(vm.maxMemory() - (vm.totalMemory() - vm.freeMemory()) >= 4L * RecoveryInput.LIMIT)
-                    val raw = read(original)
-                    try {
-                        RecoveryInput(raw, read(parity), digest)
-                    } catch (failure: Throwable) {
-                        raw.fill(0)
-                        throw failure
+                    open(original).use { video ->
+                        val length = video.length
+                        fun read(fd: android.content.res.AssetFileDescriptor): ByteArray {
+                            val size = fd.length
+                            check(size in 1L..RecoveryInput.LIMIT.toLong() && acceptsLength(length))
+                            return fd.createInputStream().use { stream ->
+                                RecoveryInput.read(stream, size) { job.isActive && current() }
+                            }
+                        }
+                        RecoveryInput.open(digest, acceptsLength, { read(video) }, { open(parity).use(::read) }, length)
                     }
                 }
             } == true

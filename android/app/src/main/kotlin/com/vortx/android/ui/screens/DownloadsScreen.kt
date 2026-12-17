@@ -38,11 +38,17 @@ import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadRetryAction
 import com.vortx.android.downloads.DownloadStore
+import com.vortx.android.downloads.DownloadedPolicyWitness
+import com.vortx.android.downloads.PeerDownload
+import com.vortx.android.downloads.PeerReselection
 import com.vortx.android.downloads.openDownloadedPlayback
+import com.vortx.android.downloads.readyDownloadsAccess
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
@@ -75,6 +81,7 @@ fun DownloadsScreen(
     onManageQueue: () -> Unit = {},
     readyOnly: Boolean = false,
     readyViewerIsCurrent: () -> Boolean = { false },
+    onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
     val records = com.vortx.android.downloads.visibleDownloads()
     // A local capability probe can update the index and replace the row that started it.
@@ -181,9 +188,9 @@ fun DownloadsScreen(
             }
             items(groups, key = { it.id }) { group ->
                 if (group.isShow) {
-                    ShowFolder(group, onPlay, openReady)
+                    ShowFolder(group, onPlay, openReady, onChooseSource)
                 } else {
-                    group.records.firstOrNull()?.let { DownloadRow(it, title = null, onPlay = onPlay, openReady = openReady) }
+                    group.records.firstOrNull()?.let { DownloadRow(it, null, onPlay, openReady, onChooseSource) }
                 }
             }
         }
@@ -242,7 +249,8 @@ private fun EmptyDownloads(modifier: Modifier) {
 /// already sorted by season then episode. Always expanded, matching the Apple TV view: a collapsed section would hide
 /// the per-episode actions behind an extra tap, and on a TV remote behind an extra focus stop.
 @Composable
-private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openReady: ((DownloadRecord) -> Unit)?) {
+private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openReady: ((DownloadRecord) -> Unit)?,
+                       onChooseSource: ((MetaItem) -> Unit)?) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -277,7 +285,7 @@ private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openRea
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                DownloadRow(record, title = episodeTitle(record), onPlay = onPlay, openReady = openReady)
+                DownloadRow(record, episodeTitle(record), onPlay, openReady, onChooseSource)
             }
         }
     }
@@ -300,7 +308,26 @@ internal class DownloadRetryButton(val action: DownloadRetryAction, val onClick:
 
 /** Keep a non-destructive primary chip in place, including while the TV remote has focus on it. */
 @Composable
-internal fun rememberDownloadRetryAction(record: DownloadRecord): DownloadRetryButton? {
+internal fun rememberDownloadRetryAction(record: DownloadRecord, onChooseSource: ((MetaItem) -> Unit)?): DownloadRetryButton? {
+    if (record.remoteURL == PeerDownload.MARKER) {
+        if (onChooseSource == null || DownloadStore.retryAction(record) != DownloadRetryAction.CHOOSE_SOURCE) return null
+        val token = PlaybackOwnerEpoch.capture() ?: return null
+        val profiles = ProfileStore.sharedOrNull() ?: return null
+        val access = profiles.preparedPlaybackAccess ?: return null
+        val context = LocalContext.current
+        val policy by produceState<DownloadedPolicyWitness?>(null, token, access) {
+            value = null
+            value = readyDownloadsAccess(context)
+        }
+        val viewer = policy ?: return null
+        val admission = DownloadedPolicyWitness {
+            profiles === ProfileStore.sharedOrNull() && profiles.preparedPlaybackAccess === access && viewer.isCurrent()
+        }
+        if (!admission.isCurrent()) return null
+        return DownloadRetryButton(DownloadRetryAction.CHOOSE_SOURCE) {
+            PeerReselection.open(record, token, admission)?.let(onChooseSource)
+        }
+    }
     if (!DownloadManager.supportsRowRetry(record)) return null
     val token = PlaybackOwnerEpoch.capture()
     return key(record, token) {
@@ -334,9 +361,10 @@ private fun DownloadRow(
     title: String?,
     onPlay: (Playable) -> Unit,
     openReady: ((DownloadRecord) -> Unit)?,
+    onChooseSource: ((MetaItem) -> Unit)?,
 ) {
     val colors = VortXTheme.colors
-    val retry = rememberDownloadRetryAction(record)
+    val retry = rememberDownloadRetryAction(record, onChooseSource)
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

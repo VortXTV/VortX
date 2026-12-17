@@ -87,6 +87,24 @@ class SubtitleTimingMemoryTest {
         assertEquals(writes, prefs.writes)
     }
 
+    @Test fun reopeningARenamedSamiKeepsEachClassTimingInItsOwnProfile() {
+        val prefs = MemoryPreferences()
+        val bytes = "<sami><body><sync start=0><p class=EN>Hello<p class=ENSDH>Hello</body></sami>".toByteArray()
+        fun keys(name: String) = (ViewerSubtitleFile.load(bytes, name) as ViewerSubtitleFile.Result.Choices)
+            .tracks.map { requireNotNull(SubtitleTimingMemory.timingKey(content, it.subtitleKey)) }
+        val store = memory(prefs)
+        val original = keys("private-name.smi")
+        assertTrue(store.save(original.first(), hand(11L)))
+        assertTrue(store.save(original.last(), hand(-8L)))
+        val reopened = memory(prefs)
+        val renamed = keys("other-name.SAMI")
+        assertEquals(hand(11L), reopened.record(renamed.first()))
+        assertEquals(hand(-8L), reopened.record(renamed.last()))
+        assertNull(memory(prefs, profile = "other").record(renamed.first()))
+        val saved = prefs.values.values.single() as String
+        for (privateText in listOf("private-name", "ENSDH", "Hello")) assertFalse(privateText in saved)
+    }
+
     @Test fun twoFilesOfOneReleaseNeverReadEachOthersRecord() {
         val prefs = MemoryPreferences()
         val store = memory(prefs)

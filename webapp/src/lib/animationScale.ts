@@ -27,6 +27,18 @@ export function clearAnimationManifest(data: ManifestLoadedData): boolean {
   } catch { return false; }
 }
 
+/** A user-initiated still may use a live window. Require the actual attached rendition
+ *  and its already loaded declarations. Native playlists have no equivalent proof. */
+export function clearFrameRendition(stream: Hls, video: HTMLVideoElement): boolean {
+  const level = stream.levels[stream.currentLevel];
+  const details = level?.details;
+  return stream.media === video && stream.config.emeEnabled === false &&
+    video.src.startsWith("blob:" + location.origin + "/") && !!details && details === stream.latestLevelDetails &&
+    clearAttributes(level.attrs) && !details.playlistParsingError && clearDeclarations(details.m3u8) &&
+    details.encryptedFragments.length === 0 && details.fragments.length > 0 && details.fragments.length <= 8192 &&
+    details.fragments.every(f => f.encrypted === false && !f.levelkeys && !f.initSegment?.encrypted && !f.initSegment?.levelkeys);
+}
+
 // Interpolate in the source texel grid. On strong horizontal or vertical contrast, narrow the
 // blend across that axis. Flat colours keep ordinary bilinear weights, with no overshoot or halo.
 const vertex = `#version 300 es

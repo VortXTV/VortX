@@ -523,10 +523,26 @@ enum PlayerLiveContractTests {
         ]
         check("recovery audio: exact normalized language and title win over a language fallback",
               PlayerRecoveryAudioChoice.matchingID(for: audioChoice, in: audioCandidates) == 8)
-        check("recovery audio: language fallback survives a changed title",
-              PlayerRecoveryAudioChoice.matchingID(
-                  for: PlayerRecoveryAudioChoice(language: "en", title: "Original"),
-                  in: audioCandidates) == 7)
+        let original = PlayerRecoveryAudioChoice(language: "en", title: "Original")
+        for rows in [audioCandidates, Array(audioCandidates.reversed())] {
+            check("recovery audio: a retitled main mix never falls back to commentary by list order",
+                  PlayerRecoveryAudioChoice.matchingID(for: original, in: rows) == 8)
+        }
+        let described = PlayerRecoveryAudioChoice.Candidate(id: 10, language: "en", title: "English [AD]", selectable: true)
+        check("recovery audio: preserve an explicitly requested description",
+              PlayerRecoveryAudioChoice.matchingID(for: .init(language: "en", title: "English [AD]"),
+                  in: audioCandidates + [described]) == 10)
+        check("recovery audio: missing commentary never silently selects another mix",
+              PlayerRecoveryAudioChoice.matchingID(for: .init(language: "en", title: "Director Commentary"),
+                  in: audioCandidates + [described]) == nil)
+        check("recovery audio: a lone description is not a fallback for main audio",
+              PlayerRecoveryAudioChoice.matchingID(for: original, in: [described]) == nil)
+        check("recovery audio: same-language retitle is ambiguous across two ordinary mixes",
+              PlayerRecoveryAudioChoice.matchingID(for: original, in: audioCandidates
+                  + [.init(id: 11, language: "en", title: "Stereo", selectable: true)]) == nil)
+        check("recovery audio: repeated identical labels have no stable mount-independent identity",
+              PlayerRecoveryAudioChoice.matchingID(for: audioChoice, in: audioCandidates
+                  + [.init(id: 12, language: "en", title: "Main mix", selectable: true)]) == nil)
         check("recovery audio: no semantic match leaves the existing automatic choice available",
               PlayerRecoveryAudioChoice.matchingID(
                   for: PlayerRecoveryAudioChoice(language: "de", title: "Deutsch"),
@@ -4837,10 +4853,12 @@ enum PlayerLiveContractTests {
                   "if let pendingAudioReapply",
                   "AppleTrackRecoveryPolicy.audioAction",
                   "case let .reapply(id)",
+                  "self.pendingAudioReapply = nil",
                   "coordinator.player?.setAudioTrack(id)",
                   "case let .automatic(id)",
-                  "recovery audio unavailable; applied automatic fallback",
                   "self.pendingAudioReapply = nil",
+                  "coordinator.player?.setAudioTrack(id)",
+                  "recovery audio unavailable; applied automatic fallback",
               ]))
         check("wiring: automatic reload and source hop carry audio, while refusal restores it",
               sourceContainsInOrder(tvStallReload, [

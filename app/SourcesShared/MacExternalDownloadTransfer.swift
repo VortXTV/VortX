@@ -236,9 +236,11 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
     }
 
     private let request: URLRequest
+    private let admitsPeer: (@MainActor @Sendable () -> Bool)?
     private let directory: URL
     private let locationID: UUID
     private let filename: String
+    private let reserveLength: @MainActor @Sendable (Int64) -> Bool
     private let progress: @Sendable (Int64, Int64) -> Void
     private let completion: @Sendable (Result<StagedFile, Failure>) -> Void
 
@@ -252,19 +254,24 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
     private var expectedBytes: Int64 = 0
     private var preview = Data()
     private var lastProgressAt: TimeInterval = 0
+    private var lastProgressBytes: Int64 = 0
 
     init(
         request: URLRequest,
         directory: URL,
         locationID: UUID,
         filename: String,
+        admitsPeer: (@MainActor @Sendable () -> Bool)? = nil,
+        reserveLength: @escaping @MainActor @Sendable (Int64) -> Bool,
         progress: @escaping @Sendable (Int64, Int64) -> Void,
         completion: @escaping @Sendable (Result<StagedFile, Failure>) -> Void
     ) {
         self.request = request
+        self.admitsPeer = admitsPeer
         self.directory = directory
         self.locationID = locationID
         self.filename = filename
+        self.reserveLength = reserveLength
         self.progress = progress
         self.completion = completion
     }
@@ -281,7 +288,7 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
                 stage = staged
                 reservation = Task(priority: .utility) { [self] in
                     let admitted = !Task.isCancelled ? await reserve(staged.fileIdentity) : false
-                    queue.async { [self] in
+                    self.queue.async { [self] in
                         reservation = nil
                         guard !finished else { return }
                         guard admitted else {
@@ -312,7 +319,18 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         byteRequest.cachePolicy = .reloadIgnoringLocalCacheData
         // File lengths and Content-Range are in the on-disk representation.
         byteRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        session.dataTask(with: byteRequest).resume()
+        let task = session.dataTask(with: byteRequest)
+        guard let admitsPeer else { task.resume(); return }
+        // Disk reservation and session setup are asynchronous. Recheck at dispatch on the same actor
+        // that changes the viewer and owns the transfer. A refused task never leaves suspension.
+        reservation = Task { @MainActor [self] in
+            guard !Task.isCancelled, task.state == .suspended, admitsPeer() else {
+                task.cancel()
+                cancel()
+                return
+            }
+            task.resume()
+        }
     }
 
     func cancel() {
@@ -357,28 +375,47 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         // Let Foundation supply the redirect request (including its credential handling).
         // Only HTTP(S) responses are useful to this byte transport.
         let scheme = request.url?.scheme?.lowercased()
-        completionHandler(self.session === session && !finished && (scheme == "http" || scheme == "https") ? request : nil)
+        completionHandler(admitsPeer == nil && self.session === session && !finished &&
+                          (scheme == "http" || scheme == "https") ? request : nil)
     }
 
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
         guard self.session === session, !finished, !receivedResponse,
-              let http = response as? HTTPURLResponse else {
+              let http = response as? HTTPURLResponse,
+              admitsPeer == nil || (http.url == request.url && http.statusCode == 200 &&
+                (http.mimeType == nil || http.mimeType?.hasPrefix("video/") == true ||
+                 http.mimeType?.hasPrefix("audio/") == true || http.mimeType == "application/octet-stream")) else {
             completionHandler(.cancel)
             if self.session === session { finish(.failure(.invalidResponse)) }
             return
         }
         switch Self.expectedLength(of: http, requestedRange: request.value(forHTTPHeaderField: "Range")) {
         case .success(let length):
-            receivedResponse = true
-            expectedBytes = length
-            progress(0, length)
-            lastProgressAt = ProcessInfo.processInfo.systemUptime
-            completionHandler(.allow)
+            // Keep the body suspended while the manager checks the length against sibling transfers.
+            reservation = Task { @MainActor [self] in
+                let admitted = !Task.isCancelled && reserveLength(length)
+                self.queue.async { [self] in
+                    reservation = nil
+                    guard !finished, self.session === session else {
+                        completionHandler(.cancel)
+                        return
+                    }
+                    guard admitted else {
+                        completionHandler(.cancel)
+                        finish(.failure(.noSpace))
+                        return
+                    }
+                    receivedResponse = true
+                    expectedBytes = length
+                    lastProgressAt = ProcessInfo.processInfo.systemUptime
+                    completionHandler(.allow)
+                }
+            }
         case .failure(let failure):
             completionHandler(.cancel)
             finish(.failure(failure))
@@ -413,8 +450,9 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastProgressAt >= 0.25 {
+        if now - lastProgressAt >= 0.25 || (expectedBytes == 0 && newCount - lastProgressBytes >= 8_000_000) {
             lastProgressAt = now
+            lastProgressBytes = newCount
             progress(newCount, expectedBytes)
         }
     }
@@ -443,7 +481,10 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
             finish(.failure(.writeFailed))
             return
         }
-        progress(stage.bytes, expectedBytes)
+        // On a chunked response the sealed length is the first known total. This last
+        // publication must not reserve another window after the writer has closed.
+        let sealedBytes = stage.bytes
+        progress(sealedBytes, sealedBytes)
         finish(.success(stage))
     }
 

@@ -192,7 +192,7 @@
     {"query": "hdr10+", "terms": ["hdr10plus"], "expect": ["r03-harborline-4k-dolby-vision"], "note": "the plus is kept"},
     {"query": "HDR10 plus", "terms": ["hdr10plus"], "expect": ["r03-harborline-4k-dolby-vision"], "note": "plus spelled out"},
     {"query": "hdr10", "terms": ["hdr10"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1"], "note": "HDR10+ carries an HDR10 base; a plain HDR release is not HDR10"},
-    {"query": "hdr", "terms": ["hdr"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"], "note": "HDR finds HDR10, HDR10+, HLG and plain HDR. The HDRip row is found only through the HDR pill every platform's ranker shows on it; the word HDRip alone never reads as HDR"},
+    {"query": "hdr", "terms": ["hdr"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r14-tidepool-hlg", "r15-tidepool-hdr"], "note": "HDR finds HDR10, HDR10+, HLG and plain HDR. HDRip alone describes a rip, not the dynamic range."},
     {"query": "hlg", "terms": ["hlg"], "expect": ["r14-tidepool-hlg"], "note": "HLG alone"},
     {"query": "hdrip", "terms": ["hdrip"], "expect": ["r13-tidepool-hdrip"], "note": "an HDRip is still found by its own name"},
     {"query": "x265", "terms": ["x265"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r07-home-server-dolby-vision", "r11-harborline-webrip-seeders"], "note": "x265 equals hevc"},

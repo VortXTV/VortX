@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,23 +40,23 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.vortx.android.R
-import com.vortx.android.iptv.LiveGuidePolicy
+import com.vortx.android.iptv.LiveGuideChannel
+import com.vortx.android.iptv.LiveStationBoard
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.key
-import com.vortx.android.model.Catalog
+import com.vortx.android.iptv.legacyKey
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.RailHeader
 import com.vortx.android.ui.components.liveChannelActions
-import com.vortx.android.ui.components.liveChannelItems
-import com.vortx.android.ui.components.liveKey
 import com.vortx.android.ui.components.rememberDueReminder
 import com.vortx.android.ui.components.rememberLiveTVPreferences
 import com.vortx.android.ui.theme.VortXIcons
@@ -71,7 +72,7 @@ import com.vortx.android.ui.theme.VortXTheme
 /// remove the favourite. When no installed add-on exposes a live catalog the screen
 /// nudges the user to the Add-ons tab rather than showing a blank surface.
 @Composable
-fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: Modifier = Modifier) {
+fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> LiveLoadingColumn(modifier)
@@ -87,22 +88,25 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: M
                 )
             } else {
                 val live = rememberLiveTVPreferences()
-                val byKey = remember(s.data) { liveChannelItems(s.data) }
-                // Every way of opening a channel (tile, guide, previous, reminder) files it in the recents.
-                val open: (MetaItem) -> Unit = { item ->
-                    live.recordOpened(item.liveKey)
-                    onItem(item)
+                val board = remember(s.data) { LiveStationBoard(s.data) }
+                val openedFor = live.state.collectAsStateWithLifecycle().value
+                val current = { viewModel.state.value === s }
+                // The tile, guide, Previous and reminders all lead to source selection.
+                val open: (LiveStationBoard.Listing) -> Unit = { listing ->
+                    if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
                 var showGuide by rememberSaveable { mutableStateOf(false) }
-                if (showGuide) {
-                    val channels = remember(s.data) { LiveGuidePolicy.channels(s.data) }
-                    LiveGuideScreen(
-                        channels = channels,
-                        onOpen = { channel -> byKey[channel.key]?.let(open) },
-                        onBack = { showGuide = false },
-                    )
-                } else {
-                    LiveContent(s.data, byKey, live, open, modifier, onGuide = { showGuide = true })
+                CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
+                    if (showGuide) {
+                        val channels = board.channels
+                        LiveGuideScreen(
+                            channels = channels,
+                            onOpen = { channel -> board.byKey[channel.key]?.let(open) },
+                            onBack = { showGuide = false },
+                        )
+                    } else {
+                        LiveContent(board, live, open, modifier, onGuide = { showGuide = true })
+                    }
                 }
             }
     }
@@ -110,17 +114,19 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: M
 
 @Composable
 private fun LiveContent(
-    rows: List<Catalog>,
-    byKey: Map<String, MetaItem>,
+    board: LiveStationBoard,
     live: LiveTVPreferences,
-    open: (MetaItem) -> Unit,
+    open: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
 ) {
+    val current = LocalLiveBoardCurrent.current
+    val rows = board.rows
+    val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
     val due = rememberDueReminder(live)
-    val favourites = remember(state.favourites, byKey) { state.favourites.mapNotNull { byKey[it] } }
-    val recents = remember(state.recents, byKey) { state.recents.mapNotNull { byKey[it] } }
+    val favourites = remember(state.favourites, byKey) { board.saved(state.favourites) }
+    val recents = remember(state.recents, byKey) { board.saved(state.recents) }
     val previous = state.previousKey?.let { byKey[it] }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -130,13 +136,12 @@ private fun LiveContent(
         if (due != null) {
             val (reminder, now) = due
             item(key = "live-reminder") {
-                val available = remember(rows, reminder) {
-                    LiveGuidePolicy.channels(rows).any { reminder.matches(it) }
-                }
+                val target = remember(board, reminder) { board.reminderTarget(reminder) }
+                val available = target != null
                 LiveReminderBanner(reminder, now, Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth(), available = available) {
                     if (available) {
                         Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                            live.watchReminder(reminder) { byKey[it] }?.let(open)
+                            live.watchReminder(reminder) { target?.takeIf { current() } }?.let(open)
                         })
                     }
                     Chip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
@@ -151,8 +156,8 @@ private fun LiveContent(
             ) {
                 Chip("TV guide", selected = false, onClick = onGuide)
                 if (previous != null) {
-                    val description = stringResource(R.string.live_previous_description, previous.name)
-                    Chip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                    val description = stringResource(R.string.live_previous_description, previous.item.name)
+                    Chip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,
                         onClick = { open(previous) }, modifier = Modifier.semantics { contentDescription = description })
                 }
             }
@@ -174,10 +179,10 @@ private fun LiveContent(
 @Composable
 private fun ChannelRail(
     title: String,
-    items: List<MetaItem>,
+    items: List<LiveStationBoard.Listing>,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
-    open: (MetaItem) -> Unit,
+    open: (LiveStationBoard.Listing) -> Unit,
 ) {
     Column {
         RailHeader(title = title)
@@ -185,8 +190,8 @@ private fun ChannelRail(
             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            items(items, key = { item -> "${item.type.name}|${item.id}" }) { item ->
-                ChannelTile(item, state, live, onClick = { open(item) })
+            items(items, key = { item -> item.channel.key }) { item ->
+                ChannelTile(item.item, item.channel, state, live, onClick = { open(item) })
             }
         }
     }
@@ -197,20 +202,20 @@ private fun ChannelRail(
 /// a surface beats a `fill` crop. The channel name sits below, like a poster card. Mirrors Apple's
 /// `iOSLiveView.ChannelTile`. A star marks a favourite; touch and hold (or a TalkBack action) adds or removes it.
 @Composable
-private fun ChannelTile(item: MetaItem, state: LiveTVPreferences.State, live: LiveTVPreferences, onClick: () -> Unit) {
+private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTVPreferences.State, live: LiveTVPreferences, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     // Logo first (the channel mark), else poster; both are channel-identifying art.
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
-    val key = item.liveKey
-    var menuOpen by remember { mutableStateOf(false) }
-    val actions = liveChannelActions(key, item.name, state, live)
+    val key = state.favouriteKey(channel)
+    var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
+    val actions = liveChannelActions(channel, state, live)
     Column(
         modifier = Modifier
             .width(CHANNEL_TILE_SIZE.dp)
             .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
             .semantics { customActions = actions },
     ) {
-        LiveChannelMenu(menuOpen, { menuOpen = false }, key, item.name, state, live)
+        LiveChannelMenu(menuOpen, { menuOpen = false }, channel, state, live)
         Box(
             modifier = Modifier
                 .size(CHANNEL_TILE_SIZE.dp)

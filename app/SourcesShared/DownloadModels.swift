@@ -18,16 +18,35 @@ enum DownloadState: String, Codable, Sendable {
     case failed
 }
 
+/// Rebuilt from the current free space and mounted tasks for each admission.
+/// The visible file prefix has already reduced free space. Never add it again.
+struct DownloadStorageBudget {
+    static let progressWindow: Int64 = 8_000_000
+    private var available: Int64
+
+    init(freeBytes: Int64) {
+        available = max(0, freeBytes) - 200 * 1024 * 1024
+    }
+
+    mutating func reserve(total: Int64, done: Int64) -> Bool {
+        let remaining = total > 0 ? max(0, total - max(0, done)) : Self.progressWindow
+        guard remaining > 0 else { return true }
+        guard remaining <= available else { return false }
+        available -= remaining
+        return true
+    }
+}
+
 /// Display only. A resume token or suspended task may allow byte reuse. The server can still refuse.
 enum DownloadRetryAction: String {
     case start = "Start", retry = "Retry", resume = "Resume", restart = "Restart"
 
     static func forTransfer(state: DownloadState, bytesDone: Int64, canResume: Bool,
-                            external: Bool, held: Bool) -> Self? {
+                            external: Bool, held: Bool, hasTimeCoverage: Bool = false) -> Self? {
         guard !held, state == .paused || state == .failed else { return nil }
         if external { return .restart }
         if canResume { return .resume }
-        if bytesDone > 0 { return .restart }
+        if bytesDone > 0 || hasTimeCoverage { return .restart }
         return state == .failed ? .retry : .start
     }
 
@@ -303,6 +322,10 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// an index written before this field (Codable-compatible).
     var ownerAccountID: String? = nil
 
+    /// A fresh source may be selected only from the original viewer's own public catalog.
+    /// Older transfers have no viewer proof and never gain this shortcut.
+    var peerProfileID: UUID? = nil
+
     /// Set when the download was queued while no account was signed in. Every download queued since owners
     /// are recorded names its account or carries this mark, so a record with neither was written before:
     /// nobody knows who queued it, and an account boundary ends it while it is unfinished.
@@ -339,6 +362,8 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// download (which is identified by its `.m3u8` `remoteURL` until it finishes). Its presence is what
     /// routes offline playback through AVPlayer instead of libmpv (libmpv can't open a `.movpkg`).
     var hlsRelativePath: String?
+    /// AVFoundation reports time coverage. A missing value also decodes indexes from earlier builds.
+    private(set) var hlsProgress: Double?
 
     var bytesTotal: Int64
     var bytesDone: Int64
@@ -346,6 +371,11 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     let addedAt: Date
     /// Human-readable failure reason when `state == .failed`; nil otherwise.
     var errorText: String?
+
+    /// A refusal is returned directly to the requester and never added to the download index.
+    var admissionNotice: String? {
+        state == .failed && localFilename.isEmpty && remoteURL.isEmpty ? errorText : nil
+    }
 
     /// Honest note that this record is a batch auto-retry (#119): set when a batch-queued episode's first
     /// source failed and the coordinator swapped in the next-best source for it. Surfaces in the row
@@ -591,9 +621,80 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         }
     }
 
+    var isHLSPackage: Bool {
+        if isHLSOffline || hlsProgress != nil || localFilename.hasSuffix(".movpkg") { return true }
+        // Reconnected legacy tasks can have a generic filename and the old time denominator.
+        return !isTorrent && state != .completed && bytesTotal == 10_000
+            && URL(string: remoteURL)?.pathExtension.lowercased() == "m3u8"
+    }
+
+    mutating func setHLSProgress(_ fraction: Double) {
+        hlsProgress = fraction.isFinite ? min(1, max(0, fraction)) : 0
+        bytesDone = 0
+        bytesTotal = 0
+    }
+
     /// 0...1 download progress; 0 until a total is known (a torrent's total is unknown up front).
     var fractionComplete: Double {
+        if isHLSPackage {
+            if state == .completed { return 1 }
+            if let hlsProgress { return min(1, max(0, hlsProgress)) }
+            // Older indexes used 10,000 time units. Read those as coverage only.
+            guard bytesTotal == 10_000 else { return 0 }
+        }
         guard bytesTotal > 0 else { return 0 }
         return min(1, max(0, Double(bytesDone) / Double(bytesTotal)))
+    }
+}
+
+/// One snapshot per completed package. File lengths are suitable for the download list.
+/// Allocated blocks can differ for sparse or compressed segments, and may be unavailable.
+struct DownloadPackageSize: Sendable, Equatable {
+    let logicalBytes: Int64
+    let allocatedBytes: Int64?
+
+    static func relativePath(for package: URL, home: URL = URL(fileURLWithPath: NSHomeDirectory())) -> String? {
+        guard package.isFileURL, home.isFileURL else { return nil }
+        let prefix = home.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        let path = package.standardizedFileURL.resolvingSymlinksInPath().path
+        guard path.hasPrefix(prefix),
+              let kind = try? package.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+              kind.isDirectory == true, kind.isSymbolicLink == false else { return nil }
+        let relative = String(path.dropFirst(prefix.count))
+        // Accept the system's spelling of the home directory or its canonical root, but never
+        // a link inside it. A late duplicate callback must not delete an installed package by alias.
+        guard package.path == path || package.path == home.appendingPathComponent(relative).path,
+              DownloadRecord.isSafeHLSPackageRelativePath(relative) else { return nil }
+        return relative
+    }
+
+    /// Only invoked off the UI thread. A partial enumeration is an unknown measurement.
+    static func measure(_ package: URL) -> Self? {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+                                         .fileSizeKey, .fileAllocatedSizeKey]
+        guard package.isFileURL, package.pathExtension.lowercased() == "movpkg",
+              let root = try? package.resourceValues(forKeys: keys),
+              root.isDirectory == true, root.isSymbolicLink == false else { return nil }
+        var failed = false
+        guard let contents = FileManager.default.enumerator(
+            at: package, includingPropertiesForKeys: Array(keys), options: [],
+            errorHandler: { _, _ in failed = true; return false }
+        ) else { return nil }
+        var logical: Int64 = 0
+        var allocated: Int64? = 0
+        for case let file as URL in contents {
+            guard let values = try? file.resourceValues(forKeys: keys), values.isSymbolicLink == false else { return nil }
+            if values.isDirectory == true { continue }
+            guard values.isRegularFile == true, let bytes = values.fileSize, bytes >= 0,
+                  logical <= Int64.max - Int64(bytes) else { return nil }
+            logical += Int64(bytes)
+            if let running = allocated, let blocks = values.fileAllocatedSize, blocks >= 0,
+               running <= Int64.max - Int64(blocks) {
+                allocated = running + Int64(blocks)
+            } else {
+                allocated = nil
+            }
+        }
+        return failed ? nil : Self(logicalBytes: logical, allocatedBytes: allocated)
     }
 }

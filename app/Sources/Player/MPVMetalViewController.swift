@@ -8,6 +8,9 @@ import UIKit
 import AppKit
 #endif
 import Libmpv
+#if canImport(Libavfilter)
+import Libavfilter
+#endif
 import AVFoundation
 import os
 
@@ -811,6 +814,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// Main-actor setup/UI alias; worker code borrows only through nativeContext.
     private var mpv: OpaquePointer!
     var playDelegate: MPVPlayerDelegate?
+    var multipartPlayback: PlexMultipartPlayback?
+    private var nextEditionOrigin = 0.0
     nonisolated let queue = DispatchQueue(label: "mpv", qos: .userInitiated)
     /// mpv loads asynchronously after `loadfile` returns. Bind logical request tokens through mpv's unique
     /// playlist-entry IDs instead of assuming START_FILE order. The same lock covers command registration
@@ -913,6 +918,13 @@ final class MPVMetalViewController: PlatformViewController {
     /// Native SEEK + non-EOF RESTART can prove a physical position even when overlapping
     /// commands cannot be individually attributed. Preserve that distinction at UI delivery;
     /// command-driven resume/EOF/recovery decisions retain acceptsSettledPosition's stricter gate.
+    /// The opening position callback can itself dispatch a deferred user seek.
+    /// Recheck its generation after startup work and before consuming it as a landing.
+    func stillOwnsSeekPosition(_ event: PlayerTimePositionEvent) -> Bool {
+        guard let evidence = event.mpvSeekSettlement else { return false }
+        return acceptsCurrentPosition(evidence, owner: event.loadToken)
+    }
+
     private nonisolated func acceptsCurrentPosition(_ evidence: MPVSeekSettlementEvidence,
                                         owner: PlayerLoadToken) -> Bool {
         guard evidence.settled else { return false }
@@ -2217,11 +2229,14 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        native.retireContributionLoad()
+        retireSubtitleAlignment()
+        #if os(iOS)
+        setPictureZoom(1)
+        #endif
         #if os(macOS)
         resetMacVolumeBoost()
         #endif
-        native.retireContributionLoad()
-        retireSubtitleAlignment()
         resetSubtitleTimingSeam()
         retirePendingTrailerPreparation(invalidateNativeLease: true)
         finishCacheFlushFlight(cacheFlushFlight.reset())
@@ -2311,6 +2326,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// prevents it from firing into a deallocated controller (the crash on close), and
     /// destruction is serialized onto the event queue so it can't race `readEvents`.
     func stop() {
+        multipartPlayback?.close()
+        multipartPlayback = nil
         sessionAudioPreset = PlayerSessionAudioPresetState()
         seekEOFTerminalPark.reset()
         loadTokenLock.lock()
@@ -2403,6 +2420,7 @@ final class MPVMetalViewController: PlatformViewController {
     private let defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     func configureResumeOrigin(seconds: Double) {
+        nextEditionOrigin = seconds
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
         requestedFreshOrigin = seconds
         requestedFreshOriginGeneration &+= 1
@@ -2591,10 +2609,16 @@ final class MPVMetalViewController: PlatformViewController {
         audioSidecar: URL? = nil,
         reusing loadToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
-        // Optional sharing fails closed on intent, even if the old primary load is later retained.
+        // Even a declined multipart request retires work for the previous load.
         native.retireContributionLoad()
-        // A deferred trailer preparation is already a new intent, before its native load can start.
         retireSubtitleAlignment()
+        let editionOrigin = nextEditionOrigin
+        nextEditionOrigin = 0
+        if url.scheme == "vortx-plex" {
+            let start = requestedLoadStartOrigin ?? editionOrigin
+            requestedLoadStartOrigin = nil
+            return PlexMultipartPlayback.load(url, on: self, origin: start, live: live, headers: headers, sidecar: audioSidecar)
+        }
         let isGoogleVideo = { (u: URL?) in u?.host?.contains("googlevideo") ?? false }
         let needsTrailerProxy =
             (isGoogleVideo(url) && !YouTubeDirectResolver.isManifestURL(url)) ||
@@ -2638,15 +2662,18 @@ final class MPVMetalViewController: PlatformViewController {
         preparedTrailer: VXTrailerPreparedURLs? = nil,
         preissuedToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
+        // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
+        native.retireContributionLoad()
+        // Even a retry/rejected replacement retires work prepared before this new load intent.
+        retireSubtitleAlignment()
         // A rejected replacement cannot lend its authority to the old seek-recovery source.
         guard admitsNativeLoad(url, preserving: preservingSeekEOFRecovery) else { return PlayerLoadToken() }
         #if os(macOS)
         guard resetMacVolumeBoost() else { return PlayerLoadToken() }
         #endif
-        // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
-        native.retireContributionLoad()
-        // Even a retry/rejected replacement retires work prepared before this new load intent.
-        retireSubtitleAlignment()
+        #if os(iOS)
+        setPictureZoom(1)
+        #endif
         resetSubtitleTimingSeam()
         // libmpv has no exact AVPlayerItem-style ownership fence. Every load therefore mints a fresh token,
         // including internal reloads, so a queued callback can never become valid again through token reuse.
@@ -3015,6 +3042,7 @@ final class MPVMetalViewController: PlatformViewController {
         }
         #endif
         loadTokenLock.unlock()
+        multipartPlayback?.didLoad(url, token: issuedToken, on: self)
         if narratesLoad {
             DiagnosticsLog.log("player", PlayerLoadDiagnostics.issuedLine(
                 token: issuedToken.diagnosticLabel, entryID: entryID,
@@ -4280,7 +4308,7 @@ final class MPVMetalViewController: PlatformViewController {
         #if os(tvOS)
         // A13: one breadcrumb per real HDR10 transition (it fired 4x in 91ms when it sat above the guard).
         if contentIsDolbyVision, range == .hdr10 {
-            DiagnosticsLog.log("dv", "DV title on the libmpv lane: requesting HDR10 output (tone-mapped PQ; true DV plays only on the AVPlayer remux lane)")
+            DiagnosticsLog.log("dv", "Dolby Vision source tag on libmpv, requesting HDR10 rendering")
         }
         #endif
 
@@ -4316,8 +4344,8 @@ final class MPVMetalViewController: PlatformViewController {
         metalLayer.wantsExtendedDynamicRangeContent = (range != .sdr)
         #endif
         DiagnosticsLog.logSync("mpv", "layer colorspace tagged")
-        mpvLog.log("output range → \(range.rawValue, privacy: .public) (gamma=\(gamma, privacy: .public) sigPeak=\(sigPeak, privacy: .public))")
-        DiagnosticsLog.log("mpv", "output range → \(range.rawValue) (gamma=\(gamma) sigPeak=\(sigPeak))")
+        mpvLog.log("requested range → \(range.rawValue, privacy: .public) (gamma=\(gamma, privacy: .public) sigPeak=\(sigPeak, privacy: .public))")
+        DiagnosticsLog.log("mpv", "requested range → \(range.rawValue) (gamma=\(gamma) sigPeak=\(sigPeak))")
 
 #if os(tvOS)
         // Ambient hero previews (#44, startMuted) must NEVER drive the panel's display mode: assigning
@@ -4402,6 +4430,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func seek(to seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
@@ -4446,6 +4475,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// completes.  A stored resume must be allowed to fail independently of presentation, so it issues
     /// the same mpv command without adopting that manual-scrub cache hold/watchdog transaction.
     func seekForResume(to seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self, resume: true) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
@@ -4533,6 +4563,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// Relative seek (e.g. -10 / +10), used by the tvOS remote's left/right. Apply the same cache-window
     /// decision as an absolute scrub: a ten-second backward hop can exceed the small back buffer.
     func seek(by seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self, relative: true) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
@@ -6502,6 +6533,15 @@ final class MPVMetalViewController: PlatformViewController {
         return mountGeneration
     }
 
+    func isMountedAddonSubtitle(track: Int, load: PlayerLoadToken, url: URL, key: String) -> Bool {
+        guard track >= 0, activeLoadToken == load else { return false }
+        // Off can stop alignment after the row is mounted. This identifies the track only.
+        if let adopted = mountedSubtitleTracks[SubtitleMountID(subtitleKey: key, base: .original)] {
+            return adopted == track
+        }
+        return originalSubtitleMounts.reusable(url: url.absoluteString, load: load)?.trackID == Int64(track)
+    }
+
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
         guard let track = mountedSubtitleTracks[id] else { return false }
         setSubtitleTrack(track, visible: true)
@@ -6516,6 +6556,14 @@ final class MPVMetalViewController: PlatformViewController {
     private func hidingPreparedSubtitleTracks(_ tracks: [MPVTrack]) -> [MPVTrack] {
         guard !preparedSubtitleTrackIDs.isEmpty else { return tracks }
         return tracks.filter { $0.type != "sub" || !preparedSubtitleTrackIDs.contains($0.id) }
+    }
+
+    func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
+        let origin = loadProvenance
+        guard origin.callbackToken(requiresLoadedFile: true) == load, let entry = origin.activeEntryID,
+              let track = diagnosticInt(MPVProperty.aid), track > 0, let seconds = diagnosticDouble("audio-delay"),
+              callbackLoadToken(requiresLoadedFile: true) == load, loadProvenance.activeEntryID == entry else { return nil }
+        return (entry, track, seconds)
     }
 
     /// Manual audio sync, in seconds. Maps to mpv `audio-delay`.
@@ -6574,6 +6622,17 @@ final class MPVMetalViewController: PlatformViewController {
         UserDefaults.standard.set(mode, forKey: "stremiox.videoSize")
         applyVideoSize { self.setString($0, $1) }
     }
+
+    #if os(iOS)
+    private var pictureZoom: CGFloat = 1
+
+    func setPictureZoom(_ scale: CGFloat) {
+        guard scale.isFinite, (1...3).contains(scale), scale != pictureZoom else { return }
+        pictureZoom = scale
+        // mpv uses powers of two and keeps its subtitle renderer outside this transform.
+        setString("video-zoom", String(log2(Double(scale))))
+    }
+    #endif
 
     /// Apply `videoSizeMode` via `set`, `mpv_set_option_string` before init, `setString` (property)
     /// after, so the mode is realised identically at startup and on every video-output rebuild.
@@ -6721,6 +6780,21 @@ final class MPVMetalViewController: PlatformViewController {
         )
     }
 
+    /// Inspect the catalogue in the linked mpv package, before replacing any custom audio filters.
+    private func hasSessionAudioFilter(_ name: String) -> Bool {
+        #if canImport(Libavfilter)
+        return name.withCString { avfilter_get_by_name($0) != nil }
+        #else
+        return false
+        #endif
+    }
+
+    func sessionAudioPresetDetail(for preset: PlayerSessionAudioPreset) -> String {
+        if preset == .dialogue, let filter = preset.availableFilter({ hasSessionAudioFilter($0) }),
+           filter != preset.filter { return "Speech EQ · softer overall" }
+        return preset.detail
+    }
+
     /// Presets are session-only and concrete-MPV-only; AVPlayer exposes no equivalent DSP path.
     /// Re-evaluated on every menu/action so route/output changes cannot use a cached eligibility claim.
     func sessionAudioPresetUnavailableReason(for preset: PlayerSessionAudioPreset) -> String? {
@@ -6731,7 +6805,9 @@ final class MPVMetalViewController: PlatformViewController {
         // Configured bitstream intent is conservative: it may fall back to PCM, but DSP must not
         // silently force that fallback. nil is unknown/unsupported, never evidence of decoded PCM.
         guard let spdif = getString("audio-spdif") else { return "Audio processing availability is unknown" }
-        return spdif.isEmpty ? nil : "Unavailable while bitstream passthrough is enabled"
+        guard spdif.isEmpty else { return "Unavailable while bitstream passthrough is enabled" }
+        guard preset.hasRequiredFilters({ hasSessionAudioFilter($0) }) else { return "Audio filter unavailable" }
+        return nil
     }
 
     @discardableResult
@@ -6761,7 +6837,8 @@ final class MPVMetalViewController: PlatformViewController {
             sessionAudioPreset = next
             return accepted
         }
-        let accepted = next.apply(preset, unavailableReason: unavailable, command: { args in
+        let accepted = next.apply(preset, unavailableReason: unavailable,
+                                  hasFilter: { hasSessionAudioFilter($0) }, command: { args in
             var status: Int32 = -1 // command() on an absent handle must never imply acceptance
             command("af", args: args.map { Optional($0) }, checkForErrors: false) { status = $0 }
             return status
@@ -6822,9 +6899,22 @@ final class MPVMetalViewController: PlatformViewController {
         let w = getInt("video-params/w"), h = getInt("video-params/h")
         if w > 0 { rows.append(("Video", "\(w)×\(h)  \(getString("video-format") ?? getString("video-codec") ?? "")")) }
         let gamma = getString("video-params/gamma") ?? ""
-        let primaries = getString("video-params/primaries") ?? ""
-        let range = gamma == "pq" ? "HDR (PQ)" : gamma == "hlg" ? "HLG" : "SDR"
-        rows.append(("Range", primaries.isEmpty ? range : "\(range)  \(primaries)"))   // #76: primaries shows BT.2020 vs 709
+        if w > 0, h > 0, callbackLoadToken(requiresLoadedFile: true) != nil {
+            let primaries = getString("video-params/primaries") ?? ""
+            let range = switch PlaybackMetadataFacts.mpvRange(gamma) {
+            case .pq: "HDR (PQ)"
+            case .hlg: "HLG"
+            case .sdr: "SDR"
+            case .dolbyVision: "Dolby Vision"
+            case .unknown: "Unknown"
+            }
+            rows.append(("Input range", primaries.isEmpty ? range : "\(range)  \(primaries)"))
+            if let appliedDynamicRange {
+                let target = appliedDynamicRange == .dolbyVision ? "Dolby Vision" : appliedDynamicRange.rawValue.uppercased()
+                rows.append(("Renderer request", target))
+            }
+            rows.append(("Display HDR output", "Unknown"))
+        }
         let activeDecoder = getString("hwdec-current")
         if MPVHardwareDecodePolicy.isSoftwareFallback(
             requested: requestedHardwareDecoder, active: activeDecoder) {
@@ -7373,13 +7463,18 @@ final class MPVMetalViewController: PlatformViewController {
                     let property = UnsafePointer<mpv_event_property>(OpaquePointer(data)).pointee
                     samplesPosition = String(cString: property.name) == MPVProperty.timePos
                 }
+                // Sample after a seek restart only. A failed read may unload the file while
+                // the node is being copied, so recheck both native flags afterwards.
+                let emptyRestart = eventID == MPV_EVENT_PLAYBACK_RESTART
+                    && self.seekSettlement.current?.phase == .seekObserved
+                    && MPVDemuxerCacheSnapshot.read(from: handle).contradictsSeekRestart
                 let rawSeeking = samplesPosition ? self.diagnosticFlag("seeking", handle: handle) : nil
                 // RESTART also fires with both streams at EOF; time-pos can then be last_seek_pts.
                 // Explicit non-EOF evidence is required even for an otherwise settled property sample.
                 let rawEOF = samplesPosition ? self.diagnosticFlag("eof-reached", handle: handle) : nil
                 if let owner = rawSeekOwner {
                     if eventID == MPV_EVENT_SEEK { self.seekSettlement.observeSeek(owner: owner) }
-                    if eventID == MPV_EVENT_PLAYBACK_RESTART {
+                    if eventID == MPV_EVENT_PLAYBACK_RESTART, !emptyRestart {
                         self.seekSettlement.observeRestart(owner: owner, seeking: rawSeeking, eofReached: rawEOF)
                     }
                 }
@@ -8108,5 +8203,13 @@ private final class MPVPrefetchCommands: MPVPrefetchCommandSink {
             for pointer in cargs { if let pointer { free(UnsafeMutablePointer(mutating: pointer)) } }
         }
         return body(&cargs)
+    }
+}
+
+extension MPVMetalViewController: PlexMultipartDecoder {
+    func loadPlexPart(_ url: URL, origin: Double) -> PlayerLoadToken {
+        configureResumeOrigin(seconds: origin)
+        configureLoadStartOrigin(seconds: origin)
+        return loadFile(url, headers: nil, live: false, audioSidecar: nil, reusing: nil)
     }
 }

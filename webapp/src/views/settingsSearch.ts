@@ -41,6 +41,10 @@ const aliases: Record<string, string> = {
 // The profile's look and languages travel with a switch. Shared controls mirror account.ts's
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
+const localProfile = new Set([
+  "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "caption-style",
+  "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
+]);
 const shared = new Set([
   "mdblist", "tmdb", "source-move", "toggle-addon-order", "set-safety", "hide", "require", "toggle-keyword-patterns",
   "toggle-instant", "toggle-dead", "toggle-hdr", "toggle-av1", "set-maxq", "set-maxsize",
@@ -50,7 +54,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
-  if (["import-theme", "source-marks", "caption-style", "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
+  if (localProfile.has(key)) return "This profile on this browser";
   if (profile.has(key)) return "This profile";
   if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";
   if (signedIn && (shared.has(key) || (accountProfiles && accountOverrides.has(key)))) return "Account";

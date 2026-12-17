@@ -198,9 +198,9 @@ final class TraktPlaybackShadow: Sendable {
         }
         // Identity-join pool: the local CW rail plus any locally cached library rows the caller
         // supplied. First occurrence wins, so the (freshest) CW entry shadows a library duplicate.
-        let joinPool = (localItems + libraryItems).map {
-            TraktArtworkPolicy.Candidate(id: $0.id, type: $0.type, poster: $0.poster)
-        }
+        let artwork = TraktArtworkPolicy.CandidateIndex((localItems + libraryItems).map {
+            .init(id: $0.id, type: $0.type, poster: $0.poster)
+        })
         return storage.withLock { state in
             guard let currentSession = TraktAuth.storedSessionID,
                   TraktPlaybackSnapshotPolicy.canRead(
@@ -215,11 +215,10 @@ final class TraktPlaybackShadow: Sendable {
                 // tmdb:tv:/tmdb:movie: and untyped tmdb:), but only against rows of the SAME type, so a
                 // movie and a series sharing one tmdb number never borrow each other's artwork and no
                 // name-only matching can ever occur.
-                let existing = TraktArtworkPolicy.matchedCandidate(
+                let existing = artwork.match(
                     seedID: seed.id,
                     seedAliases: seed.aliases ?? [],
-                    seedType: seed.type,
-                    candidates: joinPool
+                    seedType: seed.type
                 )
                 let duration = max(0, (seed.durationSeconds ?? 0) * 1000)
                 let offset = max(0, (seed.resumeSeconds ?? 0) * 1000)

@@ -135,21 +135,20 @@ test("a screen reader hears the formats spelled out, in the Apple rows' words", 
   }
 });
 
-test("row pills and facts skip a leaked add-on template, while ranking and the filters read the text as before", () => {
+test("leaked add-on templates cannot supply a format, quality, score, or required term", () => {
   // A broken add-on template can leak "{...}" into the stream text. The row's pills and facts leave it out.
   const leaked = { url: "https://media.invalid/leak",
     name: "Lantern {stream.audio == 'atmos' ? 'ATMOS' : ''} {cannot_apply_modifier_to_null(replace('2160p','4k'))}",
     description: "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC.mkv\n1.2 GB" };
   assert.deepEqual(ranking.rowFacts(leaked, viewer).pills, ["AAC"]);
   assert.equal(ranking.rowFacts(leaked, viewer).factsLine, "WEB · H.264 · 1.2 GB");
-  // Ranking, the auto-pick and the Streams filters keep today's reading: braces count as plain punctuation.
-  const unbraced = { ...leaked, name: leaked.name.replace(/[{}]/g, " ") };
-  for (const read of [ranking.score, ranking.resolutionOf, ranking.isWebReady]) {
-    assert.deepEqual(read(leaked), read(unbraced), `${read.name} reads the braces as before`);
+  const actual = { ...leaked, name: "Lantern" };
+  for (const read of [ranking.score, ranking.resolutionOf, ranking.isWebReady, ranking.watchLabel]) {
+    assert.deepEqual(read(leaked), read(actual), read.name);
   }
   const groups = [{ transportUrl: "a", addonName: "A", streams: [{ url: "https://media.invalid/u", name: "Uncached ⏳ {instant}" }] }];
   const kept = ranking.applyStreamFilters(groups, { hideWords: "", requireWords: "instant", safetyFilter: "off" });
-  assert.equal(kept[0].streams.length, 1, "a required word inside braces still matches");
+  assert.equal(kept[0].streams.length, 0, "a required word in leaked template code is not a release term");
   // The facts read the name without its container, so a ".ts" file is not a TeleSync release.
   assert.deepEqual(ranking.flavorTags({ infoHash: "ab", name: "Saltwater.Meridian.2026.x264.ts" }), ["H.264"]);
   // Browsers cannot demux Matroska: the auto-pick must still see ".mkv" in the description.
@@ -187,4 +186,87 @@ test("a change to the shared fixture alone still runs this runner, on pull reque
     assert.ok(lists[name]?.includes("webapp/**"), `${name} still lists the web app`);
     assert.ok(lists[name].includes("test/fixtures/source-row-facts-v1.json"), `${name} lists the shared fixture`);
   }
+});
+
+test("sizes and swarm counts stay measurements across labels, ranking, Watch and the quality cap", () => {
+  const direct = { url: "https://media.invalid/play" };
+  const measured = [
+    ["720p 2.50 GB 👤 2160", 720], ["4K 2.50 GB 👤 720", 2160], ["720p 200 MB 👤 12160", 720],
+    ["Film.1080.BluRay 720 MiB", 1080], ["Season 1 576 1.720 GB", 576], ["Film 2160 12 GiB", 2160],
+    ["540p 👤️:\r\n1440", 540], ["720p Seeders:\n2160", 720], ["720p 2160\nMB", 720],
+    ["720p 2160 seeders 7 peers", 720], ["720p 7 seeders 2160 peers", 720],
+    ["720p 2160 peers", 720], ["720p 1080 leechers", 720], ["720p 1440 × 720", 720],
+    ["720p 2160 KB", 720], ["720p 1080 KiB", 720], ["720p 1440 TB", 720], ["720p 2160.5 TiB", 720],
+    ["720p Peers: 2160", 720], ["720p 2160 seeders", 720], ["1080 Seeds 2160 | Peers 7", 1080],
+    ["1080 Seeders: 2160", 1080], ["720p Seeds 42 | Peers 2160", 720], ["UHD.1080p", 1080],
+  ];
+  for (const [title, height] of measured) {
+    const stream = { ...direct, title };
+    const label = height === 2160 ? "4K" : height + "p";
+    assert.equal(ranking.resolutionOf(stream), height, title);
+    assert.equal(ranking.qualityLabel(stream), label, title);
+    assert.ok(ranking.watchLabel(stream).startsWith(label), title);
+  }
+  for (const title of ["720 × 404", "720 x 404"]) {
+    assert.equal(ranking.resolutionOf({ ...direct, title }), null);
+  }
+  const row = { ...direct, title: measured[0][0] };
+  const groups = [{ streams: [row, { ...direct, title: "1440p" }, { ...direct, title: "720 MB" }] }];
+  const filtered = ranking.applyStreamFilters(groups, {
+    maxQuality: 720, minResolution: 720, hideUnknownResolution: true, hideWords: "", requireWords: "",
+  });
+  assert.deepEqual(filtered[0].streams, [row]);
+  assert.equal(ranking.sizeForSort(row), 2.5);
+  assert.equal(ranking.seedersForSort(row), 2160);
+  assert.equal(ranking.pickPreferred([{ streams: [row, { ...direct, title: "480p" }] }], 720), row);
+});
+
+test("a size or seeder count on its own gives no quality tier", () => {
+  for (const title of ["720 MB", "1080.00 GB", "2160.5 GiB", "1.720 MiB", "480\u00a0MB",
+    "Seeders: 1440", "Seeds: 576", "👤 2160", "Seeders: 12160", "Seeds 1080 / Leechers 2"]) {
+    assert.equal(ranking.resolutionOf({ title }), null, title);
+    assert.equal(ranking.rowFacts({ title }).quality, null, title);
+  }
+});
+
+test("an incomplete count or size in one add-on field cannot consume another field's height", () => {
+  for (const row of [{ name: "Peers", description: "1080" }, { title: "Seeders:", description: "1080" },
+    { name: "👤", behaviorHints: { filename: "1080.mkv" } }, { name: "1080", title: "MB" }]) {
+    assert.equal(ranking.resolutionOf(row), 1080);
+    assert.equal(ranking.sizeForSort(row), 0);
+    assert.equal(ranking.seedersForSort(row), -1);
+    assert.equal(ranking.score(row), ranking.score({ title: "1080" }));
+  }
+});
+
+test("the small file penalty follows the advertised height and preserves true dimensions", () => {
+  const score = (title) => ranking.score({ title });
+  for (const measure of ["👤 2160", "👤 12160", "Seeders: 1080", "Peers: 2160", "2160 seeders 7 peers"]) {
+    assert.equal(score("720p 200 MB " + measure), score("720p 200 MB"), measure);
+  }
+  for (const claim of ["2160p", "3840x2160", "3840×2160p", "2160i", "UHD", "1080p"]) {
+    assert.ok(score(claim + " 200 MB") < 0, claim);
+  }
+  assert.ok(score("UHD.1080p 900 MB") > 0);
+});
+
+test("continuity rejects conflicting video heights and ignores unrelated measurements", () => {
+  const facts = (title) => ranking.continuityFacts({ url: "https://media.invalid/play", title: "Show 720p English " + title });
+  assert.deepEqual(facts("2.50 GB 👤 2160"), { language: "en", tier: "direct" });
+  assert.deepEqual(facts("2160\nMB"), facts(""));
+  for (const claim of ["1080p", "3840x2160", "360i", "UHD"]) assert.equal(facts(claim), null, claim);
+});
+
+test("variant labels only append a size supplied in one field", () => {
+  const label = (title) => ranking.variantOptions([{ streams: [{ name: "1080", title }] }], "1080p")[0].label;
+  assert.equal(label("GB WEB"), "WEB");
+  assert.equal(label("2.50 GiB WEB"), "WEB  ·  2.50 GB");
+});
+
+test("a zero in a separate field cannot complete a dead torrent claim", () => {
+  const torrent = { infoHash: "a".repeat(40) };
+  const split = [{ ...torrent, name: "👤", title: "0" }, { ...torrent, title: "Part 0", description: "seeders" }];
+  const rows = [...split, { ...torrent, title: "👤 0" }, { ...torrent, title: "0 seeders" }];
+  const settings = { hideDeadTorrents: true, hideWords: "", requireWords: "" };
+  assert.deepEqual(ranking.applyStreamFilters([{ streams: rows }], settings)[0].streams, split);
 });

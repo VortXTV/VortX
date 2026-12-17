@@ -12,6 +12,7 @@ struct SkipSegment: Equatable, Identifiable {
     let kind: Kind
     let start: Double
     let end: Double
+    var manualOnly = false
     var id: String { "\(kind.rawValue)-\(Int(start))" }
 
     func contains(_ position: Double) -> Bool { position >= start && position < end }
@@ -179,7 +180,7 @@ enum AutoSkipCountdownPolicy {
             state.epoch &+= 1
         }
 
-        let safeDelay = delaySeconds.isFinite ? max(0, delaySeconds) : 0
+        let safeDelay = !segment.manualOnly && delaySeconds.isFinite ? max(0, delaySeconds) : 0
         let previous = state.lastPosition
         state.lastPosition = position
         if let previous {
@@ -279,31 +280,80 @@ enum AutoSkipCountdownPolicy {
     }
 }
 
-/// A detected span from ONE source, before resolution. Each detection layer (named chapters today,
-/// crowd-sourced timestamps, later on-device fingerprint/heuristics) produces candidates and the
-/// `SegmentResolver` votes, so layers stay independent and new ones just plug in.
+/// A nil kind is protection only. It can never be displayed or submitted as a skip action.
 struct SegmentCandidate: Equatable {
-    enum Source: Int, Comparable {
-        case chapter = 0, crowdAPI = 1, manual = 2          // priority order: higher wins ties
-        static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
-    }
-    let kind: SkipSegment.Kind
+    enum Source: Int { case incompleteCache = -1, chapter, crowdAPI, manual }
+    let kind: SkipSegment.Kind?
     let start: Double
     let end: Double
     let source: Source
     let confidence: Double
+    var releaseMatched = false
+
+    // Pre-scene caches supply no trustworthy tail boundary and no interval to subtract.
+    static let incompleteCache = Self(kind: nil, start: 0, end: 0, source: .incompleteCache, confidence: 0)
+
+    static func story(start: Double, end: Double?, source: Source) -> Self {
+        Self(kind: nil, start: start, end: end ?? .infinity, source: source, confidence: 1)
+    }
+
+    var manualOnly: Bool { source == .crowdAPI && (!releaseMatched || confidence <= 0) }
 }
 
-/// Merges candidates from all layers into the final skip segments. Every span passes sanity guards
-/// first (an intro must end in the first 60% of the runtime, credits must start in the back half),
-/// so one bad crowd entry or mis-titled chapter can never cause a wild mid-episode skip. Where two
-/// layers found the same span, the higher-confidence source wins.
+struct SkipTimeline: Equatable {
+    let segments: [SkipSegment]
+    let protectedUntil: Double
+
+    // An unknown boundary holds until true EOF, which is handled separately.
+    func holdsAdvance(at position: Double) -> Bool { position < protectedUntil }
+    func terminalBoundary(pending: Bool) -> Double { pending ? .infinity : protectedUntil }
+
+    // A decoder can clear its clock between a duration correction and the final EOF event.
+    func retiringDuration(pending: Bool) -> Self {
+        Self(segments: [], protectedUntil: terminalBoundary(pending: pending))
+    }
+
+    // The normal history path can mark a high progress sample watched even without an EOF.
+    func permitsHistory(at position: Double, duration: Double, pending: Bool) -> Bool {
+        position < duration * 0.9 || (!pending && !holdsAdvance(at: position))
+    }
+}
+
 enum SegmentResolver {
     static func resolve(_ candidates: [SegmentCandidate], duration: Double) -> [SkipSegment] {
-        guard duration > 0 else { return [] }
-        var pool = candidates.compactMap { clamp($0, duration: duration) }
-        // A timestamp for another cut can combine the recap and opening. Respect a split
-        // named in this file, while still accepting corrections within the same section.
+        timeline(candidates, duration: duration).segments
+    }
+
+    static func timeline(_ candidates: [SegmentCandidate], duration: Double) -> SkipTimeline {
+        guard duration.isFinite, duration > 0 else { return SkipTimeline(segments: [], protectedUntil: 0) }
+        func ms(_ time: Double) -> Double { (time * 1000).rounded() / 1000 }
+        let stories = candidates.filter {
+            $0.kind == nil && $0.start.isFinite && $0.start >= 0 && $0.start < duration && $0.end > $0.start
+        }.sorted { $0.start < $1.start }
+        let incomplete = candidates.contains { $0.source == .incompleteCache }
+        let last = stories.reduce(incomplete ? Double.infinity : 0) { boundary, story in
+            max(boundary, story.end.isFinite ? min(story.end, duration) : story.end)
+        }
+        var pool = candidates.compactMap { c -> SegmentCandidate? in
+            guard let kind = c.kind, c.start.isFinite, c.end.isFinite, c.confidence.isFinite else { return nil }
+            let start = ms(max(0, min(c.start, duration)))
+            var end = ms(max(0, min(c.end, duration)))
+            guard end - start >= 5 else { return nil }
+            switch kind {
+            case .intro, .recap:
+                guard end - start <= 1200, end <= duration * 0.6 else { return nil }
+            case .credits, .preview:
+                guard start >= duration * 0.5 else { return nil }
+            }
+            // A protection inside a cue shortens the action. No inferred restart on the other side.
+            if let scene = stories.first(where: { $0.end > start && $0.start < end }) {
+                end = ms(scene.start)
+                guard end > start else { return nil }
+            }
+            return SegmentCandidate(kind: kind, start: start, end: end, source: c.source,
+                                    confidence: c.confidence, releaseMatched: c.releaseMatched)
+        }
+        // A different cut can combine the recap and opening. Keep the split named in this file.
         let opening = pool.filter { $0.source == .chapter && ($0.kind == .intro || $0.kind == .recap) }
         if opening.contains(where: { $0.kind == .intro }), opening.contains(where: { $0.kind == .recap }) {
             pool.removeAll { span in
@@ -312,96 +362,80 @@ enum SegmentResolver {
                 return matched.isEmpty || matched.contains { $0.kind != span.kind }
             }
         }
+        // Compare evidence before boundaries. Only a winning span can exclude an overlapping neighbour.
+        pool.sort { a, b in
+            if (a.source == .manual) != (b.source == .manual) { return a.source == .manual }
+            if a.manualOnly != b.manualOnly { return !a.manualOnly }
+            if a.confidence != b.confidence { return a.confidence > b.confidence }
+            if a.source != b.source { return a.source.rawValue > b.source.rawValue }
+            if a.start != b.start { return a.start < b.start }
+            if a.end != b.end { return a.end < b.end }
+            let kinds: [SkipSegment.Kind?] = [.intro, .recap, .credits, .preview]
+            return kinds.firstIndex(of: a.kind)! < kinds.firstIndex(of: b.kind)!
+        }
         var result: [SkipSegment] = []
-        while let seed = pool.first {
-            var cluster = [seed]
-            pool.removeFirst()
-            pool.removeAll { other in
-                guard other.kind == seed.kind, other.start < seed.end, seed.start < other.end else { return false }
-                cluster.append(other)
-                return true
-            }
-            if let best = cluster.max(by: { ($0.confidence, $0.source) < ($1.confidence, $1.source) }) {
-                result.append(SkipSegment(kind: best.kind, start: best.start, end: best.end))
-            }
+        for span in pool {
+            guard let kind = span.kind, !result.contains(where: { $0.start < span.end && span.start < $0.end })
+            else { continue }
+            let tail = kind == .credits || kind == .preview
+            result.append(SkipSegment(kind: kind, start: span.start, end: span.end,
+                                      manualOnly: span.manualOnly || (incomplete && tail)))
         }
-        return result.sorted { $0.start < $1.start }
-    }
-
-    private static func clamp(_ c: SegmentCandidate, duration: Double) -> SegmentCandidate? {
-        let start = max(0, min(c.start, duration))
-        let end = max(0, min(c.end, duration))
-        guard end - start >= 5 else { return nil }          // sub-5s spans are noise, not segments
-        switch c.kind {
-        case .intro, .recap:
-            guard end - start <= 1200, end <= duration * 0.6 else { return nil }
-        case .credits, .preview:
-            guard start >= duration * 0.5 else { return nil }
-        }
-        return SegmentCandidate(kind: c.kind, start: start, end: end, source: c.source, confidence: c.confidence)
+        return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last)
     }
 }
 
-/// Layer 1: skip spans from named media chapters, the universal (no-network) baseline that desktop
-/// players use. A chapter whose title reads like an opening/recap becomes an intro/recap, an
-/// ending/credits chapter becomes credits, and the segment runs to the next chapter's start (or the
-/// end of the file). Crowd-sourced timestamps (SkipTimestampService) layer on top via the resolver.
 enum SkipSegments {
-    /// `(token, requiresWholeWord)`. Short ambiguous tokens (anime "OP"/"ED") need a word boundary so
-    /// they don't match inside longer words ("op" must not fire on "Opening" or "Stop").
-    private static let introTokens: [(String, Bool)] = [
-        ("opening", true), ("intro", true), ("op", true),
-    ]
-    private static let recapTokens: [(String, Bool)] = [
-        ("recap", false), ("previously", false),
-    ]
-    private static let creditsTokens: [(String, Bool)] = [
-        ("ending", true), ("outro", false), ("credits", false), ("closing", false), ("ed", true),
-    ]
-    private static let previewTokens: [(String, Bool)] = [
-        ("preview", false), ("next episode", false),
+    private static let storyTitles: Set<String> = [
+        "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
+        "mid credit", "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
+        "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋",
     ]
 
-    /// Intro is checked before credits so "opening credits" reads as an intro, not credits.
+    private static func isStory(_ title: String) -> Bool {
+        if storyTitles.contains(title) { return true }
+        guard let space = title.lastIndex(of: " ") else { return false }
+        let suffix = title[title.index(after: space)...]
+        guard suffix.utf8.count <= 2, let index = Int(suffix), index > 0, String(index) == suffix else { return false }
+        return storyTitles.contains(String(title[..<space]))
+    }
+
+    /// Match the whole chapter name. An ordinary title like "Ending a friendship" is not a cue.
     static func chapterCandidates(chapters: [MPVChapter], duration: Double) -> [SegmentCandidate] {
-        guard !chapters.isEmpty, duration > 0 else { return [] }
-        let sorted = chapters.sorted { $0.start < $1.start }
+        guard !chapters.isEmpty, duration.isFinite, duration > 0 else { return [] }
+        let sorted = chapters.filter { $0.start.isFinite && $0.start >= 0 && $0.start < duration }
+            .sorted { $0.start < $1.start }
         var candidates: [SegmentCandidate] = []
-        for (i, chapter) in sorted.enumerated() {
-            let title = chapter.title.lowercased()
-            let kind: SkipSegment.Kind?
-            if introTokens.contains(where: { matches(title, $0.0, wholeWord: $0.1) }) {
-                kind = .intro
-            } else if recapTokens.contains(where: { matches(title, $0.0, wholeWord: $0.1) }) {
-                kind = .recap
-            } else if creditsTokens.contains(where: { matches(title, $0.0, wholeWord: $0.1) }) {
-                kind = .credits
-            } else if previewTokens.contains(where: { matches(title, $0.0, wholeWord: $0.1) }) {
-                kind = .preview
-            } else {
-                kind = nil
+        var end = duration
+        for (i, chapter) in sorted.enumerated().reversed() {
+            if i + 1 < sorted.count, sorted[i + 1].start > chapter.start { end = sorted[i + 1].start }
+            let title = chapter.title.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+            if isStory(title) {
+                candidates.append(.story(start: chapter.start, end: end, source: .chapter))
+                continue
             }
-            guard let kind else { continue }
-            let end = i + 1 < sorted.count ? sorted[i + 1].start : duration
-            guard end > chapter.start + 1 else { continue }   // ignore degenerate / zero-length spans
+            let kind: SkipSegment.Kind
+            switch title {
+            case "opening", "intro", "opening credits", "opening theme", "op", "vorspann", "générique de début",
+                 "apertura", "オープニング", "片头", "片頭":
+                kind = .intro
+            case "recap", "previously", "previously on", "récapitulatif", "resumen", "前回まで", "前情提要":
+                kind = .recap
+            case "ending", "outro", "credits", "closing", "closing credits", "end credits", "ending credits",
+                 "ending theme", "ed", "crédits", "générique de fin", "abspann", "créditos", "エンディング", "片尾":
+                kind = .credits
+            case "preview", "next episode", "next episode preview", "vorschau", "avance", "次回予告":
+                kind = .preview
+            default: continue
+            }
             candidates.append(SegmentCandidate(kind: kind, start: chapter.start, end: end,
                                                source: .chapter, confidence: 0.8))
         }
-        return candidates
+        return candidates.reversed()
     }
 
-    /// Chapter-only detection, kept for callers that don't merge other layers.
     static func detect(chapters: [MPVChapter], duration: Double) -> [SkipSegment] {
         SegmentResolver.resolve(chapterCandidates(chapters: chapters, duration: duration), duration: duration)
-    }
-
-    private static func matches(_ title: String, _ token: String, wholeWord: Bool) -> Bool {
-        guard let range = title.range(of: token) else { return false }
-        guard wholeWord else { return true }
-        let before = range.lowerBound == title.startIndex ? nil : title[title.index(before: range.lowerBound)]
-        let after = range.upperBound == title.endIndex ? nil : title[range.upperBound]
-        func isBoundary(_ c: Character?) -> Bool { c == nil || !c!.isLetter }
-        return isBoundary(before) && isBoundary(after)
     }
 }
 

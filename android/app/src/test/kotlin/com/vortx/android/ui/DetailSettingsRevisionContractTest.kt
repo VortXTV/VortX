@@ -42,7 +42,23 @@ class DetailSettingsRevisionContractTest {
 
         val detail = source("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
         assertTrue(detail.contains("SourcePinStore(app) {"))
-        assertTrue(detail.contains("ProfileStore.sharedOrNull()?.activeProfileId"))
+        assertTrue(detail.contains("ProfileStore.sharedOrNull()?.takeIf { it.preparedPlaybackAccess != null }?.activeProfileId"))
+        assertTrue(detail.contains("sourcePins.reload()"))
+        assertTrue(detail.contains("sourcePins.ensureLoaded()"))
+        assertTrue(detail.contains("visiblePlayerGroups().singleOrNull { group -> group.streams.any { it === source } }"))
+    }
+
+    @Test
+    fun `ambiguous rows still offer removal and download without unusable pin actions`() {
+        for ((file, group) in listOf("screens/DetailScreen" to "group", "tv/TvSourceList" to "entry")) {
+            val view = source("src/main/kotlin/com/vortx/android/ui/$file.kt")
+            assertTrue(file, view.contains("canPin = $group.pinOrigin != null"))
+            val actions = view.substringAfter("if (canPin) {").substringBefore("if (pin.hasEntry)")
+            assertTrue(file, actions.contains("onPin(source, SourcePinScope.ENTRY)"))
+            assertTrue(file, actions.contains("onPin(source, SourcePinScope.GLOBAL)"))
+            assertTrue(file, view.substringBefore("if (canPin) {").contains("onDownload(source)"))
+            assertTrue(file, view.substringAfter("if (pin.hasEntry)").contains("onUnpin(SourcePinScope.GLOBAL)"))
+        }
     }
 
     @Test

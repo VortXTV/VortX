@@ -141,25 +141,39 @@ function fileEvidence(s: Stream) {
   return { key: JSON.stringify([s.infoHash.toLowerCase(), s.fileIdx, ...fields]), route: route.href };
 }
 
-/** Display only, after all limits and paging. Keep the first source in place and the
- *  original row objects for every route. No combined stream or shared availability. */
-export function fileAlternatives(rows: readonly SourceRow[], eligible: (stream: Stream) => boolean) {
-  const result: { first: SourceRow; position: number; alternatives: SourceRow[] }[] = [];
-  const files = new Map<string, { alternatives: SourceRow[]; routes: Set<string> }>();
+/** Preserve the numbered page and any expanded add-ons. Index only files on this page,
+ *  then attach verified routes from the same filtered, limited list. Keep the actual rows
+ *  so two providers never inherit each other's availability, badges or playback options. */
+export function fileAlternatives(rows: readonly SourceRow[], eligible: (stream: Stream) => boolean,
+  listing: readonly SourceRow[] = rows) {
+  const result: { first: SourceRow; position: number; alternatives: SourceRow[]; otherPages: SourceRow[] }[] = [];
+  const files = new Map<string, { alternatives: SourceRow[]; otherPages: SourceRow[]; routes: Set<string> }>();
   rows.forEach((row, position) => {
     const evidence = fileEvidence(row.stream);
-    const alternatives: SourceRow[] = [];
+    const alternatives: SourceRow[] = [], otherPages: SourceRow[] = [];
     if (evidence && eligible(row.stream)) {
       const { key, route } = evidence;
       const seen = files.get(key);
-      if (!seen) files.set(key, { alternatives, routes: new Set([route]) });
+      if (!seen) files.set(key, { alternatives, otherPages, routes: new Set([route]) });
       else if (!seen.routes.has(route)) {
         seen.routes.add(route);
         seen.alternatives.push(row);
         return;
       }
     }
-    result.push({ first: row, position, alternatives });
+    result.push({ first: row, position, alternatives, otherPages });
   });
+  if (files.size && listing !== rows) {
+    const onPage = new Set(rows);
+    for (const row of listing) {
+      if (onPage.has(row)) continue;
+      const evidence = fileEvidence(row.stream);
+      if (!evidence) continue;
+      const file = files.get(evidence.key);
+      if (!file || file.routes.has(evidence.route) || !eligible(row.stream)) continue;
+      file.routes.add(evidence.route);
+      file.otherPages.push(row);
+    }
+  }
   return result;
 }

@@ -1,4 +1,4 @@
-#if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+#if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER) || VORTX_PROTECTED_CONTROL_TEST
 import Foundation
 import Darwin
 import os
@@ -7,11 +7,16 @@ import os
 final class ProtectedNzbControl: @unchecked Sendable {
     typealias Invoke = @convention(c) (UnsafePointer<UInt8>?, UInt32, UnsafePointer<UInt8>?, UInt32) -> UnsafeMutablePointer<CChar>?
     typealias Release = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+    typealias Recover = @Sendable (Data, Data, Data) -> Data?
+    private typealias RecoverBytes = @convention(c) (
+        UnsafePointer<UInt8>?, UInt32, UnsafePointer<UInt8>?, UInt32, UnsafePointer<UInt8>?, UInt32,
+        UnsafeMutablePointer<UInt8>?, UInt32
+    ) -> UInt32
     typealias Call = @Sendable (Data, Data) -> Data?
     typealias Current = @Sendable () -> Bool
     private typealias Object = OwnerHistoryExactJSON.Object
     private static let controlLimit = 16 * 1024
-    private static let bodyLimit = 2 * 1024 * 1024
+    static let bodyLimit = 2 * 1024 * 1024
 
     enum Failure: Error { case unavailable, invalid, expired, retired }
     enum Route: String, Sendable { case saved, addon }
@@ -59,7 +64,11 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private var submissions: [UUID: Submission] = [:]
     private static let submissionLimit = 8
 
-    init(call: Call?) { self.call = call }
+    private let recovery: Recover?
+    init(recovery: Recover? = nil, call: Call?) {
+        self.recovery = recovery
+        self.call = call
+    }
 
     deinit {
         // No submitted call can still retain this object. Teardown stays off the caller's thread.
@@ -70,6 +79,19 @@ final class ProtectedNzbControl: @unchecked Sendable {
                 _ = call(bytes, Data())
             }
         }
+    }
+
+    /// A local inventory only. A request still needs the exact versions in its launch receipt.
+    static var protectedFeatures: UInt32 {
+        guard let image = dlopen(nil, RTLD_LAZY) else { return 0 }
+        defer { dlclose(image) }
+        guard let probe = dlsym(image, "vortx_server_protected_capabilities_v1"),
+              let release = dlsym(image, "vortx_string_free") else { return 0 }
+        var feature = Dl_info(), disposer = Dl_info()
+        guard dladdr(probe, &feature) != 0, dladdr(release, &disposer) != 0,
+              feature.dli_fbase == disposer.dli_fbase else { return 0 }
+        let bits = unsafeBitCast(probe, to: (@convention(c) () -> UInt32).self)()
+        return bits <= 7 ? bits : 0
     }
 
     /// Older slices can lack the protected entry. A stripped static symbol is unavailable too.
@@ -84,6 +106,45 @@ final class ProtectedNzbControl: @unchecked Sendable {
               entry.dli_fbase == disposer.dli_fbase else { return nil }
         return ProtectedNzbControl(call: bridge(unsafeBitCast(invoke, to: Invoke.self),
                                                 release: unsafeBitCast(release, to: Release.self)))
+    }
+
+    /// The ordinary media entry cannot acquire a repair owner. All three functions must
+    /// belong to one linked image. Old slices fail before asking for any documents.
+    static func linkedRecovery() -> ProtectedNzbControl? {
+        guard protectedFeatures & 4 == 4, let image = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(image) }
+        guard let invoke = dlsym(image, "vortx_server_recovery_control_v1"),
+              let transform = dlsym(image, "vortx_server_recover_file_v1"),
+              let release = dlsym(image, "vortx_string_free") else { return nil }
+        var entry = Dl_info(), work = Dl_info(), disposer = Dl_info()
+        guard dladdr(invoke, &entry) != 0, dladdr(transform, &work) != 0, dladdr(release, &disposer) != 0,
+              entry.dli_fbase == work.dli_fbase, entry.dli_fbase == disposer.dli_fbase else { return nil }
+        let convert = unsafeBitCast(transform, to: RecoverBytes.self)
+        let recover: Recover = { control, original, parity in
+            let length = original.count
+            guard control.count <= controlLimit, (12...8_388_608).contains(length),
+                  (64...8_388_608).contains(parity.count) else { return nil }
+            var result = Data(count: length)
+            let count: UInt32 = result.withUnsafeMutableBytes { output in
+                control.withUnsafeBytes { c in
+                    original.withUnsafeBytes { a in
+                        parity.withUnsafeBytes { b in
+                            convert(c.bindMemory(to: UInt8.self).baseAddress, UInt32(c.count),
+                                    a.bindMemory(to: UInt8.self).baseAddress, UInt32(a.count),
+                                    b.bindMemory(to: UInt8.self).baseAddress, UInt32(b.count),
+                                    output.bindMemory(to: UInt8.self).baseAddress, UInt32(output.count))
+                        }
+                    }
+                }
+            }
+            guard count == length else {
+                result.resetBytes(in: 0..<length)
+                return nil
+            }
+            return result
+        }
+        return ProtectedNzbControl(recovery: recover, call: bridge(unsafeBitCast(invoke, to: Invoke.self),
+                                                                release: unsafeBitCast(release, to: Release.self)))
     }
 
     static func bridge(_ invoke: @escaping Invoke, release: @escaping Release) -> Call {
@@ -197,7 +258,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
 
     func start(home: String, isCurrent: @escaping Current) async throws -> Owner {
         let attached = try await run { [self] in
-            guard phase == .fresh, !home.isEmpty, !home.utf8.contains(0), isCurrent() else { throw Failure.unavailable }
+            guard phase == .fresh, recovery == nil, !home.isEmpty, !home.utf8.contains(0), isCurrent() else { throw Failure.unavailable }
             // A lost launch receipt cannot authorise a second launch or disclose an ID to stop.
             phase = .closed
             let challenge = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
@@ -223,6 +284,57 @@ final class ProtectedNzbControl: @unchecked Sendable {
             return try bind(runtime: identifier, expected: "0", port: port, isCurrent: isCurrent)
         }
         return try await delivered(attached)
+    }
+
+    func startRecovery(isCurrent: @escaping Current) async throws -> Owner {
+        let attached = try await run { [self] in
+            guard recovery != nil, phase == .fresh, isCurrent() else { throw Failure.unavailable }
+            phase = .closed
+            let challenge = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+            guard Self.hex(challenge, count: 64) else { throw Failure.invalid }
+            let result = try send(["op": "startRecovery", "version": 1, "challenge": challenge])
+            let identifier = try result.text("runtime")
+            guard try result.text("kind") == "launched", result["version"] == Data("1".utf8),
+                  try result.text("challenge") == challenge, Self.hex(identifier, count: 48),
+                  result["port"] == Data("0".utf8) else { throw Failure.invalid }
+            // This echoed, no-listener launch belongs to us even when its capabilities do not.
+            runtime = identifier
+            do {
+                let operations = try JSONDecoder().decode([String].self, from: result.required("operations"))
+                let caps = try Self.object(result.required("capabilities"))
+                guard result.fields.count == 7, operations.count == 8,
+                      Set(operations) == ["attach", "retire", "stop", "submit", "poll", "abandon", "cancel", "remove"],
+                      caps.fields.count == 2, caps["downloadRecovery"] == Data("1".utf8),
+                      caps["selectedGapBytes"] == Data("1".utf8) else { throw Failure.invalid }
+            } catch {
+                try? stopOnWorker(identifier)
+                throw error
+            }
+            supportsGapBytes = true
+            return try bind(runtime: identifier, expected: "0", port: 0, isCurrent: isCurrent)
+        }
+        return try await delivered(attached)
+    }
+
+    func recover(_ bound: Owner, created: Created, key: String, post: String, digest: String,
+                 requested: Int64, free: Int64, original: Data, parity: Data) async throws -> Data {
+        guard let recovery, bound.port == 0, created.reply.status == 200 else { throw Failure.invalid }
+        let control = try await run { [self] in
+            _ = try envelope("submit", bound)
+            guard let runtime, submissions[created.operation] == .sent,
+                  Self.hex(key, count: 32), Self.hex(post, count: 64), Self.hex(digest, count: 64) else {
+                throw Failure.invalid
+            }
+            return try JSONSerialization.data(withJSONObject: [
+                "version": 1, "runtime": runtime, "owner": bound.id, "key": key, "postHash": post,
+                "operationId": created.operation.uuidString.lowercased(), "sha256": digest,
+                "requestedBytes": requested, "freeBytes": free
+            ])
+        }
+        // Keep the serial command lane available to cancel or retire a busy repair.
+        guard !Task.isCancelled, bound.isCurrent(), let result = recovery(control, original, parity),
+              !Task.isCancelled, bound.isCurrent() else { throw Failure.retired }
+        return result
     }
 
     func attach(after previous: Owner, isCurrent: @escaping Current) async throws -> Owner {
@@ -346,6 +458,12 @@ final class ProtectedNzbControl: @unchecked Sendable {
             let allowed: Set<String> = ["servers", "nzbUrls", "nzbUrl", "episode", "fileIdx", "fileMustInclude", "segmentHealth"]
             guard Set(object.fields.keys).isSubset(of: allowed),
                   object["servers"] != nil, object["nzbUrls"] != nil || object["nzbUrl"] != nil else { throw Failure.invalid }
+            if recovery != nil {
+                guard bound.port == 0, route == .saved, savedEligibility == nil,
+                      requestedBytes == 0, freeBytes == nil, object["nzbUrl"] != nil, object["nzbUrls"] == nil,
+                      object["segmentHealth"] == Data("true".utf8) else { throw Failure.invalid }
+                object.set("downloadRecovery", Data("1".utf8))
+            }
             if let savedEligibility {
                 guard supportsEligibility, route == .saved, (1...16).contains(savedEligibility.count),
                       savedEligibility.contains("unmetered"), savedEligibility.contains(where: { $0 != "unmetered" }),
@@ -503,14 +621,15 @@ final class ProtectedNzbControl: @unchecked Sendable {
         try await run(cleanup: true) { [self] in try end(bound, operation: operation, key: key) }
     }
 
-    func lookup(_ bound: Owner, route: Route, request: Data) async throws -> Reply {
-        let reply = try await run { [self] in
+    func lookup(_ bound: Owner, route: Route, request: Data, isCurrent: @escaping Current = { true }) async throws -> Reply {
+        let reply = try await runChecked { [self] cancelled in
             let fields = try Self.object(request)
             guard Set(fields.fields.keys).isSubset(of: ["nzbUrls", "postHashes", "servers"]) else {
                 throw Failure.invalid
             }
             var command = try envelope("lookup", bound)
             command["route"] = route.rawValue
+            guard !cancelled(), isCurrent() else { throw Failure.retired }
             let reply = try Self.decode(send(command, body: request))
             if reply.status == 200 {
                 let body = try Object(reply.body)
@@ -523,7 +642,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             }
             return reply
         }
-        guard bound.isCurrent() else { throw Failure.retired }
+        guard bound.isCurrent(), isCurrent() else { throw Failure.retired }
         try Task.checkCancellation()
         return reply
     }
@@ -536,7 +655,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             guard Set(result.fields.keys) == ["kind", "scope"], try result.text("kind") == "forgotten",
                   try result.text("scope") == "ownerMemory" else { throw Failure.invalid }
         }
-        guard bound.isCurrent() else { throw Failure.retired }
+        guard bound.isCurrent(), isCurrent() else { throw Failure.retired }
         try Task.checkCancellation()
     }
 }

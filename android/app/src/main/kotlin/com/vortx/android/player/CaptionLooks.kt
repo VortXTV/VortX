@@ -129,6 +129,7 @@ internal data class CaptionPlacement(val textFraction: Float, val bottomPadding:
 
 internal fun SubtitleStyle.placement(
     width: Int, height: Int, hostHeight: Int, videoAspect: Float, fit: Boolean,
+    transportHeight: Int = 0,
 ): CaptionPlacement {
     if (height <= 0 || width <= 0) return CaptionPlacement(exoTextSizeFraction, 0.08f)
     val visible = minOf(height, hostHeight.takeIf { it > 0 } ?: height).toFloat()
@@ -140,7 +141,16 @@ internal fun SubtitleStyle.placement(
         CaptionPosition.RAISED -> 0.35f * picture
         CaptionPosition.TOP -> 0.92f * picture - text * 2.8f
     }
-    return CaptionPlacement(text / height, (bar + gap) / height)
+    val saved = bar + gap
+    if (transportHeight <= 0 || adjustments.position == CaptionPosition.TOP) {
+        return CaptionPlacement(text / height, saved / height)
+    }
+    // A centered subtitle surface can already end above the bottom of the player. Count that
+    // letterbox space once, leave room for two lines, and never move a raised preference down.
+    val host = hostHeight.takeIf { it > 0 } ?: height
+    val needed = transportHeight + (height - host) / 2f + text * 0.2f
+    val limit = minOf(0.48f, (height - bar - text * 2.8f) / height)
+    return CaptionPlacement(text / height, maxOf(saved / height, minOf(needed / height, limit)))
 }
 
 internal fun captionPreviewSize(fraction: Float, width: Float, height: Float): Float =

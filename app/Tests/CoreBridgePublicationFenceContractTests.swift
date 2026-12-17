@@ -65,6 +65,28 @@ private func member(_ source: String, _ marker: String) -> String {
     return String(source[start.lowerBound..<end.upperBound])
 }
 
+let episodePosition = member(bridge, "func detailEpisodePosition(")
+check(episodePosition.contains("let reader = captureNativeWatchlistTarget()")
+      && episodePosition.contains("reader.facade.episodePosition(id: id, type: type, expected: reader.binding)")
+      && episodePosition.contains("nativeWatchlistTargetIsCurrent(reader) else { return nil }")
+      && appearsBefore("return value", "ProfileStore.shared.watch[id]", in: episodePosition),
+      "native episode hints are tied to a single accepted viewer and cannot fall back to a legacy overlay")
+let cachedResume = member(bridge, "private func cachedNativeResumeSeconds(")
+let resolvedResume = member(bridge, "func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,")
+let titleResume = member(bridge, "func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget)")
+check(bridge.components(separatedBy: "if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }").count == 3
+      && !bridge.contains("nativeFacade?.cachedResumeSeconds(")
+      && cachedResume.contains("let reader = captureNativeWatchlistTarget()")
+      && cachedResume.contains("reader.facade.cachedResumeSeconds(id: id, expected: reader.binding)")
+      && appearsBefore("nativeWatchlistTargetIsCurrent(reader)",
+                       "nativePlaybackBinding(.native(reader.owner))?.0 === reader.facade", in: cachedResume)
+      && resolvedResume.contains("nativePlaybackBinding(target)?.0 === reader.facade")
+      && resolvedResume.contains("reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition)")
+      && resolvedResume.contains("nativeWatchlistTargetIsCurrent(reader)")
+      && resolvedResume.contains("else { return nil }") && !resolvedResume.contains("return 0")
+      && titleResume.contains("nativeResumeSeconds(for: meta, target: target, edition: nil) ?? 0"),
+      "both native resume previews and the player stay bound to one account, installation and profile generation")
+
 let stremioCard = source("SourcesShared/StremioConnectCard.swift")
 let accountSource = source("SourcesShared/StremioAccount.swift")
 let syncSource = source("SourcesShared/VortXSyncManager.swift")
@@ -201,7 +223,8 @@ check(nativeTarget.contains("core.captureNativePlaybackTarget()")
                 && nativeBinding.contains("sessionGeneration: nativeInstallGeneration")
                 && nativeBinding.contains("PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding)")
                 && nativeBinding.contains("nativePlaybackBinding(target)?.0 === facade")
-                && nativeBinding.contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)")
+                && member(bridge, "func reportNativeProgress(").contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition)")
+                && member(bridge, "private func nativeWatchedIntent(").contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)")
                 && appearsBefore("reportNativeProgress", "if let profileID = target.overlayProfileID", in: nativeSave)
                 && appearsBefore("nativeResumeSeconds", "ProfileStore.shared.resumeOffset", in: nativeResume),
               "native player callbacks carry account capture and bypass legacy overlay/network resume/progress")
@@ -639,15 +662,20 @@ check(watchlistTarget.contains("CredentialScopeRegistry.shared.isCurrent(capture
         && !watchlistTarget.contains("nativePlaybackBinding(target)"),
       "watchlist preparation and acknowledgement retain stable credential/session/profile ownership through unrelated busy sync")
 let rowPagination = section(bridge, from: "func loadBoardRowNextPage(engineIndex:", until: "/// Apply a catalog presentation-order change")
-check(appearsBefore("deferredBoardRowPages.insert(engineIndex); return", "boardRowPageInFlight[engineIndex] = CoreBoardPageRequest", in: rowPagination)
-        && rowPagination.contains("case .busy: deferredBoardRowPages.insert(engineIndex)")
+check(appearsBefore("deferredBoardRowPages[engineIndex] = generation", "boardRowPageInFlight[engineIndex] = CoreBoardPageRequest", in: rowPagination)
+        && rowPagination.contains("case .busy: deferredBoardRowPages[engineIndex] = generation")
         && rowPagination.contains("case .exhausted: boardRowExhausted.insert(engineIndex)")
-        && rowPagination.contains("for index in deferredBoardRowPages.sorted()")
-        && rowPagination.contains("if !boardRowPageInFlight.isEmpty || deferredBoardRowPages.contains(index) { break }")
-        && rowPagination.contains("deferredBoardRowPages.remove(index); loadBoardRowNextPage(engineIndex: index)")
+        && rowPagination.contains("for index in deferredBoardRowPages.keys.sorted()")
+        && rowPagination.contains("if !boardRowPageInFlight.isEmpty || deferredBoardRowPages[index] != nil { break }")
+        && appearsBefore("deferredBoardRowPages.removeValue(forKey: index)", "loadBoardRowNextPage(engineIndex: index, generation: generation)", in: rowPagination)
+        && rowPagination.contains("board.catalogs[engineIndex].last?.pageGeneration == generation")
+        && rowPagination.contains("index: engineIndex, expectedGeneration: generation")
         && rowPagination.contains("!board.catalogs.joined().contains(where: { $0.content?.isLoading == true })"),
       "native row pagination waits for the active range/page without a stuck latch and retries after settlement")
-check(rowPagination.contains("CoreBoardPageRequest(itemCount: itemCount, pageCount: pageCount)")
+check(rowPagination.contains("CoreBoardPageRequest(itemCount: itemCount, pageCount: pageCount,")
+        && rowPagination.contains("previousGeneration: generation")
+        && rowPagination.contains("generation: pages.last?.pageGeneration")
+        && rowPagination.contains("if case .err = pages.last?.content { continue }")
         && appearsBefore("guard request.acceptsSettlement(pageCount: pages.count", "boardRowPageInFlight[index] = nil\n            if count <= request.itemCount", in: rowPagination),
       "native row pagination ignores queued snapshots predating the appended page before retiring its latch")
 let widening = section(bridge, from: "private func widenBoardRange", until: "// MARK: Discover / Library")

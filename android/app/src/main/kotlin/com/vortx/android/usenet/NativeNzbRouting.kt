@@ -101,7 +101,7 @@ internal object NativeNzbRouting {
          * True once per TorBox account and NZB, after every route reports a covered, recoverable failure.
          */
         claimFallbackCreate: (url: String) -> Boolean = { false },
-        /** Gives back a claim the TorBox leg did not spend (its create failed, was refused, or never ran). */
+        /** Return the original pending claim if this leg never attempted a submission. */
         releaseFallbackCreate: (url: String) -> Unit = {},
         /** Why the encrypted store could not supply every enabled login, if any. */
         savedLoginBlock: UsenetLoginBlock? = null,
@@ -190,10 +190,9 @@ internal object NativeNzbRouting {
                                 providerPlayIsCurrent() && isCurrent() && claimFallbackCreate(url)) {
                                 allowCreate = true
                                 claimed = true
-                                DiagnosticsLog.log("usenet", "route=torbox one download allowed after local reason=$localReason")
                             }
-                            // Only a create TorBox acknowledged spends the claim; anything else gives it back.
                             val result = try {
+                                if (claimed) DiagnosticsLog.log("usenet", "route=torbox one download allowed after local reason=$localReason")
                                 current()
                                 cloud(allowCreate, isCurrent) { torBox(url, it) }
                             } finally { if (claimed) releaseFallbackCreate(url) }

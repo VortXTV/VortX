@@ -94,12 +94,15 @@ internal object DownloadCaptions {
         }
 
         fun keep(fileToKeep: ViewerSubtitleFile.Result.Loaded, expected: Any, current: () -> Boolean): Boolean = runCatching {
-            if (fileToKeep.format != ViewerSubtitleFile.Format.SRT || version.value !== expected ||
-                !current() || !verify()) return false
+            if (version.value !== expected || !current() || !verify()) return false
             val dir = file.parentFile ?: return false
             if (dir.canonicalFile != dir || (!dir.isDirectory && !dir.mkdir()) || dir.canonicalFile != dir) return false
             val bytes = fileToKeep.srtBytes()
             if (bytes.size !in 1..SubtitleTimingContract.VIEWER_FILE_MAX_BYTES) return false
+            // The picker can decode several formats. Replace a saved file only when its normalized
+            // text will reopen through the same bounded parser without a second transformation.
+            val reopened = ViewerSubtitleFile.load(bytes, "Saved.srt") as? ViewerSubtitleFile.Result.Loaded ?: return false
+            if (reopened.format != ViewerSubtitleFile.Format.SRT || !reopened.srtBytes().contentEquals(bytes)) return false
             val temp = File(dir, file.name + ".pending")
             if (!temp.createNewFile()) return false
             try {

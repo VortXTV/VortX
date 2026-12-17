@@ -6,9 +6,11 @@ import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.model.Catalog
 import com.vortx.android.ui.UiState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 /** Stable route identity for a full-grid view of an already-published Home catalog. */
@@ -27,32 +29,38 @@ class HomeCatalogBrowseViewModel(
     val state: StateFlow<UiState<Catalog>> = _state.asStateFlow()
     private var current: Catalog? = null
 
-    init {
-        viewModelScope.launch {
-            repo.homeUpdates().collect { update ->
+    private var observer: Job? = null
+
+    init { observeBoard() }
+
+    private fun observeBoard() {
+        observer?.cancel()
+        observer = viewModelScope.launch {
+            repo.homeUpdates().catch {
+                current = null
+                _state.value = UiState.Error("Couldn’t load this catalog.")
+            }.collect { update ->
                 val catalog = update.rows.firstOrNull { it.id == target.id }
                 if (catalog != null) {
                     current = catalog
                     _state.value = UiState.Success(catalog)
                 } else if (update.authoritative) {
+                    current = null
                     _state.value = UiState.Error("${target.title} is no longer available.")
                 }
             }
         }
     }
 
-    fun retry() = reloadBoard()
+    fun retry() {
+        if (current != null) return loadNextPage()
+        _state.value = UiState.Loading
+        observeBoard()
+    }
 
     fun loadNextPage() {
         val catalog = current ?: return
         viewModelScope.launch { repo.loadHomeRowNextPage(catalog) }
-    }
-
-    private fun reloadBoard() {
-        viewModelScope.launch {
-            _state.value = UiState.Loading
-            repo.loadMoreHomeRows()
-        }
     }
 
     class Creator(

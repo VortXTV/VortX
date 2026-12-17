@@ -73,6 +73,29 @@ class SourceTitleMatchTest {
     }
 
     @Test
+    fun `archive notices do not suppress the normal all-missed fallback`() {
+        val context = SourceListModel.Context(
+            prefs = SourcePrefsSnapshot.DEFAULT, titleMatch = SourceTitleMatch.Target("Example Movie", year = 2024),
+            titleMatchThreshold = 90,
+        )
+        val archive = EngineState.parseStreamGroups("""{"streams":[{"content":{"type":"Ready","content":[
+            {"rarUrls":[["opaque",4]]}]}}]}""").single().streams.single()
+        val other = stream("other", title = "Different.Film.2024.1080p.mkv").copy(url = "https://fixture.invalid/other.mp4")
+        val exact = stream("exact", title = "Example.Movie.2024.1080p.mkv").copy(url = "https://fixture.invalid/exact.mp4")
+        for (rows in listOf(listOf(other, archive), listOf(archive, other))) {
+            val groups = listOf(StreamGroup("A", rows))
+            val restored = SourceListModel.displayGroups(groups, context)
+            assertEquals(rows, restored.flatMap { it.streams })
+            assertEquals(other, StreamRanking.best(restored))
+            val matched = SourceListModel.displayGroups(groups + StreamGroup("B", listOf(exact)), context)
+            assertEquals(listOf(archive, exact), matched.flatMap { it.streams })
+            assertEquals(exact, StreamRanking.best(matched))
+        }
+        val split = listOf(StreamGroup("A", listOf(archive)), StreamGroup("B", listOf(other)))
+        assertEquals(split, SourceListModel.displayGroups(split, context))
+    }
+
+    @Test
     fun `only offered thresholds and plausible years are read`() {
         assertEquals(70, SourceTitleMatchThreshold.admitted(70))
         assertEquals(null, SourceTitleMatchThreshold.admitted(65))

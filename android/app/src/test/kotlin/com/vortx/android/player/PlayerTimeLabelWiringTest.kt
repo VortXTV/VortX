@@ -124,7 +124,7 @@ class PlayerTimeLabelWiringTest {
         listOf("setMode(appContext,", "setShowClock(appContext,", "setHoldSpeed(appContext,").forEach {
             assertTrue("phone writes $it", phoneSettings.contains("PlayerTimeLabelSettings.$it"))
         }
-        assertTrue(phoneSettings.contains("PlayerTimeChrome.holdSpeedOptions()"))
+        assertTrue(phoneSettings.contains("PlayerTimeChrome.holdSpeedOptions(playerTimeWords())"))
         assertTrue(tvSettings.contains("PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false)"))
         assertTrue(tvSettings.contains("TvPlayerTimeLabelChoice("))
         assertTrue(tvSettings.contains("PlayerTimeLabelSettings.setShowClock(appContext, next)"))

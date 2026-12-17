@@ -6,6 +6,7 @@ import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -18,10 +19,17 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private fun refused(): Nothing = throw IOException("Next video unavailable")
+private const val MAX_URL_BYTES = 32 * 1024
+
+private fun String.requireBoundedURL(): String {
+    if (length > MAX_URL_BYTES || toByteArray().size > MAX_URL_BYTES) refused()
+    return this
+}
 
 /** One cancellable set of reads for one selected video. No cookies, ambient proxy, disk cache or auth. */
 internal class NextVideoRequests(
@@ -54,8 +62,10 @@ internal class NextVideoRequests(
     }
 
     fun <T> fetch(url: HttpUrl, low: Long, end: Long, condition: String?, deadline: Long?,
+                  playback: NextVideoBuffer? = null,
                   receive: (Response) -> T): T {
         checkCurrent()
+        url.toString().requireBoundedURL()
         val host = url.host.trimEnd('.')
         if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null ||
             host.isEmpty() || host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
@@ -66,7 +76,8 @@ internal class NextVideoRequests(
             .header("Range", "bytes=$low-${end - 1}").header("Accept-Encoding", "identity")
             .tag(Send::class.java, Send(::admitRequest))
         if (condition != null) request.header("If-Range", condition)
-        val call = client.newCall(request.build())
+        val selected = request.build()
+        val call = client.newCall(selected)
         if (deadline != null) {
             if (deadline - System.nanoTime() <= 0) refused()
             call.timeout().deadlineNanoTime(deadline)
@@ -75,18 +86,63 @@ internal class NextVideoRequests(
             if (closed) refused()
             calls.add(call)
         }
+        val transfer = Transfer(call, playback)
         try {
+            checkCurrent()
+            reserve(transfer)
             admitRequest()
             return call.execute().use { response ->
+                if (call.isCanceled()) refused()
                 admitRequest()
-                receive(response)
+                val actual = response.request
+                if (actual.url != selected.url || actual.method != "GET" || response.priorResponse != null ||
+                    actual.header("Cookie") != null || actual.header("Authorization") != null ||
+                    actual.headers("Range") != selected.headers("Range") ||
+                    actual.headers("If-Range") != selected.headers("If-Range") ||
+                    actual.headers("Accept-Encoding") != selected.headers("Accept-Encoding")) refused()
+                receive(response).also { if (call.isCanceled()) refused() }
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            refused()
         } finally {
+            synchronized(active) { active.remove(transfer) }
+            transfer.finished.countDown()
             synchronized(calls) { calls.remove(call) }
         }
     }
 
     companion object {
+        private class Transfer(val call: Call, val playback: NextVideoBuffer?) {
+            val finished = CountDownLatch(1)
+            var retiring = false
+        }
+        private val active = linkedSetOf<Transfer>()
+
+        // Count actual upstream reads, including pending openings across mounts. Never
+        // let preparation displace playback, or an urgent seek cut off another player.
+        private fun reserve(next: Transfer) {
+            val victim = synchronized(active) {
+                if (next.call.isCanceled()) refused()
+                if (active.size < 4) {
+                    active.add(next)
+                    return
+                }
+                val file = next.playback ?: refused()
+                val previous = active.firstOrNull { !it.retiring && it.playback == null }
+                    ?: active.firstOrNull { !it.retiring && it.playback === file } ?: refused()
+                previous.retiring = true
+                previous
+            }
+            victim.call.cancel()
+            // The range worker waits for socket cleanup outside both owner and budget locks.
+            if (!victim.finished.await(1, TimeUnit.SECONDS)) refused()
+            synchronized(active) {
+                if (active.size >= 4 || next.call.isCanceled()) refused()
+                active.add(next)
+            }
+        }
+
         // Network interceptors run after DNS and TLS. Recheck the same viewer at the wire, and
         // never replay a resolver with account side effects, including a 503 with Retry-After: 0.
         internal val beforeSend = Interceptor { chain ->
@@ -140,7 +196,7 @@ internal class NextVideoBuffer private constructor(
         val gap = maxOf(start, low)
         val limit = minOf(end, suffixStart)
         if (gap < limit) {
-            reader.fetch(delivery, gap, limit, file.validator, null) { response ->
+            reader.fetch(delivery, gap, limit, file.validator, null, playback = this) { response ->
                 // A cancelled seek or transient network error may be retried. A different entity,
                 // ignored If-Range or expired delivery must never restart on a stale cached opening.
                 try {
@@ -214,8 +270,10 @@ internal class NextVideoBuffer private constructor(
         }
 
         private fun entity(response: Response, low: Long, end: Long): Entity = with(response) {
-            if (code != 206 || !field("Content-Encoding").orEmpty().ifEmpty { "identity" }.equals("identity", true) ||
-                !PreparedTransportPolicy.acceptsContentType(field("Content-Type")) || field("Transfer-Encoding") != null) refused()
+            val media = field("Content-Type")?.toMediaTypeOrNull() ?: refused()
+            if (code != 206 || !(field("Content-Encoding") ?: "identity").equals("identity", true) ||
+                !(media.type == "video" || (media.type == "application" && media.subtype == "octet-stream")) ||
+                field("Transfer-Encoding") != null) refused()
             val range = field("Content-Range") ?: refused()
             val length = range.substringAfterLast('/').toLongOrNull()?.takeIf { it > low } ?: refused()
             val upper = minOf(length, end)
@@ -252,13 +310,16 @@ internal class NextVideoBuffer private constructor(
         fun load(requests: NextVideoRequests, source: String, expectedSize: Long?,
                  headBytes: Int = HEAD, tailBytes: Int = TAIL): NextVideoBuffer {
             if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
-            var url = source.toHttpUrlOrNull() ?: refused()
+            var url = source.requireBoundedURL().toHttpUrlOrNull() ?: refused()
             val seen = mutableSetOf<HttpUrl>()
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
             while (seen.size <= 3 && seen.add(url)) {
                 val opening = requests.fetch(url, 0, headBytes.toLong(), null, deadline) { response ->
                     if (response.code in listOf(301, 302, 303, 307, 308)) {
-                        url = url.resolve(response.field("Location") ?: refused()) ?: refused()
+                        val location = response.field("Location")?.requireBoundedURL() ?: refused()
+                        // Decline folded Location fields without rewriting signed commas.
+                        if (", " in location || ",\t" in location) refused()
+                        url = url.resolve(location) ?: refused()
                         return@fetch null
                     }
                     val file = entity(response, 0, headBytes.toLong())

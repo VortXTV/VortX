@@ -72,6 +72,25 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
 @main enum VortxNativeBridgeTests {
     static func check(_ value: Bool) { precondition(value) }
     static func main() async throws {
+        let controls = String((0...31).compactMap(UnicodeScalar.init).map(Character.init))
+        let strange = "\"\\/\n\t\u{2028}\u{2029}é\u{301}字幕🎧" + controls
+        let extremes = VortxJSON.array([.integer(.min), .integer(.max), .unsigned(.max), .bool(true), .bool(false), .null])
+        var nested = VortxJSON.string(strange)
+        for _ in 0..<65 { nested = .array([nested]) }
+        for value in [extremes, nested, .object([:]), .array([]), .string(""), .string(strange),
+                      .object([strange: .array([.number(0.0), .number(-0.0), .number(1.25), .number(1e-33)])]),
+                      .array([.string(strange), .number(4.25), .number(-0.0)]),
+                      .object(["streams": .array([.object(["url": .string("https://example.invalid/a/b")]), extremes])])] {
+            var budget = VortxResourceContentBudget()
+            let referenceBytes = try JSONEncoder().encode(value).count
+            check(try budget.claim(value))
+            check(budget.usedBytes == referenceBytes)
+        }
+        var invalidBudget = VortxResourceContentBudget()
+        do {
+            _ = try invalidBudget.claim(.array([.null, .number(.infinity)]))
+            preconditionFailure("A non-finite number cannot be encoded")
+        } catch is EncodingError { check(invalidBudget.usedBytes == 0) }
         var streamBudget = VortxResourceContentBudget(), metaBudget = VortxResourceContentBudget()
         let large: VortxJSON = .object(["streams": .array([.object(["description": .string(String(repeating: "x", count: 8_388_608 - 1024))])])])
         for _ in 0..<4 { check(try streamBudget.claim(large)) } // preserve near8MiB individual providers

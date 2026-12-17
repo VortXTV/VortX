@@ -20,6 +20,7 @@ internal object TraktPersonal {
     object Saved : Result
     object Removed : Result
     object Unavailable : Result
+    class Rating(val score: Int) : Result
     class Lists(val entries: List<PersonalList>) : Result
     class Titles(val entries: List<Entry>, val more: Boolean) : Result
     class Entry(val name: String, val series: Boolean)
@@ -76,7 +77,8 @@ internal object TraktPersonal {
 
     private const val MOVIE_PLAYBACK = "/sync/playback/movies?extended=full"
     private const val EPISODE_PLAYBACK = "/sync/playback/episodes?extended=full"
-    class Pause(val positionMs: Long, val pausedAt: java.time.Instant) : Result
+    class Pause(val positionMs: Long, val pausedAt: java.time.Instant, val playbackId: Long? = null,
+                val progress: String? = null) : Result
 
     class Title(private val bucket: String, private val imdb: String?, private val tmdb: Int?) {
         /** Trakt records a percentage for a title, never an edition-bound file position. */
@@ -87,7 +89,8 @@ internal object TraktPersonal {
             if (!series && (season != null || episode != null)) return null
             return Request(if (series) EPISODE_PLAYBACK else MOVIE_PLAYBACK) { status, bytes ->
                 require(status == 200)
-                val match = OHJson.array(bytes).map(::playbackRow).singleOrNull { row ->
+                val rows = OHJson.array(bytes).map(::playbackRow)
+                val match = rows.singleOrNull { row ->
                     val ids = row.obj(if (series) "show" else "movie").obj("ids")
                     val sameTitle = if (imdb != null) ids["imdb"]?.let { OHJson.utf8(it) != "null" && OHJson.text(it) == imdb } == true
                     else ids["tmdb"]?.let { OHJson.utf8(it) != "null" && OHJson.integer(it) == tmdb?.toLong() } == true
@@ -104,13 +107,35 @@ internal object TraktPersonal {
                 require(position in 1L until durationMs)
                 val pausedAt = match.text("paused_at")
                 require(pausedAt.length in 20..40)
-                Pause(position, java.time.Instant.ofEpochMilli(java.time.Instant.parse(pausedAt).toEpochMilli()))
+                // Older responses still offer a one-time seek, but cannot be recognised as the same pause later.
+                fun pauseId(row: OHJson.Obj) = row["id"]?.let { runCatching { OHJson.integer(it) }.getOrNull() }
+                val playbackId = pauseId(match)?.takeIf { id -> id > 0 && rows.count { pauseId(it) == id } == 1 }
+                val instant = java.time.Instant.parse(pausedAt).also { it.toEpochMilli() }
+                Pause(position, instant, playbackId, percent.stripTrailingZeros().toPlainString())
             }
         }
 
         private fun playbackRow(raw: ByteArray) = OHJson.Obj(raw).also { row ->
             if (bucket == "shows") require(row.text("type") == "episode" && "movie" !in row.keys)
             else require(row.text("type") == "movie" && "show" !in row.keys && "episode" !in row.keys)
+        }
+
+        /** Read one exact title from the existing ratings response. Absence cannot prove removal. */
+        fun rating() = Request("/sync/ratings") { status, bytes ->
+            require(status == 200)
+            val type = if (bucket == "shows") "show" else "movie"
+            val match = OHJson.array(bytes).asSequence().map { OHJson.Obj(it) }.singleOrNull { row ->
+                if (row.text("type") != type) return@singleOrNull false
+                require("episode" !in row.keys && "season" !in row.keys &&
+                    (if (type == "show") "movie" else "show") !in row.keys)
+                val ids = row.obj(type).obj("ids")
+                val id = ids[if (imdb != null) "imdb" else "tmdb"] ?: return@singleOrNull false
+                if (OHJson.utf8(id) == "null") return@singleOrNull false
+                if (imdb != null) OHJson.text(id) == imdb else OHJson.integer(id) == tmdb?.toLong()
+            } ?: return@Request Unavailable
+            val score = OHJson.integer(match.raw("rating"))
+            require(score in 1L..10L)
+            Rating(score.toInt())
         }
 
         fun rate(score: Int) = if (score in 1..10) submit(score) else null
@@ -153,6 +178,7 @@ internal object TraktPersonal {
         init {
             if (body != null) require(path == "/sync/ratings" || path == "/sync/ratings/remove")
             else require(path == MOVIE_PLAYBACK || path == EPISODE_PLAYBACK || path == "/users/me/lists" ||
+                path == "/sync/ratings" ||
                 path.matches(Regex("/users/me/lists/[1-9][0-9]*/items/movie,show[?]page=[1-9][0-9]*&limit=$PAGE_SIZE")))
         }
 

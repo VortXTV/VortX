@@ -10,6 +10,8 @@
 // profile uses the same key in every account, so sign-out and another account adopting the browser forget it all
 // (account.ts), and a deleted profile's memory goes with it (profiles.ts).
 
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import type Hls from "hls.js";
 import type { MetaItem, Video } from "./types";
 
 /** Add-ons label live content in several ways; exact tokens, any case (Apple `LiveTypes`). */
@@ -28,10 +30,20 @@ export interface LiveGuideChannel {
   logo?: string;
   /** The add-on's manifest address, so the guide can ask that add-on for the channel's schedule. */
   addonBase: string;
+  /** Opaque station identity. Only an unambiguous listing has a legacy alias. */
+  stationKey: string;
+  legacyKey?: string;
 }
 
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
-export type LiveChannelLookup = (step: -1 | 1) => { label: string; open(): void } | undefined;
+export interface LiveChannelLookup {
+  (step: -1 | 1): { label: string; open(): void } | undefined;
+  /** The route alone is never authority to query a provider. */
+  accepts?: (stationKey: string, transport: string) => boolean;
+  allowsSharedSources?: boolean;
+  confirmPlayback?: () => void;
+  programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
+}
 
 export interface LiveGuideProgramme {
   id: string;
@@ -64,24 +76,94 @@ export function channelKey(type: string, id: string): string {
   return `${type}|${id}`;
 }
 
-export function keyOf(channel: { type: string; id: string }): string {
-  return channelKey(channel.type, channel.id);
+export function keyOf(channel: { type: string; id: string; stationKey?: string }): string {
+  return channel.stationKey ?? channelKey(channel.type, channel.id);
 }
 
 export function isOn(programme: LiveGuideProgramme, now: number): boolean {
   return programme.start <= now && now < programme.end;
 }
 
+/** The last programme's estimated length never authorises a restart. */
+export function restartProgramme(list: LiveGuideProgramme[], channelID: string, now: number): LiveGuideProgramme | undefined {
+  const current = list.filter(row => isOn(row, now));
+  const show = current[0];
+  if (current.length !== 1 || typeof show.id !== "string" || !show.id || show.id.trim() !== show.id ||
+      show.id === channelID || show.id.toLowerCase() === "null" || show.start <= 0 || show.start % 1000 !== 0 ||
+      show.end % 1000 !== 0 || list.filter(row => row.id === show.id).length !== 1 ||
+      list.filter(row => row.start === show.end).length !== 1) return;
+  return show;
+}
+
+export function restartOffset(show: LiveGuideProgramme, first: number, edge: number, now: number): number | undefined {
+  if (![first, edge, now].every(Number.isFinite) || !isOn(show, now) || first <= 0 || first > show.start ||
+      edge - show.start < 1000 || now < edge || now - edge > 30_000) return;
+  return (show.start - first) / 1000;
+}
+
+/** Read only the media element that already has access. A playlist time alone cannot prove a seek. */
+export function liveDVR(video: HTMLVideoElement, hls: Hls | null, show: LiveGuideProgramme | null, now: number):
+  { restart: number | undefined; live: number } | undefined {
+  const ranges = video.seekable;
+  if (video.readyState < 2 || video.seeking || video.ended || video.error || video.mediaKeys ||
+      (video.remote && video.remote.state !== "disconnected") ||
+      (video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless ||
+      ranges?.length !== 1) return;
+  let first = ranges.start(0);
+  let edge = ranges.end(0);
+  let origin: number;
+  if (hls) {
+    const details = hls.latestLevelDetails;
+    if (!details?.live || !details.fragments.length) return;
+    const head = details.fragments[0];
+    if (head.programDateTime == null) return;
+    origin = head.programDateTime - head.start * 1000;
+    let cursor = head.start;
+    for (const fragment of details.fragments) {
+      if (fragment.cc !== head.cc || fragment.gap || fragment.encrypted || fragment.programDateTime == null ||
+          !Number.isFinite(fragment.programDateTime) || !(fragment.duration > 0) ||
+          Math.abs(fragment.start - cursor) > 0.1 ||
+          Math.abs(fragment.programDateTime - origin - fragment.start * 1000) > 100) return;
+      cursor = fragment.start + fragment.duration;
+    }
+    first = Math.max(first, head.start);
+    edge = Math.min(edge, cursor);
+  } else {
+    const start = (video as HTMLVideoElement & { getStartDate?(): Date }).getStartDate?.();
+    if (video.duration !== Infinity || !start) return;
+    origin = start.getTime();
+  }
+  const last = origin + edge * 1000;
+  const live = hls?.liveSyncPosition ?? edge - 3;
+  if (![origin, first, edge, now, live, video.currentTime].every(Number.isFinite) ||
+      first < 0 || live < first || live >= edge || now < last || now - last > 30_000 ||
+      video.currentTime < first || video.currentTime > edge) return;
+  const offset = show ? restartOffset(show, origin + first * 1000, last, now) : undefined;
+  return { restart: offset === undefined ? undefined : first + offset, live };
+}
+
 /** Unique channels from each live catalog's items, in catalog order. */
 export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[]): LiveGuideChannel[] {
   const seen = new Set<string>();
   const result: LiveGuideChannel[] = [];
+  const legacy = new Map<string, LiveGuideChannel>();
   for (const group of groups) {
     for (const item of group.items) {
-      const key = channelKey(item.type, item.id);
+      if (typeof item.type !== "string" || typeof item.id !== "string") continue;
+      const key = JSON.stringify([group.addonBase, item.type, item.id]);
       if (seen.has(key)) continue;
       seen.add(key);
-      result.push({ id: item.id, type: item.type, name: item.name ?? "", logo: item.logo ?? item.poster, addonBase: group.addonBase });
+      const stationKey = "station." + canonicalJSONHashSync(key);
+      const channel: LiveGuideChannel = { id: item.id, type: item.type, name: item.name ?? "",
+        logo: item.logo ?? item.poster, addonBase: group.addonBase, stationKey };
+      const oldKey = channelKey(item.type, item.id);
+      const prior = legacy.get(oldKey);
+      if (prior) delete prior.legacyKey;
+      else {
+        legacy.set(oldKey, channel);
+        channel.legacyKey = oldKey;
+      }
+      result.push(channel);
     }
   }
   return result;
@@ -155,7 +237,7 @@ export function marks(window: LiveGuideWindow): number[] {
 }
 
 /** `<add-on>/meta/<type>/<id>.json` beside the manifest, or null when the address is not a manifest URL. */
-export function metaUrl(channel: LiveGuideChannel): string | null {
+export function metaUrl(channel: Pick<LiveGuideChannel, "type" | "id" | "addonBase">): string | null {
   const suffix = "manifest.json";
   if (!channel.addonBase.endsWith(`/${suffix}`)) return null;
   const base = channel.addonBase.slice(0, -suffix.length);
@@ -189,10 +271,13 @@ export const LiveLibraryPolicy = {
   },
 
   /** The channels for these keys that are listed right now, in the keys' order. */
-  channels<T extends { type: string; id: string }>(keys: readonly string[], channels: readonly T[]): T[] {
+  channels<T extends { type: string; id: string; legacyKey?: string }>(keys: readonly string[], channels: readonly T[]): T[] {
     const byKey = new Map<string, T>();
-    for (const channel of channels) if (!byKey.has(keyOf(channel))) byKey.set(keyOf(channel), channel);
-    return keys.flatMap((key) => byKey.get(key) ?? []);
+    for (const channel of channels) {
+      if (!byKey.has(keyOf(channel))) byKey.set(keyOf(channel), channel);
+      if (channel.legacyKey) byKey.set(channel.legacyKey, channel);
+    }
+    return [...new Set(keys.flatMap(key => byKey.get(key) ?? []))];
   },
 };
 
@@ -454,17 +539,19 @@ export class LivePrefs {
     return this.favourites.includes(key);
   }
 
-  toggleFavourite(key: string): void {
+  toggleFavourite(key: string, legacyKey?: string): void {
     this.current();
-    this.favourites = LiveLibraryPolicy.toggled(key, this.favourites);
+    this.favourites = legacyKey && this.favourites.includes(legacyKey)
+      ? this.favourites.filter(value => value !== key && value !== legacyKey)
+      : LiveLibraryPolicy.toggled(key, this.favourites);
     this.write(LIVE_FAVOURITES_KEY, this.favourites.length ? JSON.stringify(this.favourites) : null);
     this.changed();
   }
 
-  /** Files a channel the viewer just opened in the recents. */
-  recordOpened(key: string): void {
+  /** Remember a confirmed station visit for this viewer. */
+  recordOpened(key: string, legacyKey?: string): void {
     this.current();
-    const recents = LiveLibraryPolicy.opened(key, this.recents);
+    const recents = LiveLibraryPolicy.opened(key, this.recents.filter(k => k !== legacyKey));
     if (recents.join("\n") === this.recents.join("\n")) return;
     this.recents = recents;
     this.write(LIVE_RECENTS_KEY, JSON.stringify(recents));

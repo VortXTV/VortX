@@ -130,12 +130,16 @@ object PlayerTimeLabel {
     }
 
     // Android supplies its current resources. The pure overloads retain the shared English vectors.
-    internal class Words(val template: (String) -> String, val unit: (Long, String) -> String) {
+    internal class Words(
+        val template: (String) -> String,
+        val decimalSeparator: Char = '.',
+        val unit: (Long, String) -> String,
+    ) {
         fun fill(key: String, placeholder: String, value: String): String =
             template(key).replace("{$placeholder}", value)
     }
 
-    private val english = Words({ COPY.getValue(it) }) { count, word ->
+    internal val english = Words({ COPY.getValue(it) }) { count, word ->
         "$count $word" + if (count == 1L) "" else "s"
     }
 
@@ -264,7 +268,7 @@ object PlayerTimeLabel {
     fun holdPill(speed: Double): SpokenText = holdPill(speed, english)
 
     internal fun holdPill(speed: Double, words: Words): SpokenText {
-        val s = speedText(speed)
+        val s = speedText(speed).replace('.', words.decimalSeparator)
         return SpokenText(words.fill("HOLD_PILL", "s", s), words.fill("HOLD_PILL_A11Y", "s", s))
     }
 

@@ -11,6 +11,28 @@ class PlayerChapterSkipTest {
         MpvChapter("ED", 1290.0), MpvChapter("Preview", 1385.0),
     )
 
+    @Test fun onlyKnownStoryEndsAreClampedAndExactReleasesNeedPositiveEvidence() {
+        fun boundary(end: Double?) =
+            SegmentResolver.timeline(listOf(SegmentCandidate.story(94.0, end, Source.CROWD_API)), 100.0).protectedUntil
+        assertEquals(100.0, boundary(101.0), 0.0)
+        assertEquals(Double.POSITIVE_INFINITY, boundary(null), 0.0)
+        for (score in listOf(-0.1, 0.0, 0.01)) {
+            val cue = SegmentCandidate(Kind.INTRO, 1.0, 25.0, Source.CROWD_API, score, releaseMatched = true)
+            assertEquals(score <= 0, SegmentResolver.resolve(listOf(cue), 100.0).single().manualOnly)
+        }
+    }
+
+    @Test fun onlyStoryStemsAcceptASingleIndexFromOneThroughNinetyNine() {
+        fun candidates(label: String) = SkipSegments.chapterCandidates(listOf(MpvChapter(label, 85.0)), 100.0)
+        for (label in listOf("Mid-Credit", "Mid-Credit 2", "Post-Credits Scene 1", "Stinger 99", "彩蛋 9")) {
+            assertNull(label, candidates(label).single().kind)
+        }
+        for (label in listOf("Stinger 0", "Stinger 01", "Stinger 100", "Stinger1", "Stinger 4 2",
+            "Post credits scene of the year", "Ending 2", "Preview 3", "Intro 1", "Main 99")) {
+            assertTrue(label, candidates(label).isEmpty())
+        }
+    }
+
     @Test fun timingComesFromTheMountedEpisodeEvenWithoutAnOnlineMatch() {
         for ((intro, scene) in listOf(25.5 to 115.5, 148.0 to 227.0)) {
             val segments = SegmentResolver.resolve(emptyList(), 1400.0, chapters(intro, scene))
@@ -42,7 +64,7 @@ class PlayerChapterSkipTest {
         val otherCut = across.copy(start = 180.0, end = 260.0)
         assertEquals(1, SegmentResolver.resolve(split + otherCut, 1400.0).count { it.kind == Kind.INTRO })
         assertEquals(125.0,
-            SegmentResolver.resolve(split + across.copy(start = 40.0, end = 125.0), 1400.0)[1].end, 0.0)
+            SegmentResolver.resolve(split + across.copy(start = 40.0, end = 125.0, releaseMatched = true), 1400.0)[1].end, 0.0)
     }
 
     @Test fun chapterNamesDoNotTurnOrdinaryScenesIntoSkipButtons() {
@@ -61,5 +83,46 @@ class PlayerChapterSkipTest {
         assertNull(SkipSegments.manualTarget(active, 25500, Kind.RECAP))
         assertNull(SkipSegments.manualTarget(active, 118300, Kind.INTRO))
         assertNull(SkipSegments.manualTarget(emptyList(), 40000, Kind.INTRO))
+    }
+
+    @Test fun chainedOverlapsKeepObservedBoundariesInEveryOrder() {
+        val chain = listOf(10.0, 18.0, 26.0).map { SegmentCandidate(Kind.INTRO, it, it + 10, Source.CHAPTER, 0.8) }
+        for (order in listOf("012", "021", "102", "120", "201", "210")) {
+            assertEquals(order, listOf(10.0, 26.0),
+                SegmentResolver.resolve(order.map { chain[it.digitToInt()] }, 100.0).map { it.start })
+        }
+    }
+
+    @Test fun clipsAtStoriesWithoutInventingAnotherSkippableTail() {
+        val credits = SegmentCandidate(Kind.CREDITS, 68.0, 100.0, Source.CROWD_API, 0.95)
+        val file = listOf(MpvChapter("Post-credits scene", 78.125), MpvChapter("Crédits", 83.0),
+            MpvChapter("Mid Credits Scene", 94.0), MpvChapter("Ending a friendship", 96.0))
+        val segments = SegmentResolver.resolve(listOf(credits), 100.0, file)
+        assertEquals(listOf(SkipSegment(Kind.CREDITS, 68.0, 78.125, manualOnly = true), SkipSegment(Kind.CREDITS, 83.0, 94.0)), segments)
+        assertEquals(78.125, SkipSegments.manualTarget(segments, 69000, Kind.CREDITS)!!.end, 0.0)
+        assertNull(SkipSegments.manualTarget(segments, 78125, Kind.CREDITS))
+    }
+
+    @Test fun aShortSourceInTheNormalEndToleranceCannotCompleteAcrossAStory() {
+        for (end in listOf(1498.0, Double.POSITIVE_INFINITY)) {
+            val timeline = SegmentResolver.timeline(listOf(SegmentCandidate.story(1480.0, end, Source.CHAPTER)), 1500.0)
+            assertTrue(timeline.endsBeforeStory(1_490_000L, 1_500_000L))
+            assertTrue(!timeline.endsBeforeStory(1_499_500L, 1_500_000L))
+        }
+        val after = SegmentResolver.timeline(listOf(SegmentCandidate.story(1480.0, 1490.0, Source.CHAPTER)), 1500.0)
+        assertTrue(!after.endsBeforeStory(1_490_000L, 1_500_000L))
+        assertTrue(!SegmentResolver.timeline(emptyList(), 1500.0).endsBeforeStory(1_490_000L, 1_500_000L))
+    }
+
+    @Test fun aLateDurationRevisionRetiresOldButtonsWithoutCompletingAcrossUnresolvedTiming() {
+        val first = SegmentResolver.timeline(listOf(
+            SegmentCandidate(Kind.CREDITS, 1300.0, 1500.0, Source.CROWD_API, 0.9, releaseMatched = true),
+            SegmentCandidate.story(1480.0, 1498.0, Source.CROWD_API)), 1500.0)
+        assertTrue(first.endsBeforeStory(1_490_000L, 1_500_000L))
+        val fresh = SegmentResolver.timeline(emptyList(), 1500.001)
+        assertTrue(fresh.segments.isEmpty())
+        assertTrue(fresh.endsBeforeStory(1_490_000L, 1_500_001L, pending = true))
+        assertTrue(!fresh.endsBeforeStory(1_499_500L, 1_500_001L, pending = true))
+        assertTrue(!fresh.endsBeforeStory(1_490_000L, 1_500_001L, pending = false))
     }
 }

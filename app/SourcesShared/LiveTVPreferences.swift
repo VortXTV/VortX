@@ -8,18 +8,13 @@ import Foundation
 /// adopts the device, at launch and when a profile is deleted (`DevicePlaybackMemory`). Android
 /// `LiveTVPreferences.kt` and the web `liveGuide.ts` implement the same rules, keys and stored shapes.
 
-/// A channel's identity across the Live screens: the add-on type and id joined like the guide's de-duplication,
-/// so the same channel listed by two catalogs is one favourite.
-enum LiveChannelKey {
-    static func make(type: String, id: String) -> String { "\(type)|\(id)" }
-}
-
 extension LiveGuideChannel {
-    var key: String { LiveChannelKey.make(type: type, id: id) }
+    var key: String { stationKey }
+    func matches(_ saved: String) -> Bool { saved == key || saved == legacyKey }
 }
 
 enum LiveTVLibraryPolicy {
-    /// How many recently opened channels are remembered.
+    /// How many recently played stations are remembered.
     static let recentLimit = 10
     /// A ceiling so a runaway list never bloats the defaults; far above any real favourites list.
     static let favouriteLimit = 500
@@ -35,15 +30,27 @@ enum LiveTVLibraryPolicy {
         Array(([key] + recents.filter { $0 != key }).prefix(recentLimit))
     }
 
-    /// The channel opened before the latest one, which is what a previous-channel button flips back to.
+    /// The channel played before the latest one, which is what a previous-channel button flips back to.
     static func previous(in recents: [String]) -> String? {
         recents.count >= 2 ? recents[1] : nil
     }
 
     /// The channels for saved keys, in the saved order, skipping channels no longer listed by any add-on.
     static func channels(for keys: [String], in channels: [LiveGuideChannel]) -> [LiveGuideChannel] {
-        let byKey = Dictionary(channels.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
-        return keys.compactMap { byKey[$0] }
+        var byKey: [String: LiveGuideChannel] = [:]
+        var ambiguous = Set<String>()
+        for channel in channels {
+            byKey[channel.key] = channel
+            if let legacy = channel.legacyKey {
+                if let previous = byKey[legacy], previous.key != channel.key { ambiguous.insert(legacy) }
+                byKey[legacy] = channel
+            }
+        }
+        var seen = Set<String>()
+        return keys.compactMap { key in
+            guard !ambiguous.contains(key), let channel = byKey[key], seen.insert(channel.key).inserted else { return nil }
+            return channel
+        }
     }
 }
 
@@ -237,6 +244,13 @@ final class LiveTVPreferences: ObservableObject {
     /// Each list is saved under `<key>.<profile id>`; the account boundary forgets every profile's by these.
     static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey].map { $0 + "." }
 
+    struct Visit {
+        fileprivate let id = UUID()
+        fileprivate let channel: LiveGuideChannel
+    }
+
+    private var pendingVisit: UUID?
+    private(set) var binding = UUID()
     @Published private(set) var profileID: String
     @Published private(set) var favourites: [String] = []
     @Published private(set) var recents: [String] = []
@@ -267,13 +281,42 @@ final class LiveTVPreferences: ObservableObject {
 
     func isFavourite(_ key: String) -> Bool { favourites.contains(key) }
 
-    func toggleFavourite(_ key: String) {
-        favourites = LiveTVLibraryPolicy.toggled(key, in: favourites)
+    func toggleFavourite(_ key: String, legacy: String? = nil) {
+        if let legacy, favourites.contains(legacy) {
+            favourites.removeAll { $0 == key || $0 == legacy }
+        } else {
+            favourites = LiveTVLibraryPolicy.toggled(key, in: favourites)
+        }
         saveStrings(favourites, under: Self.favouritesKey)
     }
 
-    func recordOpened(_ key: String) {
-        let updated = LiveTVLibraryPolicy.opened(key, recents: recents)
+    func favouriteKey(for channel: LiveGuideChannel) -> String {
+        if let old = channel.legacyKey, favourites.contains(old) { return old }
+        return channel.key
+    }
+
+    func reminderKey(for channel: LiveGuideChannel, start: Date) -> String {
+        if let old = channel.legacyKey, hasReminder(channelKey: old, start: start) { return old }
+        return channel.key
+    }
+
+    /// Only the latest player launch may publish its first output. Playback retries share this visit.
+    func beginPlayback(_ channel: LiveGuideChannel) -> Visit {
+        let visit = Visit(channel: channel)
+        pendingVisit = visit.id
+        return visit
+    }
+
+    func confirmPlayback(_ visit: Visit, type: String, libraryID: String, videoID: String) {
+        let station = visit.channel
+        guard pendingVisit == visit.id, station.isLinearStation, station.type == type,
+              station.id == libraryID, libraryID == videoID else { return }
+        pendingVisit = nil
+        recordOpened(station.key, replacing: station.legacyKey)
+    }
+
+    func recordOpened(_ key: String, replacing legacy: String? = nil) {
+        let updated = LiveTVLibraryPolicy.opened(key, recents: recents.filter { $0 != legacy })
         guard updated != recents else { return }
         recents = updated
         saveStrings(recents, under: Self.recentsKey)
@@ -308,6 +351,8 @@ final class LiveTVPreferences: ObservableObject {
     private func key(_ base: String) -> String { "\(base).\(profileID)" }
 
     private func load(now: Date) {
+        pendingVisit = nil
+        binding = UUID()
         favourites = strings(under: Self.favouritesKey)
         recents = Array(strings(under: Self.recentsKey).prefix(LiveTVLibraryPolicy.recentLimit))
         let stored = LiveReminderPolicy.decode(storage.data(forKey: key(Self.remindersKey)))

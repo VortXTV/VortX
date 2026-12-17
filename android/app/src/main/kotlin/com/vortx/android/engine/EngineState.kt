@@ -22,6 +22,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.continueWatchingEpisodeFromVideoIdentity
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.model.StreamSubtitle
 import com.vortx.android.profile.ContinueWatchingDedupe
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,7 +63,7 @@ internal object EngineState {
         for (catalogIdx in 0 until catalogs.length()) {
             val pages = catalogs.optJSONArray(catalogIdx) ?: continue
             val items = mutableListOf<MetaItem>()
-            val seenIds = mutableSetOf<String>()
+            val seenIds = mutableSetOf<Pair<MediaType, String>>()
             var title: String? = null
             var rowId: String? = null
             // The catalog's declared content type (`request.path.type`), mirroring Apple `CoreBoardRow.type`.
@@ -84,7 +85,7 @@ internal object EngineState {
                 val content = page.readyArray("content") ?: continue
                 for (metaIdx in 0 until content.length()) {
                     val item = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
-                    if (seenIds.add(item.id)) items += item
+                    if (seenIds.add(item.type to item.id)) items += item
                 }
             }
             if (items.isNotEmpty()) {
@@ -104,8 +105,7 @@ internal object EngineState {
 
     /**
      * Flatten one search snapshot in engine order and report whether any requested page is unsettled.
-     * Search uses a raw parser because [parseCatalogs] intentionally omits loading-only rows and
-     * de-duplicates each Home row by bare id. Search identity is `(type, id)`, first answer wins.
+     * Search includes loading-only rows and de-duplicates typed titles across providers.
      */
     fun parseSearchUpdate(json: String, requestedEnd: Int): Pair<List<MetaItem>, Boolean> {
         val root = json.toJsonObjectOrNull() ?: return emptyList<MetaItem>() to false
@@ -684,10 +684,11 @@ internal object EngineState {
             if (streamId != null && entry.streamRequestId() != streamId) continue
             val request = entry.optJSONObject("request")
             val addon = addonName(request)
+            val transport = request?.opt("base") as? String
             val content = entry.readyArray("content") ?: continue
             val sources = mutableListOf<StreamSource>()
             for (s in 0 until content.length()) {
-                content.optJSONObject(s)?.let { sources += parseStream(it, addon) }
+                content.optJSONObject(s)?.let { sources += parseStream(it, addon, transport, s) }
             }
             if (sources.isNotEmpty()) {
                 // base = the add-on's transport URL, the stable identity the per-profile
@@ -965,6 +966,8 @@ internal object EngineState {
                 title = v.optStringOrNull("title") ?: "Episode ${v.optInt("episode", i + 1)}",
                 season = v.optInt("season", 0),
                 episode = v.optInt("episode", 0),
+                hasExplicitSeason = v.opt("season")?.toString()?.toIntOrNull() != null,
+                hasExplicitEpisode = v.opt("episode")?.toString()?.toIntOrNull() != null,
                 overview = v.optStringOrNull("overview"),
                 thumbnail = v.optStringOrNull("thumbnail"),
                 released = v.optStringOrNull("released"),
@@ -1044,7 +1047,9 @@ internal object EngineState {
     private fun parseTrailerYouTubeId(meta: JSONObject): String? {
         meta.optJSONArray("trailerStreams")?.let { streams ->
             for (i in 0 until streams.length()) {
-                val yt = streams.optJSONObject(i)?.optStringOrNull("ytId")
+                val row = streams.optJSONObject(i) ?: continue
+                if (archiveKeys.keys.any(row::has)) continue
+                val yt = row.optStringOrNull("ytId")
                 if (!yt.isNullOrEmpty()) return yt
             }
         }
@@ -1078,7 +1083,64 @@ internal object EngineState {
         return out
     }
 
-    private fun parseStream(obj: JSONObject, addon: String): StreamSource {
+    private val archiveKeys = mapOf("rarUrls" to "RAR", "zipUrls" to "ZIP", "7zipUrls" to "7z",
+        "tgzUrls" to "TGZ", "tarUrls" to "TAR")
+
+    private fun exactNumber(value: Any?): Long? = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        else -> null
+    }
+
+    private fun volumeLengths(parts: JSONArray?): List<Long?>? {
+        if (parts == null || parts.length() !in 1..128) return null
+        val seen = HashSet<String>()
+        val lengths = ArrayList<Long?>(parts.length())
+        var budget = 65536
+        var total = 0L
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONArray(i) ?: return null
+            if (part.length() !in 1..2) return null
+            val handle = part.opt(0) as? String ?: return null
+            if (handle.length !in 1..8192 || handle != handle.trim() || handle.any { it.isISOControl() } ||
+                !seen.add(handle)) return null
+            val bytes = handle.toByteArray().size
+            if (bytes > 8192 || bytes > budget) return null
+            budget -= bytes
+            val length = if (part.length() == 1 || part.isNull(1)) null else exactNumber(part.opt(1)) ?: return null
+            if (length != null) {
+                if (length <= 0 || total > Long.MAX_VALUE - length) return null
+                total += length
+            }
+            lengths += length
+        }
+        return lengths
+    }
+
+    private fun archiveSource(obj: JSONObject, addon: String, ordinal: Int, key: String): StreamSource {
+        val lengths = volumeLengths(obj.optJSONArray(key))
+        val member = exactNumber(obj.opt("fileIdx"))?.takeIf { it in 0..65535 }?.toInt()
+        val hint = obj.optJSONObject("behaviorHints")?.optJSONObject("vortx")
+        val conflicting = hint != null && !hint.isNull("fileIdx") &&
+            (member == null || exactNumber(hint.opt("fileIdx")) != member.toLong())
+        val reason = when {
+            conflicting || archiveKeys.keys.any { it != key && obj.has(it) } ||
+                listOf("url", "infoHash", "ytId", "externalUrl", "nzbUrl", "nzbUrls").any { !obj.isNull(it) } ->
+                "The source gives conflicting archive details."
+            lengths == null -> "The archive parts are missing or invalid."
+            (!obj.isNull("fileIdx") && member == null) ||
+                (!obj.isNull("fileMustInclude") && obj.optJSONArray("fileMustInclude")?.length() != 0) ->
+                "The requested archive filter or file number is unsupported."
+            key == "rarUrls" || key == "7zipUrls" -> "This player cannot open archive members."
+            else -> "This archive format is unsupported."
+        }
+        return StreamSource(id = "archive:$ordinal:$key", addon = addon, title = "${archiveKeys.getValue(key)} archive",
+            description = "Unavailable · $reason", archive = StreamSource.Archive(ordinal, member, lengths.orEmpty()))
+    }
+
+    private fun parseStream(obj: JSONObject, addon: String, transport: String?, ordinal: Int): StreamSource {
+        // Even null or malformed declarations veto all competing routes before transport decoding.
+        archiveKeys.keys.firstOrNull(obj::has)?.let { return archiveSource(obj, addon, ordinal, it) }
         val url = obj.optStringOrNull("url")
         val infoHash = obj.optStringOrNull("infoHash")
         val externalUrl = obj.optStringOrNull("externalUrl")
@@ -1134,7 +1196,54 @@ internal object EngineState {
                 null
             },
             requestHeaders = parseProxyRequestHeaders(behaviorHints),
+            streamSubtitles = streamSubtitles(obj, transport, behaviorHints),
         ).withDeclaredIndex(if (obj.opt("infoHash") is String) obj.opt("fileIdx") else null)
+    }
+
+    private val subtitleLanguage = Regex("[a-zA-Z]{2,3}([-_][a-zA-Z0-9]{2,8}){0,3}")
+
+    private fun directCaptionUrl(raw: String?): java.net.URI? {
+        if (raw.isNullOrEmpty() || raw.length > 4096 || raw.toByteArray().size > 4096) return null
+        val url = runCatching { java.net.URI(raw) }.getOrNull() ?: return null
+        val host = url.host?.lowercase() ?: return null
+        if (!url.scheme.equals("https", true) || url.rawUserInfo != null || url.port != -1 ||
+            url.rawQuery != null || url.rawFragment != null || '.' !in host || !host.last().isLetter() ||
+            listOf(".localhost", ".local", ".internal", ".lan", ".home.arpa").any(host::endsWith)) return null
+        return url
+    }
+
+    /** Keep plain files supplied with this direct stream separate from preloaded and castable tracks. */
+    private fun streamSubtitles(stream: JSONObject, transport: String?, hints: JSONObject?): List<StreamSubtitle> {
+        val rows = stream.optJSONArray("subtitles") ?: return emptyList()
+        if (transport.isNullOrBlank() ||
+            listOf("infoHash", "nzbUrl", "nzbUrls", "servers", "externalUrl", "ytId", "vortxProvider", "headers",
+                "requestHeaders", "proxyHeaders", "drm", "drmInfo", "license", "licenseUrl")
+                .any { stream.has(it) || hints?.has(it) == true }) return emptyList()
+        val media = directCaptionUrl(stream.opt("url") as? String) ?: return emptyList()
+        if (media.path.substringAfterLast('.').lowercase() !in setOf("mp4", "m4v", "mov", "mkv", "webm")) return emptyList()
+        val installation = StreamSubtitle.installation(transport)
+        val ids = mutableSetOf<String>()
+        val urls = mutableSetOf<String>()
+        val result = mutableListOf<StreamSubtitle>()
+        for (index in 0 until minOf(rows.length(), 512)) {
+            val row = rows.optJSONObject(index) ?: continue
+            if (row.has("headers") || row.has("requestHeaders") || row.has("proxyHeaders")) continue
+            val raw = row.opt("url") as? String ?: continue
+            val file = directCaptionUrl(raw) ?: continue
+            if (!media.host.equals(file.host, true) || media.path == file.path || file.path.substringAfterLast('/').isEmpty()) continue
+            val language = row.opt("lang") as? String ?: continue
+            if (language.length > 35 || !subtitleLanguage.matches(language)) continue
+            val id = row.opt("id") as? String ?: raw
+            if (id.isEmpty() || id.length > 4096 || id.toByteArray().size > 4096 || id in ids || raw in urls) continue
+            val label = sequenceOf("label", "name", "subtitleFileName").mapNotNull { row.opt(it) as? String }
+                .firstOrNull { text -> text.isNotBlank() && text.length <= 128 && text.toByteArray().size <= 128 &&
+                    text.none { it.isISOControl() || it in "/\\?@=" || it.category == CharCategory.FORMAT } }
+            ids.add(id)
+            urls.add(raw)
+            result.add(StreamSubtitle(id, raw, language, label, row.opt("forced") == true, installation))
+            if (result.size == 48) break
+        }
+        return result
     }
 
     /// Read the first authoritative NZB md5 marker from the stream's `sources` array. Torrent trackers
