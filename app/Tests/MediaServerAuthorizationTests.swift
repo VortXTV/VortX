@@ -485,6 +485,12 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         rows[3]["Name"] = "/private/local-name.mkv"
         rows[4]["Name"] = "private-name.mkv"
         rows[5]["Name"] = token
+        let privateNames = ["Clip.mts", "Clip.ogv", "Clip.3GP", "Clip.vob", "Clip.divx", "Clip.mkv?download=1",
+                            "Title?session=private", "folder%2Fclip", "authorization: private", "Name#key=private"]
+        for (index, name) in privateNames.enumerated() { rows[index + 6]["Name"] = name }
+        rows[16]["Name"] = "Who Framed Roger Rabbit?"
+        rows[17]["Name"] = "Love & Thunder"
+        rows[18]["Name"] = "Private link.STRM"
         rows.insert(rows[0], at: 1)
         rows.insert(["Type": "Episode", "Name": "Wrong kind", "ProviderIds": ["Imdb": "tt9876543"]], at: 0)
         rows.insert(["Name": "Unroutable"], at: 0)
@@ -498,7 +504,9 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let ids = (0..<25).map { "tt\(1000000 + $0)" }
         check(model.rails.first?.items.map(\.id) == ids, "ordered server titles precede even the first poster")
         let initial = model.rails[0].items
-        check(initial[0].name == "Title 0" && initial[3...5].allSatisfy { $0.name == $0.id } &&
+        check(initial[18].name == initial[18].id, "server link files stay private")
+        check(initial[0].name == "Title 0" && initial[3...15].allSatisfy { $0.name == $0.id } &&
+              initial[16].name == "Who Framed Roger Rabbit?" && initial[17].name == "Love & Thunder" &&
               initial.allSatisfy { $0.poster == nil }, "server fallback excludes paths, file names and secrets")
         ServerFixture.edit { $0.holdPosters = false }
         await model.fixtureRefresh?.value

@@ -456,11 +456,11 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
         title.length in 1..192 && title.none { it.isISOControl() || it == '/' || it == '\\' } &&
             (token.isEmpty() || !title.contains(token, ignoreCase = true)) &&
             !NetworkSharePolicy.isVideo(title.substringBefore('?').substringBefore('#').trimEnd()) &&
-            !query.containsMatchIn(title)
+            !privateLabel.containsMatchIn(title)
     }
 
-    private val query = Regex(
-        """[?&#][^ ]*=|%2f|%5c|(?:token|api[_-]?key)\s*=""",
+    private val privateLabel = Regex(
+        """\.strm\s*($|[?#])|[?&#][^ ]*=|%2f|%5c|(?:token|api[_-]?key|authorization)\s*[:=]|secret\s*=|^secret\s*:""",
         RegexOption.IGNORE_CASE,
     )
 

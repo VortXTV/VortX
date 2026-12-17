@@ -188,8 +188,9 @@ final class MediaServerCatalogsModel: ObservableObject {
                   id.utf8.dropFirst(2).allSatisfy({ (48...57).contains($0) }),
                   !id.contains(a.token), seen.insert(id).inserted else { continue }
             let name = MediaServerResolve.label(title, token: a.token).flatMap {
-                $0.range(of: #"\.(mkv|mp4|m4v|avi|mov|ts|m2ts|webm|wmv|flv|mpg|mpeg|iso)$"#,
-                         options: [.regularExpression, .caseInsensitive]) == nil ? $0 : nil
+                // Do not display a private filename while waiting for artwork or when lookups are off.
+                let privateLabel = #"\.(mkv|mp4|m4v|avi|mov|ts|m2ts|mts|webm|wmv|flv|mpg|mpeg|ogv|3gp|vob|divx|iso|strm)\s*($|[?#])|[?&#][^ ]*=|%2f|%5c"#
+                return $0.range(of: privateLabel, options: [.regularExpression, .caseInsensitive]) == nil ? $0 : nil
             }
             items.append(MetaPreview(id: id, type: kind, name: name ?? id, poster: nil,
                                      posterShape: nil, popularity: nil))

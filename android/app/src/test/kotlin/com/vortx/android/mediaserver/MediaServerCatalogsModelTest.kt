@@ -185,6 +185,13 @@ class MediaServerCatalogsModelTest {
                 {"Type":"Movie","Name":"Name?api_key=secret","ProviderIds":{"Imdb":"tt4"}},
                 {"Type":"Movie","Name":"Private.Film.mts","ProviderIds":{"Imdb":"tt5"}},
                 {"Type":"Movie","Name":"Secret.3gp?x","ProviderIds":{"Imdb":"tt6"}},
+                {"Type":"Movie","Name":"authorization: private","ProviderIds":{"Imdb":"tt7"}},
+                {"Type":"Movie","Name":"secret=private","ProviderIds":{"Imdb":"tt8"}},
+                {"Type":"Movie","Name":"Name#key=private","ProviderIds":{"Imdb":"tt9"}},
+                {"Type":"Movie","Name":"Who Framed Roger Rabbit?","ProviderIds":{"Imdb":"tt10"}},
+                {"Type":"Movie","Name":"Love & Thunder","ProviderIds":{"Imdb":"tt11"}},
+                {"Type":"Movie","Name":"Private link.STRM","ProviderIds":{"Imdb":"tt12"}},
+                {"Type":"Movie","Name":"The Secret: Dare to Dream","ProviderIds":{"Imdb":"tt13"}},
                 {"Type":"Movie","Name":"Bad digits","ProviderIds":{"Imdb":"tt१२"}},
                 {"Type":"Movie","Name":"Bad length","ProviderIds":{"Imdb":"tt123456789012345678901234567890"}}
             ]"""
@@ -192,7 +199,8 @@ class MediaServerCatalogsModelTest {
         val seeds = RepositoryMediaServerCatalogSource.fetchJellyfin(
             fixture.config, MediaType.MOVIE, fixture.grant.http(calls),
         ).getOrThrow()
-        assertEquals(listOf("The Apartment", "tt2", "tt3", "tt4", "tt5", "tt6"), seeds.map { it.title })
+        assertEquals(listOf("The Apartment", "tt2", "tt3", "tt4", "tt5", "tt6", "tt7", "tt8", "tt9",
+            "Who Framed Roger Rabbit?", "Love & Thunder", "tt12", "The Secret: Dare to Dream"), seeds.map { it.title })
     }
 
     @Test
