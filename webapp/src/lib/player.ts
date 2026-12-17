@@ -164,7 +164,7 @@ let keyHandler: ((e: KeyboardEvent) => void) | null = null;
 // calls this so they don't accumulate (and pin a stale controller closure) across every play()/advanceSource().
 let audioGestureCleanup: (() => void) | null = null;
 let subtitleBlobs: string[] = [];
-let controller: PlayerController | null = null;
+let controller: (PlayerController & { finishOnClose?: () => void }) | null = null;
 // Monotonic session id: bumped on every play() and close() so an in-flight `await import("hls.js")` can
 // detect that the player was closed (or a new source started) while it was loading and bail out instead of
 // attaching a stale hls.js instance to a torn-down video (which leaked a worker and threw on a null
@@ -755,7 +755,7 @@ async function mountAndLoad(
     vid.textTracks?.addEventListener?.("change", updateTiming);
   }
   if (opts.item) {
-    wireProgress(vid, opts.item, ownsPlay,
+    controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
@@ -1437,9 +1437,9 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
 }
 
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
- *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
+ *  Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
-  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false): void {
+  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false): () => void {
   const token = playToken;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
   video.addEventListener(
@@ -1454,26 +1454,39 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     { once: true },
   );
   let last = 0;
+  let offered = false;
+  let completed = false;
+  let atCredits = false;
+  const settled = () => !video.error && !video.seeking && Number.isFinite(video.duration) && video.duration > 0 &&
+    Number.isFinite(video.currentTime) && video.currentTime >= 0 && video.currentTime <= video.duration + 0.25;
+
+  video.addEventListener("seeking", () => { atCredits = false; });
   video.addEventListener("timeupdate", () => {
+    if (!admitted() || !canRecord() || video.ended || !settled()) return;
+    atCredits = video.currentTime >= video.duration * 0.95;
+    if (atCredits) return;
     const now = Date.now();
-    if (now - last < 5000 || !admitted() || !canRecord()) return;
-    if (video.currentTime >= video.duration * 0.95 && storyAhead()) return;
+    if (!completed && now - last < 5000) return;
+    // Replay on the very same element starts a new resume point, without reopening the Next prompt.
+    completed = false;
     last = now;
     recordProgress(item, video.currentTime, video.duration, admitted);
   });
-  // Playback ran to the end: force a final record at full duration so the title crosses the 95%
-  // "finished" threshold and drops out of Continue Watching. The 5s-throttled timeupdate above can
-  // miss the last seconds, which would otherwise leave a fully-watched title stuck in the rail.
-  let offered = false;
   video.addEventListener("ended", () => {
-    if (!admitted() || !canRecord()) return;
-    if (storyAhead() && (!video.ended || !Number.isFinite(video.duration) || video.currentTime + 0.25 < video.duration)) return;
+    // A truncated stream can end early even without chapter markers.
+    if (!admitted() || !canRecord() || completed || !video.ended || !settled() || video.currentTime + 0.25 < video.duration) return;
+    completed = true;
     recordProgress(item, video.duration, video.duration, admitted);
-    // A completion write can retire this source. Offer at most one advance, even while a prompt is up.
     if (offered || !admitted()) return;
     offered = true;
     advanceAfterEnded(admitted);
   });
+  return () => {
+    if (completed || !atCredits || video.ended || video.readyState < 2 || !settled() ||
+        video.currentTime < video.duration * 0.95 || !admitted() || !canRecord() || storyAhead()) return;
+    completed = true;
+    recordProgress(item, video.currentTime, video.duration, admitted);
+  };
 }
 
 /** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. The
@@ -2403,6 +2416,11 @@ function showError(host: HTMLElement, message: string): void {
 /** Tear down playback: destroy the hls.js instance (if any), stop the element, hide the overlay. Also ends a
  *  desktop native session, which shares this host, so route changes and Escape stop mpv too. */
 export function close(): void {
+  const token = playToken;
+  const finish = controller?.finishOnClose;
+  if (controller) delete controller.finishOnClose;
+  finish?.();
+  if (token !== playToken) return;
   if (nativePlaybackOwned()) releaseNative();
   const host = controller?.host ?? el(PLAYER_HOST_ID);
   const launcher = playerLauncher;

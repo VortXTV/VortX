@@ -1306,6 +1306,8 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     const video = Object.assign(new EventTarget(), { currentTime: 22, duration: 100 });
     player.__playerTestHooks.wireProgress(video, earlier, store.captureProgressAdmission());
     video.dispatchEvent(new Event("timeupdate"));
+    video.currentTime = video.duration;
+    video.ended = true;
     video.dispatchEvent(new Event("ended"));
     const overlay = profiles.addProfile("Overlay", "🦊");
     store.recordProgress(earlier, 42, 100);

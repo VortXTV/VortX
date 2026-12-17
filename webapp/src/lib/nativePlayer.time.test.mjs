@@ -18,9 +18,9 @@ const mocks = {
     export const captureNativePlayback = () => () => true;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};
-    export const seekNative = async value => { s.seeks.push(value); };
+    export const seekNative = async value => { s.seeks.push(value); return s.pendingSeek; };
     export const setNativePaused = async (value) => { s.paused.push(value); };
-    export const nativeStatus = async () => s.terminal ?? { state: s.state ?? "playing" };
+    export const nativeStatus = async () => { s.onPoll?.(); return s.terminal ?? { state: s.state ?? "playing" }; };
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
   "./dom": `export const el = () => globalThis.__nativeTime.host;
     export const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);`,
@@ -327,6 +327,59 @@ test("native keyboard uses local letters and commits one seek on release, never 
     assert.deepEqual(bridge.seeks, [20, -10], "revocation, hiding and close retire pending input");
   });
 });
+
+for (const mode of ["back10", "fwd10", "miss", "pending seek", "fresh"]) {
+  test("desktop EOF needs fresh end evidence after " + mode, async () => {
+    await withTimers(async ({ fire }) => {
+      const host = bridge.host = dom.document.createElement("div");
+      dom.document.body.appendChild(host);
+      const item = { id: "tt98765", type: "series", name: "Check", resumeId: "tt98765:1:2" };
+      const file = { infoHash: "a".repeat(40), fileIdx: 2 };
+      let advances = 0;
+      const tick = async () => {
+        fire(2000);
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      try {
+        await playNative(file, "Check", { item, onNextEpisode: () => advances++,
+          checkedFile: { permits: (row, id) => row === file && id === item.resumeId } });
+        const position = positionMs => bridge.progress({ positionMs, durationMs: 100_000 }, true);
+        position(50_000);
+        position(96_000);
+        let release;
+        if (mode === "pending seek") bridge.pendingSeek = new Promise(resolve => { release = resolve; });
+        if (mode === "miss") {
+          bridge.terminal = Promise.resolve(null);
+          await tick();
+        } else {
+          const action = mode === "fwd10" ? "fwd10" : "back10";
+          const before = bridge.seeks.length;
+          host.onclick({ target: host.querySelector('[data-native-action="' + action + '"]') });
+          assert.equal(bridge.seeks.length, before + 1);
+          if (mode === "pending seek") {
+            let polls = 0;
+            bridge.onPoll = () => polls++;
+            position(98_000);
+            await tick();
+            release();
+            assert.equal(polls, 0, "a status request cannot span the unacknowledged seek");
+          }
+          await new Promise(resolve => setImmediate(resolve));
+          if (mode === "fresh") position(99_000);
+        }
+        bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+        await tick();
+        assert.equal(cwPosition(item.resumeId), mode === "fresh" ? 0 : 50);
+        assert.equal(advances, mode === "fresh" ? 1 : 0);
+      } finally {
+        delete bridge.pendingSeek;
+        delete bridge.onPoll;
+        delete bridge.terminal;
+        host.remove();
+      }
+    });
+  });
+}
 
 test("a confirmed desktop end clears just the played episode", async () => {
   await withTimers(async ({ fire }) => {

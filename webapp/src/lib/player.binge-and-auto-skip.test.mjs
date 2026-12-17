@@ -157,6 +157,69 @@ beforeEach(() => {
   updateSettings({ stillWatchingPrompt: true, stillWatchingAfterEpisodes: 4, autoSkipDelaySeconds: 5 });
 });
 
+test("ordinary early EOF and an unsettled seek cannot finish the episode", async () => {
+  let advances = 0;
+  const v = await playEpisode("Clock", { next: () => advances++ });
+  v.ended = true;
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+  v.ended = false;
+  v.seeking = true;
+  atCredits(v, 1440);
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+  v.seeking = false;
+  v.error = { code: 3 };
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+  v.error = null;
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 1, progress: [["Clock", 1500]] });
+});
+
+test("the last timeupdate and duplicate EOF finish once, then a replay can save a new point", async () => {
+  let advances = 0;
+  const v = await playEpisode("Replay", { next: () => advances++ });
+  atCredits(v, 1440);
+  assert.deepEqual(state.progress, [], "a sample near the end is not proof it ended");
+  end(v);
+  end(v);
+  assert.deepEqual(state.progress, [["Replay", 1500]]);
+  v.ended = false;
+  v.currentTime = 100;
+  v.dispatchEvent(new FakeEvent("playing"));
+  atCredits(v, 600);
+  assert.deepEqual(state.progress, [["Replay", 1500], ["Replay", 600]]);
+  end(v);
+  assert.deepEqual(state.progress.at(-1), ["Replay", 1500]);
+  assert.equal(advances, 1, "replaying the same video cannot queue a second Next");
+});
+
+test("Back keeps a settled credits finish, never an early EOF or unpresented seek", async () => {
+  for (const mode of ["seen", "buffering", "seeking", "truncated", "error"]) {
+    state.progress = [];
+    const v = await playEpisode(mode);
+    v.readyState = mode === "buffering" ? 1 : 4;
+    atCredits(v, 1440);
+    if (mode === "seeking") v.seeking = true;
+    if (mode === "truncated") { v.ended = true; v.dispatchEvent(new FakeEvent("ended")); }
+    if (mode === "error") v.error = { code: 2 };
+    player.close();
+    assert.deepEqual(state.progress, mode === "seen" ? [["seen", 1440]] : []);
+  }
+});
+
+test("an ended event alone cannot prove an invalid or unfinished clock", async () => {
+  let advances = 0;
+  const v = await playEpisode("Rejected", { next: () => advances++ });
+  for (const [time, duration, ended] of [[NaN, 1500, true], [0, 0, true], [1500, Infinity, true],
+    [1500, 1500, false], [1510, 1500, true], [1498, 1500, true]]) {
+    Object.assign(v, { currentTime: time, duration, ended });
+    v.dispatchEvent(new FakeEvent("ended"));
+  }
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+});
+
 // ---- Stay here ----
 
 function atCredits(v = video(), seconds = 1499.8) {

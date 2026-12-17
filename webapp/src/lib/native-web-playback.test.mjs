@@ -259,9 +259,32 @@ test("the shell must confirm this file before a near-end report can finish it", 
     assert.deepEqual(f.recorded, []);
     assert.deepEqual(f.requests, ["tt9:1:1"]);
   }
+  // Invalid status retires the old near-end evidence. A fresh report can confirm this file again.
+  f.progress({ payload: { sessionId: "1", positionMs: 99500, durationMs: 100000 } });
   f.readStatus = () => eof();
   await pollStatus();
   assert.deepEqual(f.recorded, ["tt9:1:1"]);
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+});
+
+test("a pre-seek end response cannot close the new playback position", async () => {
+  const f = await setup();
+  await press();
+  const delayed = later();
+  f.progress({ payload: { sessionId: "1", positionMs: 98000, durationMs: 100000 } });
+  f.readStatus = () => delayed.promise;
+  await pollStatus();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="back10"]') });
+  await flush();
+  assert.ok(f.commands.includes("mpv_seek_relative"));
+  f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  delayed.release(eof());
+  await flush();
+  assert.ok(desktop.nativePlaybackActive());
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  f.readStatus = () => eof();
+  await pollStatus();
   assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
 });
 

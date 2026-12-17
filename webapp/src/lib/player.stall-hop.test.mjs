@@ -193,9 +193,11 @@ test("an ended event from a retired source cannot trigger the current episode's 
   stallFor(30);
   const active = state.controls.at(-1);
   assert.notEqual(active.video, retired);
+  Object.assign(retired, { currentTime: retired.duration, ended: true });
   retired.dispatchEvent(new Event("ended"));
   assert.equal(active.episodeEnds, 0);
   assert.equal(next, 0);
+  Object.assign(current(), { currentTime: current().duration, ended: true });
   current().dispatchEvent(new Event("ended"));
   assert.equal(active.episodeEnds, 1);
   assert.equal(next, 1);

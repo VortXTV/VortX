@@ -137,6 +137,7 @@ test("remembered normal speed reaches Next, brackets and reset, never a temporar
   ui.closeMenu();
   document.body.dispatchEvent(keydown("]", { code: "BracketRight" }));
   assert.equal(video.playbackRate, 1.75);
+  video.currentTime = video.duration;
   video.ended = true;
   video.dispatchEvent(new FakeEvent("ended"));
   assert.equal((await started).playbackRate, 1.75);

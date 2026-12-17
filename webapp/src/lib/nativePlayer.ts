@@ -278,7 +278,8 @@ function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
   };
 }
 
-function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean, onNextEpisode?: () => void): void {
+function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean,
+  seekBy: (seconds: number) => void, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
     if (!mounted()) return;
@@ -287,8 +288,8 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     if (action === "close") void closeNative();
     else if (!current()) return;
     else if (action === "pause") void togglePause(host, current);
-    else if (action === "back10") void seekNative(-SEEK_STEP_SECONDS);
-    else if (action === "fwd10") void seekNative(SEEK_STEP_SECONDS);
+    else if (action === "back10") seekBy(-SEEK_STEP_SECONDS);
+    else if (action === "fwd10") seekBy(SEEK_STEP_SECONDS);
     else if (action === "next") onNextEpisode?.();
     else if (action === "time-label") updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   };
@@ -322,7 +323,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     if (!pending || !sameKey(pending.key, event)) return;
     const { seconds } = pending;
     cancel();
-    if (allowed(event) && !event.defaultPrevented && !editingKey(event) && !modified(event)) void seekNative(seconds);
+    if (allowed(event) && !event.defaultPrevented && !editingKey(event) && !modified(event)) seekBy(seconds);
   };
   document.addEventListener("keyup", release);
   document.addEventListener("focusin", cancel);
@@ -417,7 +418,17 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   };
   // Back must remain available during startup or when the bridge disappears, never for a replacement file.
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
-  wireControls(host, ownsControls, canControl, options.onNextEpisode ? advance : undefined);
+  let nearEnd: { at: number; duration: number } | null = null;
+  let seekRevision = 0;
+  let seeksPending = 0;
+  const seekBy = (seconds: number) => {
+    if (!canControl()) return;
+    nearEnd = null;
+    seekRevision++;
+    seeksPending++;
+    void seekNative(seconds).finally(() => { seeksPending--; });
+  };
+  wireControls(host, ownsControls, canControl, seekBy, options.onNextEpisode ? advance : undefined);
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
@@ -467,7 +478,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (seek) {
       const delta = SEEK_STEP_SECONDS * multiplier;
       if (!Number.isFinite(delta) || delta <= 0) return false;
-      void seekNative(action === "seekBack" ? -delta : delta);
+      seekBy(action === "seekBack" ? -delta : delta);
     } else if (action === "playPause") void togglePause(host, canControl);
     else if (action === "next" && options.onNextEpisode) { advance(); return true; }
     else return false;
@@ -482,10 +493,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     stopMonitoring();
     return false;
   };
-  let nearEnd: { at: number; duration: number } | null = null;
   // Event registration can hang independently of the command bridge. Start polling immediately.
   void onNativeProgress((progress, sessionBound) => {
-    if (!ownsMonitor() || progress.durationMs <= 0) return;
+    if (!ownsMonitor() || seeksPending > 0 || progress.durationMs <= 0) return;
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
@@ -504,25 +514,26 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let pending: { expired: boolean } | null = null;
   let misses = 0;
   const missed = () => {
+    nearEnd = null;
     if (++misses === 2) {
       setStatus(host, "Playback status unavailable. You can still use the controls or go back.");
       revealChrome(host);
     }
   };
   statusTimer = setInterval(async () => {
-    if (!ownsMonitor()) return;
+    if (!ownsMonitor() || seeksPending > 0) return;
     // An invoke cannot be cancelled. Discard its late reply without piling more calls behind it.
     if (pending) {
       pending.expired = true;
       missed();
       return;
     }
-    const poll = { expired: false };
+    const poll = { expired: false, revision: seekRevision };
     pending = poll;
     const requestedAt = performance.now();
     const status = await nativeStatus().catch(() => null);
     pending = null;
-    if (!ownsMonitor() || poll.expired) return;
+    if (!ownsMonitor() || poll.expired || poll.revision !== seekRevision) return;
     if (!status || performance.now() - requestedAt >= STATUS_POLL_MS) {
       missed();
       return;
