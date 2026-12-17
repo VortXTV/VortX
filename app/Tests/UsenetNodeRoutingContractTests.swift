@@ -110,7 +110,11 @@ private enum UsenetNodeRoutingContractTests {
         let refusals = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/UsenetIndexerRefusals.swift"), encoding: .utf8)
         let sourceList = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/SourceListModel.swift"), encoding: .utf8)
         check("saved-only release lookups exclude original add-on hints before validation",
-              sourceList.contains("(nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? [])"))
+              sourceList.contains("let releaseLinks = UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in")
+                && sourceList.contains("group.streams.compactMap { stream -> (nzbURLs: [String], addonServers: [String])? in")
+                && sourceList.contains("let urls = stream.usenetURLs")
+                && sourceList.contains("return urls.isEmpty ? nil : (urls, stream.servers ?? [])")
+                && sourceList.contains("publicationOwner.releaseLookups.ask(nzbURLs: releaseLinks,"))
         let ranker = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/StreamRanking.swift"), encoding: .utf8)
         check("only an issued indexer row can inherit its own refusal, independent of host or display label",
               bridge.contains("id: \"nzbindexer:\" + config.id") && bridge.contains("stream.indexerEvidence = UsenetIndexerRefusals.evidence(")
