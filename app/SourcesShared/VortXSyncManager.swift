@@ -7037,7 +7037,7 @@ final class VortXSyncManager: ObservableObject {
     func confirmOwnerAddonUpload(credentialCapture capture: CredentialScopeRegistry.Capture,
                                  waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
         guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return .failed }
-        let result = await pushThisDeviceForSyncNow(waitLimit: waitLimit)
+        let result = await pushThisDeviceForSyncNow(waitLimit: waitLimit, reserveAddonUploadTime: true)
         guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return .failed }
         guard result == .completed else { return result }
         guard !nativePushQueue.hasPendingPush, !nativeDurablePushPending,
@@ -7053,7 +7053,8 @@ final class VortXSyncManager: ObservableObject {
     /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
     /// cancelled: it keeps sending, and the queued request uploads after it only when it fails or an edit
     /// arrived since it started.
-    func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
+    func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20),
+                                  reserveAddonUploadTime: Bool = false) async -> ConflictResolutionOutcome {
         let capture = credentialAuthority.capture()
         let capturedDataKey = dataKey
         let clock = ContinuousClock()
@@ -7101,7 +7102,11 @@ final class VortXSyncManager: ObservableObject {
                 }
                 return ManualUploadResult(accepted: accepted, queued: queued)
             }
-            let answered = await Self.value(of: upload, upTo: deadline - clock.now)
+            // An earlier sync cannot acknowledge the newly installed add-ons. For this
+            // import only, give back time spent waiting for the slot, at most once
+            // across all attempts. Sync now keeps one deadline for the whole action.
+            let allowance = reserveAddonUploadTime ? min(waited, waitLimit) : .zero
+            let answered = await Self.value(of: upload, upTo: deadline.advanced(by: allowance) - clock.now)
             guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
             guard let answered else {
                 // Still sending at the limit: queue this request, durably, so its worker uploads after the slow one
