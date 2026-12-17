@@ -28,6 +28,15 @@ enum ProfileGlassControlRenderingTests {
         Double(abs(a.redComponent - b.redComponent) + abs(a.greenComponent - b.greenComponent)
             + abs(a.blueComponent - b.blueComponent))
     }
+    @MainActor
+    static func checkActionInk(_ dark: NSColor, _ bright: NSColor, _ label: String) {
+        let ink = luminance(NSColor(Theme.Palette.onAccent).usingColorSpace(.sRGB)!)
+        for background in [dark, bright] {
+            let fill = luminance(background)
+            let ratio = (max(fill, ink) + 0.05) / (min(fill, ink) + 0.05)
+            check(ratio >= 4.5, "\(label) text contrast is \(ratio) over \(background)")
+        }
+    }
     static func luminance(_ value: NSColor) -> Double {
         func linear(_ c: CGFloat) -> Double {
             let c = Double(c)
@@ -204,6 +213,7 @@ enum ProfileGlassControlRenderingTests {
                             check((max(fg, bg) + 0.05) / (min(fg, bg) + 0.05) >= 4.5,
                                   "accessible control ink in \(option.id)/\(mode)")
                         } else if active {
+                            checkActionInk(a, b, "selected \(option.id), OLED \(oled)")
                             check((0.25...0.74).contains(delta(a, b)),
                                   "selection has a clear profile fill and still transmits the scene in \(option.id): \(a), \(b)")
                         } else {
@@ -225,6 +235,7 @@ enum ProfileGlassControlRenderingTests {
                 return rgb(render(view, width: 120, height: 66), 60, 33)
             }
             let a = sample(.black), b = sample(.white)
+            checkActionInk(a, b, "primary \(option.id)")
             let accent = NSColor(Theme.Palette.accent).usingColorSpace(.sRGB)!
             check(delta(a, accent) < 0.19 && delta(b, accent) < 0.19 && (0.08...0.29).contains(delta(a, b)),
                   "prominent \(option.id) stays filled over both bright and dark backgrounds")
