@@ -1101,6 +1101,14 @@ extension View {
                                          faceTint: Theme.Palette.accent.opacity(VortXGlass.navigationTint)))
     }
 
+    /// Match standalone toolbar actions to the main navigation capsule over the same artwork.
+    func vortxNavigationDisc() -> some View {
+        foregroundStyle(.white)
+            .vortxGlassInk()
+            .vortxNavigationGlass(in: Circle(), shadow: .disc)
+            .contentShape(Circle())
+    }
+
     /// Give the countdown and title their own frosted face over bright credit sequences.
     func vortxUpNextPanel(radius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)

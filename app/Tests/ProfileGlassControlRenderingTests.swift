@@ -231,6 +231,25 @@ enum ProfileGlassControlRenderingTests {
         }
         checkMacPresses()
         checkUpNext()
+        for backdrop in [Color.white, Color.black, Color.yellow] {
+            let bar = render(ZStack {
+                backdrop
+                Color.clear.frame(width: 142, height: 48).vortxNavigationGlass(in: Capsule())
+            }, width: 180, height: 110)
+            let disc = render(ZStack {
+                backdrop
+                Color.clear.frame(width: 44, height: 44).vortxNavigationDisc()
+            }, width: 180, height: 110)
+            let party = render(ZStack {
+                backdrop
+                Button(action: {}) { Color.clear.frame(width: 75, height: 23) }
+                    .buttonStyle(ChipButtonStyle(profileTinted: true, overArtwork: true))
+            }, width: 180, height: 110)
+            for control in [disc, party] {
+                check(delta(rgb(bar, 90, 55), rgb(control, 90, 55)) < 0.04,
+                      "toolbar actions use the menu's backing over \(backdrop)")
+            }
+        }
         let foreground = NSColor(Theme.Palette.textPrimary).usingColorSpace(.sRGB)!
         for oled in [false, true] {
             ThemeManager.shared.oled = oled

@@ -29,13 +29,13 @@ func hasAccessibleCompactDiscover(_ block: String) -> Bool {
         && block.contains("Label(\"Discover\", systemImage: \"safari\")")
         && block.contains(".labelStyle(.iconOnly)")
         && block.contains(".frame(width: 44, height: 44)")
-        && block.contains(".vortxGlassControl(in: Circle(), shadow: .disc)")
+        && block.contains(".vortxNavigationDisc()")
         && block.contains(".accessibilityLabel(\"Discover\")")
         && block.contains(".accessibilityHint(\"Browse genres and catalogs\")")
 }
 expect(hasAccessibleCompactDiscover(discoverToolbar),
        "compact Discover uses an accessible fixed-size icon instead of wrapping its name vertically")
-for removed in [".labelStyle(.iconOnly)", ".frame(width: 44, height: 44)",
+for removed in [".vortxNavigationDisc()", ".labelStyle(.iconOnly)", ".frame(width: 44, height: 44)",
                 ".accessibilityLabel(\"Discover\")", "Button(action: onBrowse)"] {
     expect(!hasAccessibleCompactDiscover(discoverToolbar.replacingOccurrences(of: removed, with: "")),
            "compact Discover contract rejects removal of " + removed)
@@ -61,7 +61,7 @@ expect(sourceText.contains("if !usesPhoneToolbar {") && !sourceText.contains("if
        "all iPhone tabs use the toolbar instead of a separate action row")
 let action = lobby.components(separatedBy: "struct WatchPartyBrowseButton: View {").last?
     .components(separatedBy: "struct WatchPartyBrowseStatus: View {").first ?? ""
-expect(action.contains("if lobby.eligible, let activation") && action.contains("person.2.fill")
+expect(action.contains(".vortxNavigationDisc()") && action.contains("if lobby.eligible, let activation") && action.contains("person.2.fill")
     && action.contains(".frame(width: 44, height: 44)") && action.contains(".accessibilityLabel(\"Watch Party\")"),
     "the people icon has a 44 point target and spoken label")
 expect(sourceText.contains("WatchPartyEntry(activation: partyActivation)")

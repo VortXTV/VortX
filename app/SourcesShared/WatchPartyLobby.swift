@@ -598,7 +598,7 @@ struct WatchPartyEntry: View {
             let choose = meta != nil && lobby.connected && lobby.model?.isHost == true
             Label(choose ? "Choose for party" : "Watch Party", systemImage: "person.2.fill")
         }
-        .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
+        .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true, overArtwork: meta == nil))
         .accessibilityHint("Start or join a party, or return to your room")
     }
 
@@ -700,7 +700,7 @@ struct WatchPartyBrowseButton: View {
                 if iconOnly {
                     Image(systemName: "person.2.fill")
                         .frame(width: 44, height: 44)
-                        .contentShape(Circle())
+                        .vortxNavigationDisc()
                         .overlay(alignment: .topTrailing) {
                             if lobby.connected {
                                 Circle().fill(Theme.Palette.accent).frame(width: 7, height: 7).padding(5)
@@ -719,9 +719,9 @@ struct WatchPartyBrowseButton: View {
             .accessibilityLabel("Watch Party")
             .accessibilityHint(lobby.connected ? "Return to your room" : "Start or join a party")
             if iconOnly {
-                button
+                button.buttonStyle(.plain)
             } else {
-                button.buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
+                button.buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true, overArtwork: true))
             }
         }
     }

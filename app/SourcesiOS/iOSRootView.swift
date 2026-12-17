@@ -256,7 +256,7 @@ struct iOSRootView: View {
             Image(systemName: "gamecontroller")
                 .font(.system(size: 18, weight: .semibold))
                 .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+                .vortxNavigationDisc()
         }
         .buttonStyle(.plain)
         .disabled(!controllerMenuAllowed)
@@ -783,7 +783,7 @@ struct iOSRootView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 17, weight: .semibold))
                     .frame(width: 44, height: 44)
-                    .vortxGlassControl(in: Circle())
+                    .vortxNavigationDisc()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Search movies or series")
@@ -976,13 +976,8 @@ struct iOSRootView: View {
         Button { profiles.requestPicker() } label: {
             Image(systemName: "person.crop.circle")
                 .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(Theme.Palette.textPrimary)
                 .frame(width: 44, height: 44)
-                #if os(macOS)
-                .vortxGlassControl(in: Circle())
-                #else
-                .vortxGlassDisc()
-                #endif
+                .vortxNavigationDisc()
         }
         .buttonStyle(.plain)
         .disabled(!profiles.canRequestPicker)
@@ -1832,9 +1827,8 @@ struct iOSHomeView: View {
                             Label("Discover", systemImage: "safari")
                                 .labelStyle(.iconOnly)
                                 .font(.body.weight(.semibold))
-                                .foregroundStyle(Theme.Palette.textPrimary)
                                 .frame(width: 44, height: 44)
-                                .vortxGlassControl(in: Circle(), shadow: .disc)
+                                .vortxNavigationDisc()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Discover")

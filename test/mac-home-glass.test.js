@@ -43,9 +43,18 @@ test("Mac navigation and actions use the app glass gate", () => {
         assert.match(area, /#if os\(macOS\)\s*\.vortxGlass\(in: Capsule\(\),[^)]*role: \.chrome\)/);
     }
     const entry = between(lobby, "private var entryButton:", "var body:");
-    assert.match(entry, /\.buttonStyle\(ChipButtonStyle\(selected: lobby.connected, profileTinted: true\)\)/);
+    assert.match(entry, /\.buttonStyle\(ChipButtonStyle\(selected: lobby.connected, profileTinted: true, overArtwork: meta == nil\)\)/);
     assert.doesNotMatch(entry, /#if|\.background\(|\.bordered/);
-    assert.equal((root.match(/\.vortxGlassControl\(in: Circle\(\)\)/g) || []).length, 2);
+    const disc = between(glass, "func vortxNavigationDisc()", "func vortxUpNextPanel(");
+    assert.match(disc, /\.vortxNavigationGlass\(in: Circle\(\), shadow: \.disc\)/);
+    assert.match(disc, /\.contentShape\(Circle\(\)\)/);
+    for (const action of [
+        between(root, "private var controllerMenuButton:", "private var controllerNavigationShell:"),
+        between(root, "Button { macSearchPresented = true } label:", ".help(\"Search (⌘F)\")"),
+        between(root, "private var profileSwitchButton:", "private func compactTabLabel("),
+    ]) {
+        assert.match(action, /\.frame\(width: 44, height: 44\)\s*\.vortxNavigationDisc\(\)/);
+    }
 });
 
 test("both Mac room presenters use one translucent sheet with accessible fallback", () => {

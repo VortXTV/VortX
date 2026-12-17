@@ -110,19 +110,22 @@ extension View {
 struct ChipButtonStyle: ButtonStyle {
     var selected: Bool = false
     var profileTinted: Bool = false
+    var overArtwork: Bool = false
     var accent: Color = Theme.Palette.accent
     var accentText: Color = Theme.Palette.accent
     var font: Font? = nil
     private let focusMargin: CGFloat = 5
 
     func makeBody(configuration: Configuration) -> some View {
-        Chip(selected: selected, profileTinted: profileTinted, accent: accent, accentText: accentText,
+        Chip(selected: selected, profileTinted: profileTinted, overArtwork: overArtwork,
+             accent: accent, accentText: accentText,
              font: font, focusMargin: focusMargin, configuration: configuration)
     }
 
     private struct Chip: View {
         let selected: Bool
         let profileTinted: Bool
+        let overArtwork: Bool
         let accent: Color
         let accentText: Color
         let font: Font?
@@ -139,9 +142,6 @@ struct ChipButtonStyle: ButtonStyle {
                 .padding(.vertical, Theme.Space.xs + 2)
                 .foregroundStyle(textColor)
                 .vortxGlassInk(!selected)
-                // The one glass chip path: neutral glass base, plus the parameterized ember overlay when
-                // selected (the style's `accent`, so a destructive / warn chip keeps its own tint). The
-                // ember focus ring + scale below still ride ON TOP of the glass.
                 .background { chipSurface }
                 .overlay {
                     Capsule(style: .continuous).strokeBorder(selected ? textColor : accent, lineWidth: focused ? 3 : 0)
@@ -168,11 +168,15 @@ struct ChipButtonStyle: ButtonStyle {
                 if !profileTinted && accent != Theme.Palette.accent { return accentText == accent ? .black : accentText }
                 return Theme.Palette.onAccent
             }
-            return Theme.Palette.textPrimary
+            return overArtwork ? .white : Theme.Palette.textPrimary
         }
 
-        private var chipSurface: some View {
-            Color.clear.vortxGlassChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+        @ViewBuilder private var chipSurface: some View {
+            if overArtwork && !selected {
+                Color.clear.vortxNavigationGlass(in: Capsule(style: .continuous), shadow: .disc)
+            } else {
+                Color.clear.vortxGlassChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+            }
         }
     }
 }
