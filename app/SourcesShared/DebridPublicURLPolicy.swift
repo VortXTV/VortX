@@ -21,7 +21,11 @@ enum DebridPublicURLPolicy {
             return false
         }
 
-        if isPublicAddress(host) { return true }
+        // A numeric host already names its destination. Never reinterpret a
+        // rejected literal as a DNS name, even with an injected resolver.
+        let literal = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let ipv4 = ipv4Octets(literal) { return isPublicIPv4(ipv4) }
+        if let ipv6 = ipv6Bytes(literal) { return isPublicIPv6(ipv6) }
 
         let addresses = resolvingAddresses(host)
         return !addresses.isEmpty && addresses.allSatisfy(isPublicAddress)

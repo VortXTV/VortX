@@ -74,6 +74,7 @@ private enum UsenetReleaseMemoryTests {
         reportParsing()
         await wire()
         await memory()
+        await firstFrameOutcomes()
         await firstResetSnapshot()
         await resolverOutcomes()
         await engineAndDevice()
@@ -176,6 +177,98 @@ private enum UsenetReleaseMemoryTests {
         let olderReports = Reports()
         if let created = try? await create(olderReports) { created.lease?.close() }
         check(olderReports.all.isEmpty, "an engine that does not advertise release outcomes is never read for them")
+    }
+
+    static func firstFrameOutcomes() async {
+        let suite = "usenet-release-memory-tests.first-frame"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for features: UInt32 in [0, 1, 2, 3, 4, 5, 7, 9] {
+            let local = UsenetReleaseMemory(defaults: defaults, nativeFeatures: features)
+            let supported = [1, 3, 5, 7].contains(features)
+            check(local.releaseOutcomes == supported, "a compatible embedded package enables file-scoped memory at startup")
+            local.setReleaseOutcomes(false)
+            check(!local.releaseOutcomes, "an off switch always wins")
+            local.setReleaseOutcomes(true)
+            check(local.releaseOutcomes == supported, "an on switch cannot upgrade an old or unknown package")
+        }
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let a = "https://one.example/one.nzb", b = "https://two.example/two.nzb"
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        let seconds = t.timeIntervalSince1970
+        func answer(_ url: String, _ verdict: UsenetReleaseMemory.Verdict?, _ offset: Double) -> UsenetReleaseMemory.EngineAnswer {
+            .init(nzbURL: url, postHash: hashA, verdict: verdict, at: seconds + offset, expires: seconds + 120)
+        }
+        func verdict(_ urls: [String], _ file: Int? = 2) -> UsenetReleaseMemory.Verdict? {
+            memory.snapshot().verdict(forNZBURLs: urls, now: t.addingTimeInterval(70), fileIdx: file)
+        }
+        memory.recordPlayed(nzbURLs: [a], postHash: hashA, now: t)
+        memory.link(nzbURLs: [b], postHash: hashA, now: t)
+        check(verdict([b]) == .played, "legacy device still uses old records by default")
+        memory.setReleaseOutcomes(true)
+        let generation = memory.engineGeneration
+        memory.applyEngineAnswers([answer(a, .played, 4), answer(b, nil, 0)])
+        check(verdict([a]) == .opened && verdict([b]) == nil, "wire and legacy post cannot prove a frame on a sibling")
+        memory.recordPlayed(nzbURLs: [b], postHash: nil, now: t)
+        check(verdict([b]) == nil, "a progress callback is not a frame")
+        memory.admitFirstFrame(playbackURL: "mount", nzbURLs: [a, b], fileIdx: 2, generation: generation)
+        memory.recordFirstFrame(playbackURL: "mount", nzbURLs: [a, b], fileIdx: 2, now: t.addingTimeInterval(10))
+        check(verdict([b, a]) == .played && verdict([a]) == .opened && verdict([b]) == nil, "a row of mirrors is not a verdict per link")
+        check(verdict([a, b], 3) != .played && verdict([a, b], nil) != .played, "proof belongs to the selected file only")
+        memory.admitFirstFrame(playbackURL: "mount", nzbURLs: [b], fileIdx: nil, generation: generation)
+        memory.recordFirstFrame(playbackURL: "mount", nzbURLs: [b], fileIdx: nil, now: t)
+        check(verdict([b], nil) == nil, "an automatic unknown selection is not a file identity")
+        memory.applyEngineAnswers([answer(a, .dead, 30)])
+        check(verdict([a, b]) == nil && verdict([a]) == .dead, "later gap revokes positive without condemning an unanswered mirror")
+        memory.engineAnswersStale(nzbURLs: [a])
+        memory.applyEngineAnswers([answer(a, .played, 4)])
+        check(verdict([a]) == .dead, "an older opening cannot erase a later gap")
+        memory.applyEngineAnswers([answer(b, .dead, 32)])
+        check(verdict([a, b]) == .dead, "all links missing after a first frame")
+        let stale = memory.snapshot()
+        memory.forgetAll()
+        memory.admitFirstFrame(playbackURL: "mount", nzbURLs: [a], fileIdx: 2, generation: generation)
+        memory.recordFirstFrame(playbackURL: "mount", nzbURLs: [a], fileIdx: 2, now: t)
+        check(stale.isEmpty && verdict([a]) == nil, "forget retires outstanding first frames and snapshots")
+        memory.recordOpened(nzbURLs: [a, b], postHash: hashB, now: t)
+        check(memory.knownPostHashes(forNZBURLs: [a, b]).allSatisfy { $0 == nil }, "one create cannot identify every mirror")
+        memory.admitFirstFrame(playbackURL: "mount", nzbURLs: [a, b], fileIdx: 3, generation: memory.engineGeneration)
+        memory.recordFirstFrame(playbackURL: "other mount", nzbURLs: [a, b], fileIdx: 3, now: t)
+        check(verdict([a, b], 3) == nil, "a different mount cannot use a first-frame admission")
+        memory.recordFirstFrame(playbackURL: "mount", nzbURLs: [a, b], fileIdx: 3, now: t)
+        check(verdict([a, b], 3) == .played, "the admitted mount rendered a frame")
+        memory.applyEngineAnswers([answer(a, nil, 0)])
+        check(verdict([a, b], 3) == nil, "a redirect cannot reuse an unidentified mirror's earlier frame")
+        memory.admitFirstFrame(playbackURL: "mount", nzbURLs: [a, b], fileIdx: 3, generation: memory.engineGeneration)
+        memory.clearDead()
+        memory.recordFirstFrame(playbackURL: "mount", nzbURLs: [a, b], fileIdx: 3, now: t)
+        check(verdict([a, b], 3) == nil, "a provider change retires a pending render")
+        let mount = "private playback mount"
+        memory.admitFirstFrame(playbackURL: mount, nzbURLs: [a], fileIdx: 2, generation: memory.engineGeneration)
+        memory.recordFirstFrame(playbackURL: mount, nzbURLs: [a], fileIdx: 2, now: t.addingTimeInterval(0.12))
+        await memory.savesWritten()
+        let encoded = String(decoding: defaults.data(forKey: UsenetReleaseMemory.storeKey) ?? Data(), as: UTF8.self)
+        check(!encoded.contains("private") && !encoded.contains("one.example"), "stored proof contains no source or mount URL")
+        func reload() -> UsenetReleaseMemory.Verdict? {
+            let fresh = UsenetReleaseMemory(defaults: defaults)
+            fresh.setReleaseOutcomes(true)
+            return fresh.snapshot().verdict(forNZBURLs: [a], now: t.addingTimeInterval(0.3), fileIdx: 2)
+        }
+        check(reload() == .played, "the exact file's local frame survives relaunch")
+        memory.applyEngineAnswers([.init(nzbURL: a, postHash: nil, verdict: .dead, at: seconds, expires: seconds + 120)])
+        await memory.savesWritten()
+        check(verdict([a]) == .dead && reload() == nil, "same-second gap wins even after relaunch")
+        memory.admitFirstFrame(playbackURL: mount, nzbURLs: [a], fileIdx: 2, generation: memory.engineGeneration)
+        memory.recordFirstFrame(playbackURL: mount, nzbURLs: [a], fileIdx: 2, now: t.addingTimeInterval(0.12))
+        await memory.savesWritten()
+        check(reload() == nil, "a same-second gap already held must also block persistence")
+        memory.applyEngineAnswers([answer(a, .dead, 0)])
+        memory.engineAnswersStale(nzbURLs: [a])
+        memory.recordOpened(nzbURLs: [a], postHash: hashB, now: t)
+        memory.applyEngineAnswers([.init(nzbURL: a, postHash: hashB, verdict: .played, at: seconds, expires: seconds + 120)])
+        check(verdict([a]) == .opened, "a redirected listing must not inherit its old gap")
+        await memory.savesWritten()
     }
 
     static func memory() async {
@@ -458,9 +551,9 @@ private enum UsenetReleaseMemoryTests {
     static func notes() {
         let full = UsenetReleaseMemory.rememberedReleasesNote(marksMissing: true)
         let played = UsenetReleaseMemory.rememberedReleasesNote(marksMissing: false)
-        check(played.contains("played for 14 days") && !played.contains("Unavailable") && !played.contains("missing"),
+        check(played.contains("openings for 14 days") && !played.contains("Unavailable") && !played.contains("missing"),
               "without an engine that marks missing releases the note promises played marks only")
-        check(full.contains("played for 14 days") && full.contains("Unavailable for 30 days")
+        check(full.contains("openings for 14 days") && full.contains("Unavailable for 30 days")
               && !full.contains("clears the missing"),
               "with such an engine the note says missing releases stay marked while the providers stay the same")
     }

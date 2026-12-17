@@ -16,6 +16,8 @@ for key in ("shapes", "runStyles", "badges", "lookup"):
     assert copy[key]==fixture[key], f"Apple {key} differ from the shared fixture"
 assert copy["languages"]==fixture["conventions"]["languageNames"]
 assert copy["swatches"]==fixture["colour"]["swatches"]
+source_model=pathlib.Path("app/SourcesShared/SourceListModel.swift").read_text()
+assert "torbox?.retireSwarmCounts(hits)" in source_model.split("Publishers.CombineLatest(debridCache.$cachedHashes")[0]
 backup=pathlib.Path("app/SourcesShared/SettingsBackup.swift").read_text()
 assert "fileDomain(full, badgeOwnerPrefix: badgeOwnerPrefix)" in backup, "file export must include per-profile badge choices"
 settings=pathlib.Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
@@ -53,7 +55,9 @@ def wired(paths):
             assert marker in text, f"{source} lost {marker}"
         if source.endswith("/DetailView.swift") or source.endswith("/iOSDetailView.swift"):
             assert "StreamRanking.displayedRowFacts(stream, debridCached: nil)" in text, "chooser must not infer swarm eligibility"
-            assert "rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)" in text
+            assert "checkedSwarms: torboxSearch.currentSwarmCounts()" in text
+            assert "rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)" in text
+            assert ".admitted(showSwarm: enabled)" in text and "StreamRanking.spokenSourceText(" in text
             assert "facts.swarmDescription" in text
 wired({
     "SourcesTV/TVSourceRowBadgeLine.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
@@ -62,7 +66,10 @@ wired({
     "SourcesiOS/iOSDetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: plan.shown, playback: isSuspended)", r".environment(\.sourceBadgeHighlighted, active)"],
     "SourcesTV/SettingsView.swift": ["SourceBadgeSettings()"],
     "Sources/PlayerScreen.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
-        "sourceBadges: badges", "badges.line", "row.sourceBadges?.spoken ?? row.label", "switchStream(to: stream, url: sURL"],
+        "sourceBadges: badges", "badges.line", "row.sourceBadges?.spoken ?? row.label",
+        "pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))",
+        "private func pickSource(_ stream: CoreStream, origin: SourceOrigin?) {\n        if let url = playableURL(for: stream) {\n            movieFiles.cancel()\n            switchStream(to: stream, url: url, userInitiated: true, explicitPick: true,",
+        "addon: origin?.addon ?? addonName(for: stream), engineAddonBaseOverride: origin?.engineBase"],
     "SourcesTV/TVPlayerView.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
         "sourceBadges: badges", "sourceBadges: sourceBadges", "badges.line", "row.sourceBadges?.spoken ?? row.label",
         "resolveAndSwitchStream(row)"],
@@ -85,10 +92,18 @@ enum Keychain {
 """)
 print("Apple source badges: shared drawings, text runs, language names and swatches match")
 PY
+# The native JSON value type is self-contained. Keep engine linkage out of these fixtures.
+{ echo 'import Foundation'; sed -n '/^indirect enum VortxJSON: /,/^}/p' app/SourcesShared/VortxResourceBridge.swift; } > "$dir/NativeJSON.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 \
   app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift \
+  app/SourcesShared/OwnerHistoryExactJSON.swift "$dir/NativeJSON.swift" app/SourcesShared/NativeBadgeRecord.swift \
   app/SourcesShared/SourceBadgeColours.swift "$dir/Backup.swift" app/Tests/SourceBadgeTests.swift -o "$dir/badges"
 "$dir/badges"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 \
+  app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift \
+  app/SourcesShared/OwnerHistoryExactJSON.swift "$dir/NativeJSON.swift" app/SourcesShared/NativeBadgeRecord.swift \
+  app/SourcesShared/NativeBadgeProjection.swift app/Tests/SourceBadgeProjectionTests.swift -o "$dir/badge-projection"
+"$dir/badge-projection"
 
 # Use the actual production chrome, motion and playback gate. Only the ranker
 # and profile roster need stubs for this separate cross-SDK type check.
@@ -109,6 +124,12 @@ cat >> "$dir/UIStubs.swift" <<'SWIFT'
 enum StreamRanking {
     static func spokenFacts(_ facts: SourceRowFacts) -> String { facts.factsLine }
     static func spokenPill(_ pill: String) -> String { pill }
+}
+@MainActor final class NativeBadgeProjection: ObservableObject {
+    static let shared = NativeBadgeProjection()
+    var basis: Int? = nil
+    func choose(_ value: SourceBadgeChoice, from previous: SourceBadgeChoice, viewer: SourceBadgeViewer, basis: Int?) {}
+    func reconcile() {}
 }
 @MainActor final class ProfileStore: ObservableObject {
     struct Profile { let id: UUID; let isKids: Bool }

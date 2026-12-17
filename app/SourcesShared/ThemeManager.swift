@@ -144,7 +144,14 @@ final class ThemeManager: ObservableObject {
     /// spinners, the profile "current" check, the BEST, Instant and Pinned pills. It was a hardcoded
     /// warm-brown literal, so it kept an orange cast on top of ANY accent, the "still looks orange after
     /// switching to pink" report. Re-reads live when the accent changes, like `accent` itself.
-    var onAccent: Color { imported?.onAccent ?? Self.onAccent(for: option) }
+    var onAccent: Color {
+        if let imported { return imported.onAccent }
+        // On a black frame these two translucent fills need darker ink than their
+        // opaque swatches. Keep the profile hue and the amount of glass unchanged.
+        let selected = option
+        if selected.id == "crimson" || selected.id == "royal" { return .black }
+        return Self.onAccent(for: selected)
+    }
 
     /// The ink for one accent, pure so every accent can be checked without touching the saved choice.
     /// VortX and Ember keep their brand inks. Any other accent takes the neutral near-black or near-white

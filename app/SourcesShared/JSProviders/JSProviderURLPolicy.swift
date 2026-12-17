@@ -130,3 +130,27 @@ struct JSProviderURLPolicy: Sendable {
         return false
     }
 }
+
+/// An in-memory grant for the active viewer. A detached player or playlist child can outlive the
+/// detail source, so requests recheck the grant independently of SwiftUI and the source's lifetime.
+final class JSProviderPlaybackAuthority: @unchecked Sendable {
+    static let shared = JSProviderPlaybackAuthority()
+    private let lock = NSLock()
+    private var active: (id: UUID, permitted: @Sendable () -> Bool)?
+
+    func issue(while permitted: @escaping @Sendable () -> Bool) -> UUID {
+        let id = UUID()
+        lock.withLock { active = (id, permitted) }
+        return id
+    }
+
+    func revoke(_ id: UUID) {
+        lock.withLock { if active?.id == id { active = nil } }
+    }
+
+    func accepts(_ id: UUID) -> Bool {
+        guard let grant = lock.withLock({ active }), grant.id == id, grant.permitted() else { return false }
+        // The viewer check runs outside the lock and may overlap an opt-out or a new install.
+        return lock.withLock { active?.id == id }
+    }
+}

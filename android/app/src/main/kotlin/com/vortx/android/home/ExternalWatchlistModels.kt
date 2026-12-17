@@ -3,6 +3,7 @@ package com.vortx.android.home
 import android.content.Context
 import com.vortx.android.integrations.SIMKLAuth
 import com.vortx.android.integrations.TraktAuth
+import com.vortx.android.mediaserver.MediaServerHttp
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -20,6 +21,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -246,17 +248,56 @@ internal object ExternalMetadataResolver {
     private const val CINEMETA = "https://v3-cinemeta.strem.io"
     private const val TIMEOUT_MS = 12_000
     private val slots = Semaphore(6)
+    private val serverSlots = Semaphore(4)
 
-    suspend fun resolve(seeds: List<ExternalSeed>): List<MetaItem> = resolveServer(seeds, null)
-
-    suspend fun resolveServer(seeds: List<ExternalSeed>, current: (() -> Boolean)?): List<MetaItem> = coroutineScope {
-        seeds.mapIndexed { index, seed ->
-            async { index to slots.withPermit { meta(seed, current) } }
-        }.awaitAll().sortedBy { it.first }.map { it.second }
+    suspend fun resolve(seeds: List<ExternalSeed>): List<MetaItem> = coroutineScope {
+        seeds.map { seed -> async { slots.withPermit { meta(seed) } } }.awaitAll()
     }
 
-    private suspend fun meta(seed: ExternalSeed, current: (() -> Boolean)?): MetaItem = withContext(Dispatchers.IO) {
-        if (current?.invoke() == false) return@withContext seed.fallback()
+    suspend fun resolveServer(
+        seeds: List<ExternalSeed>, current: () -> Boolean, http: MediaServerHttp = MediaServerHttp(),
+    ): List<MetaItem> = coroutineScope {
+        seeds.map { seed ->
+            async {
+                serverSlots.withPermit {
+                    slots.withPermit {
+                        serverMeta(seed, current, http) ?: seed.fallback().copy(serverTitleOnly = true)
+                    }
+                }
+            }
+        }.awaitAll()
+    }
+
+    // The bounded, cancellable read has no login headers and cannot follow redirects.
+    private suspend fun serverMeta(
+        seed: ExternalSeed, current: () -> Boolean, http: MediaServerHttp,
+    ): MetaItem? = withContext(Dispatchers.IO) {
+        if (!current()) return@withContext null
+        try {
+            val response = http.request(
+                "GET", "$CINEMETA/meta/${seed.type.id}/${seed.imdb}.json",
+                mapOf("accept" to "application/json"), libraryCurrent = current, replay = true,
+            )
+            if (response.status != 200 || !current()) return@withContext null
+            JSONObject(response.body).optJSONObject("meta")?.let { serverPoster(seed, it) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: IllegalStateException) {
+            // Permission changed before dispatch, or the decoded response exceeded the page limit.
+            null
+        } catch (_: org.json.JSONException) {
+            null
+        }
+    }
+
+    internal fun serverPoster(seed: ExternalSeed, meta: JSONObject): MetaItem? {
+        if (meta.opt("id") != seed.imdb || meta.opt("type") != seed.type.id) return null
+        val url = (meta.opt("poster") as? String)?.toHttpUrlOrNull() ?: return null
+        if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        return MetaItem(id = seed.imdb, type = seed.type, name = seed.title, poster = url.toString())
+    }
+
+    private suspend fun meta(seed: ExternalSeed): MetaItem = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL("$CINEMETA/meta/${seed.type.id}/${seed.imdb}.json").openConnection() as HttpURLConnection).apply {
@@ -266,7 +307,7 @@ internal object ExternalMetadataResolver {
                 useCaches = true
                 setRequestProperty("accept", "application/json")
             }
-            if (current?.invoke() == false || connection.responseCode != 200) return@withContext seed.fallback()
+            if (connection.responseCode != 200) return@withContext seed.fallback()
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val meta = runCatching { JSONObject(text).optJSONObject("meta") }.getOrNull()
                 ?: return@withContext seed.fallback()

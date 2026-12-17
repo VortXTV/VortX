@@ -8,7 +8,7 @@ import SwiftUI
 /// player's live-tuned path. The TV guide (`iOSLiveGuideView`) shows the same channels against time.
 ///
 /// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
-/// (the last ten opened), with a chip that flips back to the previous channel. A reminder that falls due shows
+/// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Touch and hold a channel (right click on a Mac) to add or remove the favourite.
 ///
 /// Empty state: when no installed add-on exposes a live catalog there are no live rows, so the screen
@@ -17,7 +17,11 @@ struct iOSLiveView: View {
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     @ObservedObject private var live = LiveTVPreferences.shared
-    @State private var path: [FeaturedHeroItem] = []
+    private struct Destination: Hashable {
+        let item: FeaturedHeroItem
+        let choice: LiveStationChoice
+    }
+    @State private var path: [Destination] = []
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -27,19 +31,19 @@ struct iOSLiveView: View {
                     emptyState
                 } else {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        LiveReminderBanner(canWatch: { channelsByKey[$0] != nil }, onWatch: watch)
+                        let board = LiveStationBoard(core.liveBoardRows)
+                        LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                             .padding(.horizontal, Theme.Space.md)
-                        chips
-                        let byKey = channelsByKey
-                        let favourites = live.favourites.compactMap { byKey[$0] }
+                        chips(board)
+                        let favourites = board.saved(live.favourites)
                         if !favourites.isEmpty {
                             ChannelRail(title: String(localized: "Favourites"), items: favourites, onTap: handleTap)
                         }
-                        let recents = live.recents.compactMap { byKey[$0] }
+                        let recents = board.saved(live.recents)
                         if !recents.isEmpty {
                             ChannelRail(title: String(localized: "Recent channels"), items: recents, onTap: handleTap)
                         }
-                        ForEach(core.liveBoardRows) { row in
+                        ForEach(board.rows) { row in
                             if !row.items.isEmpty {
                                 ChannelRail(title: row.title, items: row.items, onTap: handleTap)
                             }
@@ -59,8 +63,9 @@ struct iOSLiveView: View {
             #if os(iOS)
             .stremioWordmarkTitle("Live TV", showsPhoneParty: path.isEmpty)
             #endif
-            .navigationDestination(for: FeaturedHeroItem.self) { item in
-                LiveChannelPage(id: item.id, type: item.type, title: item.name,
+            .navigationDestination(for: Destination.self) { destination in
+                let item = destination.item
+                LiveChannelPage(choice: destination.choice, title: item.name,
                                 backdrop: item.backdrop, logo: item.logo)
             }
             // Live catalogs are usually ordered after an add-on's movie/series catalogs, so they fall
@@ -77,16 +82,17 @@ struct iOSLiveView: View {
     }
 
     /// The schedule view (every channel down the side, programmes across time) and the previous channel.
-    private var chips: some View {
+    private func chips(_ board: LiveStationBoard) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 NavigationLink {
-                    iOSLiveGuideView(channels: LiveGuideChannel.channels(from: core.liveBoardRows), onOpen: openChannel)
+                    iOSLiveGuideView(channels: board.channels, onOpen: openChannel)
                 } label: {
                     Label("TV guide", systemImage: "calendar")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
-                if let key = live.previousKey, let previous = channelsByKey[key] {
+                if let key = live.previousKey, let previous = board.byKey[key] {
+                    let handleTap = self.handleTap
                     Button { handleTap(previous) } label: {
                         Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
                     }
@@ -98,22 +104,19 @@ struct iOSLiveView: View {
         }
     }
 
-    /// Every live channel by its key, first listing wins (the guide's rule).
-    private var channelsByKey: [String: CoreMeta] {
-        var result: [String: CoreMeta] = [:]
-        for item in core.liveBoardRows.lazy.flatMap(\.items) {
-            let key = LiveChannelKey.make(type: item.type, id: item.id)
-            if result[key] == nil { result[key] = item }
-        }
-        return result
+    private var channelsByKey: [String: LiveStationBoard.Listing] {
+        LiveStationBoard(core.liveBoardRows).byKey
     }
 
     /// Open the channel's detail page (which engages the Live branch via its `type`). Unlike the
-    /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail. The channel
-    /// joins the profile's recent channels.
-    private func handleTap(_ meta: CoreMeta) {
-        live.recordOpened(LiveChannelKey.make(type: meta.type, id: meta.id))
-        path.append(FeaturedHeroItem.from(meta: meta))
+    /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail.
+    private var handleTap: (LiveStationBoard.Listing) -> Void {
+        let access = LiveStationAccess()
+        return { item in
+            guard access.accepts(item.channel) else { return }
+            path.append(Destination(item: .from(meta: item.meta),
+                choice: LiveStationChoice(channel: item.channel, access: access)))
+        }
     }
 
     private func watch(_ reminder: LiveReminder) {
@@ -124,8 +127,8 @@ struct iOSLiveView: View {
 
     /// A guide programme opens its channel's live page, found in the same live rows the guide was built from.
     private func openChannel(_ channel: LiveGuideChannel) {
-        guard let meta = core.liveBoardRows.lazy.flatMap(\.items).first(where: { $0.id == channel.id && $0.type == channel.type }) else { return }
-        handleTap(meta)
+        guard let item = channelsByKey[channel.key], item.channel == channel else { return }
+        handleTap(item)
     }
 
     // Route through the shared compat empty state for one consistent layout (#44). No CTA: switching
@@ -143,8 +146,8 @@ struct iOSLiveView: View {
 /// 2:3 poster cards.
 private struct ChannelRail: View {
     let title: String
-    let items: [CoreMeta]
-    let onTap: (CoreMeta) -> Void
+    let items: [LiveStationBoard.Listing]
+    let onTap: (LiveStationBoard.Listing) -> Void
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
@@ -153,9 +156,9 @@ private struct ChannelRail: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: Theme.Space.sm) {
                     ForEach(items) { item in
-                        Button { onTap(item) } label: { ChannelTile(meta: item) }
+                        Button { onTap(item) } label: { ChannelTile(meta: item.meta) }
                             .buttonStyle(.plain)
-                            .liveChannelMenu(key: LiveChannelKey.make(type: item.type, id: item.id), name: item.name)
+                            .liveChannelMenu(item.channel)
                     }
                 }
                 .padding(.horizontal, Theme.Space.md)

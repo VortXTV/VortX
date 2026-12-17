@@ -312,9 +312,13 @@ class ExoPlayerEngineStatePolicyTest {
         val releaseStart = source.indexOf("override fun release()")
         val release = source.substring(releaseStart, source.indexOf("@Composable", releaseStart))
         val retire = release.indexOf("metadataInputs.release()")
-        val clear = release.indexOf("copy(metadata = PlaybackMetadata(), startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)")
+        val clear = release.indexOf(
+            "copy(metadata = PlaybackMetadata(), startupEvidence = PlaybackStartupEvidence.UNAVAILABLE,"
+        )
         assertTrue(retire in 0 until clear)
-        assertTrue(clear in 0 until release.indexOf("player.release()"))
+        val audioClear = release.indexOf("sessionAudioPreset = SessionAudioPresetState()", clear)
+        assertTrue(clear in 0 until audioClear)
+        assertTrue(audioClear in 0 until release.indexOf("player.release()"))
         assertTrue(source.contains("if (metadataInputs.isReleased) return"))
         assertTrue(source.contains("metadataInputs.fail()\n            _state.value = _state.value.withPlaybackError()"))
     }

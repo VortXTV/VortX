@@ -56,6 +56,7 @@ import com.vortx.android.ui.screens.profiles.ProfileAccentSection
 import com.vortx.android.ui.screens.profiles.ProfileBackgroundSection
 import com.vortx.android.ui.screens.profiles.ProfileCustomAvatarField
 import com.vortx.android.ui.theme.VortXAccents
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.NativeStreamingAccountViewModel
@@ -203,7 +204,7 @@ fun ProfilesScreen(
                 TopAppBar(
                     title = { Text("Profiles", style = VortXTheme.type.cardTitle) },
                     navigationIcon = {
-                        IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                        IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
                     },
                 )
             },
@@ -373,7 +374,7 @@ private fun NativeStreamingSetup(state: NativeStreamingAccountViewModel.State, p
     var pinTarget by remember { mutableStateOf<NativeStreamingAccountViewModel.Prepared?>(null) }
     Box(modifier.fillMaxSize()) {
         Scaffold(topBar = { TopAppBar(title = { Text("Set up profile accounts") },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(VortXIcons.back, "Back") } }) }) { padding ->
+            navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } }) }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
                 Text(if (state.migration != null) "Authenticated setup is preserved securely. Episode metadata, profile sign-ins, or Watchlist attribution may need attention; no blank replacement is created."
@@ -871,7 +872,7 @@ private fun ProfilesUnavailable(onBack: () -> Unit, modifier: Modifier,
             TopAppBar(
                 title = { Text("Profiles", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
                 },
             )
         },

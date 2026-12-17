@@ -61,6 +61,53 @@ class HomeContinueWatchingDismissTest {
     }
 
     @Test
+    fun `new owner on focus clears published cards before a delayed home update`() = runTest {
+        val fixture = fixture(ownerA, rows(one))
+        runCurrent()
+        assertEquals(listOf(one), fixture.viewModel.successRows().single().items)
+        advanceTimeBy(16_000)
+        runCurrent()
+        fixture.repo.currentOwner = ownerB
+        fixture.viewModel.refreshContinueWatchingOnFocus()
+        assertTrue(fixture.viewModel.state.value is UiState.Loading)
+        runCurrent()
+        assertTrue(fixture.viewModel.state.value is UiState.Loading)
+        fixture.repo.emit(HomeSnapshot(ownerA, rows(two)), makeCurrent = false)
+        runCurrent()
+        assertTrue(fixture.viewModel.state.value is UiState.Loading)
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertTrue(fixture.viewModel.state.value is UiState.Error)
+        val replacement = MetaItem("tt-b", MediaType.SERIES, "Owner B")
+        fixture.repo.emit(HomeSnapshot(ownerB, rows(replacement)), makeCurrent = true)
+        runCurrent()
+        assertEquals(listOf(replacement), fixture.viewModel.successRows().single().items)
+        fixture.close()
+    }
+
+    @Test
+    fun `a disconnected revision zero clears Home without allowing an older owner back`() = runTest {
+        val fixture = fixture(ownerA, rows(one))
+        runCurrent()
+        val offline = ContinueWatchingOwner("native-unavailable", "native-unavailable", "native-unavailable", true, 0)
+        fixture.repo.currentOwner = offline
+        fixture.repo.authoritativeEmpty(offline)
+        runCurrent()
+        assertTrue(fixture.viewModel.state.value is UiState.Error)
+        fixture.repo.emit(HomeSnapshot(ownerA, rows(two)), makeCurrent = false)
+        runCurrent()
+        assertTrue(fixture.viewModel.state.value is UiState.Error)
+        val replacement = MetaItem("tt-b", MediaType.SERIES, "Owner B")
+        fixture.repo.emit(HomeSnapshot(ownerB, rows(replacement)), makeCurrent = true)
+        runCurrent()
+        assertEquals(listOf(replacement), fixture.viewModel.successRows().single().items)
+        fixture.repo.authoritativeEmpty(offline)
+        runCurrent()
+        assertEquals(listOf(replacement), fixture.viewModel.successRows().single().items)
+        fixture.close()
+    }
+
+    @Test
     fun `profile switch while mutation is suspended never mutates or rolls back the new owner`() = runTest {
         val fixture = fixture(ownerA, rows(one, two))
         val removeStarted = CompletableDeferred<Unit>()
@@ -372,6 +419,10 @@ class HomeContinueWatchingDismissTest {
         ): Result<ContinueWatchingSnapshot> {
             confirmationReads++
             return snapshotBehavior()
+        }
+
+        suspend fun authoritativeEmpty(owner: ContinueWatchingOwner) {
+            updates.emit(HomeUpdate(emptyList(), profileId = owner.profileId, authoritative = true, owner = owner))
         }
 
         suspend fun emit(snapshot: HomeSnapshot, makeCurrent: Boolean) {

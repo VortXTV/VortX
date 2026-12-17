@@ -5,17 +5,19 @@ import android.util.Log
 import com.vortx.android.engine.OHJson
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.io.File
 import java.math.BigDecimal
 import java.net.URL
 import java.security.MessageDigest
+import kotlin.math.roundToLong
 
 /// Layer 2: crowd-sourced skip timestamps merging our own keyless skip.vortx.tv worker (primary, VortX
 /// edge-signed) with TheIntroDB (theintrodb.org), SkipDB (skipdb.tv), the user's optional custom mirror,
-/// and AniSkip (anime). Looked up by the IMDB id the app already has from Cinemeta (+ season/episode for
-/// series, nothing for movies); reads are anonymous. Results, and misses, cache to disk so an episode costs
-/// one request per provider, not one per play. Kotlin port of the Apple `SkipTimestampService`.
+/// and AniSkip (anime). The mounted title and episode determine which providers can be queried.
+/// Tracking and submission identities remain separate from these anonymous timestamp reads.
 ///
 /// [init] wires the disk cache + config (idempotent). The player calls it before [candidates]; the store is
 /// consulted through nullable guards, so an un-inited call still works (network only, no caching).
@@ -41,12 +43,24 @@ object SkipTimestampService {
     /// The store, for [SkipDBClient.invalidateCache] to purge the VortX entry after a submit.
     internal fun storeOrNull(): SkipTimestampStore? = store
 
+    /** A qualifier can confirm mounted coordinates. It can never supply missing episode metadata. */
+    internal fun title(raw: String, season: Int?, episode: Int?): String? {
+        if (raw.length > 48) return null
+        val id = if (raw.startsWith("tt")) raw.substringBefore(':') else raw.split(':').take(2).joinToString(":")
+        if (!supports(id)) return null
+        // AniSkip has no season parameter. A special or later season needs a separate mapping
+        // before its local number can identify the same timeline as a MAL episode.
+        if (AniSkipService.supports(id) && season != null && season != 1) return null
+        if (raw == id) return id
+        if (episode == null || episode <= 0) return null
+        if (season != null && raw == "$id:$season:$episode") return id
+        return id.takeIf { AniSkipService.supports(it) && raw == "$id:$episode" }
+    }
+
     /// All skip candidates for a title, merging skip.vortx.tv (primary, keyless) with the chosen crowd
     /// source(s), the user's optional custom provider, and AniSkip. The VortX worker already aggregates
     /// SkipDB plus capture-on-miss server-side, so it leads; the others stay as fallback. [metaId] is the
-    /// Stremio meta id (a `tt…` id from the player's resolved media ref, or a `kitsu:`/`mal:` anime id):
-    /// each provider self-guards, so a `tt` id no-ops AniSkip and an anime id no-ops the imdb-keyed legs,
-    /// exactly as the single Apple `imdbId` parameter does. Mirrors Apple `SkipTimestampService.candidates`.
+    /// current title id. Anime titles bypass every IMDb-only provider, including the configured mirror.
     suspend fun candidates(
         metaId: String,
         season: Int?,
@@ -54,6 +68,14 @@ object SkipTimestampService {
         durationSeconds: Double,
         confirmedSpecial: Boolean = false,
     ): List<SegmentCandidate> = coroutineScope {
+        if (metaId.startsWith("mal:") || metaId.startsWith("kitsu:")) {
+            val id = title(metaId, season, episode) ?: return@coroutineScope emptyList()
+            return@coroutineScope AniSkipService.candidates(id, episode, durationSeconds)
+        }
+        if (!metaId.startsWith("tt")) {
+            if (SkipConfig.provider == "skipdb") return@coroutineScope emptyList()
+            return@coroutineScope theIntroDB(metaId, season, episode, durationSeconds)
+        }
         // The mounted ID can prove an omitted season zero. Correct only the existing SkipDB query.
         val communitySeason = season ?: 0.takeIf { confirmedSpecial && episode != null }
         val vortx = async { vortxSkip(metaId, season, episode, durationSeconds) }
@@ -71,83 +93,103 @@ object SkipTimestampService {
         vortx.await() + crowd.await() + custom.await() + aniskip.await()
     }
 
-    /// Cache key for the VortX worker, bucketed by runtime like the other providers. Mirrors Apple
-    /// `SkipTimestampService.vortxCacheKey`.
+    // Preserve the original millisecond clock after round-tripping through seconds.
+    private fun cutKey(durationSeconds: Double): String {
+        val ms = durationSeconds * 1000
+        return if (ms.isFinite() && ms >= 1 && ms < Long.MAX_VALUE.toDouble()) ms.roundToLong().toString() else "none"
+    }
+
+    /// The worker accepts a title key only. Keep local hits and misses separate for every cut.
     fun vortxCacheKey(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): String {
-        val durationBucket = (durationSeconds / 10).toInt() * 10
-        return "vortx:$imdbId:${season ?: 0}:${episode ?: 0}:$durationBucket"
+        val coordinates = if (season != null && episode != null) "$season:$episode" else "none:none"
+        return "vortx:v2:$imdbId:$coordinates:${cutKey(durationSeconds)}"
     }
 
     fun supports(metaId: String): Boolean = TheIntroDBV4.supports(metaId) || AniSkipService.supports(metaId)
 
     // MARK: - Providers
 
-    /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker (edge-signed). Keyed by
-    /// `imdb:tt#:S:E` for an episode or `imdb:tt#` for a film. Fail-soft: any non-200, timeout, or parse
-    /// error yields []. Mirrors Apple `vortxSkip`.
-    private suspend fun vortxSkip(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
-        if (!IMDB_REGEX.matches(imdbId)) return emptyList()
-        val key = vortxCacheKey(imdbId, season, episode, durationSeconds)
-        store?.entry(key)?.let { cached ->
-            Log.i(TAG, "VortX cache hit: ${cached.spans.size} spans")
-            return candidatesFrom(cached.spans, durationSeconds, confidence = 0.95)
-        }
-
-        val lookup = if (season != null && episode != null) "imdb:$imdbId:$season:$episode" else "imdb:$imdbId"
-        // skip.vortx.tv is a gated host, so SkipHttp signs it. The `key` query is not part of the signed
-        // message (VortXEdgeAuth signs METHOD + path + ts only), so its values need no special encoding.
-        val url = "https://skip.vortx.tv/skip?key=$lookup"
-        val res = SkipHttp.request("GET", url)
-        if (res.status != 200) {
-            Log.i(TAG, "VortX skip non-200 (${res.status})")
-            return emptyList()
-        }
-        val spans = parseVortXSkip(res.body) ?: return emptyList()
-        Log.i(TAG, "${spans.size} spans from VortX")
-        // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
-        store?.store(SkipTimestampStore.Entry(System.currentTimeMillis(), spans, null), key)
-        return candidatesFrom(spans, durationSeconds, confidence = 0.95)
+    // Distinguish a failed scene parse from an absent scene until the read has been assessed.
+    private val unreadableStory = StoredSpan("post_credit", null, null)
+    private fun StoredSpan.invalidStory(): Boolean {
+        if (kind != "post_credit") return false
+        val start = startMs ?: return true
+        return start < 0 || (endMs?.let { it <= start } == true)
     }
 
-    /// Layer 2a: TheIntroDB crowd spans (any media, keyed by imdb/tmdb/tvdb id). Mirrors Apple `theIntroDB`.
+    // Earlier parsers discarded post-credit scenes, even when the same entry retained credits.
+    // Refresh only that exact row on use. Offline, preserve the old buttons but never automate the tail.
+    private suspend inline fun cached(
+        key: String, duration: Double, confidence: Double = 0.9, direct: Boolean = false,
+        fetch: () -> SkipTimestampStore.Entry?,
+    ): List<SegmentCandidate> {
+        val cache = store
+        val revision = cache?.revision(key) ?: 0L
+        val prior = cache?.entry(key)
+        if (prior?.storyAware == true && prior.spans.none { it.invalidStory() }) {
+            if (!direct) Log.i(TAG, "Skip cache hit: ${prior.spans.size} spans")
+            return candidatesFrom(prior.spans, duration, confidence, direct)
+        }
+        val entry = fetch()
+        currentCoroutineContext().ensureActive()
+        if (entry != null) {
+            // An uncertain tail leaves unrelated, verified opening cues available.
+            if (entry.spans.any { it.invalidStory() }) {
+                if (cache != null && (cache.entry(key) != prior || cache.revision(key) != revision)) return emptyList()
+                val valid = entry.spans.filterNot { it.invalidStory() }
+                val spans = valid.ifEmpty { prior?.spans.orEmpty() }
+                return candidatesFrom(spans, duration, confidence, direct && valid.isNotEmpty()) +
+                    SegmentCandidate.incompleteCache
+            }
+            if (cache?.store(entry, key, revision) == false) return emptyList()
+            return candidatesFrom(entry.spans, duration, confidence, direct)
+        }
+        if (prior == null || cache.entry(key) != prior || cache.revision(key) != revision) return emptyList()
+        return candidatesFrom(prior.spans, duration, confidence) + SegmentCandidate.incompleteCache
+    }
+
+    /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker (edge-signed).
+    private suspend fun vortxSkip(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
+        if (!IMDB_REGEX.matches(imdbId) || !durationSeconds.isFinite() ||
+            kotlin.math.abs(durationSeconds * 1000) >= Long.MAX_VALUE.toDouble()) return emptyList()
+        val key = vortxCacheKey(imdbId, season, episode, durationSeconds)
+        return cached(key, durationSeconds, confidence = 0.95) {
+            val lookup = if (season != null && episode != null) "imdb:$imdbId:$season:$episode" else "imdb:$imdbId"
+            val res = SkipHttp.request("GET", "https://skip.vortx.tv/skip?key=$lookup")
+            if (res.status != 200) {
+                Log.i(TAG, "VortX skip non-200 (${res.status})")
+                return@cached null
+            }
+            val spans = parseVortXSkip(res.body) ?: return@cached null
+            Log.i(TAG, "${spans.size} spans from VortX")
+            SkipTimestampStore.Entry(System.currentTimeMillis(), spans)
+        }
+    }
+
+    /// Layer 2a: TheIntroDB crowd spans (any media, keyed by imdb/tmdb/tvdb id). Mirrors Apple theIntroDB.
     private suspend fun theIntroDB(metaId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
         val lookup = TheIntroDBV4.lookup(metaId, season, episode, durationSeconds) ?: return emptyList()
-        val key = lookup.cacheKey
-        store?.entry(key)?.let { cached ->
-            Log.i(TAG, "TheIntroDB cache hit: ${cached.spans.size} spans")
-            return candidatesFrom(cached.spans, durationSeconds)
-        }
-
-        val res = SkipHttp.request("GET", lookup.url)
-        return when (val result = TheIntroDBV4.read(res.status, res.body)) {
-            TheIntroDBV4.ReadResult.NotFound -> {
-                store?.store(SkipTimestampStore.Entry.miss(), key)
-                emptyList()
-            }
-            is TheIntroDBV4.ReadResult.Media -> {
-                val spans = result.spans.map { StoredSpan(it.kind, it.startMs, it.endMs) }
-                store?.store(SkipTimestampStore.Entry(System.currentTimeMillis(), spans, null), key)
-                candidatesFrom(spans, durationSeconds)
-            }
-            TheIntroDBV4.ReadResult.EpisodeList, TheIntroDBV4.ReadResult.Versions -> {
-                Log.i(TAG, "TheIntroDB v4 returned a non-timestamp response")
-                emptyList()
-            }
-            TheIntroDBV4.ReadResult.InvalidResponse -> {
-                Log.i(TAG, "TheIntroDB v4 invalid response")
-                emptyList()
-            }
-            is TheIntroDBV4.ReadResult.HttpFailure -> {
-                // Invalid requests, throttling and outages are not missing media. Never retry on v3.
-                Log.i(TAG, "TheIntroDB v4 HTTP ${result.status}")
-                emptyList()
+        return cached(lookup.cacheKey, durationSeconds) {
+            val res = SkipHttp.request("GET", lookup.url)
+            when (val result = TheIntroDBV4.read(res.status, res.body)) {
+                TheIntroDBV4.ReadResult.NotFound -> SkipTimestampStore.Entry.miss()
+                is TheIntroDBV4.ReadResult.Media -> {
+                    val spans = result.spans.map { StoredSpan(it.kind, it.startMs, it.endMs) }
+                    SkipTimestampStore.Entry(System.currentTimeMillis(), spans)
+                }
+                TheIntroDBV4.ReadResult.EpisodeList, TheIntroDBV4.ReadResult.Versions,
+                TheIntroDBV4.ReadResult.InvalidResponse, is TheIntroDBV4.ReadResult.HttpFailure -> {
+                    // Invalid requests, throttling and outages are not missing media. Never retry on v3.
+                    Log.i(TAG, "TheIntroDB v4 timestamp response unavailable")
+                    null
+                }
             }
         }
     }
 
-    private const val COMMUNITY_CACHE = "skipdb:v2"
+    private const val COMMUNITY_CACHE = "skipdb:v3"
 
-    // The cache must represent exactly the fields sent over the wire, including omitted coordinates.
+    // Keep the wire identity and original runtime, even when two cuts send the same whole second.
     private data class DirectLookup(val key: String, val query: String)
 
     private fun directLookup(
@@ -161,17 +203,21 @@ object SkipTimestampService {
             if (season != null && episode != null) append("&season=$season&episode=$episode")
             if (seconds != null) append("&duration=$seconds")
         }
-        return DirectLookup("$cachePrefix:$imdbId:$coordinates:${seconds ?: "none"}", query)
+        return DirectLookup("$cachePrefix:$imdbId:$coordinates:${seconds ?: "none"}:${cutKey(durationSeconds)}", query)
     }
 
     /** Editor hints only reuse the public result for this cut. A miss never starts a request. */
-    internal suspend fun cachedIntroEstimate(imdbId: String, season: Int?, episode: Int?, durationMs: Long): Int? {
+    internal suspend fun cachedIntroEnd(imdbId: String, season: Int?, episode: Int?, durationMs: Long): Int? {
         val provider = SkipConfig.provider
         if (provider != "both" && provider != "skipdb") return null
         if (durationMs !in 1L..Int.MAX_VALUE.toLong() || (season == null) != (episode == null)) return null
         val lookup = directLookup(COMMUNITY_CACHE, imdbId, season, episode, durationMs / 1000.0) ?: return null
-        val estimate = store?.introEstimate(lookup.key) ?: return null
-        return estimate.takeIf { SkipConfig.provider == provider }
+        // A season median is neither an episode timestamp nor a substitute for a missing marker.
+        val opening = store?.entry(lookup.key)?.spans?.singleOrNull { it.kind == "intro" } ?: return null
+        val start = opening.startMs ?: return null
+        val end = opening.endMs ?: return null
+        if (start < 0 || end <= start || end > durationMs || end - start !in 5_000..300_000) return null
+        return end.takeIf { SkipConfig.provider == provider }
     }
 
     /// Layer 2b: SkipDB crowd spans (any media, keyed by IMDB id only). Mirrors Apple `skipDB`.
@@ -186,7 +232,22 @@ object SkipTimestampService {
     /// parameterized by base URL + key. Partition mirrors by endpoint without storing the URL.
     private suspend fun customSkip(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
         val base = CustomSkipProvider.baseURL() ?: return emptyList()
-        val endpoint = runCatching { URL(base) }.getOrNull() ?: return emptyList()
+        return skipDBCompatible(
+            base = base, apiKey = SkipConfig.customSkipKey(),
+            cachePrefix = customPrefix(base) ?: return emptyList(),
+            imdbId = imdbId, season = season, episode = episode, durationSeconds = durationSeconds,
+        )
+    }
+
+    internal fun directCacheKey(
+        imdbId: String, season: Int?, episode: Int?, durationSeconds: Double, customBase: String?,
+    ): String? {
+        val prefix = if (customBase == null) COMMUNITY_CACHE else customPrefix(customBase) ?: return null
+        return directLookup(prefix, imdbId, season, episode, durationSeconds)?.key
+    }
+
+    private fun customPrefix(base: String): String? {
+        val endpoint = runCatching { URL(base) }.getOrNull() ?: return null
         val normalized = buildString {
             append(endpoint.protocol.lowercase()).append("://")
             endpoint.userInfo?.let { append(it).append('@') }
@@ -197,11 +258,7 @@ object SkipTimestampService {
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return skipDBCompatible(
-            base = base, apiKey = SkipConfig.customSkipKey(),
-            cachePrefix = "customskip:v2:$digest",
-            imdbId = imdbId, season = season, episode = episode, durationSeconds = durationSeconds,
-        )
+        return "customskip:v3:$digest"
     }
 
     /// Shared read path for any SkipDB-compatible `<base>/api/segments` endpoint. Keyed by IMDB id only.
@@ -211,52 +268,61 @@ object SkipTimestampService {
         imdbId: String, season: Int?, episode: Int?, durationSeconds: Double,
     ): List<SegmentCandidate> {
         val (key, query) = directLookup(cachePrefix, imdbId, season, episode, durationSeconds) ?: return emptyList()
-        store?.entry(key)?.let { cached ->
-            return candidatesFrom(cached.spans, durationSeconds)
+        return cached(key, durationSeconds, direct = true) {
+            val headers = if (apiKey != null) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
+            // SkipHttp only signs VortX hosts. Both direct providers are third parties.
+            val res = SkipHttp.request("GET", "$base/api/segments?$query", headers = headers)
+            if (res.status == 404) return@cached SkipTimestampStore.Entry.miss()
+            if (res.status != 200) return@cached null
+            val parsed = parseSkipDB(res.body, imdbId, season, episode) ?: return@cached null
+            SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second)
         }
-
-        val headers = if (apiKey != null) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
-        // No VortX signing here: skipdb.tv and the custom mirror are third-party hosts (SkipHttp's sign() is
-        // a no-op for them anyway).
-        val res = SkipHttp.request("GET", "$base/api/segments?$query", headers = headers)
-        if (res.status == 404) {
-            store?.store(SkipTimestampStore.Entry.miss(), key)
-            return emptyList()
-        }
-        if (res.status != 200) return emptyList()
-        val parsed = parseSkipDB(res.body) ?: return emptyList()
-        store?.store(SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second), key)
-        return candidatesFrom(parsed.first, durationSeconds)
     }
 
     /// null intro start = from 0; null credits end = to end of file. Mirrors Apple `candidates(from:...)`.
-    private fun candidatesFrom(spans: List<StoredSpan>, duration: Double, confidence: Double = 0.9): List<SegmentCandidate> =
+    private fun candidatesFrom(spans: List<StoredSpan>, duration: Double, confidence: Double = 0.9,
+                               direct: Boolean = false): List<SegmentCandidate> =
         spans.mapNotNull { span ->
+            if (span.kind == "post_credit") {
+                val start = span.startMs?.takeIf { it >= 0 } ?: return@mapNotNull null
+                return@mapNotNull SegmentCandidate.story(start / 1000.0, span.endMs?.let { it / 1000.0 },
+                    SegmentCandidate.Source.CROWD_API)
+            }
             val kind = SkipSegment.Kind.fromRaw(span.kind) ?: return@mapNotNull null
             val start = span.startMs?.let { it / 1000.0 } ?: 0.0
             val end = span.endMs?.let { it / 1000.0 } ?: duration
             SegmentCandidate(kind, start, end, SegmentCandidate.Source.CROWD_API,
-                span.confidence?.coerceAtMost(confidence) ?: confidence)
+                span.confidence?.coerceAtMost(confidence) ?: confidence,
+                releaseMatched = direct && span.releaseMatched && duration > 0 && start >= 0 && end <= duration && span.endMs != null)
         }
 
     // MARK: - Response parsing (org.json equivalents of the Apple Decodable structs)
 
     /// SkipDB `/api/segments`: one object per type (or null / excluded). `outro` maps to "credits". Returns
     /// (spans, intro_length_estimate_ms). Include a span only when start_ms is present (Apple's guard).
-    private fun parseSkipDB(body: String): Pair<List<StoredSpan>, Int?>? {
+    private fun parseSkipDB(body: String, imdbId: String, season: Int?, episode: Int?): Pair<List<StoredSpan>, Int?>? {
         // Preserve raw number tokens. Android's JSONObject rounds decimals and can reject the
         // entire body for a single overflowing exponent, taking valid neighbouring spans with it.
         val root = runCatching { OHJson.Obj(body.toByteArray()) }.getOrNull() ?: return null
+        // A legacy mirror may omit identity. Never store an explicit mismatch as a hit or a miss.
+        if (root["imdb_id"] != null && runCatching { root.text("imdb_id") }.getOrNull() != imdbId) return null
+        if (root["season"] != null || root["episode"] != null) {
+            fun matches(field: String, value: Int?) = root[field] != null &&
+                if (value == null) root.isNull(field) else root.exactInt(field) == value
+            if (!matches("season", season) || !matches("episode", episode)) return null
+        }
         val segments = runCatching { root.obj("segments") }.getOrNull() ?: return null
         val out = mutableListOf<StoredSpan>()
-        val estimate = root.milliseconds("intro_length_estimate_ms")?.takeIf { it >= 0 }
+        val estimate = root.exactInt("intro_length_estimate_ms")?.takeIf { it >= 0 }
         var malformed = !root.isNull("intro_length_estimate_ms") && estimate == null
-        for (wire in listOf("intro", "recap", "outro", "preview")) {
+        for (wire in listOf("intro", "recap", "outro", "preview", "post_credit")) {
             if (segments.isNull(wire)) continue
             val span = runCatching { segments.obj(wire) }.getOrNull()
-            val start = span?.milliseconds("start_ms")
-            val end = span?.milliseconds("end_ms")
+            if (wire == "post_credit" && runCatching { span?.text("match") }.getOrNull() == "out-of-range") continue
+            val start = span?.exactInt("start_ms")
+            val end = span?.exactInt("end_ms")
             if (span == null || start == null || (end == null && !span.isNull("end_ms"))) {
+                if (wire == "post_credit") out.add(unreadableStory)
                 malformed = true
                 continue
             }
@@ -267,12 +333,13 @@ object SkipTimestampService {
                 span.number("confidence")?.takeIf { it in BigDecimal.ZERO..BigDecimal.ONE }?.toDouble()
             } else 0.9
             if (confidence == null || match !in SKIP_DB_MATCHES) {
+                if (wire == "post_credit") out.add(unreadableStory)
                 malformed = true
                 continue
             }
             if (match == "out-of-range") continue
             val kind = if (wire == "outro") "credits" else wire
-            out.add(StoredSpan(kind, start, end, confidence.coerceAtMost(0.9)))
+            out.add(StoredSpan(kind, start, end, confidence.coerceAtMost(0.9), releaseMatched = match == "exact"))
         }
         if (out.isEmpty() && malformed) return null
         return Pair(out, estimate)
@@ -284,10 +351,10 @@ object SkipTimestampService {
 
     private fun OHJson.Obj.number(field: String) = this[field]?.let { OHJson.utf8(it).toBigDecimalOrNull() }
 
-    private fun OHJson.Obj.milliseconds(field: String) = runCatching { number(field)?.intValueExact() }.getOrNull()
+    private fun OHJson.Obj.exactInt(field: String) = runCatching { number(field)?.intValueExact() }.getOrNull()
 
     /// skip.vortx.tv `/skip`: `{ "segments": { "<type>": { "start_ms", "end_ms", ... }, ... } }`. Types are
-    /// intro / recap / outro / preview / post_credit; `outro` maps to "credits" and `post_credit` is dropped.
+    /// intro / recap / outro / preview / post_credit; `outro` maps to "credits" and `post_credit` only protects playback.
     private fun parseVortXSkip(body: String): List<StoredSpan>? {
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
         // A genuine miss returns `{"segments": {}}` (present, empty -> optJSONObject is a non-null empty
@@ -299,7 +366,12 @@ object SkipTimestampService {
         addSpan(out, segments, wire = "recap", kind = "recap")
         addSpan(out, segments, wire = "outro", kind = "credits")
         addSpan(out, segments, wire = "preview", kind = "preview")
-        // post_credit intentionally dropped (no matching SkipSegment.Kind), matching Apple.
+        addSpan(out, segments, wire = "post_credit", kind = "post_credit")
+        if (!segments.isNull("post_credit") && out.none { it.kind == "post_credit" }) out.add(unreadableStory)
+        // Malformed-only replies do not confirm that this title has no story.
+        if (out.isEmpty() && listOf("intro", "recap", "outro", "preview", "post_credit").any { !segments.isNull(it) }) {
+            return null
+        }
         return out
     }
 
@@ -307,8 +379,13 @@ object SkipTimestampService {
     /// `guard let s = span, s.start_ms != nil`).
     private fun addSpan(out: MutableList<StoredSpan>, segments: JSONObject, wire: String, kind: String) {
         val span = segments.optJSONObject(wire) ?: return
-        val startMs = span.optIntOrNull("start_ms") ?: return
-        out.add(StoredSpan(kind, startMs, span.optIntOrNull("end_ms")))
+        fun milliseconds(field: String): Int? = (span.opt(field) as? Number)?.let {
+            runCatching { it.toString().toBigDecimal().intValueExact() }.getOrNull()
+        }
+        val startMs = milliseconds("start_ms") ?: return
+        val endMs = milliseconds("end_ms")
+        if (endMs == null && !span.isNull("end_ms")) return
+        out.add(StoredSpan(kind, startMs, endMs))
     }
 
     private val IMDB_REGEX = Regex("^tt\\d{7,8}$")

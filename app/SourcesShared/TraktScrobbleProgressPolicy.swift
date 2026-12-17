@@ -53,6 +53,12 @@ enum TraktAuthBoundary {
     }
 }
 
+/// Persisted watch retries already carry a provider session. They also need the original
+/// profile, before a fresh native installation may submit one after an offline restart.
+enum TraktPlaybackRetry {
+    @TaskLocal static var profileID: UUID?
+}
+
 /// FIFO for Trakt's ordered playback lifecycle.
 ///
 /// Trakt `start` is a state transition, not a progress update: it removes an existing paused-playback

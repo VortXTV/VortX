@@ -219,6 +219,20 @@ private enum ContinueWatchingPreferencesSourceUnit {
         try decoratedKeys(&checks)
         guard checks.count == 130 else { throw FixtureFailure.setup("v2 assertion accounting changed: \(checks.count)") }
         print("ContinueWatchingPreferences Swift6 production source unit: 8/8 groups, 130 assertions passed")
+        let forms = (0..<1000).map { String(format: "2026-11-02T05:12:25.%03dZ", $0) } + [
+            "2026-11-02T12:00:00Z", "2026-11-02T13:00:00+01:00", "2026-11-02T05:12:25.972446Z",
+            "2026-11-02T26:12:25Z", "2026-11-02T05:12:25.abcZ", "invalid"
+        ]
+        let expected = forms.map(ContinueWatchingPreferences.activity)
+        var reads = 0
+        let sorted = ContinueWatchingRows.ordered(Array(forms.indices), activity: { i in
+            reads += 1
+            return forms[i]
+        }, identity: { String($0) })
+        try checks.expect(reads == forms.count, "one activity read per title")
+        try checks.expect(sorted.count == forms.count && sorted.allSatisfy { $0.date == expected[$0.element] },
+                          "batch parser agrees with existing scalar dates")
+        print("pass group=activity-parser")
     }
 
     static func main() async {

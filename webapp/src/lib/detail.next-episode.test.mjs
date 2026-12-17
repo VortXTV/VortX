@@ -14,7 +14,7 @@ const mocks = {
     export const fetchStreams=(a,t,id)=>globalThis.detailFixture.fetchStreams(id);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
   "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});};
-    export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{};
+    export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
     export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
@@ -29,7 +29,9 @@ const mocks = {
     export const getSettings=()=>({...base,...(globalThis.detailSettings??{})});
     export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
-  "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
+  "../lib/skip": `export const fetchSkipSegments=async(...args)=>{
+      const f=globalThis.detailFixture; f.skipRequests.push(args); return f.pendingTiming?.promise??[];
+    };`,
   "./board": `export const posterCard=()=>"";`,
 };
 registerHooks({ resolve(specifier, context, next) {
@@ -83,6 +85,7 @@ function fixture(streamsOf) {
       return Promise.resolve(streamsOf(id));
     },
     played: [],
+    skipRequests: [], skipDeliveries: 0,
     closed: 0,
     account: 1,
     token: 0,
@@ -303,12 +306,14 @@ test("duplicate fallback URLs outside the installation never enter the chain", a
   closeDetail();
 });
 
-test("with nothing as good as the source watched, the next episode does not start: its sources are shown", async () => {
+test("with nothing as good as the source watched, the next episode does not start: its sources are shown", async t => {
   // Torrent rows count as playable only once the desktop shell's streaming server is known.
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   const f = fixture((id) => (id === "tt7:1:1"
     ? [addon("a", row(id, "A 1080p WEB-DL"))]
     : [addon("a", row(id, "A 720p WEB-DL")), addon("b", { infoHash: "0000000000000000000000000000000000000002", fileIdx: 0, name: "B 2160p WEB-DL" })]));
@@ -906,4 +911,78 @@ test("Detail vetoes animation upscaling from original range evidence without cha
       if (label.includes("HLG")) assert.ok(!options.sourcePresentation(url).pills.includes("HLG"));
     } finally { closeDetail(); }
   }
+});
+
+test("timings belong to the mounted episode and cannot follow a changed viewer", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.pendingTiming = deferred();
+  await watchEpisode(newHost(), 1);
+  assert.deepEqual(f.skipRequests, [["tt7", 1, 1]]);
+  f.account++;
+  f.pendingTiming.resolve([]);
+  await flush();
+  assert.equal(f.skipDeliveries, 0);
+  closeDetail();
+});
+
+test("partial episode coordinates cannot borrow a film or a neighbouring episode timing", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.meta = async () => ({ ...series, videos: [{ ...series.videos[0], episode: undefined }] });
+  await watchEpisode(newHost(), 1);
+  assert.equal(f.played.length, 1);
+  assert.deepEqual(f.skipRequests, []);
+  closeDetail();
+});
+
+test("the six-minute request returns the very same trusted next source that play adopts", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  await watchEpisode(newHost(), 1);
+  const start = f.played[0].options;
+  assert.equal(await start.onPreloadNextEpisode(), null, "a listing or tap alone cannot start a load");
+  firstFrame(f, 0, 1920, 1080);
+  start.onPrepareNextEpisode();
+  const candidate = await start.onPreloadNextEpisode();
+  assert.ok(candidate);
+  assert.equal(candidate.episodeId, "tt7:1:2");
+  assert.equal(candidate.current(), true);
+  assert.equal(f.calls("tt7:1:2"), 1);
+  assert.equal(f.played.length, 1);
+  start.onNextEpisode();
+  assert.equal(f.played[1].url, candidate.url);
+  assert.equal(f.played[1].options.preloadedRow, candidate.row);
+  assert.equal(candidate.current(), false, "the old play no longer owns a lookup");
+});
+
+test("a different installation, release, language, lower picture or protected row cannot open a video early", async () => {
+  for (const candidate of [
+    addon("b", row("two", "A 1080p WEB-DL")),
+    addon("a", row("two", "A 720p WEB-DL")),
+    addon("a", row("two", "A 1080p WEB-DL", { behaviorHints: { bingeGroup: "other" } })),
+    addon("a", row("two", "A 1080p WEB-DL", { description: "French" })),
+    addon("a", row("two", "A 1080p WEB-DL", { drm: "widevine" })),
+    addon("a", row("two", "A 1080p WEB-DL", { behaviorHints: { bingeGroup: "edition", notWebReady: true } })),
+    addon("a", row("two", "A 1080p WEB-DL", { externalUrl: "https://site.invalid/" })),
+  ]) {
+    const f = fixture(id => id.endsWith(":1") ? [addon("a", row(id, "A 1080p WEB-DL"))] : [candidate]);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    assert.equal(await f.played[0].options.onPreloadNextEpisode(), null, JSON.stringify(candidate));
+    assert.equal(f.played.length, 1);
+    closeDetail();
+  }
+});
+
+test("a waiting video cannot outlive the account, original choice or a late change in the decoded picture", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  await watchEpisode(newHost(), 1);
+  const start = f.played[0].options;
+  firstFrame(f, 0, 1920, 1080);
+  const candidate = await start.onPreloadNextEpisode();
+  assert.ok(candidate?.current());
+  start.continuity.measured(3840, 2160);
+  assert.equal(candidate.retained(), false);
+  assert.equal(candidate.current(), false);
+  assert.equal(await start.onPreloadNextEpisode(), null);
+  f.account = "different";
+  assert.equal(candidate.current(), false);
 });

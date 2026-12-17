@@ -107,6 +107,9 @@ final class DownloadStore: ObservableObject {
     /// True when the media file for a completed record actually exists on disk (guards play-from-local
     /// against a row whose file was purged out from under us).
     func fileExists(for record: DownloadRecord) -> Bool {
+        if record.remoteURL == "vortx-offline://server" {
+            return ServerOriginalStore.shared.playback(id: record.id, expected: record.playbackMeta)?.record == record
+        }
         if record.macDownloadLocationID != nil { return validatedPlaybackURL(for: record) != nil }
         return fileManager.fileExists(atPath: fileURL(for: record).path)
     }
@@ -136,7 +139,22 @@ final class DownloadStore: ObservableObject {
     private func load() {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder.downloads.decode([DownloadRecord].self, from: data) else { return }
-        records = decoded.sorted { $0.addedAt > $1.addedAt }
+        records = decoded.map { record in
+            guard record.isHLSPackage else { return record }
+            var migrated = record
+            migrated.setHLSProgress(record.fractionComplete)
+            // Some older callbacks supplied an absolute URL without a base. Only adopt a package
+            // whose location can still be proved to be inside this app's current container.
+            #if os(iOS)
+            if record.state == .completed, record.localFilename == "\(record.id.uuidString).movpkg",
+               let path = record.hlsRelativePath, path.hasPrefix("/"),
+               let relative = DownloadPackageSize.relativePath(for: URL(fileURLWithPath: path)) {
+                migrated.hlsRelativePath = relative
+            }
+            #endif
+            return migrated
+        }.sorted { $0.addedAt > $1.addedAt }
+        for record in records where record.isHLSOffline { measureInstalledPackage(record) }
     }
 
     private func persist() {
@@ -165,8 +183,16 @@ final class DownloadStore: ObservableObject {
 
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
 
+    /// Scheduling cannot wait for the next coalesced UI publication to see a new response length.
+    func progressRecord(id: UUID) -> DownloadRecord? {
+        pendingProgressRecords[id] ?? record(id: id)
+    }
+
     func playableDownload(id: UUID, expected: PlaybackMeta) -> AppleDownloadedPlayback? {
-        guard let current = record(id: id), current.state == .completed,
+        guard let current = record(id: id) else {
+            return ServerOriginalStore.shared.playback(id: id, expected: expected)
+        }
+        guard current.state == .completed,
               current.playbackMeta == expected, let url = validatedPlaybackURL(for: current) else { return nil }
         return AppleDownloadedPlayback(record: current, url: url)
     }
@@ -212,6 +238,7 @@ final class DownloadStore: ObservableObject {
     }
 
     func nextPlayableDownload(after current: DownloadRecord) -> AppleDownloadedPlayback? {
+        guard current.remoteURL != "vortx-offline://server" else { return nil }
         guard ProfileStore.shared.active?.isKids != true else { return nil }
         let saved = record(id: current.id)
         let boundary = saved.flatMap {
@@ -321,14 +348,10 @@ final class DownloadStore: ObservableObject {
             guard record.macDownloadLocationID == nil else { return nil }
             #if os(iOS)
             guard DownloadRecord.isSafeHLSPackageRelativePath(relative) else { return nil }
-            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).resolvingSymlinksInPath()
             let candidate = fileURL(for: record)
-            let resolved = candidate.resolvingSymlinksInPath()
-            guard resolved.path.hasPrefix(home.path + "/"), resolved.pathExtension.lowercased() == "movpkg",
-                  let attributes = try? candidate.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  attributes.isDirectory == true, attributes.isSymbolicLink == false,
-                  fileManager.isReadableFile(atPath: resolved.path) else { return nil }
-            return resolved
+            guard DownloadPackageSize.relativePath(for: candidate) == relative,
+                  fileManager.isReadableFile(atPath: candidate.path) else { return nil }
+            return candidate.resolvingSymlinksInPath()
             #else
             return nil
             #endif
@@ -443,55 +466,112 @@ final class DownloadStore: ObservableObject {
     func remove(id: UUID) {
         guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
         let record = records[idx]
-        guard let url = storedFileURL(for: record) else { return }
-        #if os(macOS)
-        if let location = record.macDownloadLocationID {
-            let locations = MacDownloadLocations.shared
-            if let filename = record.macDownloadFilename, let fileID = record.macDownloadStagedFileID,
-               !locations.removeOwnedFile(location: location, filename: filename, fileID: fileID,
-                                          bytes: record.macDownloadStagedBytes) { return }
+        if record.isHLSPackage {
+            // An invalid index row can still be removed without unlinking an unowned asset.
+            #if os(iOS)
+            if record.state == .completed, record.localFilename == "\(id.uuidString).movpkg",
+               let url = validatedPlaybackURL(for: record),
+               !records.enumerated().contains(where: { offset, other in
+                   offset != idx && other.isHLSOffline && fileURL(for: other).resolvingSymlinksInPath().path == url.path
+               }) {
+                try? fileManager.removeItem(at: url)
+            }
+            #endif
         } else {
+            guard let url = storedFileURL(for: record) else { return }
+            #if os(macOS)
+            if let location = record.macDownloadLocationID {
+                let locations = MacDownloadLocations.shared
+                if let filename = record.macDownloadFilename, let fileID = record.macDownloadStagedFileID,
+                   !locations.removeOwnedFile(location: location, filename: filename, fileID: fileID,
+                                              bytes: record.macDownloadStagedBytes) { return }
+            } else {
+                try? fileManager.removeItem(at: url)
+            }
+            #else
             try? fileManager.removeItem(at: url)
+            #endif
         }
-        #else
-        try? fileManager.removeItem(at: url)
-        #endif
         #if os(iOS) || os(macOS)
         DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
         #endif
         pendingProgressRecords.removeValue(forKey: id)
+        packageScans[id] = nil
+        if packageSizes[id] != nil { packageSizes[id] = nil }
         records.remove(at: idx)
         persist()
     }
 
     // MARK: Storage usage
 
-    /// Total bytes of completed downloads currently on disk (sums actual file sizes, not the recorded
-    /// totals, so a partially-deleted file reports honestly).
-    func totalBytesOnDisk() -> Int64 {
-        records.reduce(0) { sum, record in
-            #if os(macOS)
-            if record.macDownloadLocationID != nil,
-               record.state != .completed || !hasInstalledMacTransfer(record) { return sum }
-            #endif
-            guard let url = storedFileURL(for: record),
-                  let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-                  let size = (attrs[.size] as? NSNumber)?.int64Value else { return sum }
-            return sum + size
+    private static let packageQueue = DispatchQueue(label: "VortX.DownloadPackageSize", qos: .utility)
+    private var packageScans: [UUID: UUID] = [:]
+    @Published private var packageSizes: [UUID: (path: String, addedAt: Date, size: DownloadPackageSize)] = [:]
+
+    /// Queue one serial scan at install or index reconciliation. Published snapshots do not affect
+    /// record equality, which is also used for playback and deletion ownership.
+    func measureInstalledPackage(_ record: DownloadRecord) {
+        let id = record.id
+        packageScans[id] = nil
+        if packageSizes[id] != nil { packageSizes[id] = nil }
+        guard record.state == .completed, let path = record.hlsRelativePath,
+              let package = validatedPlaybackURL(for: record) else { return }
+        let scan = UUID()
+        let addedAt = record.addedAt
+        packageScans[id] = scan
+        Self.packageQueue.async { [weak self] in
+            let size = DownloadPackageSize.measure(package)
+            Task { @MainActor [weak self] in
+                guard let self, self.packageScans[id] == scan else { return }
+                self.packageScans[id] = nil
+                guard let size, let row = self.record(id: id), row.state == .completed,
+                      row.hlsRelativePath == path, row.addedAt == addedAt else { return }
+                self.packageSizes[id] = (path, addedAt, size)
+            }
         }
     }
 
-    /// Human-readable total storage used, e.g. "3.4 GB".
-    func formattedTotalSize() -> String {
-        ByteCountFormatter.string(fromByteCount: totalBytesOnDisk(), countStyle: .file)
+    private func packageBytes(_ record: DownloadRecord) -> Int64? {
+        guard record.state == .completed, let item = packageSizes[record.id],
+              item.addedAt == record.addedAt, item.path == record.hlsRelativePath else { return nil }
+        return item.size.logicalBytes
     }
 
-    /// Recorded byte total for a subset of records (the larger of done/total per record). Reads the INDEX,
-    /// not the filesystem, so it is cheap enough to call while rendering a grouped list (a per-group total in
-    /// a focus-driven view must not stat the disk on every re-render). Completed items dominate; an in-flight
-    /// item contributes its known-so-far bytes. Feeds the per-show folder header size.
+    private func storageBytes(of rows: [DownloadRecord], onDisk: Bool) -> Int64? {
+        var sum: Int64 = 0
+        for record in rows {
+            let bytes: Int64
+            if record.isHLSPackage {
+                if record.hlsRelativePath == nil, record.state == .queued || record.state == .failed,
+                   record.fractionComplete == 0 { continue }
+                guard let measured = packageBytes(record) else { return nil }
+                bytes = measured
+            } else if onDisk {
+                #if os(macOS)
+                if record.macDownloadLocationID != nil,
+                   record.state != .completed || !hasInstalledMacTransfer(record) { continue }
+                #endif
+                guard let url = storedFileURL(for: record),
+                      let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                      let size = (attrs[.size] as? NSNumber)?.int64Value else { continue }
+                bytes = size
+            } else {
+                bytes = max(record.bytesDone, record.bytesTotal)
+            }
+            guard bytes >= 0, sum <= Int64.max - bytes else { return nil }
+            sum += bytes
+        }
+        return sum
+    }
+
+    func formattedTotalSize() -> String {
+        guard let bytes = storageBytes(of: records, onDisk: true) else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// Rows and groups read the in-memory index and measurements only.
     func recordedSize(of records: [DownloadRecord]) -> String {
-        let bytes = records.reduce(Int64(0)) { $0 + max($1.bytesDone, $1.bytesTotal) }
+        guard let bytes = storageBytes(of: records, onDisk: false) else { return "—" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
@@ -615,6 +695,8 @@ struct AppleDownloadedPlayback {
         core: CoreBridge, displayedResume: Double? = nil, refreshSeasonBoundary: Bool = true
     ) async -> (copy: Self, resume: Double)? {
         guard !Task.isCancelled, let current = revalidated() else { return nil }
+        // A saved server file cannot borrow a title's position or choose a different cut automatically.
+        if current.record.remoteURL == "vortx-offline://server" { return (current, 0) }
         let meta = current.record.playbackMeta
         let resume: Double
         if let displayedResume, displayedResume.isFinite, displayedResume >= 0 {
@@ -634,6 +716,102 @@ struct AppleDownloadedPlayback {
                                                          owner: final.owner, startingFrom: final.record)
         }
         return (final, resume.isFinite ? max(0, resume) : 0)
+    }
+}
+
+/// An expired peer opens the ordinary source picker, with automatic selection disabled.
+/// Retain the exact episode once found. Its own source list replaces the shared metadata slot.
+struct PeerDownloadDestination: View {
+    let selection: DownloadManager.PeerReturn
+    @EnvironmentObject private var core: CoreBridge
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var store = DownloadStore.shared
+    @ObservedObject private var manager = DownloadManager.shared
+    @State private var retired = false
+    @State private var lookup: Lookup = .waiting
+    @State private var attempt = 0
+    @State private var resolved: EpisodeRoute?
+
+    private enum Lookup { case waiting, loading, unavailable }
+
+    private struct EpisodeRoute {
+        let meta: CoreMetaItem
+        let video: CoreVideo
+        let ordered: [CoreVideo]
+    }
+
+    var body: some View {
+        Group {
+            if !retired, let record = manager.peerTitle(for: selection) {
+                if let episode = selection.episode {
+                    if let resolved {
+                        #if os(tvOS)
+                        CoreEpisodeStreams(meta: resolved.meta, video: resolved.video, season: episode.season,
+                                           episodes: resolved.ordered, suppressPreferenceAutoPlay: true,
+                                           keepsDownloadEpisode: true)
+                        #else
+                        iOSEpisodeStreams(meta: resolved.meta, video: resolved.video, season: episode.season,
+                                          seasonEpisodes: resolved.ordered, suppressPreferenceAutoPlay: true,
+                                          keepsDownloadEpisode: true)
+                        #endif
+                    } else {
+                        VStack(spacing: Theme.Space.md) {
+                            if lookup != .unavailable {
+                                ProgressView("Finding episode…")
+                            } else {
+                                Text("This episode could not be matched to your catalog.")
+                                Button("Try again") { attempt += 1 }
+                                    .buttonStyle(PrimaryActionStyle())
+                            }
+                        }
+                        .task(id: attempt) {
+                            guard !Task.isCancelled, !retired, manager.peerTitle(for: selection) != nil else { return }
+                            lookup = .loading
+                            core.loadMeta(type: "series", id: selection.titleID)
+                            accept(core.metaDetails)
+                            try? await Task.sleep(for: .seconds(15))
+                            guard !Task.isCancelled else { return }
+                            lookup = .unavailable
+                        }
+                        .onReceive(core.metaDetailsPublisher) { accept($0) }
+                        #if os(macOS)
+                        .macBackAffordance()
+                        #endif
+                    }
+                } else {
+                    #if os(tvOS)
+                    DetailView(type: "movie", id: record.contentId, suppressPreferenceAutoPlay: true)
+                    #else
+                    iOSDetailView(id: record.contentId, type: "movie", title: record.name, autoPlayOnAppear: false)
+                    #endif
+                }
+            } else {
+                Text("This download is no longer available for this profile.")
+                    #if os(macOS)
+                    .macBackAffordance()
+                    #endif
+            }
+        }
+        .onReceive(profiles.$activeID) { if $0 != selection.profileID { retired = true } }
+        .onReceive(profiles.$profiles) { profiles in
+            if !profiles.contains(where: { $0.id == selection.profileID && !$0.isKids }) { retired = true }
+        }
+        .onReceive(profiles.$pickedThisLaunch.dropFirst()) { if !$0 { retired = true } }
+        .onReceive(store.$records) { rows in
+            if !rows.contains(where: { $0.id == selection.recordID }) { retired = true }
+        }
+    }
+
+    private func accept(_ details: CoreMetaDetails?) {
+        guard lookup == .loading, !retired, resolved == nil, manager.peerTitle(for: selection) != nil,
+              let path = details?.selected?.metaPath, path.resource == "meta", path.type == "series",
+              path.id == selection.titleID, let meta = details?.meta, let videos = meta.videos else { return }
+        let rows = videos.map { VortXLink.EpisodeRow(id: $0.id, season: $0.season, episode: $0.episode) }
+        guard let index = selection.episodeIndex(type: meta.type, id: meta.id, rows: rows) else { return }
+        let ordered = videos.sorted {
+            ($0.season ?? 0, $0.episode ?? 0, $0.id) < ($1.season ?? 0, $1.episode ?? 0, $1.id)
+        }
+        resolved = EpisodeRoute(meta: meta, video: videos[index], ordered: ordered)
     }
 }
 

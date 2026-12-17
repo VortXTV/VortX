@@ -80,7 +80,7 @@ object DownloadTransferPolicy {
      * Parse and validate the Content-Range contract for a 206 response. A resumed body is safe to append only when
      * the server starts at the exact byte requested; accepting an earlier or later start corrupts the partial file.
      */
-    fun contentRangeForResume(value: String?, requestedOffset: Long): ContentRange? {
+    fun contentRangeForResume(value: String?, requestedOffset: Long, knownTotal: Long = 0): ContentRange? {
         if (value == null || requestedOffset < 0) return null
         val match = contentRangePattern.matchEntire(value) ?: return null
         val start = match.groupValues[1].toLongOrNull() ?: return null
@@ -89,6 +89,8 @@ object DownloadTransferPolicy {
         val totalBytes = if (totalToken == "*") null else totalToken.toLongOrNull() ?: return null
         if (start != requestedOffset || endInclusive < start) return null
         if (totalBytes != null && (totalBytes <= 0 || endInclusive >= totalBytes)) return null
+        // A wildcard total cannot enlarge a representation for which a prefix was already admitted.
+        if (knownTotal > 0 && endInclusive >= knownTotal) return null
         if (endInclusive - start == Long.MAX_VALUE) return null
         return ContentRange(start, endInclusive, totalBytes)
     }
@@ -117,9 +119,14 @@ object DownloadTransferPolicy {
      * prefix. Weak validators and malformed unquoted values are deliberately rejected.
      */
     fun strongETag(value: String?): String? {
-        val normalized = value?.trim()?.takeIf { it.length >= 2 } ?: return null
-        if (normalized.startsWith("W/", ignoreCase = true)) return null
-        return normalized.takeIf { it.first() == '"' && it.last() == '"' }
+        val normalized = value?.trim(' ', '\t')?.takeIf { it.length >= 2 } ?: return null
+        if (normalized.first() != '"' || normalized.last() != '"') return null
+        // An opaque tag permits commas, but not embedded quotes (including a combined list of ETags).
+        for (i in 1 until normalized.lastIndex) {
+            val c = normalized[i].code
+            if (c != 0x21 && c !in 0x23..0x7e && c !in 0x80..0xff) return null
+        }
+        return normalized
     }
 
     /** A partial without a durable strong validator must restart from zero instead of risking mixed media bytes. */
@@ -272,6 +279,7 @@ class DownloadHttpStatusException(
 
 /** Describes the worker's next attempt. Only the response can confirm a range request. */
 internal enum class DownloadRetryAction(val label: String, val note: String? = null) {
+    CHOOSE_SOURCE("Choose source", "Choose a source again to download from the beginning."),
     CHECKING("Checking…"),
     CHECK_ACCOUNT("Check account", "Check that the account that started this download is available."),
     START("Start"),
@@ -289,7 +297,7 @@ internal enum class DownloadRetryAction(val label: String, val note: String? = n
         ): DownloadRetryAction? {
             if (observed == null) return null
             if (owner != DownloadDebridOwnerPolicy.Status.CURRENT) return CHECK_ACCOUNT
-            if (observed == tapped && observed != CHECK_ACCOUNT && observed != CHECKING) resume()
+            if (observed == tapped && observed != CHECK_ACCOUNT && observed != CHECKING && observed != CHOOSE_SOURCE) resume()
             return observed
         }
 

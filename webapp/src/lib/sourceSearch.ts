@@ -39,6 +39,15 @@ const ALIASES: ReadonlyMap<string, readonly string[]> = (() => {
   return map;
 })();
 
+/** Explain the matcher without reflecting raw input or truncating the search itself. */
+export function sourceSearchExplanation({ terms }: SourceSearchQuery): string {
+  const parts = terms.slice(0, 3).map(term => {
+    const options = ALIASES.get(term);
+    return options ? "(" + options.join(" or ") + ")" : Array.from(term).slice(0, 24).join("") + "…";
+  });
+  return parts.join(" and ") + (terms.length > 3 ? " +" + (terms.length - 3) : "");
+}
+
 interface Phrase {
   readonly source: string;
   readonly word: string;

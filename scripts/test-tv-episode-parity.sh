@@ -23,7 +23,10 @@ assert(view.includes('watched: localWatched'), 'initial placement uses profile a
 assert(view.includes('initialPosition.userInteracted('), 'remote interaction must retire initial placement');
 assert(view.includes('pendingFocusEpisode == request'), 'deferred focus must reject replaced requests');
 assert(view.includes('request.scope == episodeScope'), 'deferred focus must reject account/profile/title changes');
-assert(view.includes('TVDetailEpisodeListFocusPolicy.rowOwnsUpEscape(at: index)'), 'only row zero owns Up escape');
+assert(view.includes('TVDetailEpisodeListFocusPolicy.rowOwnsUpEscape(at: index, columns: Self.episodeColumns)'), 'only row zero owns Up escape');
+assert(view.includes('Button(action: reverseEpisodeOrder)'), 'episode order must be reachable on the remote');
+assert(view.includes('CoreEpisodeStreams(meta: meta, video: v, season: v.season ?? season, episodes: playbackEpisodes,'),
+       'select the displayed video with the chronological launch queue');
 assert(!view.includes('DragGesture'), 'TV list must retain native remote navigation');
 console.log('PASS TV episode source seams: awaited watched, restored history, one-shot placement, remote focus ownership');
 NODE
@@ -36,7 +39,9 @@ receipt=$(mktemp -d app/build/tv-episode-parity.XXXXXX)
 node --input-type=module - "$receipt" <<'NODE'
 import {readFileSync, writeFileSync} from 'node:fs';
 const source = readFileSync('app/SourcesTV/DetailView.swift', 'utf8');
-function declaration(marker) {
+const models = readFileSync('app/SourcesShared/CoreModels.swift', 'utf8');
+function declaration(marker, sourceText = source) {
+  const source = sourceText;
   const start = source.indexOf(marker);
   const brace = source.indexOf('{', start);
   let depth = 1, end = brace + 1;
@@ -63,6 +68,14 @@ writeFileSync(`${process.argv[2]}/ProductionTVEpisodeFocus.swift`, `import Found
 @MainActor final class ProductionTVEpisodeFocus {
     let core = HeldCore()
     let presenter = FixturePresenter()
+    var videos: [CoreVideo] = []
+    var orderedEpisodes: [CoreVideo] = []
+    var episodeIDs: [String] = []
+    var eligibleEpisodeIDs: Set<String> = []
+    var newestFirst = false
+    var lastFocusedEpisode: String?
+    var watched: Set<String> = []
+    var resumeVideoId: String?
     var season = 1
     var episodes = [CoreVideo(id: "ep1"), CoreVideo(id: "ep44")]
     var episodeScope = "profileA:credential1:series:show"
@@ -70,10 +83,17 @@ writeFileSync(`${process.argv[2]}/ProductionTVEpisodeFocus.swift`, `import Found
     var initialPosition = TVEpisodeInitialPositionPolicy()
     var focusInteractionGeneration: UInt64 = 0
     var didApplyInitial = false
+    ${declaration('private var playbackEpisodes:').replace('private var', 'var')}
+    ${declaration('private func reverseEpisodeOrder()')}
+    ${declaration('private func recomputeEpisodes()')}
+    ${declaration('private var upNextEpisodeID:').replace('private var', 'var')}
     ${declaration('private struct EpisodeFocusRequest: Equatable {')}
     ${declaration('private func focusRequestIsCurrent(')}
     ${declaration('private func requestEpisodeFocus(')}
     ${declaration('private func noteEpisodeInteraction(')}
+}
+extension Array where Element == CoreVideo {
+    ${declaration('var orderedBySeasonEpisode: [CoreVideo]', models)}
 }
 `);
 NODE

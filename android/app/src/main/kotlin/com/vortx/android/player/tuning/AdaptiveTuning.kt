@@ -1,17 +1,77 @@
 package com.vortx.android.player.tuning
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
-import android.util.Log
+import android.os.SystemClock
+import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.model.Playable
 import com.vortx.android.player.BufferTuningSetting
 import com.vortx.android.player.DeviceMemoryTier
 import com.vortx.android.player.DiskCacheSetting
+import com.vortx.android.player.warm.NextVideoPlayback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Keep an unstable sweep for the retry interval, but never use it to size a buffer or seed Media3. */
+internal fun LinkSpeedProbe.Result.trustedBytesPerSecond(): Long? =
+    sustainedBps.takeIf { stable && sampleCount >= 2 && it in 1..Long.MAX_VALUE / 8 }
+
+internal class AdaptiveLinkSamples : SharedPreferences.OnSharedPreferenceChangeListener {
+    private data class Sample(val network: Long, val atMs: Long, val result: LinkSpeedProbe.Result)
+    private val latest = LinkedHashMap<String, Sample>()
+    @Volatile var generation = Any()
+        private set
+
+    // Backup and sync restore these keys directly. Hold one listener for this process, not per player.
+    private var watched: SharedPreferences? = null
+
+    @Synchronized
+    fun observe(settings: SharedPreferences) {
+        if (settings === watched) return
+        watched?.let {
+            it.unregisterOnSharedPreferenceChangeListener(this)
+            clear()
+        }
+        settings.registerOnSharedPreferenceChangeListener(this)
+        watched = settings
+    }
+
+    @Synchronized
+    override fun onSharedPreferenceChanged(settings: SharedPreferences, key: String?) {
+        if (settings === watched && (key == null || key == AdaptiveProbeSetting.KEY || key == BufferTuningSetting.KEY)) {
+            // Notifications can arrive after a second restore. Invalidate even when both keys are on again.
+            clear()
+        }
+    }
+
+    @Synchronized
+    fun fresh(host: String, network: Long, nowMs: Long): LinkSpeedProbe.Result? {
+        val sample = latest[host] ?: return null
+        if (nowMs - sample.atMs !in 0 until 10L * 60 * 1000) {
+            latest.remove(host)
+            return null
+        }
+        return sample.result.takeIf { sample.network == network }
+    }
+
+    @Synchronized
+    fun record(host: String, network: Long, nowMs: Long, result: LinkSpeedProbe.Result, started: Any) {
+        if (started !== generation) return
+        latest.remove(host)
+        if (latest.size >= 32) latest.remove(latest.keys.first())
+        latest[host] = Sample(network, nowMs, result)
+    }
+
+    @Synchronized
+    fun clear() {
+        generation = Any()
+        latest.clear()
+    }
+}
 
 /**
  * The facade that ties the adaptive-tuning pieces together and is read at the two engine construction
@@ -33,7 +93,6 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object AdaptiveTuning {
 
-    private const val TAG = "VortxAdaptiveTuning"
     private const val BYTES_PER_MB = 1024L * 1024
 
     /** mpv remote read-ahead floor: never below the merged conservative flat cap (128 MiB). */
@@ -42,25 +101,15 @@ object AdaptiveTuning {
     /** Apple-compatible absolute floor used only by the runtime shed ratio and paused clamp. */
     private const val MPV_RUNTIME_SHED_FLOOR_BYTES = 48L * 1024 * 1024
 
-    /** A cached link measurement is stale after this long; a stream on a stale host re-probes. */
-    private const val PROBE_STALE_MS = 10L * 60 * 1000
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val probing = AtomicBoolean(false)
-
-    private data class Cached(val result: LinkSpeedProbe.Result, val atMs: Long)
-
-    /** host -> freshest measurement. Small and self-evicting via the staleness check on read. */
-    private val probeByHost = ConcurrentHashMap<String, Cached>()
-
-    @Volatile
-    private var lastStreamHost: String = ""
+    private val samples = AdaptiveLinkSamples()
 
     /** The full adaptive plan for the current device, intent, and freshest link sweep. */
-    fun currentPlan(context: Context): AdaptiveBufferPlan {
+    fun currentPlan(context: Context, linkBytesPerSecond: Long?): AdaptiveBufferPlan {
         val ramBudget = ramBudgetBytes(context)
         val intent = BufferIntentProfile.current(context)
-        return AdaptiveBufferPlanner.plan(ramBudget, freshestLinkBps(), intent)
+        return AdaptiveBufferPlanner.plan(ramBudget, linkBytesPerSecond, intent)
     }
 
     /**
@@ -68,9 +117,8 @@ object AdaptiveTuning {
      * the plan fraction, clamped to half of CURRENT free disk (as the merged code did), floored at
      * [MPV_REMOTE_FLOOR_BYTES]. With buffer tuning OFF, the plain floor (matching the merged flag-off path).
      */
-    fun mpvRemoteReadAheadBytes(context: Context): Long {
+    fun mpvRemoteReadAheadBytes(context: Context, plan: AdaptiveBufferPlan): Long {
         if (!BufferTuningSetting.isEnabled(context)) return MPV_REMOTE_FLOOR_BYTES
-        val plan = currentPlan(context)
         val ramScaled = (ramBudgetBytes(context) * plan.ramFraction).toLong()
         val freeClamp = DiskCacheSetting.freeDiskBytes(context)
             ?.let { (it * DiskCacheSetting.FREE_DISK_FRACTION).toLong() }
@@ -100,85 +148,62 @@ object AdaptiveTuning {
             .coerceAtMost(normalBytes)
     }
 
-    /**
-     * ExoPlayer bandwidth-meter seed: the measured link speed (bits/s) when a fresh sweep exists, else the
-     * conservative 50 Mbps default so the first chunk of a fast stream is not throttled by a cold estimate.
-     */
-    fun initialBitrateEstimate(context: Context): Long {
-        val measuredBps = freshestLinkBps()
-        return if (measuredBps != null) (measuredBps * 8).coerceAtLeast(DEFAULT_INITIAL_BITRATE_BPS) else DEFAULT_INITIAL_BITRATE_BPS
+    /** The bandwidth meter needs bits per second. The default is only a cold-start estimate. */
+    internal fun initialBitrateEstimate(linkBytesPerSecond: Long?): Long =
+        linkBytesPerSecond?.times(8L) ?: DEFAULT_INITIAL_BITRATE_BPS
+
+    /** Read once on load so the buffer and bandwidth meter use the same observed connection. */
+    internal fun measuredLink(context: Context, playable: Playable): Long? {
+        if (playable.communityJsTransport || playable.playbackLease is NextVideoPlayback ||
+            playable.playbackLease is MediaServerPlayback) return null
+        val network = probeNetwork(context) ?: return null
+        val host = streamHost(playable.url) ?: return null
+        return samples.fresh(host, network, SystemClock.elapsedRealtime())?.trustedBytesPerSecond()
     }
 
-    /**
-     * Record the just-loaded stream, and (opted in, unmetered, stale, buffer-tuning on) kick a background
-     * link sweep against it so the NEXT play is measured. No-op for a non-HTTP / local / loopback URL, and
-     * whenever a sweep is already in flight. Never throws and never touches the caller's thread beyond the
-     * cheap guards.
-     */
-    fun noteStream(context: Context, url: String?, headers: Map<String, String>) {
-        val target = url?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: return
-        val host = LinkSpeedProbe.hostOf(target)
-        if (host.isBlank() || isLoopbackHost(host)) return
-        lastStreamHost = host
+    internal fun streamHost(url: String?): String? {
+        if (url == null || !(url.startsWith("http://", true) || url.startsWith("https://", true))) return null
+        val host = LinkSpeedProbe.hostOf(url).lowercase()
+        return host.takeUnless { it.isBlank() || it == "localhost" || it == "127.0.0.1" || it == "[::1]" || it == "::1" }
+    }
 
-        if (!AdaptiveProbeSetting.isEnabled(context) || !BufferTuningSetting.isEnabled(context)) return
-        if (isFresh(host)) return // a fresh measurement already exists -> nothing to re-measure
-        if (isMetered(context)) return
+    internal fun forgetMeasurements() = samples.clear()
+    internal fun observeSettings(settings: SharedPreferences) = samples.observe(settings)
+
+    /** A sweep can seed a later play only on its original, still permitted network and host. */
+    fun noteStream(context: Context, url: String?, headers: Map<String, String>) {
+        val target = url ?: return
+        val started = samples.generation
+        val network = probeNetwork(context) ?: return
+        val host = streamHost(target) ?: return
+        if (samples.fresh(host, network, SystemClock.elapsedRealtime()) != null) return
         if (!probing.compareAndSet(false, true)) return
 
         val appContext = context.applicationContext
         scope.launch {
             try {
-                val result = LinkSpeedProbe.probe(target, headers)
-                if (result != null) {
-                    probeByHost[host] = Cached(result, System.currentTimeMillis())
-                    Log.i(
-                        TAG,
-                        "link sweep for $host: ${result.sustainedBps * 8 / 1_000_000} Mbps " +
-                            "(stable=${result.stable}, samples=${result.sampleCount})",
-                    )
-                }
-            } catch (_: Throwable) {
-                // Fail-soft: a failed sweep just leaves the planner on the RAM-tier ladder.
+                val result = LinkSpeedProbe.probe(target, headers) {
+                    probeNetwork(appContext) == network && samples.generation === started
+                } ?: return@launch
+                samples.record(host, network, SystemClock.elapsedRealtime(), result, started)
             } finally {
                 probing.set(false)
-                // Touch appContext so the captured reference is meaningful to a future extension (e.g.
-                // persistence); keeps the gate self-contained without leaking an Activity context.
-                appContext.hashCode()
             }
         }
     }
 
-    // ---- internals ----
-
     private fun ramBudgetBytes(context: Context): Long =
         DeviceMemoryTier.safeBufferMb(context).toLong() * BYTES_PER_MB
 
-    /** Freshest non-stale measurement (bytes/s), preferring the last-played host, else any host. */
-    private fun freshestLinkBps(): Long? {
-        val now = System.currentTimeMillis()
-        probeByHost[lastStreamHost]?.takeIf { now - it.atMs <= PROBE_STALE_MS }?.let { return it.result.sustainedBps }
-        return probeByHost.values
-            .filter { now - it.atMs <= PROBE_STALE_MS }
-            .maxByOrNull { it.atMs }
-            ?.result
-            ?.sustainedBps
-    }
-
-    private fun isFresh(host: String): Boolean {
-        val cached = probeByHost[host] ?: return false
-        return System.currentTimeMillis() - cached.atMs <= PROBE_STALE_MS
-    }
-
-    private fun isLoopbackHost(host: String): Boolean =
-        host == "127.0.0.1" || host.equals("localhost", true) || host == "::1"
-
-    /** True when the active network is metered (mobile data / metered hotspot). Fail-safe: metered on error. */
-    private fun isMetered(context: Context): Boolean = runCatching {
-        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return true
-        cm.isActiveNetworkMetered
-    }.getOrDefault(true)
+    /** A missing, changing or metered network invalidates the measurement. */
+    private fun probeNetwork(context: Context): Long? = runCatching {
+        if (!AdaptiveProbeSetting.isEnabled(context) || !BufferTuningSetting.isEnabled(context)) return null
+        val manager = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return null
+        val current = manager.activeNetwork ?: return null
+        if (manager.isActiveNetworkMetered || manager.activeNetwork != current) return null
+        current.networkHandle.takeUnless { it == 0L }
+    }.getOrNull()
 
     private const val DEFAULT_INITIAL_BITRATE_BPS = 50_000_000L
 }
@@ -187,7 +212,7 @@ object AdaptiveTuning {
  * Opt-in kill switch for the background link-speed SWEEP. The RAM-tier + intent adaptive tuning is always
  * active (it costs nothing); this flag gates only the network measurement, which downloads a bounded
  * sample (~72 MiB) and so ships OFF by default and only ever runs on an UNMETERED connection. Stored in
- * the shared `vortx_settings` file, flippable like the other player kill switches.
+ * the shared `vortx_settings` file.
  */
 object AdaptiveProbeSetting {
     const val KEY = "vortx.player.adaptiveProbe"
@@ -198,9 +223,14 @@ object AdaptiveProbeSetting {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
 
-    fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, DEFAULT)
+    fun isEnabled(context: Context): Boolean {
+        val settings = prefs(context)
+        AdaptiveTuning.observeSettings(settings)
+        return settings.getBoolean(KEY, DEFAULT)
+    }
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY, enabled).apply()
+        if (!enabled) AdaptiveTuning.forgetMeasurements()
     }
 }

@@ -10,6 +10,7 @@ import com.vortx.android.home.ImportedListCatalog
 import com.vortx.android.home.ImportedListProvider
 import com.vortx.android.metadata.MetadataProviderKeys
 import com.vortx.android.model.MetaItem
+import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.MdbListClient
 import java.util.concurrent.atomic.AtomicBoolean
@@ -54,8 +55,8 @@ internal data class MdbListMyListsState(
  * - Rows are LIVE and memory only: their titles are never written to preferences, a backup or the account. Only
  *   the choice of lists is kept, under [MdbListUserLists.SHOWN_LISTS_KEY] (device-local).
  * - Nothing is fetched until the viewer picks a list, and nothing at all on a Kids profile.
- * - The requests are the viewer's own small daily MDBList allowance, shared with ratings. Syncs and profile
- *   switches that keep the same key read nothing ([MdbListUserLists.credentialChange]); rows are read again by
+ * - The requests are the viewer's own small daily MDBList allowance, shared with ratings. Same-key syncs for
+ *   the same viewer read nothing. Rows are read again by
  *   themselves only when the app comes back to the foreground, at most every half hour.
  * - Every request goes to api.mdblist.com through [MdbListClient.userListsTransport], which refuses redirects.
  * - A key change (typed, cleared, or another account's key after a profile switch) drops every row at once, and
@@ -69,6 +70,7 @@ internal class MdbListMyListsModel(
     private val prefs: SharedPreferences,
     private val readKey: suspend () -> String?,
     private val isKids: () -> Boolean,
+    private val viewer: () -> String?,
     private val transport: MdbListTransport,
     private val resolve: suspend (List<MdbListItemEntry>) -> List<MetaItem>,
     private val publish: (List<ImportedListCatalog>) -> Unit,
@@ -76,14 +78,16 @@ internal class MdbListMyListsModel(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-    private val _state = MutableStateFlow(
-        MdbListMyListsState(shownIds = MdbListUserLists.decodeShownLists(prefs.getString(MdbListUserLists.SHOWN_LISTS_KEY, null))),
-    )
+    private fun currentViewer() = if (isKids()) null else viewer()
+    private var boundViewer = currentViewer()
+    private fun stored() = prefs.getString(MdbListUserLists.SHOWN_LISTS_KEY, null)
+    private val _state = MutableStateFlow(MdbListMyListsState(shownIds = MdbListUserLists.choices(stored(), boundViewer)))
     val state: StateFlow<MdbListMyListsState> = _state.asStateFlow()
 
     private val started = AtomicBoolean(false)
     private var work: Job? = null
     private var generation = 0
+    private var revisions: StateFlow<Long>? = null
     private var keyFingerprint: String? = null
     /** The last full read of the rows, or the last automatic attempt, so a failing service is not asked again on every return. */
     private var lastRowsRefresh: Long? = null
@@ -100,12 +104,17 @@ internal class MdbListMyListsModel(
     }
 
     /** Begin following key and profile changes and paint the chosen rows. Safe to call more than once. */
-    fun start(keyRevision: StateFlow<Long>? = null) {
+    fun start(keyRevision: StateFlow<Long>? = null, roster: StateFlow<*>? = null) {
         if (!started.compareAndSet(false, true)) return
+        revisions = keyRevision
         prefs.registerOnSharedPreferenceChangeListener(profileListener)
+        roster?.let {
+            scope.launch { it.collect { if (currentViewer() != boundViewer) credentialsChanged() } }
+        }
         keyRevision?.let { revision ->
             scope.launch { revision.drop(1).collect { credentialsChanged() } }
         }
+        if (isKids()) _state.update { it.copy(phase = MdbListMyListsState.Phase.Kids) }
         if (_state.value.shownIds.isNotEmpty()) schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = true)
     }
 
@@ -128,40 +137,65 @@ internal class MdbListMyListsModel(
 
     /** Show or hide one list. Hiding drops its row at once with no request; showing reads only that list. */
     fun setShown(id: Int, shown: Boolean) {
-        if (id <= 0) return
+        val ticket = generation
         scope.launch {
+            fun mayToggle(): Boolean {
+                val snapshot = _state.value
+                return isCurrent(ticket) && snapshot.lists.any { it.id == id } &&
+                    shown != (id in snapshot.shownIds) && (!shown || snapshot.remainingSlots > 0)
+            }
+            if (!mayToggle()) return@launch
+            val revision = revisions?.value
+            val key = (MdbListUserLists.usableKey(readKey()) as? MdbListResult.Success)?.value ?: return@launch
+            if (!mayToggle() || revision != revisions?.value || MdbListUserLists.keyFingerprint(key) != keyFingerprint) return@launch
             val next = _state.value.shownIds.filterNot { it == id } + if (shown) listOf(id) else emptyList()
-            _state.update { it.copy(shownIds = next) }
-            prefs.edit().putString(MdbListUserLists.SHOWN_LISTS_KEY, MdbListUserLists.encodeShownLists(next)).apply()
+            saveChoices(next)
             if (!shown) {
+                _state.update { it.copy(loadingRows = it.loadingRows - id) }
                 rows.remove(id)
                 publishRows()
             } else {
-                schedule(fetchLists = _state.value.lists.isEmpty(), rowMode = RowMode.MISSING, throttled = false)
+                schedule(fetchLists = false, rowMode = RowMode.MISSING, throttled = false)
             }
         }
     }
 
-    /** A sync, key edit or profile switch. Only a real change of key reads anything (see [MdbListUserLists.credentialChange]). */
-    private suspend fun credentialsChanged() {
-        val kids = isKids()
-        val current = if (kids) null else {
-            (MdbListUserLists.usableKey(readKey()) as? MdbListResult.Success)?.value?.let(MdbListUserLists::keyFingerprint)
-        }
-        val change = MdbListUserLists.credentialChange(
-            previous = keyFingerprint,
-            current = current,
-            isKids = kids,
-            hasShownLists = _state.value.shownIds.isNotEmpty(),
-            pickerOpen = pickerOpen,
+    private fun saveChoices(ids: List<Int>) {
+        val owner = boundViewer ?: return
+        if (owner != currentViewer()) return
+        val saved = MdbListUserLists.updatingChoices(stored(), owner, ids)
+        prefs.edit().putString(MdbListUserLists.SHOWN_LISTS_KEY, saved).apply()
+        _state.update { it.copy(shownIds = ids) }
+    }
+
+    private fun bindViewer(): Boolean {
+        val next = currentViewer()
+        if (next == boundViewer) return false
+        dropEverything()
+        keyFingerprint = null
+        boundViewer = next
+        _state.value = MdbListMyListsState(
+            shownIds = MdbListUserLists.choices(stored(), next),
+            phase = if (isKids()) MdbListMyListsState.Phase.Kids else MdbListMyListsState.Phase.Idle,
         )
-        if (change.dropRows) dropEverything()
-        // On Kids nothing is kept, so the first change back reads the chosen rows again.
+        return true
+    }
+
+    /** A same-key sync can be ignored, but a different profile must opt in independently. */
+    private suspend fun credentialsChanged() {
+        val moved = bindViewer()
+        if (boundViewer == null) return
+        val ticket = generation
+        val current = (MdbListUserLists.usableKey(readKey()) as? MdbListResult.Success)?.value
+            ?.let(MdbListUserLists::keyFingerprint)
+        if (ticket != generation || boundViewer != currentViewer()) return
+        if (!moved && current == keyFingerprint) return
+        if (keyFingerprint != null && keyFingerprint != current) saveChoices(emptyList())
+        dropEverything()
         keyFingerprint = current
-        when {
-            kids -> _state.update { it.copy(phase = MdbListMyListsState.Phase.Kids) }
-            change.reload -> schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = false)
-            change.dropRows -> _state.update { it.copy(phase = MdbListMyListsState.Phase.Idle) }
+        _state.update { it.copy(phase = MdbListMyListsState.Phase.Idle) }
+        if (pickerOpen || _state.value.shownIds.isNotEmpty()) {
+            schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = false)
         }
     }
 
@@ -176,6 +210,12 @@ internal class MdbListMyListsModel(
 
     private fun schedule(fetchLists: Boolean, rowMode: RowMode, throttled: Boolean) {
         scope.launch {
+            bindViewer()
+            if (boundViewer == null) {
+                _state.update { it.copy(phase = if (isKids()) MdbListMyListsState.Phase.Kids
+                    else MdbListMyListsState.Phase.Failed(MdbListFailure.MISSING_KEY)) }
+                return@launch
+            }
             if (throttled) {
                 val now = clock()
                 if (!MdbListUserLists.shouldAutoRefresh(lastRowsRefresh, now, _state.value.shownIds.isNotEmpty())) return@launch
@@ -184,48 +224,56 @@ internal class MdbListMyListsModel(
             work?.cancel()
             generation += 1
             val ticket = generation
+            _state.update { it.copy(loadingRows = emptySet()) }
             work = scope.launch { perform(ticket, fetchLists, rowMode) }
         }
     }
 
-    private fun CoroutineScope.isCurrent(ticket: Int): Boolean = ticket == generation && isActive
+    private fun CoroutineScope.isCurrent(ticket: Int): Boolean =
+        ticket == generation && isActive && boundViewer != null && boundViewer == currentViewer()
 
     private suspend fun CoroutineScope.perform(ticket: Int, fetchLists: Boolean, rowMode: RowMode) {
-        if (isKids()) {
-            rows.clear()
-            publishRows()
-            _state.update { it.copy(phase = MdbListMyListsState.Phase.Kids) }
-            return
+        var revision = revisions?.value
+        val usable = MdbListUserLists.usableKey(readKey())
+        suspend fun stillAuthorised(): Boolean {
+            if (!isCurrent(ticket)) return false
+            val latest = revisions?.value
+            if (revision == latest) return true
+            if (MdbListUserLists.usableKey(readKey()) != usable || latest != revisions?.value) return false
+            revision = latest
+            return isCurrent(ticket)
         }
-        val key = when (val usable = MdbListUserLists.usableKey(readKey())) {
+        if (!stillAuthorised()) return
+        val key = when (usable) {
             is MdbListResult.Success -> usable.value
             is MdbListResult.Failure -> {
                 keyFingerprint = null
-                rows.clear()
-                publishRows()
-                _state.update { it.copy(lists = emptyList(), quota = null, phase = MdbListMyListsState.Phase.Failed(usable.failure)) }
+                revoke(usable.failure)
                 return
             }
         }
-        if (!isCurrent(ticket)) return
         val fingerprint = MdbListUserLists.keyFingerprint(key)
         if (fingerprint != keyFingerprint) {
+            if (keyFingerprint != null) saveChoices(emptyList())
             rows.clear()
             _state.update { it.copy(lists = emptyList(), quota = null) }
             publishRows()
             keyFingerprint = fingerprint
         }
+        val authorised = MdbListTransport { url ->
+            if (!stillAuthorised()) throw kotlinx.coroutines.CancellationException()
+            transport.get(url)
+        }
 
         if (fetchLists || _state.value.lists.isEmpty()) {
             _state.update { it.copy(phase = MdbListMyListsState.Phase.Loading) }
-            val result = MdbListUserLists.fetchMyLists(key, transport)
-            if (!isCurrent(ticket)) return
+            val result = MdbListUserLists.fetchMyLists(key, authorised)
+            if (!stillAuthorised()) return
             when (result) {
                 is MdbListResult.Success -> {
                     val shown = MdbListUserLists.effectiveShown(_state.value.shownIds, result.value.lists.map { it.id })
-                    if (shown != _state.value.shownIds) {
-                        prefs.edit().putString(MdbListUserLists.SHOWN_LISTS_KEY, MdbListUserLists.encodeShownLists(shown)).apply()
-                    }
+                    // Claim a legacy device-wide array only after membership has been verified.
+                    if (shown != _state.value.shownIds || stored()?.trim()?.startsWith("[") == true) saveChoices(shown)
                     _state.update {
                         it.copy(lists = result.value.lists, shownIds = shown, quota = result.value.quota,
                             rowFailure = null, phase = MdbListMyListsState.Phase.Loaded)
@@ -235,8 +283,7 @@ internal class MdbListMyListsModel(
                     _state.update { it.copy(phase = MdbListMyListsState.Phase.Failed(result.failure), quota = spent(it.quota, result.failure)) }
                     // A refused key or account can no longer read these lists; a busy or offline moment can.
                     if (result.failure == MdbListFailure.INVALID_KEY || result.failure == MdbListFailure.FORBIDDEN) {
-                        rows.clear()
-                        publishRows()
+                        revoke(result.failure)
                     }
                     return
                 }
@@ -255,33 +302,48 @@ internal class MdbListMyListsModel(
         }
         _state.update { it.copy(rowFailure = null) }
         for (id in shown) {
-            if (rowMode == RowMode.MISSING && rows.containsKey(id)) continue
+            if (id !in _state.value.shownIds || rowMode == RowMode.MISSING && rows.containsKey(id)) continue
             val list = lists.firstOrNull { it.id == id } ?: continue
             _state.update { it.copy(loadingRows = it.loadingRows + id) }
-            val read = MdbListUserLists.fetchItems(id, key, MdbListUserLists.ITEM_CAP, transport)
-            if (!isCurrent(ticket)) return
+            val read = MdbListUserLists.fetchItems(id, key, MdbListUserLists.ITEM_CAP, authorised) {
+                id in _state.value.shownIds
+            }
+            if (!stillAuthorised()) return
             val failure = when (read) {
                 is MdbListResult.Success -> {
                     _state.update { it.copy(quota = read.value.quota ?: it.quota) }
-                    val items = resolve(read.value.entries)
-                    if (!isCurrent(ticket)) return
-                    if (items.isEmpty()) rows.remove(id) else rows[id] = catalog(list, items)
-                    publishRows()
+                    if (id in _state.value.shownIds && (read.value.partialFailure == null || id !in rows)) {
+                        val items = resolve(read.value.entries)
+                        if (!stillAuthorised()) return
+                        if (id in _state.value.shownIds) {
+                            if (items.isEmpty()) rows.remove(id) else rows[id] = catalog(list, items)
+                            publishRows()
+                        }
+                    }
                     if (read.value.quota?.remaining == 0) MdbListFailure.DAILY_LIMIT else read.value.partialFailure
                 }
                 is MdbListResult.Failure -> read.failure
             }
             _state.update { it.copy(loadingRows = it.loadingRows - id) }
             if (failure == null) continue
+            val limited = failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED
+            val refused = failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN
+            if (!limited && !refused && id !in _state.value.shownIds) continue
             _state.update { it.copy(rowFailure = failure, quota = spent(it.quota, failure)) }
-            if (failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN) {
-                rows.clear()
-                publishRows()
+            if (refused) {
+                revoke(failure)
                 break
             }
-            if (failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED) break
+            if (limited) break
         }
         if (rowMode == RowMode.ALL && _state.value.rowFailure == null) lastRowsRefresh = clock()
+    }
+
+    private fun revoke(failure: MdbListFailure) {
+        rows.clear()
+        saveChoices(emptyList())
+        _state.value = MdbListMyListsState(phase = MdbListMyListsState.Phase.Failed(failure), rowFailure = failure)
+        publishRows()
     }
 
     /** The daily limit means nothing is left today, whatever the last successful answer said. */
@@ -317,6 +379,16 @@ internal class MdbListMyListsModel(
                     isKids = {
                         app.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
                             .getBoolean(ProfileStore.ACTIVE_KIDS_KEY, false)
+                    },
+                    viewer = {
+                        val account = LastStreamStore.confirmedOwner()
+                        val profiles = ProfileStore.sharedOrNull()
+                        val profile = profiles?.active
+                        val roster = profiles?.pickerRoster?.value
+                        if (account.isNullOrBlank() || profile == null || profile.isKids || roster == null ||
+                            roster.needsSelection || roster.activeID != profile.id || roster.account.id != account ||
+                            roster.profiles !== profiles.profiles) null
+                        else MdbListUserLists.viewerScope(account, profile.id)
                     },
                     transport = MdbListClient.userListsTransport,
                     resolve = { entries -> MdbListUserListFetcher.resolve(app, entries) },

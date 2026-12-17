@@ -91,7 +91,8 @@ struct AddonClient {
     /// Stream-providing addons (base + name) from the signed-in account, e.g. AIOStreams, Torrentio.
     var streamSources: [StreamSource] = []
 
-    private static func get<T: Decodable>(_ urlString: String, as: T.Type) async throws -> T {
+    private static func get<T: Decodable>(_ urlString: String, as: T.Type,
+                                           current: (@MainActor @Sendable () -> Bool)? = nil) async throws -> T {
         guard let url = URL(string: urlString) else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
@@ -99,6 +100,9 @@ struct AddonClient {
         // a Safari-like UA, same lesson as the libmpv stream fetches.
         req.setValue("Mozilla/5.0 (Apple TV; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1",
                      forHTTPHeaderField: "User-Agent")
+        if let current {
+            guard !Task.isCancelled, await current() else { throw CancellationError() }
+        }
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
@@ -176,20 +180,27 @@ struct AddonClient {
 
     /// TMDB-recommended titles as previews, key-gated and fail-soft. Resolves each recommended IMDb id
     /// to a Cinemeta meta so the results play through the engine. Returns [] when no TMDB key is set.
-    static func tmdbSimilar(type: String, imdbID: String) async -> [MetaPreview] {
-        let ids = await TMDBClient.recommendations(imdbID: imdbID, type: type)
-        guard !ids.isEmpty else { return [] }
+    static func tmdbSimilar(type: String, imdbID: String,
+                            current: @escaping @MainActor @Sendable () -> Bool = { true }) async -> [MetaPreview] {
+        guard !Task.isCancelled, await current() else { return [] }
+        let ids = await TMDBClient.recommendations(imdbID: imdbID, type: type, current: current)
+        guard !ids.isEmpty, !Task.isCancelled, await current() else { return [] }
         let client = AddonClient()
-        return await withTaskGroup(of: MetaPreview?.self) { group in
-            for recId in ids {
+        return await withTaskGroup(of: (Int, MetaPreview?).self) { group in
+            for (slot, id) in ids.enumerated() {
                 group.addTask {
-                    guard let m = try? await client.meta(type: type, id: recId) else { return nil }
-                    return MetaPreview(id: m.id, type: m.type, name: m.name, poster: m.poster, posterShape: nil, popularity: nil)
+                    guard !Task.isCancelled, await current(),
+                          let m = try? await client.meta(base: Self.cinemeta, type: type, id: id, current: current),
+                          m.id == id, m.type == type, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    else { return (slot, nil) }
+                    return (slot, MetaPreview(id: id, type: type, name: m.name, poster: m.poster,
+                                              posterShape: nil, popularity: nil))
                 }
             }
-            var out: [MetaPreview] = []
-            for await preview in group { if let preview { out.append(preview) } }
-            return out
+            var ordered = [MetaPreview?](repeating: nil, count: ids.count)
+            for await (slot, preview) in group { ordered[slot] = preview }
+            guard !Task.isCancelled, await current() else { return [] }
+            return ordered.compactMap { $0 }
         }
     }
 
@@ -220,9 +231,10 @@ struct AddonClient {
 
     /// Metadata from a specific addon base, lets us resolve titles from whichever meta addon owns
     /// the id (Cinemeta `tt…`, TMDB `tmdb:…`, Kitsu `kitsu:…`), not just Cinemeta.
-    func meta(base: String, type: String, id: String) async throws -> MetaItem {
+    func meta(base: String, type: String, id: String,
+              current: (@MainActor @Sendable () -> Bool)? = nil) async throws -> MetaItem {
         let safeId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        return try await Self.get("\(base)/meta/\(type)/\(safeId).json", as: MetaResponse.self).meta
+        return try await Self.get("\(base)/meta/\(type)/\(safeId).json", as: MetaResponse.self, current: current).meta
     }
 
     /// Streams for a movie (`videoId == imdbId`) or episode (`imdbId:season:episode`), aggregated

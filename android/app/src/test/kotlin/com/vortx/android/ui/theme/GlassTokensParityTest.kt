@@ -17,21 +17,118 @@ class GlassTokensParityTest {
     private val android = tokens.getJSONObject("platform").getJSONObject("android")
 
     @Test
-    fun oneProfileTintIncludingSelectionAndPrimaryActions() {
+    fun oneProfileTintDistinguishesEverydayControlsSelectionAndPrimaryActions() {
         val glass = VortXGlass
         for (accent in VortXAccents.curated.map { it.base } + Color(0xFF0BA1CE)) {
             val expected = accent.copy(alpha = 0.10f)
             for (alpha in listOf(glass.barFillAlpha, glass.pillFillAlpha, glass.cardFillAlpha, glass.rowFocusFillAlpha,
-                glass.panelFillAlpha, glass.badgeFillAlpha, glass.fieldFillAlpha, glass.chipSelectedAlpha,
-                glass.prominentTintAlpha)) {
+                glass.panelFillAlpha, glass.badgeFillAlpha, glass.fieldFillAlpha)) {
                 assertEquals(0.10f, alpha, 0f)
                 assertEquals(expected, glass.control(false, Color.Red, accent, alpha))
             }
+            assertEquals(accent.copy(alpha = 0.84f), glass.control(false, Color.Red, accent, glass.chipSelectedAlpha))
+            assertEquals(accent.copy(alpha = 0.94f), glass.control(false, Color.Red, accent, glass.prominentTintAlpha))
         }
         for (accent in VortXAccents.curated) {
             assertEquals(accent.base.copy(alpha = 0.10f), vortxColors(accent, oled = false).control)
         }
         assertEquals(0f, glass.sheenTopAlpha, 0f)
+    }
+
+    @Test
+    fun selectedAndPrimaryLabelsFollowTheActualFillAcrossProfilesAndAccessibilityModes() {
+        val glass = VortXGlass
+        val accents = VortXAccents.curated.map { it.base } + listOf(
+            Color.Black, Color.White, Color.Yellow, Color(0xFF1D356A), Color(0xFF888888),
+        )
+        for (accent in accents) for (backdrop in listOf(Color.Black, Color(0xFF242426), Color.White)) {
+            for (opaque in listOf(false, true)) {
+                for (alpha in listOf(glass.primaryFillAlpha, glass.chipSelectedAlpha)) {
+                    val action = glass.action(opaque, accent, alpha, backdrop)
+                    assertEquals(if (opaque) accent else accent.copy(alpha = alpha), action.fill)
+                    val background = action.fill.compositeOver(backdrop).luminance()
+                    val label = action.ink.luminance()
+                    val contrast = (maxOf(background, label) + 0.05f) / (minOf(background, label) + 0.05f)
+                    assertTrue("Contrast $contrast for $accent on $backdrop at $alpha", contrast >= 4.5f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun idleArtworkLabelsAndNestedSourceBadgesKeepTheirContrastAcrossFrames() {
+        val palette = vortxColors(VortXAccents.default, oled = true)
+        val backdrops = listOf(Color.Yellow, Color.White, Color.Black, Color.Blue, Color(0xFFFFDB00))
+        val accents = VortXAccents.curated.map { it.base } + listOf(Color.White, Color.Yellow, Color.Black)
+        for (alpha in listOf(VortXGlass.pillFillAlpha, VortXGlass.sourceFillAlpha)) {
+            var worst = Float.MAX_VALUE
+            for (accent in accents) {
+                val idle = VortXGlass.artworkControl(false, palette.surface1, accent, alpha)
+                assertTrue(idle.alpha > 0f && idle.alpha < 1f)
+                assertEquals(palette.surface1, VortXGlass.artworkControl(true, palette.surface1, accent, alpha))
+                for (backdrop in backdrops) {
+                    val row = idle.compositeOver(backdrop)
+                    val badge = VortXGlass.fill(accent, VortXGlass.badgeFillAlpha).compositeOver(row)
+                    for (background in listOf(row, badge)) {
+                        val ink = palette.textPrimary
+                        val ratio = contrast(VortXGlass.Action(background, ink), backdrop)
+                        worst = minOf(worst, ratio)
+                    }
+                    val detail = palette.artworkDetail
+                    val quiet = detail.compositeOver(row)
+                    worst = minOf(worst, contrast(VortXGlass.Action(row, quiet), backdrop))
+                }
+            }
+            println("idle profile tint $alpha worst label contrast $worst")
+            assertTrue("idle profile tint $alpha worst label contrast $worst", worst >= 4.5f)
+        }
+    }
+
+    @Test
+    fun theSameSelectedAndPrimaryInkWorksOnDarkAndBrightVideoWithoutSamplingFrames() {
+        val profiles = listOf(VortXAccents.royal, VortXAccents.crimson) + VortXAccents.curated
+        for (profile in profiles.distinct()) for (oled in listOf(true, false)) {
+            val colors = vortxColors(profile, oled)
+            for (alpha in listOf(VortXGlass.chipSelectedAlpha, VortXGlass.primaryFillAlpha)) {
+                // Use the actual default choice once, before drawing any of these frames.
+                val action = colors.resolveGlassAction(opaque = false, alpha)
+                assertEquals(profile.base.copy(alpha = alpha).alpha, action.fill.alpha, 0f)
+                for (film in listOf(Color.White, Color.Black, Color.Yellow, Color.Blue)) {
+                    for (layer in listOf(0f, VortXGlass.panelFillAlpha, VortXGlass.playerControlFillAlpha,
+                        VortXGlass.navigationFillAlpha)) {
+                        val card = profile.base.copy(alpha = layer).compositeOver(film)
+                        val ratio = contrast(action, card)
+                        assertTrue("${profile.label} oled=$oled alpha=$alpha over $film + $layer had $ratio", ratio >= 4.5f)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun mediaKeepsTheExactProfileWhenItAlreadyPassesAndLeavesKnownSurfacesAlone() {
+        val colors = vortxColors(VortXAccents.crimson, oled = true)
+        for (red in 0..255 step 17) for (green in 0..255 step 17) for (blue in 0..255 step 17) {
+            val tint = Color(red, green, blue)
+            for (alpha in listOf(VortXGlass.chipSelectedAlpha, VortXGlass.primaryFillAlpha)) {
+                val media = colors.resolveGlassAction(false, alpha, tint)
+                val fill = tint.copy(alpha = alpha)
+                assertEquals(fill.alpha, media.fill.alpha, 0f)
+                assertEquals(fill, colors.resolveGlassAction(false, alpha, tint, colors.surface1).fill)
+                assertEquals(tint, colors.resolveGlassAction(true, alpha, tint).fill)
+                assertTrue(contrast(media, Color.White) >= 4.5f && contrast(media, Color.Black) >= 4.5f)
+                if (contrast(VortXGlass.Action(fill, Color.Black), Color.Black) >= 4.5f ||
+                    contrast(VortXGlass.Action(fill, Color.White), Color.White) >= 4.5f) {
+                    assertEquals(fill, media.fill)
+                }
+            }
+        }
+    }
+
+    private fun contrast(action: VortXGlass.Action, backdrop: Color): Float {
+        val background = action.fill.compositeOver(backdrop).luminance()
+        val label = action.ink.luminance()
+        return (maxOf(background, label) + .05f) / (minOf(background, label) + .05f)
     }
 
     @Test
@@ -85,6 +182,7 @@ class GlassTokensParityTest {
             val opaque = VortXGlass.opaque(contrast, enabled)
             assertEquals(contrast || !enabled, opaque)
             for (alpha in listOf(VortXGlass.pillFillAlpha, VortXGlass.partyChatFillAlpha,
+                VortXGlass.navigationFillAlpha, VortXGlass.sourceFillAlpha, VortXGlass.playerControlFillAlpha,
                 VortXGlass.inlineChatFillAlpha, VortXGlass.nestedChatControlAlpha)) {
                 assertEquals(if (contrast || !enabled) panel else accent.copy(alpha = alpha),
                     VortXGlass.control(opaque, panel, accent, alpha))
@@ -96,6 +194,14 @@ class GlassTokensParityTest {
     fun sharedFillAlphasMatch() {
         val alpha = tokens.getJSONObject("alpha")
         assertAlpha(alpha, "bar", VortXGlass.barFillAlpha)
+        assertAlpha(alpha, "navigation", VortXGlass.navigationFillAlpha)
+        assertAlpha(alpha, "source", VortXGlass.sourceFillAlpha)
+        assertAlpha(alpha, "playerControl", VortXGlass.playerControlFillAlpha)
+        assertAlpha(alpha, "episodeShade", VortXGlass.episodeShadeAlpha)
+        assertAlpha(alpha, "seekBuffered", VortXGlass.seekBufferedAlpha)
+        assertAlpha(alpha, "seekRemaining", VortXGlass.seekRemainingAlpha)
+        assertAlpha(alpha, "seekSegment", VortXGlass.seekSegmentAlpha)
+        assertAlpha(alpha, "primary", VortXGlass.primaryFillAlpha)
         assertAlpha(alpha, "pill", VortXGlass.pillFillAlpha)
         assertAlpha(alpha, "card", VortXGlass.cardFillAlpha)
         assertAlpha(alpha, "rowFocus", VortXGlass.rowFocusFillAlpha)

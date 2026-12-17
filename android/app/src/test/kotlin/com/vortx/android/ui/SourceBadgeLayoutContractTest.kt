@@ -28,17 +28,37 @@ class SourceBadgeLayoutContractTest {
         )
         order.forEach { assertTrue("Missing badge: $it", cluster.contains(it)) }
         assertTrue("Badges keep the spec order", order.map(cluster::indexOf).zipWithNext().all { (a, b) -> a < b })
-        assertTrue(source.contains("style = VortXTheme.type.label.copy(color = colors.textTertiary)"))
+        val facts = source.substringAfter("text = facts.joinToString").substringBefore("} else {")
+        assertTrue("Active facts are bright and disabled metadata stays muted",
+            facts.contains("color = if (enabled) colors.textPrimary else colors.artworkDetail") &&
+                read(ui + "theme/VortXGlass.kt").contains("artworkDetail: Color get() = textPrimary.copy(alpha = .86f)"))
     }
 
     @Test
     fun `status and quality badges read cream on clear glass and only quality carries an edge`() {
         val badge = read(ui + "components/Poster.kt").substringAfter("fun Badge(").substringBefore("\n}\n")
-        assertTrue(badge.contains("if (style == BadgeStyle.Neutral) colors.textSecondary else colors.textPrimary"))
+        assertTrue("All badges use the bright label", badge.contains("color = colors.textPrimary"))
+        assertTrue("Status remains legible without another fill",
+            badge.contains("shadow = if (style == BadgeStyle.Status) VortXGlass.inkShadow else null"))
         assertTrue(badge.contains("val tint = colors.control"))
         assertTrue(badge.contains("BadgeStyle.Status -> Modifier.background(tint, VortXShapes.pill)"))
         assertTrue(badge.contains(".border(1.dp, colors.accent, VortXShapes.pill)"))
         assertFalse("No accent text on clear glass", badge.contains("color = if (prominent) accent"))
+    }
+
+    @Test fun checkedCountMemoizationResumesWithLiveCredentialsOnBothListsAndTheTvPreview() {
+        val phone = read(ui + "screens/DetailScreen.kt")
+        val tv = read(ui + "tv/TvSourceList.kt")
+        for (surface in listOf(phone, tv)) {
+            assertTrue(surface.contains("val countRevision = rememberSourceCountRevision(currentCacheRevision)"))
+            assertTrue(surface.contains("remember(source, reading, countRevision)"))
+        }
+        assertTrue(tv.contains("remember(firstRow, reading, countRevision)"))
+        assertTrue(tv.contains("countRevision = countRevision"))
+        val helper = read(ui + "components/SourceRow.kt").substringAfter("fun rememberSourceCountRevision(").substringBefore("\n}")
+        assertTrue(helper.contains("LifecycleEventEffect(Lifecycle.Event.ON_RESUME)"))
+        assertTrue(helper.contains("remember(cacheRevision"))
+        assertTrue(helper.contains("preparedPlaybackChanges?.collectAsStateWithLifecycle()"))
     }
 
     @Test
@@ -77,6 +97,8 @@ class SourceBadgeLayoutContractTest {
         )
         assertFalse("No light ink on the bright accent fill", row.contains("text = \"Instant\", tint = colors.accentBright"))
         val phone = read(ui + "components/SourceRow.kt")
-        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)"))
+        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)"))
+        assertTrue(phone.substringAfter("text = sourceAuthoredText(title, description)").contains("clearAndSetSemantics {}"))
+        assertTrue(row.substringAfter("text = releaseText").contains("clearAndSetSemantics {}"))
     }
 }

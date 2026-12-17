@@ -239,6 +239,20 @@ struct MoveSeedingPolicyTests {
                 && standard.string(forKey: controlKey) == "remote-control"
         )
 
+        let trackingKey = ExternalSyncToggle.traktScrobble
+        standard.set(true, forKey: trackingKey)
+        let previousPermission = TrackerPermission(trackingKey)
+        let disabled = try? SettingsBackup.encode(domain: [trackingKey: false], bundleID: bundleID, app: "VortX")
+        let applied = disabled.flatMap { try? SettingsBackup.restore(from: $0) }
+        check("restoring a disabled tracker revokes any earlier permission",
+              applied == 1 && !ExternalSyncToggle.isOn(trackingKey)
+                && previousPermission != TrackerPermission(trackingKey))
+        let unchanged = TrackerPermission(trackingKey)
+        let repeated = disabled.flatMap { try? SettingsBackup.restore(from: $0) }
+        check("repeating the same restore preserves the current permission",
+              repeated == 1 && unchanged == TrackerPermission(trackingKey))
+        standard.removeObject(forKey: trackingKey)
+
         VortXSyncManager.shared.hasCompletedFirstSync = false
         check(
             "launch dismissal does not hide the Settings seeding state",

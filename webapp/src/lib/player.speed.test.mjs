@@ -16,7 +16,7 @@ registerHooks({ resolve(name, context, next) {
 } });
 let realm = 0;
 const rateKeys = () => [...localStorage.values].filter(([key]) => key.startsWith("vortx.web.playback-rate."));
-async function fixture(t, account) {
+async function fixture(t, account, nativeHLS = false) {
   const timers = new Map();
   let id = 0;
   globalThis.HTMLElement = class extends EventTarget {};
@@ -26,7 +26,7 @@ async function fixture(t, account) {
       duration: NaN, currentTime: 0, videoWidth: 1280, videoHeight: 720, readyState: 4,
       ended: false, paused: true, muted: false, volume: 1, playbackRate: 1, textTracks: [], buffered: { length: 0 },
       play() { this.paused = false; this.dispatchEvent(new FakeEvent("play")); return Promise.resolve(); },
-      pause() { this.paused = true; }, load() {}, canPlayType() { return ""; },
+      pause() { this.paused = true; }, load() {}, canPlayType() { return nativeHLS ? "probably" : ""; },
     });
   }
   Object.assign(globalThis, {
@@ -137,6 +137,7 @@ test("remembered normal speed reaches Next, brackets and reset, never a temporar
   ui.closeMenu();
   document.body.dispatchEvent(keydown("]", { code: "BracketRight" }));
   assert.equal(video.playbackRate, 1.75);
+  video.currentTime = video.duration;
   video.ended = true;
   video.dispatchEvent(new FakeEvent("ended"));
   assert.equal((await started).playbackRate, 1.75);
@@ -594,6 +595,53 @@ test("H holds the configured speed only for an active picture and never saves th
   assert.deepEqual(rateKeys(), saved);
 });
 
+test("live settings seek the admitted programme, return to live, and reject changed grants", async t => {
+  const ui = await fixture(t, undefined, true);
+  const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "iPhone Safari" } });
+  t.after(() => old ? Object.defineProperty(globalThis, "navigator", old) : delete globalThis.navigator);
+  const origin = Math.floor(Date.now() / 1000) * 1000 - 200000;
+  const show = { id: "news", title: "News <img>", start: origin + 60000, end: origin + 300000 };
+  let active = show;
+  const url = "https://media.invalid/news.m3u8";
+  await ui.player.play(url, "Channel", {
+    live: true, item: { id: "station", resumeId: "station", type: "tv", name: "News" },
+    liveProgramme: source => source === url ? active : undefined,
+    liveChannel: () => undefined,
+  });
+  const video = ui.video();
+  let first = 10;
+  Object.assign(video, { duration: Infinity, currentTime: 190, getStartDate: () => new Date(origin),
+    seekable: { length: 1, start: () => first, end: () => 195 } });
+  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  video.dispatchEvent(new FakeEvent("playing"));
+  const restart = () => ui.open().querySelector('[data-action="player-live-restart"]');
+  assert.ok(restart());
+  assert.equal(restart().querySelector("img"), null);
+  restart().click();
+  assert.equal(video.currentTime, 60);
+  active = null;
+  ui.open().querySelector('[data-action="player-live-edge"]').click();
+  assert.equal(video.currentTime, 192, "still able to return after the programme has ended");
+  active = show;
+  const stale = restart();
+  first = 61;
+  stale.click();
+  assert.equal(video.currentTime, 192, "the beginning has left the window");
+  first = 10;
+  ui.closeMenu();
+  const changed = restart();
+  video.src = "https://media.invalid/replaced.m3u8";
+  changed.click();
+  assert.equal(video.currentTime, 192, "the mounted URL must still match");
+  video.src = url;
+  ui.closeMenu();
+  const retired = restart();
+  active = undefined;
+  retired.click();
+  assert.equal(video.currentTime, 192, "retired viewer or source");
+});
+
 test("only current live playback admits a channel press, with menus, focus and retired nodes fenced", async t => {
   const ui = await fixture(t);
   const opened = [];
@@ -765,4 +813,242 @@ test("animation upscaling reaches Settings only on an eligible current HLS movie
   assert.equal(pending, 0);
   assert.equal(releases, 1);
   assert.equal(ui.video().paused, false);
+});
+
+async function frameFixture(t) {
+  const ui = await fixture(t);
+  const drawn = [], pending = [], saved = [], urls = [], revoked = [];
+  const create = document.createElement.bind(document);
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://media.invalid" };
+  t.after(() => { globalThis.location = location; delete globalThis.TestAnimationHls; });
+  t.mock.method(URL, "createObjectURL", blob => { urls.push(blob); return "blob:frame"; });
+  t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
+  document.createElement = tag => {
+    const el = create(tag);
+    if (tag === "video") el.remote = Object.assign(new EventTarget(), { state: "disconnected" });
+    if (tag === "canvas") {
+      el.getContext = () => ({ drawImage: image => drawn.push(image) });
+      el.toBlob = (callback, type) => {
+        assert.equal(type, "image/png");
+        pending.push(callback);
+      };
+    }
+    if (tag === "a") el.click = () => saved.push([el.href, el.download]);
+    return el;
+  };
+  let current = true, clear = true;
+  const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true } = {}) => {
+    current = clear = true;
+    await ui.player.play(url, "Movie", {
+      item: { id: "movie", type: "movie", name: "Movie" }, live,
+      momentSource: () => owned ? { identity: "item", current: () => current } : null,
+      receiverEligible: () => owned && current && clear,
+      continuity: { current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: 0,
+        choose() {}, measured() {}, audioChanged() {} },
+    });
+    const video = ui.video();
+    Object.assign(video, { currentSrc: video.src, srcObject: null, mediaKeys: null,
+      duration: live ? Infinity : 3600, currentTime: 70.9 });
+    video.dispatchEvent(new FakeEvent("loadedmetadata"));
+    video.dispatchEvent(new FakeEvent("playing"));
+    return video;
+  };
+  const save = () => ui.find("#pl-snap").click();
+  return { ...ui, drawn, pending, saved, urls, revoked, play, save, revoke: () => { current = false; }, restrict: () => { clear = false; } };
+}
+
+test("Save frame exports only the clicked picture once, leaves playback alone and reports the actual result", async t => {
+  const ui = await frameFixture(t);
+  const video = await ui.play();
+  video.pause();
+  ui.save();
+  ui.save();
+  assert.equal(ui.drawn.length, 1);
+  assert.equal(ui.drawn[0], video);
+  assert.equal(ui.find(".pl-flash"), null, "wait for the encoder");
+  assert.equal(video.currentTime, 70.9);
+  assert.ok(video.paused);
+  video.currentTime = 73;
+  ui.pending.shift()(new Blob());
+  assert.deepEqual(ui.saved, [["blob:frame", "vortx-frame-70s.png"]]);
+  assert.match(ui.find(".pl-flash").textContent, /Frame download started/);
+  for (const job of ui.timers.values()) if (job.ms === 1000) job.fn();
+  assert.deepEqual(ui.revoked, ["blob:frame"]);
+  await ui.play({ live: true });
+  ui.save();
+  ui.pending.shift()(null);
+  assert.equal(ui.saved.length, 1);
+  assert.match(ui.find(".pl-flash").textContent, /unavailable|isn't available/);
+  ui.save();
+  ui.pending.shift()(new Blob());
+  assert.equal(ui.saved.length, 2, "the local live picture is still usable");
+});
+
+test("losing the row's clear transport withdraws a cached thumbnail even when the bookmark is still current", async t => {
+  const ui = await frameFixture(t);
+  const video = await ui.play();
+  const frame = ui.find("#pl-frame");
+  frame.getContext = () => ({ drawImage() {} });
+  const seek = ui.find("#pl-seek");
+  seek.getBoundingClientRect = () => ({ left: 0, width: video.duration });
+  const hover = () => seek.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, clientX: 72 }));
+  video.dispatchEvent(new FakeEvent("timeupdate"));
+  hover();
+  assert.equal(frame.hidden, false);
+  ui.restrict();
+  hover();
+  assert.equal(frame.hidden, true);
+  assert.equal(frame.width, 0);
+  video.currentTime = 300;
+  video.dispatchEvent(new FakeEvent("timeupdate"));
+  ui.save();
+  assert.equal(ui.drawn.length, 1, "only the original admitted cell was captured");
+  assert.equal(ui.pending.length, 0);
+});
+
+test("Save frame follows a hidden first picture, output changes and late protection without another seek", async t => {
+  const ui = await frameFixture(t);
+  document.hidden = true;
+  const video = await ui.play();
+  const button = ui.find("#pl-snap");
+  assert.ok(button.hidden && button.disabled);
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  await Promise.resolve();
+  assert.ok(!button.hidden && !button.disabled, "already playing in the visible tab");
+  video.remote.state = "connected";
+  video.remote.dispatchEvent(new Event("connect"));
+  assert.ok(button.hidden && button.disabled);
+  video.remote.state = "disconnected";
+  video.remote.dispatchEvent(new Event("disconnect"));
+  await Promise.resolve();
+  assert.ok(!button.hidden && !button.disabled);
+  video.dispatchEvent(new FakeEvent("encrypted"));
+  await Promise.resolve();
+  assert.ok(button.hidden && button.disabled);
+  assert.equal(ui.drawn.length, 0);
+  await ui.play();
+  ui.restrict();
+  window.dispatchEvent(new Event("vortx:addons-changed"));
+  await Promise.resolve();
+  assert.ok(ui.find("#pl-snap").hidden);
+});
+
+test("Save frame drops delayed PNGs across viewer, source, receiver, visibility and playback transitions", async t => {
+  const ui = await frameFixture(t);
+  for (const invalidate of [
+    () => ui.revoke(),
+    () => ui.restrict(),
+    video => { video.currentSrc = video.src = "https://media.invalid/replacement.mp4"; },
+    video => video.dispatchEvent(new FakeEvent("loadstart")),
+    video => video.dispatchEvent(new FakeEvent("seeking")),
+    video => video.dispatchEvent(new FakeEvent("encrypted")),
+    video => { video.remote = Object.assign(new EventTarget(), { state: "connected" }); },
+    () => window.dispatchEvent(new Event("vortx:addons-changed")),
+    video => { video.mediaKeys = {}; },
+    video => { video.webkitCurrentPlaybackTargetIsWireless = true; },
+    () => window.dispatchEvent(new Event("pagehide")),
+    () => { ui.profiles.setActiveProfile("second"); ui.profiles.setActiveProfile("first"); },
+    () => ui.play(),
+    () => ui.player.close(),
+  ]) {
+    const video = await ui.play();
+    ui.save();
+    assert.equal(ui.pending.length, 1);
+    await invalidate(video);
+    ui.pending.shift()(new Blob());
+    assert.equal(ui.urls.length, 0, String(invalidate));
+    assert.equal(ui.saved.length, 0);
+  }
+});
+
+test("Save frame cannot read a protected, unowned, unavailable or off-device picture", async t => {
+  const ui = await frameFixture(t);
+  for (const changes of [
+    { mediaKeys: {} }, { srcObject: {} }, { readyState: 1 }, { seeking: true }, { error: {} },
+    { webkitCurrentPlaybackTargetIsWireless: true }, { currentSrc: "https://media.invalid/replaced" },
+  ]) {
+    const video = await ui.play();
+    Object.assign(video, changes);
+    ui.save();
+    assert.equal(ui.drawn.length, 0, JSON.stringify(changes));
+  }
+  for (const event of ["encrypted", "waitingforkey", "webkitneedkey"]) {
+    const video = await ui.play();
+    video.dispatchEvent(new FakeEvent(event));
+    ui.save();
+    assert.equal(ui.drawn.length, 0, event);
+  }
+  await ui.play({ owned: false });
+  ui.save();
+  await ui.play({ url: "https://other.invalid/media.mp4" });
+  assert.equal(ui.find("#pl-snap").hidden, true, "no cross-origin readback on this player");
+  ui.save();
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "first", name: "Viewer", kids: true }]));
+  await ui.play();
+  ui.save();
+  assert.equal(ui.drawn.length, 0);
+});
+
+test("Save frame requires a verified clear local HLS picture, including for live playback", async t => {
+  const ui = await frameFixture(t);
+  const url = "https://media.invalid/live.m3u8";
+  let stream, managed = false, manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=80000\nlow.m3u8";
+  globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MANIFEST_LOADED: "master", KEY_LOADING: "key", AUDIO_TRACKS_UPDATED: "audio",
+      MEDIA_ATTACHED: "attached", ERROR: "error" };
+    handlers = new Map();
+    config = { emeEnabled: false };
+    latestLevelDetails = { live: true, fragments: [{ encrypted: false }], encryptedFragments: [], m3u8: "#EXTM3U\nclear.ts" };
+    levels = [{ attrs: {}, _attrs: [{}], details: this.latestLevelDetails }];
+    currentLevel = 0;
+    audioTracks = [];
+    on(event, handler) { this.handlers.set(event, handler); }
+    loadSource(url) {
+      this.handlers.get("master")?.("master", { sessionKeys: null, url, levels: this.levels, iframeVariants: [],
+        networkDetails: { responseText: manifest } });
+    }
+    attachMedia(video) { stream = this; this.media = video; video.src = managed ? "" : "blob:https://media.invalid/source"; }
+    destroy() {}
+  };
+  const video = await ui.play({ url, live: true });
+  ui.save();
+  assert.equal(ui.drawn.length, 1);
+  assert.equal(ui.drawn[0], video);
+  ui.pending.shift()(new Blob());
+  assert.equal(ui.saved.length, 1);
+  ui.save();
+  stream.handlers.get("key")?.();
+  assert.ok(ui.find("#pl-snap").hidden, "the playlist now requires a key");
+  ui.pending.shift()(new Blob());
+  assert.equal(ui.saved.length, 1, "key loading retires a queued frame");
+  ui.save();
+  await ui.play({ url, live: true });
+  stream.latestLevelDetails.fragments[0].encrypted = true;
+  ui.save();
+  manifest += "\n#EXT-X-SESSION-KEY:METHOD=AES-128";
+  await ui.play({ url, live: true });
+  ui.save();
+  assert.equal(ui.drawn.length, 2);
+  managed = true;
+  manifest = "#EXTM3U\nclear.ts";
+  await ui.play({ url, live: true });
+  assert.equal(ui.find("#pl-snap").hidden, true, "managed output has no directly attached blob");
+});
+
+test("mirrored bracket keys and non-Latin H keep their physical positions", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play("keyboard");
+  document.body.dispatchEvent(keydown("[", { code: "BracketRight" }));
+  assert.ok(video.playbackRate > 1);
+  document.body.dispatchEvent(keydown("]", { code: "BracketLeft" }));
+  assert.equal(video.playbackRate, 1);
+  document.body.dispatchEvent(keydown("р", { code: "KeyH" }));
+  assert.equal(video.playbackRate, 2);
+  document.body.dispatchEvent(new FakeEvent("keyup", { key: "h", code: "KeyJ", bubbles: true }));
+  assert.equal(video.playbackRate, 2);
+  document.body.dispatchEvent(new FakeEvent("keyup", { key: "р", code: "", bubbles: true }));
+  assert.equal(video.playbackRate, 1);
 });

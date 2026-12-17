@@ -10,6 +10,10 @@ import com.vortx.android.sync.SessionOwnerSnapshot
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.NativeSourceBadges
+import com.vortx.android.ui.badges.BadgePatch
+import com.vortx.android.ui.badges.NativeBadgeRecord
+import com.vortx.android.ui.badges.BadgeMirror
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
@@ -163,11 +167,13 @@ class ProfileStore private constructor(context: Context) {
 
     // ---- Observable-ish state (plain fields; callers on the main thread, mirroring Apple's @Published) ----
 
-    // Only prepared playback needs this extra lifetime. A roster rename or appearance save
-    // must not interrupt playback, and no PIN value or digest leaves this comparison.
-    @Volatile private var preparedProfileToken = Any()
+    // A picker open and close can coalesce without an activeProfile emission. Publish the
+    // existing anonymous lifetime so mounted consumers can recheck their own eligibility.
+    // Renames and appearance changes keep it stable. PIN data never enters the flow.
+    private val preparedProfileToken = MutableStateFlow(Any())
+    internal val preparedPlaybackChanges = preparedProfileToken.asStateFlow()
     internal val preparedPlaybackAccess: Any?
-        get() = preparedProfileToken.takeIf { active != null && !needsPicker }
+        get() = preparedProfileToken.value.takeIf { active != null && !needsPicker }
 
     var profiles: List<UserProfile> = emptyList()
         private set(value) {
@@ -178,7 +184,7 @@ class ProfileStore private constructor(context: Context) {
             val pickerBefore = needsPicker
             if (changesOwner) com.vortx.android.player.PlaybackOwnerEpoch.transition { field = value }
             else field = value
-            if (preparedProfileChanged(before, active, pickerBefore, needsPicker)) preparedProfileToken = Any()
+            if (preparedProfileChanged(before, active, pickerBefore, needsPicker)) preparedProfileToken.value = Any()
         }
     var activeID: String? = null
         private set(value) {
@@ -190,6 +196,24 @@ class ProfileStore private constructor(context: Context) {
     private val _activeProfile = MutableStateFlow<UserProfile?>(null)
     val activeProfile = _activeProfile.asStateFlow()
 
+    private val badgeMirror = BadgeMirror()
+    private var acceptedBadges: NativeBadgeRecord? = null
+    internal val sourceBadges get() = badgeMirror.active
+
+    /** The original picker, owner, profile revision and local choice must all still agree. */
+    internal fun saveSourceBadges(roster: AdmittedPickerRoster, expected: NativeBadgeRecord,
+                                  change: BadgePatch, live: () -> Boolean) = withDirectProfileWrite {
+        fun current() = live() && _pickerRoster.value === roster && roster.mount === nativeProjectionMount &&
+            activeID == expected.id && active?.isKids == false && !needsPicker && sourceBadges.value === expected
+        check(current())
+        val updated = checkNotNull(nativeGateway).saveBadges(roster.mount, expected, change, ::current)
+        // Re-selecting an existing native value must also update a locally restored colour.
+        if (current() && updated.badges?.acknowledges(change) == true) {
+            badgeMirror.projectEdit(prefs, roster, change)
+        }
+        applyNativeProjection(updated)
+    }
+
     private val _pickerRoster = MutableStateFlow<AdmittedPickerRoster?>(null)
     internal val pickerRoster = _pickerRoster.asStateFlow()
     private var launchSelection: PickerLaunchSelection? = null
@@ -197,7 +221,7 @@ class ProfileStore private constructor(context: Context) {
         set(value) {
             val pickerBefore = needsPicker
             field = value
-            if (pickerBefore != needsPicker) preparedProfileToken = Any()
+            if (pickerBefore != needsPicker) preparedProfileToken.value = Any()
         }
     /** An admitted selection is not a completed account handoff, including on a one-profile device. */
     @Volatile internal var selectionPending: Boolean = false
@@ -209,7 +233,7 @@ class ProfileStore private constructor(context: Context) {
                     noteRestoreProfileWrite()
                     val changed = field != value
                     field = value
-                    if (changed) preparedProfileToken = Any()
+                    if (changed) preparedProfileToken.value = Any()
                 } finally {
                     restoreSelectionWriters.decrementAndGet()
                 }
@@ -229,15 +253,17 @@ class ProfileStore private constructor(context: Context) {
         val selected = active
         if (mount == null || account == null || selected == null) {
             _pickerRoster.value = null
+            badgeMirror.publish(prefs, null, null)
             return
         }
         pickedThisLaunch = launchSelection?.matches(account, selected.id) == true
         val previous = _pickerRoster.value
-        if (previous != null && previous.mount === mount && previous.account == account && previous.profiles === profiles &&
+        val roster = if (previous != null && previous.mount === mount && previous.account == account && previous.profiles === profiles &&
             previous.activeID == selected.id && previous.selectionPending == selectionPending &&
-            previous.launchConfirmed == pickedThisLaunch) return
-        _pickerRoster.value = AdmittedPickerRoster(
-            mount, account, profiles, selected.id, selectionPending, pickedThisLaunch)
+            previous.launchConfirmed == pickedThisLaunch) previous else AdmittedPickerRoster(
+                mount, account, profiles, selected.id, selectionPending, pickedThisLaunch)
+        badgeMirror.publish(prefs, roster, acceptedBadges?.takeIf { NativeSourceBadges.enabled })
+        _pickerRoster.value = roster
     }
 
     internal fun completePickerSelection() {
@@ -481,6 +507,7 @@ class ProfileStore private constructor(context: Context) {
         }
         acknowledgedNativeAccount = effects.account; acknowledgedNativeTraktEpoch = effects.traktEpoch
         initialNativeMigrationProfile = null
+        acceptedBadges = value.badges
         publishPickerRoster(effects.account)
     }
     internal fun refreshNativeProjection(forceSettings: Boolean = false) = withDirectProfileWrite {
@@ -494,6 +521,7 @@ class ProfileStore private constructor(context: Context) {
     private fun clearNativeProjectionAsWriter(retireLegacy: Boolean, retireMigration: Boolean) = ContinueWatchingOwnerGate.serialized {
         nativeProjectionRequest++
         nativeProjectionMount = null
+        acceptedBadges = null
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
             if (retireMigration) {
                 continueWatchingMigration.retire()
@@ -556,6 +584,7 @@ class ProfileStore private constructor(context: Context) {
             playlistScopeEvidence(beforeBinding, beforeAccount, beforeTraktEpoch),
             playlistScopeEvidence(captureActiveProfileBinding(acknowledged.profiles, acknowledged.activeID), providerGuard?.owner, traktEpoch),
         )
+        acceptedBadges = acknowledged.badges
         if (!forceSettings && profiles == acknowledged.profiles && activeID == acknowledged.activeID) {
             if (transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY) notifyPlaylistScopeListeners(transition)
             acknowledgedNativeAccount = providerGuard?.owner; acknowledgedNativeTraktEpoch = traktEpoch
@@ -867,6 +896,7 @@ class ProfileStore private constructor(context: Context) {
         }
         try {
             com.vortx.android.sources.SourceQuickFilterMemory.forget(prefs, profile.id)
+            com.vortx.android.sources.forgetSourcePatterns(prefs, priorityOwner, profile.id)
             com.vortx.android.ui.badges.forgetSourceBadges(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
@@ -1175,10 +1205,11 @@ class ProfileStore private constructor(context: Context) {
         if (touch) active?.let { profile ->
             val gateway = checkNotNull(nativeGateway)
             try {
-                gateway.save(profile, adding = false)
+                acceptedBadges = gateway.save(profile, adding = false).badges
                 _pickerRoster.value?.let { publishPickerRoster(it.account) }
             } catch (error: Throwable) {
                 val durable = gateway.read(); profiles = durable.profiles; activeID = durable.activeID
+                acceptedBadges = durable.badges
                 _pickerRoster.value?.let { publishPickerRoster(it.account) }
                 throw error
             }

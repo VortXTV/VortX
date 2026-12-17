@@ -120,6 +120,37 @@ internal fun sourceQuickFilterPolicyCases(): Int {
         check(rows(input, SourceQuickFilters(SourceCacheFacet.CONFIRMED, SourceRangeFacet.HDR10, SourceCodecFacet.HEVC)) == listOf(first))
         check(input.single().streams == listOf(first, second, third))
     }
+    case("compare indexed files across installations without lending a route another row's proof") {
+        val hash = "ab".repeat(20)
+        val a = source("Film 1080p", hash = hash).copy(fileIdx = 0).withDeclaredIndex(0)
+        val b = a.copy(infoHash = hash.uppercase()).withDeclaredIndex(0)
+        val other = listOf(a.copy(fileIdx = 1).withDeclaredIndex(1), a.copy(title = "720p").withDeclaredIndex(0),
+            a.copy(url = "https://example.invalid/movie").withDeclaredIndex(0),
+            a.copy().withDeclaredIndex("0"), a.copy().withDeclaredIndex(0.0))
+        val input = listOf(StreamGroup("One", listOf(a), "one"), StreamGroup("Two", other + b, "two"))
+        val picked = sourceFileComparisons(input).single()
+        val filters = SourceQuickFilters(comparison = picked)
+        val projected = rows(input, filters)
+        check(projected.size == 2 && projected[0] === a && projected[1] === b)
+        check(rows(input, filters.copy(search = SourceSearchQuery("Two"))).single() === b)
+        check(rows(input, filters).none { s -> other.any { it === s } })
+        check(filters.pills == SourceQuickFilters())
+        check(sourceFileComparisons(input.map { it.copy(base = "same") }).isEmpty())
+        val many = (0 until 1_000).map { a.copy(fileIdx = it).withDeclaredIndex(it) }
+        val alternatives = (0 until 1_000).map { b.copy(fileIdx = it).withDeclaredIndex(it) }
+        val files = listOf(StreamGroup("One", many, "one"), StreamGroup("Two", alternatives, "two"))
+        val menu = SourceComparisonPages(files)
+        val visible = (0..menu.lastPage).flatMap { page ->
+            val indices = menu.indices(page)
+            check(indices.count() in 1..12)
+            indices.map { index -> menu.choices[index].first }
+        }
+        check(visible.size == many.size && visible.indices.all { visible[it] === many[it] })
+        check(menu.indices(-1).isEmpty() && menu.indices(Int.MAX_VALUE).isEmpty())
+        check(menu.current(files))
+        check(!menu.current(files.map { group -> group.copy(streams = group.streams.map { it.copy() }) }))
+        check(rows(input, SourceQuickFilters()).size == other.size + 2)
+    }
     case("newly empty group slots and same-name provider order remain stable") {
         val first = StreamGroup("Same", listOf(source("HDR10 HEVC")), "")
         val second = StreamGroup("Same", listOf(source("SDR AVC")), "")

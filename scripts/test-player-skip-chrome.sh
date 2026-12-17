@@ -19,7 +19,12 @@ assert.equal(depth, 0);
 writeFileSync(`${process.argv[2]}/Policy.swift`, source.slice(start, end).replace('private enum', 'enum'));
 assert(source.includes('PlayerSkipChromePolicy.showsPrompt(controlsVisible: controlsVisible,'));
 assert(source.includes('value: geometry.size.height'), 'actual chrome measurement');
-assert(source.includes('chromeHeight: Double(bottomChromeHeight)'), 'measurement reaches prompt');
+assert(/PlayerSkipChromePolicy\.bottomPadding\(\s*sharesChrome: skipSharesChrome,\s*chromeHeight: Double\(bottomChromeHeight\)\)/.test(source),
+       'Skip uses the same measured bar height before and after pointer movement');
+const pill = source.slice(source.indexOf('private func skipPill('));
+const manual = pill.slice(0, pill.indexOf('.accessibilityLabel(segment.skipNowLabel)'));
+assert(/\.padding\(\.trailing, 12\)[\s\S]*\.contentShape\(RoundedRectangle\(cornerRadius: Theme\.Radius\.control, style: \.continuous\)\)\s*\}\s*\.buttonStyle\(\.plain\)\s*$/.test(manual),
+       'the whole padded Skip label must receive clicks without claiming Cancel or the video');
 assert(source.includes('!loadFailed, !stillWatchingPrompt,'), 'modal suppresses elevated manual Skip');
 assert(source.includes('(!skipSharesChrome || !skipEditActive)'), 'Mac editor suppresses competing Skip action');
 assert(source.includes('let promptAvailable = !controlsVisible && !isLocked'),

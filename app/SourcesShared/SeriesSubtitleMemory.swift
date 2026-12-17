@@ -17,6 +17,8 @@ struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
     var forced: Bool
     /// When it was chosen, so the cap evicts the least recently chosen series.
     var ts: Date
+    /// Local fingerprint of the installation and language variant for an explicit forced file.
+    var forcedInstallation: String? = nil
 }
 
 /// Per-profile, per-series subtitle memory: the next episode follows the viewer's last explicit subtitle choice
@@ -83,12 +85,56 @@ enum SeriesSubtitleMemory {
         return loaded().choices[seriesKey]
     }
 
+    struct Review: Equatable {
+        let series: String
+        let profile: UUID
+        let choice: SeriesSubtitleChoice?
+
+        var summary: String {
+            guard let choice else { return "Profile defaults" }
+            guard choice.enabled else { return "Off" }
+            let code = choice.language.flatMap { code in
+                (2...3).contains(code.utf8.count) && code.utf8.allSatisfy { (97...122).contains($0) } ? code : nil
+            }
+            let name = code.flatMap { Locale.current.localizedString(forLanguageCode: $0) } ?? "On"
+            return choice.forced ? name + " (forced)" : name
+        }
+    }
+
+    @MainActor static func review(for series: String) -> Review? {
+        guard let profile = ProfileStore.shared.activeID,
+              !series.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return Review(series: series, profile: profile, choice: choice(for: series))
+    }
+
+    /// Clear only the local, explicit override the viewer confirmed. A profile preference is independent.
+    @MainActor static func reset(_ review: Review, for series: String, current: () -> Bool) -> Bool {
+        guard current(), review.series == series, let expected = review.choice,
+              self.review(for: series) == review else { return false }
+        let key = storageKey(review.profile.uuidString)
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let original = try? JSONDecoder().decode([String: SeriesSubtitleChoice].self, from: data),
+              original[series] == expected,
+              var rows = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              rows.removeValue(forKey: series) != nil,
+              let updated = try? JSONSerialization.data(withJSONObject: rows),
+              current(), ProfileStore.shared.activeID == review.profile,
+              UserDefaults.standard.data(forKey: key) == data else { return false }
+        UserDefaults.standard.set(updated, forKey: key)
+        invalidateCache()
+        return UserDefaults.standard.data(forKey: key) == updated
+    }
+
     /// The viewer explicitly turned a subtitle on.
     @MainActor
-    static func recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Bool) {
+    static func recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Bool,
+                         forcedInstallation: String? = nil) {
         store(seriesKey: seriesKey) { _ in
-            SeriesSubtitleChoice(enabled: true, language: canonicalLanguage(language), kind: kind,
-                                 forced: forced, ts: Date())
+            let fingerprint = forcedInstallation.flatMap { value in
+                kind == .addon && forced && value.utf8.count == 64 && value.allSatisfy(\.isHexDigit) ? value : nil
+            }
+            return SeriesSubtitleChoice(enabled: true, language: canonicalLanguage(language), kind: kind,
+                                        forced: forced, ts: Date(), forcedInstallation: fingerprint)
         }
     }
 

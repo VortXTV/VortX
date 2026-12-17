@@ -110,6 +110,9 @@ private enum Fixture {
         ]
     }
 
+    static let captionPrefix = "vortx.preferAddonSDH."
+    static func captionKey(_ profile: UUID) -> String { captionPrefix + profile.uuidString }
+
     static func soundKey(_ profile: UUID) -> String { DeviceAudioPresetSlot.audioPresetPrefix + profile.uuidString }
 
     /// The source list chips Remember filters keeps for `profile`, saved as the memory saves them.
@@ -217,6 +220,7 @@ private enum Fixture {
             PreparedEpisodePickStore.record(pick("tt0001"), profileID: profile, defaults: defaults)
             defaults.set(chips, forKey: chipsKey(profile))
             defaults.set("night", forKey: soundKey(profile))
+            defaults.set(true, forKey: captionKey(profile))
         }
         defaults.set(Data("not a store blob {{{".utf8), forKey: lastStreamKey(corrupt))
         LastStreamStore.invalidateCache()
@@ -258,7 +262,7 @@ private enum Fixture {
     /// `defaults`.
     static func isEmpty(sharedStores: Bool = true) -> Bool {
         savedKeys(ofClass: [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix,
-                            SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix]).isEmpty
+                            SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix, captionPrefix]).isEmpty
             && defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil
             && (!sharedStores || UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil)
             && (!sharedStores || !hasVerifiedFacts)
@@ -277,6 +281,7 @@ private enum Fixture {
             && subtitleChoice(owner)?.enabled == false && subtitleChoice(owner)?.language == "ja"
             && defaults.string(forKey: chipsKey(owner)) == chips
             && defaults.string(forKey: soundKey(owner)) == "night"
+            && defaults.bool(forKey: captionKey(owner))
             && liveIntact
     }
 
@@ -284,7 +289,7 @@ private enum Fixture {
 
     static func removeEverything() {
         let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix,
-                        SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix] + livePrefixes
+                        SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix, captionPrefix] + livePrefixes
         for key in savedKeys(ofClass: prefixes) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: InfuseReturnPolicy.storeKey)
         UsenetReleaseMemory.shared.forgetAll()
@@ -322,12 +327,25 @@ struct DevicePlaybackMemoryTests {
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
+            "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
         ] + Fixture.livePrefixes
+        Fixture.removeEverything()
+
+        let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
+        let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"
+        defaults.set(true, forKey: patternKey)
+        defaults.set("v1\nremux", forKey: patternKey + ".except")
+        defaults.set(true, forKey: otherPatternKey)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.object(forKey: patternKey) == nil && defaults.object(forKey: patternKey + ".except") == nil
+               && defaults.bool(forKey: otherPatternKey), "deleting a profile forgets only its own consent and source exceptions")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.object(forKey: otherPatternKey) == nil, "sign-out forgets all local source pattern choices")
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
                 == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey],
                "the device-wide family is the pending external player handoffs, the remembered usenet releases and the verified track facts")
@@ -364,7 +382,17 @@ struct DevicePlaybackMemoryTests {
             engineForgets.add(owed: UsenetReleaseMemory(defaults: .standard).engineForgetOwed)
             return engineForgets.confirming
         }
-        DevicePlaybackMemory.purge(defaults: defaults)
+        // A previous launch left a playback checkpoint. No player or Tools screen opened on this launch.
+        let checkpoint = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: checkpoint) }
+        let previous = RecentPlayback(file: checkpoint)
+        previous.record(.begin, screen: UUID())
+        let stored = await previous.read()
+        expect(stored?.value.stage == .opening, "the prior launch left a playback checkpoint")
+        DevicePlaybackMemory.purge(defaults: defaults, recentPlayback: RecentPlayback(file: checkpoint))
+        expect(!FileManager.default.fileExists(atPath: checkpoint.path),
+               "a cold account purge removes the prior playback summary before the next account claim")
         for _ in 0..<200 where engineForgets.current == 0 { try? await Task.sleep(for: .milliseconds(10)) }
         expect(engineForgets.current == 1,
                "the account purge asks the local engine to forget its device-wide book of releases")
@@ -390,6 +418,8 @@ struct DevicePlaybackMemoryTests {
                    "the account purge forgets the per-series subtitle choice of \(name), saved and in memory")
             expect(defaults.object(forKey: Fixture.soundKey(profile)) == nil,
                    "the account purge forgets the saved audio preset")
+            expect(defaults.object(forKey: Fixture.captionKey(profile)) == nil,
+                   "the account purge forgets this profile’s add-on caption preference")
             expect(defaults.object(forKey: Fixture.chipsKey(profile)) == nil,
                    "the account purge forgets the source list chips Remember filters kept for \(name)")
             expect(Fixture.savedKeys(ofClass: Fixture.livePrefixes).allSatisfy { !$0.hasSuffix(profile.uuidString) },
@@ -456,7 +486,8 @@ struct DevicePlaybackMemoryTests {
                     == Fixture.pick("tt0001")
                 && Fixture.subtitleChoice(owner)?.enabled == false
                 && defaults.string(forKey: Fixture.chipsKey(owner)) == Fixture.chips
-                && defaults.string(forKey: Fixture.soundKey(owner)) == "night",
+                && defaults.string(forKey: Fixture.soundKey(owner)) == "night"
+                && defaults.bool(forKey: Fixture.captionKey(owner)) && defaults.object(forKey: Fixture.captionKey(second)) == nil,
                "deleting one profile keeps every other profile's memory")
         expect(defaults.data(forKey: Fixture.lastStreamKey(Fixture.corrupt) + ".undecodable") != nil
                 && defaults.data(forKey: InfuseReturnPolicy.storeKey) == Fixture.handoffs

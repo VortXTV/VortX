@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.launch
@@ -48,7 +49,7 @@ fun DiagnosticsSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier)
             TopAppBar(
                 title = { Text("Diagnostics", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
                 },
             )
         },

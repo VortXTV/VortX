@@ -35,6 +35,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.semantics
@@ -62,7 +63,12 @@ import com.vortx.android.ui.prefs.TabBarPrefs
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.DebridLibraryScreen
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.artworkFill
+import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
@@ -128,7 +134,7 @@ fun TvShell(
     onOpenProfilePickerTools: (() -> Unit)? = null,
     onLocalResume: (MetaItem) -> Unit = onItem,
     partyRoom: WatchPartyRoom? = null,
-    onLiveItem: (LiveViewModel, MetaItem) -> Unit = { _, item -> onItem(item) },
+    onLiveItem: (LiveViewModel, MetaItem, String) -> Unit = { _, item, _ -> onItem(item) },
 ) {
     val appContext = LocalContext.current.applicationContext
     // Bumped when the active tab is re-selected on the rail. A depth-aware destination (Add-ons) pops its own
@@ -290,7 +296,7 @@ fun TvShell(
                     )
                 TvDestination.LIVE -> {
                     val vm = viewModel<LiveViewModel>(factory = factory)
-                    TvLiveScreen(vm, { onLiveItem(vm, it) })
+                    TvLiveScreen(vm, { item, key -> onLiveItem(vm, item, key) })
                 }
                 TvDestination.LIBRARY -> {
                     val landingViewModel = viewModel<LibraryLandingViewModel>(factory = factory)
@@ -317,7 +323,7 @@ fun TvShell(
                         TvLibraryRoute.LANDING -> Unit
                         TvLibraryRoute.DOWNLOADS -> Column(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
                             TvLibraryRouteHeader("Downloads", onBack = ::closeLibraryRoute)
-                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f))
+                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f), onChooseSource = onItem)
                         }
                         TvLibraryRoute.WATCHLIST -> TvWatchlistScreen(
                             store = WatchlistStore.shared(appContext),
@@ -335,7 +341,7 @@ fun TvShell(
                     }
                 }
                 TvDestination.DOWNLOADS ->
-                    TvDownloadsScreen(onPlay = onPlayDownloaded)
+                    TvDownloadsScreen(onPlay = onPlayDownloaded, onChooseSource = onItem)
                 TvDestination.SEARCH ->
                     TvSearchScreen(
                         viewModel = viewModel<SearchViewModel>(factory = factory),
@@ -413,7 +419,8 @@ internal fun TvNavRail(
 ) {
     val colors = VortXTheme.colors
     LazyColumn(
-        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth).background(colors.control),
+        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth)
+            .background(colors.glassFill(VortXGlass.navigationFillAlpha)),
         contentPadding = PaddingValues(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
@@ -433,32 +440,29 @@ internal fun TvNavRail(
 private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, description: String? = null, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     var focused by remember { mutableStateOf(false) }
-    // Colors are set explicitly off (focused, selected) rather than leaned on the tv content-color local,
-    // matching the rest of ui/tv/: focus wins, then selection, then
-    // the resting secondary tone.
-    val content = when {
-        focused -> colors.textPrimary
-        selected -> colors.accentBright
-        else -> colors.textSecondary
-    }
+    // Focus can travel away from the selected destination. Keep the active fill and use the rim for focus.
+    val selection = if (selected) colors.glassAction(VortXGlass.chipSelectedAlpha,
+        backdrop = colors.glassFill(VortXGlass.navigationFillAlpha).compositeOver(colors.canvas)) else null
+    val content = selection?.ink ?: if (focused) Color.White else colors.textPrimary
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (selected || focused) Modifier.vortxControlLift(VortXShapes.control) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .semantics { if (description != null) stateDescription = description },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
+            containerColor = selection?.fill ?: Color.Transparent,
             contentColor = content,
-            focusedContainerColor = colors.control,
-            focusedContentColor = colors.textPrimary,
+            focusedContainerColor = selection?.fill ?: colors.control,
+            focusedContentColor = content,
             disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(3.dp, selection?.ink ?: colors.accentBright),
                 shape = VortXShapes.control,
             ),
         ),
@@ -485,17 +489,18 @@ internal fun TvWatchPartyAction(room: WatchPartyRoom) {
     val state by room.session.state.collectAsStateWithLifecycle()
     var focused by remember(room) { mutableStateOf(false) }
     val ink = if (focused) Color.White else VortXTheme.colors.textPrimary
+    val fill = VortXTheme.colors.artworkFill()
     Surface(
         onClick = room::open,
-        modifier = Modifier.onFocusChanged { focused = it.isFocused }
+        modifier = Modifier.vortxControlLift(VortXShapes.pill).onFocusChanged { focused = it.isFocused }
             .semantics { stateDescription = state.partyActionDescription },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = VortXTheme.colors.control,
+            containerColor = fill,
             contentColor = Color.White,
-            focusedContainerColor = VortXTheme.colors.control,
+            focusedContainerColor = fill,
             focusedContentColor = Color.White,
-            disabledContainerColor = VortXTheme.colors.control,
+            disabledContainerColor = fill,
         ),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)), shape = VortXShapes.pill),

@@ -301,6 +301,12 @@ struct PreparedEpisodePickStoreTests {
         expect(legacy?["tt0001"]?.preparedForKids == nil && legacy?["tt0001"]?.videoID == "tt0001:2:11",
                "a pick saved before the Kids record decodes with no Kids record")
 
+        var namedPick = pick()
+        namedPick.fileEvidence = .init(height: 720, sourceGrade: "webDL", releaseTeamKey: "team")
+        let restored = (try? JSONEncoder().encode(namedPick)).flatMap { try? JSONDecoder().decode(PreparedEpisodePick.self, from: $0) }
+        expect(restored?.fileEvidence == namedPick.fileEvidence && legacy?["tt0001"]?.fileEvidence == nil,
+               "saved file evidence stays separate from the higher quality label and old picks decode without it")
+
         // Per-profile, per-series persistence across player exit.
         let suite = "vortx.test.preparedEpisodePick.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

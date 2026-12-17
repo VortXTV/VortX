@@ -50,20 +50,24 @@ object TMDBPersonClient {
     /// IMDb ids recommended for [imdbId], ordered with the seed title's original language first.
     /// The edge supplies the TMDB key; each candidate is mapped back to IMDb concurrently so every
     /// returned id opens the normal engine-backed detail and stream path.
-    suspend fun recommendations(imdbId: String, type: MediaType): List<String> {
-        if (!imdbId.startsWith("tt")) return emptyList()
+    suspend fun recommendations(imdbId: String, type: MediaType, current: () -> Boolean): List<String> {
+        if (!imdbId.startsWith("tt") || !current()) return emptyList()
         val media = mediaPath(type)
-        val found = getJson("/find/$imdbId?external_source=imdb_id") ?: return emptyList()
+        val found = getJson("/find/$imdbId?external_source=imdb_id", permitted = current) ?: return emptyList()
         val resultsKey = if (media == "tv") "tv_results" else "movie_results"
-        val seed = found.optJSONArray(resultsKey)?.optJSONObject(0) ?: return emptyList()
-        val tmdbId = seed.optInt("id", 0).takeIf { it > 0 } ?: return emptyList()
+        val seeds = found.optJSONArray(resultsKey) ?: return emptyList()
+        if (seeds.length() != 1 || !current()) return emptyList()
+        val seed = seeds.optJSONObject(0) ?: return emptyList()
+        if (seed.has("media_type") && seed.opt("media_type") != media) return emptyList()
+        val tmdbId = (seed.opt("id") as? Int)?.takeIf { it > 0 } ?: return emptyList()
         val seedLanguage = seed.optStringOrNull("original_language")
-        val results = getJson("/$media/$tmdbId/recommendations")?.optJSONArray("results")
+        val results = getJson("/$media/$tmdbId/recommendations", permitted = current)?.optJSONArray("results")
             ?: return emptyList()
         val ranked = buildList {
             for (index in 0 until results.length()) {
                 val item = results.optJSONObject(index) ?: continue
-                val id = item.optInt("id", 0).takeIf { it > 0 } ?: continue
+                val id = (item.opt("id") as? Int)?.takeIf { it > 0 } ?: continue
+                if (item.has("media_type") && item.opt("media_type") != media) continue
                 add(Triple(index, item.optStringOrNull("original_language") == seedLanguage, id))
             }
         }.sortedWith(compareByDescending<Triple<Int, Boolean, Int>> { it.second }.thenBy { it.first })
@@ -73,8 +77,10 @@ object TMDBPersonClient {
             ranked.mapIndexed { outputIndex, (_, _, id) ->
                 async {
                     recommendationSlots.withPermit {
-                        val external = getJson("/$media/$id/external_ids")
-                        val imdb = external?.optStringOrNull("imdb_id")
+                        if (!current()) return@withPermit null
+                        val external = getJson("/$media/$id/external_ids", permitted = current)
+                        if (external?.opt("id") != id) return@withPermit null
+                        val imdb = external.optStringOrNull("imdb_id")
                         if (imdb?.startsWith("tt") == true) outputIndex to imdb else null
                     }
                 }
@@ -263,25 +269,35 @@ object TMDBPersonClient {
         return null
     }
 
+    /** History must resolve in the exact namespace supplied by the current viewer. */
+    internal suspend fun recommendationSeed(id: String, type: MediaType, current: () -> Boolean): String? {
+        if ((type != MediaType.MOVIE && type != MediaType.SERIES) || !current()) return null
+        val number = id.removePrefix("tmdb:").toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val result = getJson("/${mediaPath(type)}/$number/external_ids", permitted = current) ?: return null
+        if (result.opt("id") != number) return null
+        return result.opt("imdb_id") as? String
+    }
+
     private fun mediaPath(type: MediaType): String = if (type == MediaType.SERIES) "tv" else "movie"
 
     /// GET [path] off the keyless edge and decode a JSON object. Signs the request via [VortXEdgeAuth]
     /// (stamped after the method + URL are set, before the connection opens, per the signer's contract).
     /// Runs on [Dispatchers.IO]; a non-200 or any transport error resolves to null so every caller stays
     /// fail-soft. [path] is a leading-slash TMDB path (`/person/123`), appended to the `/3` edge base.
-    private suspend fun getJson(path: String): JSONObject? = withContext(Dispatchers.IO) {
+    private suspend fun getJson(path: String, permitted: (() -> Boolean)? = null): JSONObject? = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             val url = URL(EDGE_BASE + path)
             connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                if (permitted != null) instanceFollowRedirects = false
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 useCaches = false
             }
             // Stamp X-VX-* for the gated catalogs host (no-op for any other host), right before send.
             VortXEdgeAuth.sign(connection)
-            if (connection.responseCode != 200) return@withContext null
+            if (permitted?.invoke() == false || connection.responseCode != 200) return@withContext null
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             runCatching { JSONObject(text) }.getOrNull()
         } catch (_: IOException) {

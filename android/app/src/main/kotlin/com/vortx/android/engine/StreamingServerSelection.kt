@@ -15,12 +15,18 @@ class StreamingServerSelection internal constructor(
 ) {
     private var selected = normalizedBase(initialBase)?.let(::ChosenStreamingServer)
 
+    @Volatile private var revision = Any()
     @Synchronized internal fun capture(): ChosenStreamingServer? = selected
+    @Synchronized internal fun movieSelection(): Pair<ChosenStreamingServer?, () -> Boolean> {
+        val token = revision
+        return selected to { revision === token }
+    }
     @Synchronized fun currentBase(): String? = selected?.base
 
     @Synchronized fun save(raw: String): Boolean {
         val base = normalizedBase(raw) ?: return false
         if (!persist(base)) return false
+        revision = Any()
         selected?.retire()
         selected = ChosenStreamingServer(base)
         return true
@@ -28,6 +34,7 @@ class StreamingServerSelection internal constructor(
 
     @Synchronized fun useEmbedded(): Boolean {
         if (!persist(null)) return false
+        revision = Any()
         selected?.retire()
         selected = null
         return true

@@ -77,6 +77,28 @@ class SubtitleAddonHttpTest {
         assertEquals("Fixture", rows[1].displayTitle)
     }
 
+    @Test fun forcedDispositionExcludesSignsFromAutomaticDialogueButKeepsEveryManualRow() = withServer(
+        bodyOverride = """{"subtitles":[
+            {"url":"signs.srt","lang":"en","subtitleFileName":"Signs.srt","forced":true},
+            {"url":"dialogue.srt","lang":"fr","subtitleFileName":"Full","forced":false},
+            {"url":"bad.srt","lang":"en","subtitleFileName":"Text","forced":"true"},
+            {"url":"number.srt","lang":"en","subtitleFileName":"Number","forced":1},
+            {"url":"implicit.srt","lang":"en","subtitleFileName":"English_FORCED","forced":false},
+            {"url":"unlabelled.srt","lang":"en","forced":true}
+        ]}""".toByteArray()
+    ) { source, paths ->
+        val files = SubtitleAddonService.fetch(listOf(source), "movie", "tt123")
+        assertEquals(listOf("/subtitles/movie/tt123.json"), paths)
+        assertEquals(6, files.size)
+        assertEquals("Fixture · Signs.srt", files.first().displayTitle)
+        fun choose(rows: List<AddonSubtitle>) = AutomaticCaptionChoice.choose(
+            rows, rows.first(), listOf("en", "fr"), false, emptyList()
+        ) { """{"kind":"subtitles","selected":{"track_index":0}}""" }
+        assertEquals(files[1], choose(files.take(2)))
+        for (index in listOf(0, 4, 5)) assertEquals(null, choose(listOf(files[index])))
+        for (index in listOf(2, 3)) assertEquals(files[index], choose(listOf(files[index])))
+    }
+
     @Test fun legacyRouterGetsOnlyOneBoundedRouteFallback() {
         for (status in listOf(404, 405)) withServer(status) { source, paths ->
             val rows = SubtitleAddonService.fetch(listOf(source), "movie", "tt123", SubtitleRequestMetadata(filename = "a.mkv"))

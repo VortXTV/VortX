@@ -44,11 +44,8 @@ ${declarations.join('\n')}
   func sampleCurrentHero() async { ${taskBody} }
   @MainActor ${block(hero, 'private func publishHeroTint(').replace('private ', '')}
 }
-@MainActor final class ProductionHomeTintHost {
-  var homeHeroTintKey = FeaturedHeroTintKey(id: nil, type: nil, artwork: nil)
-  var homeHeroTint: FeaturedHeroTintSnapshot<Color>?
-  @MainActor ${block(root, 'private func acceptHomeHeroTint(').replace('private ', '')}
-}
+@MainActor ${block(root, 'private final class HomeHeroOwner:').replace('private ', '')}
+${block(root, 'private struct HomeHeroBackdrop:').replace('private ', '')}
 `);
 NODE
 

@@ -28,6 +28,7 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     var infoHash: String?
     var fileIdx: Int?
     var debridService: String?
+    var debridOrigin: String? = nil
     var debridFileId: Int?
     var debridTorrentId: Int?
     var preparedAt: Date
@@ -46,6 +47,15 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     /// ranking (`StreamRanking.passesUserFilters`), so this says which guard the pick already passed. Optional
     /// for decoding older picks, which read as ranked for an ordinary profile.
     var preparedForKids: Bool? = nil
+    /// File tags are distinct from the add-on's combined quality label. Old
+    /// records have no file proof and cannot bypass a newer watched anchor.
+    struct FileEvidence: Codable, Equatable, Sendable {
+        let height: Int?
+        let sourceGrade: String?
+        let releaseTeamKey: String?
+        var numberedFileKey: String? = nil
+    }
+    var fileEvidence: FileEvidence? = nil
 
     /// Whether the pick still fits the watched source. The caller checks the anchor it was ranked under; the
     /// watched add-on and release are an order, not a filter, so a pick from another add-on or release is the

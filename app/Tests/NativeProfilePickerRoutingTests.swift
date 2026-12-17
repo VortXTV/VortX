@@ -47,7 +47,24 @@ enum CredentialScope: Equatable, Sendable {
     func change() { generation += 1 }
 }
 
+typealias PlaybackMutationTarget = Int
+
 @MainActor final class FakeStore {
+    var currentTarget = -1
+    var nativeSwitchPreferenceCapture: Int?
+    var continueWatchingMigration: Int?
+    var continueWatchingMigrationAttempt: Int?
+    var active: UserProfile? { profiles.first { $0.id == activeID } }
+    var nativePublishedPlayback: Int? = 1
+    var nativePublishedDiscovery: Int? = 1
+    var nativePublishedTheme: Int? = 1
+    func currentPlaybackPrefs() -> Int { 1 }
+    func currentDiscoveryPrefs() -> Int { 1 }
+    func currentNativeThemeProjection() -> Int { 1 }
+    func nativePreferenceProjectionMatches(_ target: Int) -> Bool { currentTarget == target }
+    func nativePlaybackProjectionRepresents(_ p: UserProfile) -> Bool { p == active }
+    func nativeDiscoveryProjectionRepresents(_ p: UserProfile) -> Bool { p == active }
+    /* ACTUAL_CURRENT_CONFIRMATION */
     var profiles: [UserProfile]
     var activeID: UUID?
     var nativeProfileError: String?
@@ -81,6 +98,7 @@ typealias ProfileStore = FakeStore
     struct Admission {
         let owner: CredentialScopeRegistry.Capture
         var credential: CredentialScopeRegistry.Capture { owner }
+        var target: Int { owner.generation }
     }
     let store: FakeStore
     var certified = true
@@ -95,6 +113,7 @@ typealias ProfileStore = FakeStore
 }
 
 @MainActor final class FakeSync {
+    var nativePreferenceIntentStatus = "idle"
     enum RestoreState { case idle, restoring, ready, failed }
     @Published var nativeCheckpointStatus = "mounted"
     @Published var accountRestoreState = RestoreState.idle
@@ -740,6 +759,44 @@ enum FakeScene { case active, background }
             h.stop(); passed += 1
         }
         do {
+            let (h, a, _) = fixture()
+            h.store.currentTarget = h.core.captureNativeProfileActionAdmission().target
+            h.tap(a)
+            await until("already active profile") { !h.profileAction.isRunning }
+            precondition(h.store.selected.isEmpty && h.store.pickedThisLaunch && h.account.reloads == 1)
+            h.stop(); passed += 1
+        }
+        for change in ["other viewer", "pending account", "migration", "theme", "discovery",
+                       "playback", "change in flight", "dirty journal", "profile error", "retired"] {
+            let (h, a, b) = fixture()
+            h.store.currentTarget = h.core.captureNativeProfileActionAdmission().target
+            switch change {
+            case "pending account": h.core.modes[a.id] = "pending_own"
+            case "migration": h.store.continueWatchingMigration = 2
+            case "theme": h.store.nativePublishedTheme = nil
+            case "discovery": h.store.nativePublishedDiscovery = 2
+            case "playback": h.store.nativePublishedPlayback = 2
+            case "change in flight": h.store.nativeSwitchPreferenceCapture = 2
+            case "dirty journal": h.nativeSync.nativePreferenceIntentStatus = "pending"
+            case "profile error": h.store.nativeProfileError = "retry"
+            case "retired": h.store.currentTarget = -2
+            default: break
+            }
+            let viewer = change == "other viewer" ? b : a
+            h.tap(viewer)
+            await until(change) { !h.profileAction.isRunning }
+            precondition(h.store.selected == [viewer.id], change)
+            if change == "pending account" { precondition(h.signInNeeded && !h.store.pickedThisLaunch) }
+            h.stop(); passed += 1
+        }
+        do {
+            let (h, a, _) = fixture(pin: "2468")
+            h.store.currentTarget = h.core.captureNativeProfileActionAdmission().target
+            h.tap(a); await drain()
+            precondition(h.pinTarget == a && h.store.selected.isEmpty && !h.store.pickedThisLaunch)
+            h.stop(); passed += 1
+        }
+        do {
             let (h, a, _) = fixture(); h.tap(a)
             await until("ready selection") { !h.profileAction.isRunning }
             precondition(h.store.selected == [a.id] && h.account.reloads == 1 && h.deferredSelection.profileID == nil)
@@ -797,6 +854,20 @@ enum FakeScene { case active, background }
             default: preconditionFailure()
             }
             ready(h); await drain(); precondition(h.store.selected.isEmpty, modal)
+            h.stop(); passed += 1
+        }
+        do {
+            let (h, a, _) = fixture()
+            // Another operation installed a certified session while a cold read
+            // was outstanding. Its superseded result must release the picker.
+            h.nativeSync.nativeCheckpointStatus = "restoring"
+            h.tap(a)
+            precondition(h.core.certified && h.deferredSelection.profileID == a.id)
+            h.nativeSync.nativeCheckpointStatus = "superseded"
+            h.resume()
+            await until("superseded restore releases deferred selection") { h.store.selected == [a.id] }
+            await drain()
+            precondition(h.deferredSelection.profileID == nil && h.store.selected == [a.id])
             h.stop(); passed += 1
         }
         do {

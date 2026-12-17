@@ -18,12 +18,16 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var onBufferedPosition: ((Double) -> Void)?
     var onTracksChanged: (() -> Void)?
     var onFirstFrame: (() -> Void)?
+    var onSeekEvent: ((UInt64, VortXAetherSeekPhase, Double, Double) -> Void)?
     var onSubtitleText: ((String?) -> Void)?
     var loads: [URL] = [], seeks: [Double] = [], exactSeeks: [Bool] = []
     var suspendsLoads = false
     var onLoadStarted: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
-    func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool) async throws {
+    var requestedAudioDelaySeconds = 0.0
+    func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
+              audioDelaySeconds: Double) async throws {
+        requestedAudioDelaySeconds = audioDelaySeconds
         loads.append(url)
         if suspendsLoads {
             await withCheckedContinuation { continuation in
@@ -45,7 +49,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     func seek(to seconds: Double, exact: Bool) async { seeks.append(seconds); exactSeeks.append(exact); onSeek?() }
     func setRate(_ rate: Double) {}
     func setVideoSize(_ mode: String) {}
-    func setAudioDelay(_ seconds: Double) {}
+    func setAudioDelay(_ seconds: Double) { requestedAudioDelaySeconds = seconds }
     var volume = 1.0, currentTime = 0.0, duration = 100.0, bufferedPosition = 0.0
     var canSeek = true, isSeeking = false
     // Outcome policy is tested against the actual wrapper in AetherPlayerObservationTests.
@@ -107,6 +111,32 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     final class Flag { var allowed = true }
     static func main() async throws {
         do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer()
+            let fake = VortXAetherPlayer.latest!
+            let flag = Flag()
+            bridge.prepareAudioDelayForNextLoad? { flag.allowed ? 0.4 : 0 }
+            let retry = issue(bridge, sourceA)
+            check(await retry.value() == 0 && bridge.requestedAudioDelaySeconds == 0.4,
+                  "the admitted request reaches the load options")
+            bridge.cancelLoad()
+            bridge.setAudioDelay(-0.8)
+            check(bridge.requestedAudioDelaySeconds == 0 && fake.requestedAudioDelaySeconds == 0.4,
+                  "a retired session cannot expose its delay or receive a live change")
+            let next = issue(bridge, sourceB)
+            check(await next.value() == 0 && bridge.requestedAudioDelaySeconds == 0,
+                  "the delay is consumed once")
+            bridge.prepareAudioDelayForNextLoad? { flag.allowed ? 0.9 : 0 }
+            let retired = issue(bridge, sourceA)
+            flag.allowed = false
+            check(await retired.value() == 0 && bridge.requestedAudioDelaySeconds == 0,
+                  "authority is checked when the engine opens the queued request")
+            bridge.prepareAudioDelayForNextLoad? { 1.3 }
+            bridge.cancelLoad()
+            let replacement = issue(bridge, sourceB)
+            check(await replacement.value() == 0 && bridge.requestedAudioDelaySeconds == 0,
+                  "a cancelled opening cannot transfer delay to another file")
+        }
+        do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
             let flag = Flag()
             bridge.authoriseNextLoad? { flag.allowed }
@@ -143,6 +173,36 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             let exact = Receipt<Bool>(); bridge.seek(to: 92.5, exact: true) { exact.record(true) }
             check(await exact.value() && fake.seeks == [20, 92.5] && fake.exactSeeks == [false, true],
                   "the bridge hands a scrub's keyframe seek and a skip's exact seek to the engine unchanged")
+            let obsolete = Receipt<Bool>(), final = Receipt<Bool>()
+            bridge.seek(to: 25, exact: false) { obsolete.record(true) }
+            bridge.seek(to: 35, exact: true) { final.record(true) }
+            check(await final.value() && fake.seeks == [20, 92.5, 35] && fake.exactSeeks.last == true
+                    && obsolete.results.isEmpty, "a burst forwards only the latest queued intent and precision")
+        }
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            _ = await issue(bridge, sourceA).value()
+            guard let seek = bridge.seekReporting else { print("FAIL missing seek evidence"); exit(1) }
+            var phases: [VortXAetherSeekPhase] = []
+            let done = Receipt<Bool>()
+            fake.onSeek = { fake.onSeekEvent?(11, .began, 10, 0) }
+            seek(10, true, { phase, _, _ in phases.append(phase) }, { done.record(true) })
+            fake.onSeekEvent?(10, .began, 10, 0)
+            fake.onSeekEvent?(10, .landed, 10, 10)
+            check(await done.value() && phases == [.began], "an unrelated same-target event cannot bind a queued command")
+            fake.onSeekEvent?(10, .landed, 10, 10)
+            fake.onSeekEvent?(11, .stalled, 10, 0)
+            fake.onSeekEvent?(11, .landed, 10, 10)
+            fake.onSeekEvent?(11, .landed, 10, 10)
+            check(phases == [.began, .stalled, .landed], "stalled seek admits a single late landing for its own SDK ticket")
+            let stale = fake.onSeekEvent
+            let again = Receipt<Bool>()
+            seek(10, false, { phase, _, _ in phases.append(phase) }, { again.record(true) })
+            _ = await again.value()
+            _ = await issue(bridge, sourceB).value()
+            stale?(11, .landed, 10, 10)
+            check(phases.last == .began, "captured seek outcome cannot cross replacement")
+            bridge.stop()
         }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!

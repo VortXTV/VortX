@@ -106,17 +106,91 @@ class PlayerHoldGestureChainTest {
         assertEquals(emptyList<Double>(), surface.holdStarts)
     }
 
-    @Test fun `pinching out fills once, pinching in again restores fit without tapping or seeking`() = runTest {
+    @Test fun `a pinch follows both directions before release and never changes the saved aspect`() = runTest {
+        val surface = HoldChainSurface(this)
+        surface.down(CENTRE)
+        surface.down(Offset(700f, 300f), id = 1L)
+        for (x in listOf(800f, 880f, 780f)) surface.move(Offset(x, 300f), id = 1L)
+        assertEquals(listOf(1.5f, 1.9f, 1.4f), surface.zooms)
+        surface.up(id = 1L)
+        surface.up()
+        assertTrue(surface.seeks.isEmpty())
+        assertTrue(surface.holdStarts.isEmpty())
+    }
+
+    @Test fun `the next pinch starts at the last zoom and respects both bounds`() = runTest {
+        val surface = HoldChainSurface(this)
+        fun pinch(start: Float, end: Float) {
+            surface.down(CENTRE)
+            surface.down(Offset(start, 300f), id = 1L)
+            surface.move(Offset(end, 300f), id = 1L)
+            surface.up()
+            surface.up(id = 1L)
+        }
+        pinch(700f, 900f)
+        pinch(700f, 900f)
+        pinch(800f, 700f)
+        pinch(800f, 600f)
+        assertEquals(listOf(2f, 3f, 2f, 1f), surface.zooms)
+        assertEquals(0, surface.taps + surface.doubleTaps)
+        assertTrue(surface.seeks.isEmpty())
+    }
+
+    @Test fun `interrupted preview rolls back even if an extra finger lands on a control`() = runTest {
+        for (case in listOf("third", "control", "blocked")) {
+            val surface = HoldChainSurface(this)
+            surface.down(CENTRE)
+            surface.down(Offset(700f, 300f), id = 1L)
+            surface.move(Offset(800f, 300f), id = 1L)
+            assertEquals(listOf(1.5f), surface.zooms)
+            when (case) {
+                "third" -> surface.down(Offset(940f, 400f), id = 2L)
+                "control" -> surface.control(true)
+                else -> {
+                    surface.pinchEnabled = false
+                    surface.move(Offset(900f, 300f), id = 1L)
+                }
+            }
+            assertEquals(case, listOf(1.5f, 1f), surface.zooms)
+            if (case == "control") surface.control(false)
+            if (case == "third") surface.up(id = 2L)
+            surface.up(id = 1L)
+            surface.up()
+            assertEquals(0, surface.taps + surface.doubleTaps + surface.controlTaps)
+            assertTrue(surface.seeks.isEmpty())
+        }
+    }
+
+    @Test fun `zoom cannot be changed after the picture has been retired`() {
+        val values = mutableListOf<Float>()
+        var active = true
+        val zoom = PlayerPictureZoom({ active }, values::add)
+        zoom.preview(Float.NaN)
+        zoom.preview(Float.POSITIVE_INFINITY)
+        zoom.preview(2f)
+        zoom.finish(true)
+        zoom.preview(1.25f)
+        active = false
+        zoom.finish(true)
+        zoom.preview(1.5f)
+        assertEquals(listOf(2f, 2.5f, 2f), values)
+        zoom.retire()
+        active = true
+        zoom.preview(2f)
+        assertEquals(listOf(2f, 2.5f, 2f, 1f), values)
+    }
+
+    @Test fun `pinching out then shrinking again restores fit without tapping or seeking`() = runTest {
         val surface = HoldChainSurface(this)
         surface.down(CENTRE)
         surface.down(Offset(700f, 300f), id = 1L)
         surface.move(Offset(708f, 300f), id = 1L)
-        assertTrue(surface.scaleModes.isEmpty())
+        assertTrue(surface.zooms.isEmpty())
         surface.move(Offset(800f, 300f), id = 1L)
-        surface.move(Offset(590f, 300f), id = 1L)
+        surface.move(Offset(760f, 300f), id = 1L)
         surface.up(id = 1L)
         surface.up()
-        assertEquals(listOf(VideoScaleMode.ZOOM), surface.scaleModes)
+        assertEquals(listOf(1.5f, 1.3f), surface.zooms)
         surface.down(CENTRE)
         surface.down(Offset(800f, 300f), id = 1L)
         surface.move(Offset(640f, 300f), id = 1L)
@@ -124,7 +198,7 @@ class PlayerHoldGestureChainTest {
         surface.move(Offset(430f, 300f), id = 1L)
         surface.up(id = 1L)
         surface.letPass(SETTLE_MS)
-        assertEquals(listOf(VideoScaleMode.ZOOM, VideoScaleMode.FIT), surface.scaleModes)
+        assertEquals(listOf(1.5f, 1.3f, 1f), surface.zooms)
         assertTrue(surface.seeks.isEmpty())
         assertTrue(surface.levels.isEmpty())
         assertEquals(0, surface.taps + surface.doubleTaps)
@@ -142,7 +216,7 @@ class PlayerHoldGestureChainTest {
             surface.up(id = 1L - firstUp)
             surface.letPass(SETTLE_MS)
             assertTrue(surface.seeks.isEmpty())
-            assertTrue(surface.scaleModes.isEmpty())
+            assertTrue(surface.zooms.isEmpty())
             assertEquals(0, surface.taps + surface.doubleTaps)
             surface.down(CENTRE)
             surface.move(CENTRE + Offset(120f, 0f))
@@ -184,7 +258,7 @@ class PlayerHoldGestureChainTest {
         surface.up(id = 1L)
         surface.letPass(SETTLE_MS)
         assertEquals(listOf(true), surface.holdEnds)
-        assertEquals(listOf(VideoScaleMode.ZOOM), surface.scaleModes)
+        assertEquals(listOf(400f / 230f), surface.zooms)
         assertEquals(0, surface.taps + surface.doubleTaps)
         assertTrue(surface.seeks.isEmpty())
     }
@@ -216,7 +290,7 @@ class PlayerHoldGestureChainTest {
             surface.letPass(HOLD_WAIT_MS)
             surface.up()
             surface.letPass(SETTLE_MS)
-            assertTrue(case, surface.scaleModes.isEmpty())
+            assertTrue(case, surface.zooms.isEmpty())
             assertTrue(case, surface.seeks.isEmpty())
             assertTrue(case, surface.levels.isEmpty())
             assertTrue(case, surface.holdStarts.isEmpty())
@@ -246,7 +320,7 @@ class PlayerHoldGestureChainTest {
         surface.letPass(SETTLE_MS)
         assertTrue(surface.seeks.isEmpty())
         assertEquals(0, surface.controlTaps)
-        assertTrue(surface.scaleModes.isEmpty())
+        assertTrue(surface.zooms.isEmpty())
         surface.control(true)
         surface.control(false)
         surface.letPass(SETTLE_MS)
@@ -266,7 +340,7 @@ class PlayerHoldGestureChainTest {
             surface.letPass(SETTLE_MS)
             assertEquals(if (active) listOf(HOLD_SPEED) else emptyList(), surface.holdStarts)
             assertEquals(if (active) listOf(true) else emptyList(), surface.holdEnds)
-            assertTrue(surface.scaleModes.isEmpty())
+            assertTrue(surface.zooms.isEmpty())
             assertEquals(0, surface.controlTaps + surface.taps + surface.doubleTaps)
         }
     }
@@ -286,7 +360,7 @@ class PlayerHoldGestureChainTest {
             assertEquals(gesture, 1, surface.controlTaps)
             assertTrue(gesture, surface.holdStarts.isEmpty())
             assertTrue(gesture, surface.seeks.isEmpty())
-            assertTrue(gesture, surface.scaleModes.isEmpty())
+            assertTrue(gesture, surface.zooms.isEmpty())
             assertEquals(gesture, 0, surface.taps + surface.doubleTaps)
         }
     }
@@ -308,9 +382,13 @@ class PlayerHoldGestureChainTest {
             .contains("guardPictureContacts(touchGuard)"))
         assertTrue(surface.indexOf("detectPlayerPinch(") > surface.indexOf(".playerWheelSeek("))
         assertTrue(surface.contains("pinchEnabled && !touchExploration"))
+        assertTrue("apply = engine::setPictureZoom" in screen)
+        assertTrue("pictureZoom.retire()" in screen)
+        assertTrue("lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)" in
+            screen.substringAfter("val pictureZoom = remember(").substringBefore("DisposableEffect(pictureZoom)"))
         val pinch = screen.substringAfter("pinchEnabled = ").substringBefore("partyState =")
         listOf("!isTvPlayer", "!controlsLocked", "!overlayOpen", "!pip.isInPip", "!effectiveError",
-            "!playerExitRequested", "onPinch = ::setPlayerScaleMode").forEach { assertTrue(it, it in pinch) }
+            "!playerExitRequested", "!castOwned", "!showStartupCover", "pictureZoom = pictureZoom").forEach { assertTrue(it, it in pinch) }
     }
 }
 
@@ -327,7 +405,8 @@ private class HoldChainSurface(private val test: TestScope, holdSpeed: Double? =
     val holdEnds = mutableListOf<Boolean>()
     val seeks = mutableListOf<Long>()
     var pinchEnabled = true
-    val scaleModes = mutableListOf<VideoScaleMode>()
+    val zooms = mutableListOf<Float>()
+    val pictureZoom = PlayerPictureZoom { zooms += it }
     val levels = mutableListOf<Float>()
     var hud: PlayerGestureHud? = null
     var taps = 0
@@ -376,7 +455,7 @@ private class HoldChainSurface(private val test: TestScope, holdSpeed: Double? =
             detectPlayerPinch(
                 enabled = { pinchEnabled },
                 guard = guard,
-                onPinch = { scaleModes += it },
+                pictureZoom = pictureZoom,
             )
         },
     )

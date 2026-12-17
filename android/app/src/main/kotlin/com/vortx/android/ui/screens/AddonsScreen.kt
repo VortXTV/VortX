@@ -68,6 +68,7 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXTheme
@@ -171,7 +172,7 @@ fun AddonsScreen(
             },
             navigationIcon = {
                 IconButton(onClick = { if (reorderMode) reorderMode = false else onBack() }) {
-                    Icon(VortXIcons.back, contentDescription = "Back")
+                    NavigationBackIcon(contentDescription = "Back")
                 }
             },
             actions = {

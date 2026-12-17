@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -22,9 +23,147 @@ class WatchedReleaseTest {
         Playable(watched.url!!, "First", watchPartyVideoId = "1"), 1080, "en", 2L))
 
     private fun ranked(groups: List<StreamGroup>): List<StreamSource> =
-        StreamRanking.rankedCandidates(proof.eligible(groups, false, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false },
+        StreamRanking.rankedCandidates(proof.eligible(groups, Episode("2", "Second", 1, 2), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false },
             continuity = StreamRanking.signature(watched), binge = watched.bingeGroup,
             prefs = SourcePrefsSnapshot.DEFAULT, automaticBinge = true)
+
+    @Test fun aDirectVideoLeafCanContradictTheAddOnEvenWhenTheSignatureChanges() {
+        fun eligible(path: String): Boolean = ranked(listOf(group.copy(streams = listOf(
+            next.copy(url = "https://cdn.invalid/$path", filename = "Show.S01E02.1080p.mkv")
+        )))).isNotEmpty()
+        val relisted = next.copy(url = "https://cdn.invalid/Show.S01E01.mkv?token=new")
+        assertTrue(ranked(listOf(group.copy(streams = listOf(relisted)))).isEmpty())
+        assertTrue(eligible("Show.S01E02.mkv?prior=Show.S01E01.mkv"))
+        assertTrue(eligible("Show.S01E01/video.mkv"))
+        assertTrue(eligible("opaque-S01E01-identifier?filename=Show.S01E03.mkv"))
+        assertTrue(eligible("Show.S01E01%2FShow.S01E02.mkv"))
+        for (leaf in listOf("Show.S01E01.mkv?token=new", "Show.%5301E03.MP4", "Show.S01E02-E03.mkv",
+            "Show%2FShow.1x01.webm", "show.Season%201%20Episode%203.m4v?next=S01E02")) {
+            assertTrue("conflicting media file: $leaf", !eligible(leaf))
+        }
+    }
+
+    @Test fun directFileCanVetoButCannotSelectTheNextRelease() {
+        val origin = watched.copy(filename = "Series.S01E01.1080p.BluRay.x264-TEAM.mkv")
+        val seen = requireNotNull(WatchedRelease.capture(origin,
+            Playable(watched.url!!, "First", watchPartyVideoId = "1"), 1080, "en", 2L))
+        val labelled = "Series.S01E02.1080p.BluRay.x265-TEAM.mkv"
+        fun accepted(path: String, multiple: Boolean = false): Boolean {
+            val rows = if (multiple) listOf(next.copy(filename = null, url = "https://cdn.invalid/$path"),
+                next.copy(filename = null, url = "https://cdn.invalid/unlabelled", nativePlaybackToken = "also-sparse"))
+                else listOf(next.copy(filename = labelled, url = "https://cdn.invalid/$path"))
+            return seen.eligible(listOf(group.copy(streams = rows)), Episode("2", "Second", 1, 2), 2L,
+                UsenetReleaseMemory.Snapshot.EMPTY) { false }.isNotEmpty()
+        }
+        val other = "Series.S01E02.1080p.BluRay.x265-Else.mkv"
+        assertTrue(accepted(labelled))
+        assertTrue(accepted("$other/video.mkv?name=$other"))
+        assertTrue(accepted("opaque.720p.WEB-DL"))
+        assertTrue(accepted("manifest.m3u8"))
+        assertFalse(accepted(labelled, multiple = true))
+        val mismatches = listOf(other, "Series.S01E02.720p.BluRay.x264-TEAM.mkv",
+            "Series.S01E02.1080p.WEB.mkv", "Series.S01E02.1080p.WEB.M4V",
+            "Library%2FSeries.S01E02.1080p.WEB%2DDL.x264-TEAM.MKV",
+            "Series.S01E02.1080p.WEB-DL.x264-Else.mkv", "Series.S01E02.1920x720i.mkv")
+        assertEquals(emptyList<String>(), mismatches.filter { accepted(it) })
+    }
+
+    @Test fun aConflictingDirectFilenameCannotBreakAnOtherwiseAmbiguousTie() {
+        for (file in listOf(null, "Series.S01E01.1080p.BluRay.x264-TEAM.mkv")) {
+            val origin = watched.copy(filename = file)
+            val seen = requireNotNull(WatchedRelease.capture(origin,
+                Playable(watched.url!!, "First", watchPartyVideoId = "1"), 1080, "en", 2L))
+            val first = next.copy(filename = file?.replace("E01", "E02"))
+            val second = first.copy(nativePlaybackToken = "another",
+                url = "https://cdn.invalid/Series.S01E02.720p.WEB-DL.x264-Else.mkv")
+            for (rows in listOf(listOf(first, second), listOf(second, first))) {
+                assertTrue(seen.eligible(listOf(group.copy(streams = rows)), Episode("2", "Second", 1, 2), 2L,
+                    UsenetReleaseMemory.Snapshot.EMPTY) { false }.isEmpty())
+            }
+        }
+    }
+
+    @Test fun aFourKListingDoesNotOverruleAnInterlacedLowerEpisodeFile() {
+        val origin = watched.copy(title = "Show S01E01 2160p WEB-DL English", filename = "Show.S01E01.2160p.mkv")
+        val seen = requireNotNull(WatchedRelease.capture(origin,
+            Playable(origin.url!!, "First", watchPartyVideoId = "1"), 2160, "en", 2L))
+        fun eligible(quality: String): Boolean {
+            val candidate = next.copy(title = "Show S01E02 2160p WEB-DL English", filename = "Show.S01E02.$quality.mkv")
+            return seen.eligible(listOf(group.copy(streams = listOf(candidate))),
+                Episode("2", "Second", 1, 2), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.isNotEmpty()
+        }
+        assertTrue(eligible("2160p"))
+        assertTrue(eligible("2160i"))
+        assertFalse(eligible("1080i"))
+        assertFalse(eligible("1920x1080I"))
+        assertFalse(eligible("UHD.1440i"))
+        assertFalse(eligible("720i"))
+        assertTrue(eligible("1080")) // a bare episode number is not explicit technical evidence
+    }
+
+    @Test fun aSharedReleaseIdCannotHideALowerResolutionOrSourceOrDifferentTeam() {
+        val origin = watched.copy(filename = "Series.S01E01.1080p.BluRay.x264-TEAM.mkv")
+        val seen = requireNotNull(WatchedRelease.capture(origin,
+            Playable(watched.url!!, "First", watchPartyVideoId = "1"), 1080, "en", 2L))
+        fun eligible(vararg files: String) = seen.eligible(listOf(group.copy(streams = files.mapIndexed { i, name ->
+            next.copy(filename = name, url = "https://cdn.invalid/e2-$i", nativePlaybackToken = "item$i")
+        })), Episode("2", "Second", 1, 2), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.flatMap { it.streams }.map { it.filename }
+        val good = "Series.S01E02.1080p.BluRay.x265-Team.mkv"
+        assertEquals(listOf(good), eligible(good))
+        val smaller = "Series.S01E02.720p.BluRay.x265-TEAM.mkv"
+        val lower = "Series.S01E02.1080p.WEB-DL.x264-TEAM.mkv"
+        val other = "Series.S01E02.1080p.BluRay.x264-Else.mkv"
+        for (bad in listOf(smaller, lower, other)) assertTrue(bad, eligible(bad).isEmpty())
+        assertEquals(listOf(good), eligible(smaller, good, lower, other))
+        assertEquals(listOf(good), eligible(other, lower, good, smaller))
+        val sparse = "Series.S01E02.1080p.BluRay.x265.mkv"
+        assertEquals(listOf(good), eligible(sparse, good))
+        assertTrue("an unnamed row cannot win a tie by removing contradictory teams", eligible(sparse, other).isEmpty())
+        assertTrue("a new token cannot legitimize the wrong episode", eligible("Series.S01E03.1080p.BluRay.x265-Team.mkv").isEmpty())
+        assertEquals(1, eligible("Series.S01E02.x265.1080p.BluRay.mkv").size)
+        assertTrue("a generic name alone is no reason to veto the add-on", ranked(listOf(
+            group.copy(streams = listOf(next.copy(filename = "video.mkv"))))).isNotEmpty())
+        assertEquals(1, eligible("Series - 720 [1080p.BluRay].mkv").size)
+        for (bad in listOf("Show.S01E02.UHD.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.1280x720.BluRay.x265-TEAM.mkv",
+            "Show.S01E02.1080p.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.BluRay.x265-OTHER.mkv",
+            "[Other] Show - 02 [1080p.BluRay].x265-Else.mkv", origin.filename!!)) assertTrue(bad, eligible(bad).isEmpty())
+        assertEquals(1, eligible("Series {bad('720p')} S01E02.1080p.BluRay.x265-TEAM.mkv").size)
+    }
+
+    @Test fun aSparseAutomaticSiblingDoesNotEraseTheWatchedSourceOrTeam() {
+        val first = StreamRanking.episodeFile(watched.copy(filename = "[Group-Raws] Show - 01 [1080p.BluRay].mkv"))
+        val sparse = StreamRanking.episodeFile(next.copy(title = "Show 1080p English", filename = "Show - 02 [1080p].mkv"))
+        val other = StreamRanking.episodeFile(next.copy(filename = "[Other] Show - 03 [1080p.WEB-DL].mkv"))
+        assertTrue(first.accepts(sparse, 1080))
+        assertFalse(sparse.retaining(first).accepts(other, 1080))
+        assertTrue(sparse.retaining(null).accepts(other, 1080))
+    }
+
+    @Test fun aNewTokenForTheSameAbsoluteEpisodeCannotWinByEliminatingTheOtherTeam() {
+        for (name in listOf("[Group-Raws] Show - 01 [1080p.BluRay].mkv", "[Group-Raws] Show - 01v2 [1080p].mkv")) {
+            val origin = watched.copy(filename = name)
+            val seen = requireNotNull(WatchedRelease.capture(origin,
+                Playable(watched.url!!, "One", watchPartyVideoId = "1"), 1080, "en", 2L))
+            fun eligible(vararg rows: StreamSource) = seen.eligible(listOf(group.copy(streams = rows.toList())),
+                Episode("2", "Two", 1, 2), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }
+            val repeated = next.copy(filename = "Folder/$name")
+            val other = next.copy(filename = "[Other] Show - 02 [1080p.BluRay].mkv", nativePlaybackToken = "3")
+            assertTrue(name, eligible(repeated, other).isEmpty())
+            assertTrue(name, eligible(repeated).isEmpty())
+            assertEquals(1, eligible(next.copy(filename = name.replace("01", "02"))).size)
+        }
+    }
+
+    @Test fun technicalTagsAndLanguageDoNotBecomeTeamNames() {
+        fun team(name: String) = StreamRanking.episodeFile(next.copy(filename = name)).team
+        for (tag in listOf("DualAudio", "MultiSubs", "UHD", "ENG", "HEVC", "AAC", "FECAB438"))
+            assertNull(tag, team("[$tag] Show - 02 [1080p].mkv"))
+        val group = team("[Group-Raws] Show - 01 [1080p].mkv")
+        assertNotNull(group)
+        assertEquals(group, team("[group-raws] Show - 02 [1080p].mkv"))
+        val masked = next.copy(title = "Show 1080p English REMUX", filename = "Show.S01E02.WEB-DL.1080p.x265-TEAM.mkv")
+        assertFalse(StreamRanking.episodeFile(watched.copy(title = "1080p English REMUX")).accepts(StreamRanking.episodeFile(masked), 1080))
+    }
 
     @Test fun automaticRankingMustRemoveIneligibleRowsBeforeHandleDeduplication() {
         val differentCut = next.copy(id = "alternate", bingeGroup = "different", nativePlaybackToken = "other")

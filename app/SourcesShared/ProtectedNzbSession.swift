@@ -42,12 +42,48 @@ final class ProtectedNzbSession: @unchecked Sendable {
         }
     }
 
+    /// A read can only borrow an already attached owner. It cannot warm a
+    /// listener, attach credentials, extend a lease or revive a forgotten book.
+    struct History: Sendable, Equatable {
+        let id: UUID
+        fileprivate weak var session: ProtectedNzbSession?
+        fileprivate weak var binding: Binding?
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+
+        func belongs(to source: Binding) -> Bool { binding === source && isCurrent() }
+
+        /// Lock-only check for the final book commit. Session mutation never
+        /// enters the book or invokes observers while holding the session lock.
+        var attached: Bool {
+            guard let binding else { return false }
+            return session?.state.withLock { $0.binding === binding && $0.readable == id } == true
+        }
+
+        func isCurrent() -> Bool { binding?.isCurrent() == true && attached }
+
+        func lookup(_ request: Data, current: @escaping Control.Current) async throws -> Control.Reply {
+            guard let binding, isCurrent() else { throw Control.Failure.retired }
+            return try await binding.control.lookup(binding.owner, route: .saved, request: request) {
+                isCurrent() && current()
+            }
+        }
+    }
+
+    var readableHistory: History? {
+        let (binding, id) = state.withLock { ($0.binding, $0.readable) }
+        guard let binding, let id, binding.isCurrent() else { return nil }
+        return History(id: id, session: self, binding: binding)
+    }
+
     private struct State {
         var tail: Task<Void, Never>?
         var launch: UUID?
         var revision = UUID()
         var port: Int?
         var binding: Binding?
+        var readable: UUID?
+        var forgetID: UUID?
         var failed = false
 
         mutating func enqueue(_ action: @escaping @Sendable () async -> Void) {
@@ -74,6 +110,7 @@ final class ProtectedNzbSession: @unchecked Sendable {
     }
 
     var port: Int? { state.withLock { $0.port } }
+    var mediaPublication: UUID? { state.withLock { $0.failed || $0.port == nil ? nil : $0.launch } }
     var status: String {
         let (port, binding, failed) = state.withLock { ($0.port, $0.binding, $0.failed) }
         if failed { return "Native streaming unavailable." }
@@ -126,7 +163,8 @@ final class ProtectedNzbSession: @unchecked Sendable {
 
     func stop(wait: Bool = false) {
         let barrier = wait ? DispatchSemaphore(value: 0) : nil
-        state.withLock { state in
+        let hadOwner = state.withLock { state in
+            let attached = state.binding != nil
             state.launch = nil
             state.binding = nil
             state.port = nil
@@ -145,7 +183,9 @@ final class ProtectedNzbSession: @unchecked Sendable {
                     self.state.withLock { if $0.launch == nil { $0.failed = true } }
                 }
             }
+            return attached
         }
+        if hadOwner { NotificationCenter.default.post(name: UsenetReleaseMemory.didChange, object: nil) }
         barrier?.wait()
     }
 
@@ -167,16 +207,18 @@ final class ProtectedNzbSession: @unchecked Sendable {
 
     /// A provider save, even a password-only edit, invalidates in-flight reads immediately.
     func invalidateOwner() {
-        state.withLock { state in
+        let hadOwner = state.withLock { state in
             state.revision = UUID()
-            guard let binding = state.binding, let launch = state.launch else { return }
+            guard let binding = state.binding, let launch = state.launch else { return false }
             state.binding = nil
             state.enqueue { [self] in
                 guard runtime?.owner === binding.owner, !retired else { return }
                 do { try await retire(binding.control, binding.owner) }
                 catch { fail(launch) }
             }
+            return true
         }
+        if hadOwner { NotificationCenter.default.post(name: UsenetReleaseMemory.didChange, object: nil) }
     }
 
     private func retire(_ client: Control, _ owner: Control.Owner) async throws {
@@ -218,7 +260,13 @@ final class ProtectedNzbSession: @unchecked Sendable {
             retired = false
             let result = Binding(control: runtime.client, owner: next, admission: admission)
             guard result.isCurrent() else { throw CancellationError() }
-            state.withLock { if $0.launch == launch { $0.binding = result } }
+            state.withLock {
+                guard $0.launch == launch else { return }
+                $0.binding = result
+                $0.readable = UUID()
+                $0.forgetID = nil
+            }
+            if existing != nil { NotificationCenter.default.post(name: UsenetReleaseMemory.didChange, object: nil) }
             return result
         } catch is CancellationError {
             throw CancellationError()
@@ -232,17 +280,36 @@ final class ProtectedNzbSession: @unchecked Sendable {
 
     /// A Settings action belongs to the exact screen owner and listener it
     /// observed. Even an absent binding must not be replaced on a delayed tap.
-    func captureForget(when current: @escaping Control.Current) -> Control.Current {
+    func captureForget(when current: @escaping Control.Current)
+        -> @Sendable (@escaping @MainActor @Sendable (Bool) -> Void) -> Bool {
         let (launch, revision, original) = state.withLock { ($0.launch, $0.revision, $0.binding) }
-        return { [weak self] in
-            guard let self, current() else { return false }
+        return { [weak self] complete in
+            guard let self, current(), original?.isCurrent() != false else { return false }
             return self.state.withLock { state in
                 guard state.launch == launch, state.revision == revision, state.binding === original else { return false }
-                if let original {
-                    state.enqueue {
-                        try? await original.control.forgetMemory(original.owner) {
+                // Revoke existing snapshots before queuing the operation. A lost
+                // reply keeps reads closed until a later explicit retry succeeds.
+                let id = UUID()
+                state.readable = nil
+                state.forgetID = id
+                state.enqueue {
+                    let confirmed: Bool
+                    if let original {
+                        confirmed = (try? await original.control.forgetMemory(original.owner) {
                             current() && original.isCurrent()
+                        }) != nil
+                    } else { confirmed = false }
+                    // Synchronous shutdown can wait on this FIFO from the main
+                    // thread. Never wait for the screen callback in that queue.
+                    Task { @MainActor in
+                        guard current(), original?.isCurrent() != false else { return }
+                        let accepted = self.state.withLock { state in
+                            guard state.binding === original, state.forgetID == id,
+                                  state.launch == launch, state.revision == revision else { return false }
+                            if confirmed { state.readable = UUID() }
+                            return true
                         }
+                        if accepted { complete(confirmed) }
                     }
                 }
                 return true

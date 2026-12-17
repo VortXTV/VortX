@@ -5,6 +5,6 @@ import org.junit.Test
 
 class SourceQuickFiltersTest {
     @Test fun `all real-model quick-filter policy cases`() {
-        assertEquals(21, sourceQuickFilterPolicyCases())
+        assertEquals(22, sourceQuickFilterPolicyCases())
     }
 }

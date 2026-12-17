@@ -46,6 +46,36 @@ class MediaServerAuthorizationTest {
         val http = MediaServerHttp(calls)
     }
 
+    @Test fun malformedResponsesCannotFallBackToTitleSearchOrLookLikeEmptyLibraries() = runBlocking {
+        for ((kind, body) in listOf(
+            MediaServerKind.PLEX to """{"MediaContainer":{"Metadata":"not an array"}}""",
+            MediaServerKind.PLEX to """{"MediaContainer":{"size":1}}""",
+            MediaServerKind.JELLYFIN to """{"Items":[null]}""",
+            MediaServerKind.EMBY to """{"Items":{}}""",
+        )) {
+            val fixture = Fixture().also { it.body = body }
+            val server = config.copy(kind = kind)
+            val provider = if (kind == MediaServerKind.PLEX) PlexProvider(server, "fixture", fixture.http)
+                else JellyfinProvider(server, fixture.http)
+            var fallback = false
+            val failure = runCatching { provider.editionsByImdb("tt123", null, null) {
+                fallback = true
+                emptyList()
+            } }.exceptionOrNull()
+            assertFalse("$kind attempted a second search after malformed data", fallback)
+            assertSame(MediaServerProviderException.Malformed, failure)
+            assertEquals(1, fixture.requests.size)
+        }
+    }
+
+    @Test fun anIncompleteLocalConfigurationDoesNotExpireCredentials() = runBlocking {
+        val fixture = Fixture()
+        val provider = JellyfinProvider(config.copy(userId = ""), fixture.http)
+        val failure = runCatching { provider.editionsByImdb("tt123", null, null) }.exceptionOrNull()
+        assertSame(MediaServerProviderException.Unsupported, failure)
+        assertTrue(fixture.requests.isEmpty())
+    }
+
     @Test fun jellyfinOnlyUsesMediaBrowser() = runBlocking {
         val fixture = Fixture()
         val client = JellyfinClient(fixture.http)
@@ -64,7 +94,10 @@ class MediaServerAuthorizationTest {
         fixture.body = "[]"
         val recent = RepositoryMediaServerCatalogSource.fetchJellyfin(linked, MediaType.MOVIE, fixture.http)
         assertTrue(recent.getOrThrow().isEmpty())
-        assertTrue(fixture.requests.last().url.encodedPath.endsWith("/Users/viewer/Items/Latest"))
+        val latest = fixture.requests.last().url
+        assertEquals("/prefix/Items/Latest", latest.encodedPath)
+        assertEquals(listOf("viewer"), latest.queryParameterValues("userId"))
+        assertEquals("20", latest.queryParameter("Limit"))
         fixture.body = """{"Items":[]}"""
         assertNull(JellyfinProvider(linked, fixture.http).findByImdb("tt777", null, null))
         for (request in fixture.requests.takeLast(2)) {
@@ -87,9 +120,39 @@ class MediaServerAuthorizationTest {
         fixture.body = "[]"
         assertTrue(RepositoryMediaServerCatalogSource.fetchJellyfin(emby, MediaType.SERIES, fixture.http).isSuccess)
         assertEquals(secret, fixture.requests.last().header("X-Emby-Token"))
+        assertEquals("/prefix/Users/viewer/Items/Latest", fixture.requests.last().url.encodedPath)
+        assertNull(fixture.requests.last().url.queryParameter("userId"))
         assertTrue(JellyfinProvider(emby).streamUrl("one", null, null)!!.endsWith("&api_key=$secret"))
         assertThrows(IllegalArgumentException::class.java) { config.copy(kind = MediaServerKind.PLEX).accessHeaders() }
         Unit
+    }
+
+    @Test fun onlyAnUnsupportedJellyfinRouteUsesTheLegacyOperation() = runBlocking {
+        for (status in listOf(404, 405)) {
+            val fixture = Fixture()
+            fixture.afterRequest = { fixture.code = if (fixture.requests.size == 1) status else 200 }
+            val recent = RepositoryMediaServerCatalogSource.fetchJellyfin(config, MediaType.MOVIE, fixture.http)
+            assertTrue(recent.getOrThrow().isEmpty())
+            assertEquals(listOf("/prefix/Items/Latest", "/prefix/Users/viewer/Items/Latest"),
+                fixture.requests.map { it.url.encodedPath })
+            assertEquals("viewer", fixture.requests.first().url.queryParameter("userId"))
+            assertNull(fixture.requests.last().url.queryParameter("userId"))
+            assertTrue(fixture.requests.all {
+                it.url.queryParameter("IncludeItemTypes") == "Movie" &&
+                    it.url.queryParameter("Fields") == "ProviderIds" &&
+                    it.headers.values("Authorization").size == 1 && !it.url.toString().contains(secret)
+            })
+            val retired = Fixture()
+            retired.code = status
+            val http = MediaServerHttp(retired.calls, homeCurrent = { retired.requests.isEmpty() })
+            assertTrue(RepositoryMediaServerCatalogSource.fetchJellyfin(config, MediaType.SERIES, http).isFailure)
+            assertEquals(1, retired.requests.size)
+            val emby = Fixture().apply { code = status }
+            assertTrue(RepositoryMediaServerCatalogSource.fetchJellyfin(
+                config.copy(kind = MediaServerKind.EMBY), MediaType.MOVIE, emby.http,
+            ).isFailure)
+            assertEquals(1, emby.requests.size)
+        }
     }
 
     @Test fun accessAndDeviceEvidenceAreNeverInferredFromAnEmptyLibrary() = runBlocking {

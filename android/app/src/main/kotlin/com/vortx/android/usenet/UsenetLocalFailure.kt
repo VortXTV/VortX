@@ -1,5 +1,8 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.debrid.DebridCredentialSnapshot
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
 import java.security.MessageDigest
 
 /**
@@ -106,28 +109,43 @@ internal object UsenetFailureMessages {
 
 /**
  * The one TorBox download each TorBox account may start for an NZB after the viewer's own providers failed in a
- * way TorBox can fix. Process memory only, never persisted, synced or logged; the key is held as a digest.
+ * way TorBox can fix. Keep only digests of the key and release in process memory. A link can contain credentials.
  */
 internal object UsenetFallbackCreates {
-    /** Claimed downloads, whether or not TorBox has acknowledged their create yet. */
-    private val claimed = HashSet<Triple<Any, String, String>>()
-    /** Claims an acknowledged create used up. Only these stay claimed for good. */
-    private val spent = HashSet<Triple<Any, String, String>>()
+    private val claims = mutableMapOf<Triple<DebridOwnerScope, String, String>, Claim>()
 
-    /** True exactly once per account and NZB, unless a claim is given back unspent. */
-    fun claim(scope: Any, apiKey: String, nzb: String): Boolean =
-        synchronized(claimed) { claimed.add(Triple(scope, digest(apiKey), nzb)) }
+    // The same account keeps its issued limit across logins. Only the original attempt can settle a pending claim.
+    class Claim internal constructor(
+        private val slot: Triple<DebridOwnerScope, String, String>,
+        private val owner: DebridOwnerToken,
+        private val revision: Long,
+    ) {
+        private var issued = false
 
-    /** TorBox acknowledged a create for this NZB, so a claim on it is used up. */
-    fun spend(scope: Any, apiKey: String, nzb: String) {
-        val entry = Triple(scope, digest(apiKey), nzb)
-        synchronized(claimed) { if (entry in claimed) spent.add(entry) }
+        fun matches(credential: DebridCredentialSnapshot, nzb: String): Boolean =
+            credential.owner == owner && credential.revision == revision &&
+                slot.second == digest(credential.key) && slot.third == digest(nzb) &&
+                synchronized(claims) { claims[slot] === this && !issued }
+
+        // Spend before submission. A lost reply does not prove the provider rejected it.
+        fun spend(): Boolean = synchronized(claims) {
+            if (claims[slot] !== this || issued) return@synchronized false
+            issued = true
+            true
+        }
+
+        fun release() {
+            synchronized(claims) { if (!issued && claims[slot] === this) claims.remove(slot) }
+        }
     }
 
-    /** Gives back a claim no acknowledged create used (the create failed, was refused, or never ran). */
-    fun release(scope: Any, apiKey: String, nzb: String) {
-        val entry = Triple(scope, digest(apiKey), nzb)
-        synchronized(claimed) { if (entry !in spent) claimed.remove(entry) }
+    fun claim(credential: DebridCredentialSnapshot, nzb: String): Claim? {
+        val owner = credential.owner ?: return null
+        if (credential.key.isBlank() || credential.revision < 0 || nzb.isBlank()) return null
+        val slot = Triple(owner.scope, digest(credential.key), digest(nzb))
+        return synchronized(claims) {
+            if (slot in claims) null else Claim(slot, owner, credential.revision).also { claims[slot] = it }
+        }
     }
 
     private fun digest(value: String): String =

@@ -55,6 +55,7 @@ struct SourceFilterChipsView: View {
 
             criterionChips
             keywordLanes
+            SourcePatternSettings()
             avoidBehaviorPicker
             autoPickToggle
             previewPanel
@@ -97,10 +98,10 @@ struct SourceFilterChipsView: View {
                 Text(kind.label)
                     .font(Theme.Typography.eyebrow)
                     .tracking(1.2)
-                    .foregroundStyle(kind.tint)
+                    .foregroundStyle(isOn ? (kind == .avoid ? .black : Theme.Palette.onAccent) : kind.tint)
                 Text(title)
                     .font(Theme.Typography.label)
-                    .foregroundStyle(isOn ? kind.tint : Theme.Palette.textPrimary)
+                    .foregroundStyle(isOn ? (kind == .avoid ? .black : Theme.Palette.onAccent) : Theme.Palette.textPrimary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Theme.Space.sm)
@@ -113,7 +114,7 @@ struct SourceFilterChipsView: View {
         // system focus platter ON: a white slab wider than the chip, drawn over the chips either side (it
         // covered "HDR / DV" and "Stated quality" around a focused "My audio"). `.vortxChipButton` carries
         // the same capsule ring + lift ChipButtonStyle draws, in this chip's own tint. See ChipButtonStyle.
-        .vortxChipButton(tint: kind.tint)
+        .vortxChipButton(tint: isOn ? (kind == .avoid ? .black : Theme.Palette.onAccent) : kind.tint)
     }
 
     // MARK: Keyword lanes (Prefer / Only / Avoid words)
@@ -208,14 +209,14 @@ struct SourceFilterChipsView: View {
         Button { prefs.avoidBehavior = value } label: {
             Text(title)
                 .font(Theme.Typography.label)
-                .foregroundStyle(selected ? Theme.Palette.accent : Theme.Palette.textPrimary)
+                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.vertical, Theme.Space.xs)
                 .vortxGlassChip(selected: selected)
         }
         // Same platter bug as the criterion chips above, and worse here: these two sit side by side, so a
         // focused "Rank it down" covered "Hide it" AND clipped the "When I avoid a source" label above it.
-        .vortxChipButton()
+        .vortxChipButton(tint: selected ? Theme.Palette.onAccent : Theme.Palette.accent)
     }
 
     // MARK: Auto-pick

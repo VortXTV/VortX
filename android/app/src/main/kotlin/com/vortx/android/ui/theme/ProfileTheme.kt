@@ -71,9 +71,11 @@ internal class ProfilePalette private constructor(val colors: VortXColors, val e
                 (255 * value.green).roundToInt(), (255 * value.blue).roundToInt())
             fun backgrounds(tint: Color): List<ThemeFileRgb> {
                 val soft = tint.copy(alpha = defaults.accentSoft.alpha)
-                val selected = VortXGlass.fill(tint, VortXGlass.chipSelectedAlpha)
+                // Selected controls now choose black or white ink on the tinted fill.
+                // The accent itself is only a label over the soft and idle surfaces.
+                val idle = VortXGlass.fill(tint, VortXGlass.pillFillAlpha)
                 return listOf(ink) + surfaces.map(::channels) + surfaces.map { channels(soft.compositeOver(it)) } +
-                    surfaces.map { channels(selected.compositeOver(it)) }
+                    surfaces.map { channels(idle.compositeOver(it)) }
             }
             // Accents mark clear controls and remain the fill of opaque swatches.
             val accent = adjust("accent", c.accent, true) { candidate ->

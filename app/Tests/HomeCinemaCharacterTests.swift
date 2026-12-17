@@ -8,7 +8,21 @@ enum Theme {
         static let accent = Color(red: 0.85, green: 0.47, blue: 0.03)
     }
 }
-enum FeaturedHeroModel { static let heroCrossfade = 0.32 }
+@MainActor final class FeaturedHeroModel: ObservableObject {
+    static let heroCrossfade = 0.32
+    @Published var hero: FeaturedHeroTintKey?
+}
+extension FeaturedHeroTintKey {
+    var backdrop: String? { artwork }
+    var poster: String? { nil }
+}
+extension HomeHeroOwner {
+    var homeHeroTintKey: FeaturedHeroTintKey {
+        get { Self.key(for: model) }
+        set { model.hero = newValue }
+    }
+    var homeHeroTint: FeaturedHeroTintSnapshot<Color>? { tint.snapshot }
+}
 enum PosterImageLoader {
     static let source = TintSampleFixtureSource()
     static func averageColor(_ artwork: String?) async -> Color? { await source.sample(artwork) }
@@ -44,7 +58,8 @@ enum HomeCinemaCharacterTests {
     }
     static func render(_ tint: Color, reduced: Bool, contrast: Bool, name: String,
                        directory: String) throws -> NSBitmapImageRep {
-        let component = HomeCinemaAtmosphere(tint: tint, reduceTransparency: reduced, highContrast: contrast, reach: 680)
+        let component = HomeCinemaAtmosphere(canvas: Theme.Palette.canvas, tint: tint,
+                                             reduceTransparency: reduced, highContrast: contrast, reach: 680)
             .frame(width: 390, height: 844)
         let renderer = ImageRenderer(content: component)
         renderer.scale = 1
@@ -58,7 +73,14 @@ enum HomeCinemaCharacterTests {
         let root = CommandLine.arguments[1]
         let directory = CommandLine.arguments[2]
         let hero = ProductionHeroTintHost()
-        let home = ProductionHomeTintHost()
+        let home = HomeHeroOwner()
+        var homeChanges = 0, modelChanges = 0, tintChanges = 0
+        let observers = [
+            home.objectWillChange.sink { homeChanges += 1 },
+            home.model.objectWillChange.sink { modelChanges += 1 },
+            home.tint.objectWillChange.sink { tintChanges += 1 }
+        ]
+        defer { withExtendedLifetime(observers) {} }
         var callbacks = 0
         hero.onTintChange = { snapshot in
             MainActor.assertIsolated()
@@ -115,6 +137,28 @@ enum HomeCinemaCharacterTests {
         await hero.sampleCurrentHero()
         expect(home.homeHeroTint?.value(for: noArt) == nil, "missing artwork retains the profile-accent fallback")
 
+        func backdropPixel(_ accent: Color, _ canvas: Color, y: Int) -> NSColor {
+            let backdrop = HomeHeroBackdrop(model: home.model, tint: home.tint, canvas: canvas,
+                                            fallbackAccent: accent, reduceTransparency: false,
+                                            highContrast: false, reach: 100)
+            let renderer = ImageRenderer(content: backdrop.frame(width: 100, height: 200))
+            renderer.scale = 1
+            guard let image = renderer.cgImage,
+                  let pixel = NSBitmapImageRep(cgImage: image).colorAt(x: 10, y: y)?.usingColorSpace(.deviceRGB)
+            else { preconditionFailure("Home backdrop unavailable") }
+            return pixel
+        }
+        let firstTint = backdropPixel(.red, .black, y: 10)
+        let secondTint = backdropPixel(.blue, .black, y: 10)
+        expect(firstTint.redComponent > firstTint.blueComponent && secondTint.blueComponent > secondTint.redComponent,
+               "a stationary banner follows changes to the profile accent")
+        home.homeHeroTintKey = b
+        home.acceptHomeHeroTint(.init(key: b, tint: .red))
+        let themed = backdropPixel(.blue, .green, y: 180)
+        let oled = backdropPixel(.blue, .black, y: 180)
+        expect(themed.greenComponent > 0 && oled.greenComponent == 0,
+               "the canvas follows OLED changes while the same artwork tint is active")
+
         expect(HomeAtmospherePolicy.alpha(reduceTransparency: false, highContrast: false) == 0.05,
                "normal atmosphere remains a five-percent static wash")
         expect(HomeAtmospherePolicy.alpha(reduceTransparency: true, highContrast: false) == 0.02,
@@ -160,7 +204,9 @@ enum HomeCinemaCharacterTests {
             && detailSource.contains("if playbackGate.playerActive || presentation != nil")
             && detailSource.contains("detailTrailerBlockReason == nil, detailAmbientYouTubeID == yt else { return }"),
                "the shared Detail preview closes its outer gate before presentation and refuses late lookup completion")
-        expect(rootSource.components(separatedBy: "onTintChange: acceptHomeHeroTint").count == 2
+        expect(homeChanges == 0 && modelChanges > 0 && tintChanges > 0,
+               "Home is stable while banner rotation and tint changes reach their observers")
+        expect(rootSource.components(separatedBy: "onTintChange: heroOwner.acceptHomeHeroTint").count == 2
             && rootSource.contains("private var homeFeaturedHero: some View")
             && rootSource.contains("homeFeaturedHero\n                        .scrollToTopAnchor()"),
                "the single shared Home hero opts into canvas tint publication")

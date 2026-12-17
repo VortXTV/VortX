@@ -1,6 +1,32 @@
 import Foundation
 import Combine
 
+/// Compare only unambiguous, provider-confirmed single videos from the visible list.
+/// A pack hit or an add-on claim cannot stand in for an individual file.
+private enum SourceCacheObservation {
+    static func rows(_ groups: [CoreStreamSourceGroup], hits: [String: (service: DebridService, files: [DebridFile])],
+                     episode: DebridEpisode?) -> [(String, Int)]? {
+        var rows: [(String, Int)] = []
+        var remaining = 4096
+        for group in groups {
+            guard group.streams.count <= remaining else { return nil }
+            remaining -= group.streams.count
+            for row in group.streams where row.isTorrent && row.url == nil && row.fileIdx == nil && !row.isYouTubeTrailer {
+                guard let value = row.infoHash, value.utf8.count == 40, value.utf8.allSatisfy({
+                    (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+                }) else { continue }
+                let hash = value.lowercased()
+                guard let hit = hits[hash], hit.service == .torBox, hit.files.count == 1,
+                      let file = hit.files.first, file.name.utf8.count <= 1024, file.shortName.utf8.count <= 1024,
+                      DebridResolve.verifiedFile(hit.files, episode: episode) != nil else { continue }
+                let height = StreamRanking.knownResolution(file.shortName.isEmpty ? file.name : file.shortName) ?? 0
+                rows.append((hash, height == 4000 ? 2160 : height))
+            }
+        }
+        return rows
+    }
+}
+
 /// Owns a detail screen's ENTIRE source-list pipeline off the SwiftUI render path:
 /// snapshot -> merge (TorBox search + Singularity) -> tombstone subtraction -> direct-links filter ->
 /// StreamRanking, all coalesced and run OFF the main thread, publishing ONE immutable ranked result
@@ -54,7 +80,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     @Published var sessionAudioLanguages: [String]? = nil
     /// Transient list projection only. It never changes ranking, best, settlement or playback receipts.
     @Published private var quickFilterSession = SourceQuickFilterPolicy.Session()
+    private var quickFilterWork: Task<Void, Never>?
+    var preparingQuickFilters: Bool { quickFilterSession.isPreparing }
     private var quickFilterIdentity: OutputIdentity?
+    private var waitingExpiryTask: Task<Void, Never>?
     private var quickFilterProfileID: UUID?
     private var quickFilterCacheCapture: CredentialScopeRegistry.Capture?
     var quickFilters: SourceQuickFilterPolicy.Selection { quickFilterSession.selection }
@@ -70,6 +99,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let snapshot = debridCache?.confirmedCacheSnapshot
         quickFilterCacheCapture = snapshot?.capture
         quickFilterSession.select(selection, cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        prepareQuickFiltersIfNeeded()
         // Remember filters (off by default): the chips, never the search, for this profile on this device.
         // Typing in the search changes no chip, so it writes nothing.
         if chipsChanged { SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID) }
@@ -79,6 +109,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let snapshot = debridCache?.confirmedCacheSnapshot
         quickFilterCacheCapture = snapshot?.capture
         quickFilterSession.refresh(cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        prepareQuickFiltersIfNeeded()
     }
 
     private func installQuickFilterIndex(_ index: SourceQuickFilterPolicy.Index) {
@@ -93,8 +124,83 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // A new title, profile or account scope starts from the remembered chips when Remember filters is
         // on, otherwise from none. The search always starts empty.
         let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()
+        quickFilterWork?.cancel()
+        quickFilterWork = nil
+        let now = Date()
         quickFilterSession.install(index, resetSelection: reset, restoring: restoring,
             cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        scheduleWaitingExpiry(after: now)
+        prepareQuickFiltersIfNeeded()
+    }
+
+    // One wake-up per response batch. Expiry only reprojects this list, even after the
+    // device sleeps. It never schedules a fetch, changes the ranked play choice or writes settings.
+    private func scheduleWaitingExpiry(after now: Date) {
+        waitingExpiryTask?.cancel()
+        waitingExpiryTask = nil
+        guard let expiry = quickFilterSession.index.nextWaitingExpiry(now: now) else { return }
+        waitingExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self, self.quickFilterIdentity == self.publishedIdentity,
+                  self.quickFilterIdentity == self.outputIdentity(for: self.context),
+                  self.quickFilterProfileID == ProfileStore.shared.activeID,
+                  self.quickFilterCacheCapture == self.debridCache?.confirmedCacheSnapshot.capture else { return }
+            let now = Date()
+            self.projectQuickFilters()
+            self.scheduleWaitingExpiry(after: now)
+        }
+    }
+
+    /// A first chip or typed search may arrive while the same title is still gathering
+    /// sources. Share one scan across keystrokes, then project the latest choice and proof.
+    private func prepareQuickFiltersIfNeeded() {
+        guard preparingQuickFilters, !quickFilterSession.awaitingRefresh else {
+            quickFilterWork?.cancel()
+            quickFilterWork = nil
+            return
+        }
+        guard quickFilterWork == nil else { return }
+        let input = quickFilterSession.index
+        let selection = quickFilters
+        // Cache publication may update the session's capture while this job is in flight.
+        let capture = quickFilterCacheCapture
+        quickFilterWork = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let prepared = input.prepared(for: selection, reportedTags: StreamRanking.flavorTags) else { return }
+            await self?.finishQuickFilters(prepared, from: input, capture: capture)
+        }
+    }
+
+    private func finishQuickFilters(_ prepared: SourceQuickFilterPolicy.Index, from input: SourceQuickFilterPolicy.Index,
+                                    capture: CredentialScopeRegistry.Capture?) {
+        guard !Task.isCancelled, input.matches(quickFilterSession.index) else { return }
+        quickFilterWork = nil
+        let snapshot = debridCache?.confirmedCacheSnapshot
+        guard quickFilterIdentity == publishedIdentity, publishedIdentity == outputIdentity(for: context),
+              quickFilterProfileID == ProfileStore.shared.activeID,
+              capture == quickFilterCacheCapture, capture == snapshot?.capture else {
+            retireQuickFilters()
+            return
+        }
+        quickFilterSession.install(prepared, resetSelection: false,
+            cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        // A search can start during a chip scan. Build only its missing words in that case.
+        prepareQuickFiltersIfNeeded()
+    }
+
+    private func retireQuickFilters() {
+        waitingExpiryTask?.cancel()
+        waitingExpiryTask = nil
+        quickFilterWork?.cancel()
+        quickFilterWork = nil
+        quickFilterSession.invalidate()
+        quickFilterIdentity = nil
+        quickFilterProfileID = nil
+        quickFilterCacheCapture = nil
+    }
+
+    deinit {
+        quickFilterWork?.cancel()
+        waitingExpiryTask?.cancel()
     }
 
     var groups: [CoreStreamSourceGroup] {
@@ -144,9 +250,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         return current
     }
 
-    private func currentPlaybackSignature(context ctx: Context) -> Signature? {
+    private func currentPlaybackSignature(context ctx: Context, inputHashes: Set<String>? = nil) -> Signature? {
         guard let core, let torbox, let singularity, let mediaServers, let debridCache else { return nil }
-        let cachedHashes = debridCache.cachedHashes
+        let cachedHashes = inputHashes ?? debridCache.cachedHashes
         let tombstones: Set<String> = core.usesNativeProfileState ? [] : AddonTombstones.all()
         let sticky: (addon: String?, bingeGroup: String?)? = ctx.streamId != nil && !ctx.metaId.isEmpty
             ? SeriesSourceSticky.preference(for: ctx.metaId) : nil
@@ -173,8 +279,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         hasher.combine(sticky?.bingeGroup)
         // A remembered usenet release (dead or played) re-orders and re-labels rows without moving any epoch.
         hasher.combine(UsenetReleaseMemory.shared.revision)
+        // A failure or expiry for another title must not invalidate an in-flight playback receipt.
+        let refusals = UsenetIndexerRefusals.shared.snapshot(for: core.indexerRefusalScope(for: ctx.metaId))
         let signature = Signature(streamsEpoch: core.streamsEpoch,
                                   torboxEpoch: torbox.epoch,
+                                  searchOwner: torbox.currentOwnerToken,
                                   singularityEpoch: singularity.epoch,
                                   mediaServerEpoch: mediaServers.epoch,
                                   torboxSettlementEpoch: torbox.settlementEpoch,
@@ -183,6 +292,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                                   jsProviderEpoch: jsProvider?.epoch ?? 0,
                                   jsProviderSettlementEpoch: jsProvider?.settlementEpoch ?? 0,
                                   settlementDeadlineExpired: settlementDeadlineExpired,
+                                  refusals: refusals,
                                   inputsHash: hasher.finalize())
         return signature
     }
@@ -216,6 +326,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     fileprivate struct Signature: Equatable {
         let streamsEpoch: Int
         let torboxEpoch: Int
+        let searchOwner: UUID?
         let singularityEpoch: Int
         let mediaServerEpoch: Int
         let torboxSettlementEpoch: Int
@@ -224,25 +335,34 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let jsProviderEpoch: Int
         let jsProviderSettlementEpoch: Int
         let settlementDeadlineExpired: Bool
+        let refusals: UsenetIndexerRefusals.Snapshot
         let inputsHash: Int
     }
 
-    /// Asks the local engine what it remembers about this list's usenet rows (`POST /nzb/outcomes`), once per
-    /// list, so a known-dead row is listed last before anything plays. Saved providers are read off the main
-    /// thread, and only their endpoints are sent.
+    /// Capture the viewer before the worker hop. Read the complete saved
+    /// configuration off main and send only its endpoint projection.
     private lazy var releaseLookups: UsenetReleaseLookups = {
-        let endpoint: @MainActor () -> String? = { StremioServer.usenetEndpoint?.base }
-        let servers: @Sendable () -> [String] = {
-            UsenetProviderServerList.lookupURLs(UsenetProviderStore.loadEnabledServers())
-        }
-        return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
+        UsenetReleaseLookups(endpoint: { StremioServer.usenetEndpoint?.base }, captureServers: {
+            let viewer = CredentialScopeRegistry.shared.capture()
+            return {
+                guard let saved = UsenetProviderStore.loadEnabledServers(ownerCapture: viewer) else { return [] }
+                return UsenetProviderServerList.lookupURLs(saved)
+            }
+        })
     }()
 
-    private struct OutputIdentity: Equatable {
+    // The deadline and one-shot recovery belong to the page. Starting or changing a
+    // search retires its selectable output without creating a new page.
+    private struct PageIdentity: Equatable {
         let metaId: String
         let streamId: String?
         let auxiliaryContentToken: String?
         let mediaServerTargetToken: String?
+    }
+
+    private struct OutputIdentity: Equatable {
+        let page: PageIdentity
+        let searchOwner: UUID?
     }
 
     private weak var core: CoreBridge?
@@ -273,7 +393,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var settlementDeadlineExpired = false
     /// The page target whose undispatched episode Load this model already re-issued. Once per target: a
     /// re-issue makes a new request, so a per-request budget alone could not stop a refusal loop.
-    private var undispatchedReissueIdentity: OutputIdentity?
+    private var undispatchedReissueIdentity: PageIdentity?
     private var settlementDeadlineTask: Task<Void, Never>?
     private let settlementMaximumWait: TimeInterval
 
@@ -303,7 +423,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         self.singularity = singularity
         self.mediaServers = mediaServers
         self.debridCache = debridCache
+        debridCache.observeFileHits = { [weak self] in self?.observeFileHits($0) }
         self.jsProvider = jsProvider
+        // Consume admitted hits synchronously, before a later episode replaces the snapshot.
+        // This only withdraws a previously spoken count, without issuing a cache request.
+        debridCache.$cachedHashes
+            .sink { [weak torbox] hits in torbox?.retireSwarmCounts(hits) }
+            .store(in: &subscriptions)
         // Deliver after @Published's willSet, then read the current-credential snapshot. Queued
         // emissions cannot restore another account's retained cache facts. No new provider requests.
         Publishers.CombineLatest(debridCache.$cachedHashes, debridCache.$cachedUsenetURLs)
@@ -320,6 +446,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         var events: [AnyPublisher<Void, Never>] = [
             core.streamsEpochPublisher.map { _ in () }.eraseToAnyPublisher(),      // ready-stream set really changed
             core.$addons.map { _ in () }.eraseToAnyPublisher(),            // add-on installed/removed (tombstones)
+            DebridKeys.shared.objectWillChange.receive(on: DispatchQueue.main).eraseToAnyPublisher(),
             torbox.$streams.map { _ in () }.eraseToAnyPublisher(),         // TorBox search results replaced
             torbox.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(), // including empty/error terminal result
             singularity.$streams.map { _ in () }.eraseToAnyPublisher(),    // Singularity pool results replaced
@@ -333,6 +460,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             // isolated and traps when called off main (the 0.5.8 build 303 crash), so hop BEFORE the map; the
             // throttle below sitting downstream does not protect it.
             NotificationCenter.default.publisher(for: UsenetReleaseMemory.didChange)
+                .receive(on: DispatchQueue.main)
+                .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
+            NotificationCenter.default.publisher(for: UsenetIndexerRefusals.didChange)
                 .receive(on: DispatchQueue.main)
                 .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
         ]
@@ -387,7 +517,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             pendingSignature = nil
             publishedSignature = nil
             publishedSettlement = .waiting
-            resetSettlementDeadline(for: outputIdentity(for: next))
+            retireQuickFilters()
+            resetSettlementDeadline(for: pageIdentity(for: next))
         }
         trigger.send()
     }
@@ -400,15 +531,18 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// settlement deadline for the CURRENT identity. The engine's Unload -> Load then empties and refills the
     /// ranked rows through the normal `streamsEpoch` path.
     func beginRefresh() {
+        quickFilterWork?.cancel()
+        quickFilterWork = nil
+        quickFilterSession.beginRefresh()
         generation &+= 1
         pendingSignature = nil
         publishedSignature = nil
         publishedSettlement = .waiting
-        resetSettlementDeadline(for: outputIdentity(for: context))
+        resetSettlementDeadline(for: pageIdentity(for: context))
         trigger.send()
     }
 
-    private func resetSettlementDeadline(for identity: OutputIdentity) {
+    private func resetSettlementDeadline(for identity: PageIdentity) {
         settlementDeadlineTask?.cancel()
         settlementDeadlineExpired = false
         let maximumWait = settlementMaximumWait
@@ -419,7 +553,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 return
             }
             guard let self, !Task.isCancelled,
-                  self.outputIdentity(for: self.context) == identity else { return }
+                  self.pageIdentity(for: self.context) == identity else { return }
             self.settlementDeadlineTask = nil
             self.settlementDeadlineExpired = true
             self.trigger.send()
@@ -427,12 +561,55 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     private func outputIdentity(for context: Context) -> OutputIdentity {
-        OutputIdentity(
+        OutputIdentity(page: pageIdentity(for: context), searchOwner: torbox?.currentOwnerToken)
+    }
+
+    private func pageIdentity(for context: Context) -> PageIdentity {
+        PageIdentity(
             metaId: context.metaId,
             streamId: context.streamId,
             auxiliaryContentToken: SourceIndexIdentity.validatedTarget(context.auxiliaryTarget)?.contentID,
             mediaServerTargetToken: context.mediaServerTarget?.token
         )
+    }
+
+    /// Sample before the cache publication schedules another rank. Never wait for a sample.
+    private func observeFileHits(_ hits: [String: (service: DebridService, files: [DebridFile])]) {
+        guard VXProbe.enabled, SourceDecisions.settlementEnabled, hits.count <= 4096,
+              let core, let debridCache, let title = context.titleMatch, !context.isKids,
+              let signature = publishedSignature, pendingSignature == nil,
+              signature == currentPlaybackSignature(context: livePlaybackContext(pin: context.pin)),
+              publishedIdentity == outputIdentity(for: context) else { return }
+        let episode: DebridEpisode?
+        if context.streamId != nil {
+            guard let season = title.season, season >= 0, let number = title.episode, number > 0 else { return }
+            episode = DebridEpisode(season: season, episode: number)
+        } else {
+            guard title.season == nil, title.episode == nil else { return }
+            episode = nil
+        }
+        let target = PlaybackMutationTarget.capture(core: core)
+        let revision = DebridKeys.shared.revision
+        let generation = self.generation, cacheGeneration = debridCache.fileHitGeneration
+        // This very response replaces the published cache. Recheck all other inputs and contributor epochs.
+        let inputHashes = debridCache.cachedHashes
+        let rows = publishedGroups, pending = publishedSettlement != .settledAll
+        let deadline = publishedSettlement == .settledDeadline
+        Task { [weak self, weak core, weak debridCache] in
+            let message = await Task.detached(priority: .utility) {
+                guard let facts = SourceCacheObservation.rows(rows, hits: hits, episode: episode) else { return nil as String? }
+                return SourceDecisions.observe(facts, pending: pending, deadline: deadline)
+            }.value
+            guard let message, let self, let core, let debridCache, VXProbe.enabled, SourceDecisions.settlementEnabled,
+                  self.generation == generation, self.core === core, self.debridCache === debridCache,
+                  !self.context.isKids, !ProfileStore.activeIsKids(),
+                  self.publishedIdentity == self.outputIdentity(for: self.context),
+                  debridCache.fileHitGeneration == cacheGeneration, self.pendingSignature == nil,
+                  signature == self.currentPlaybackSignature(context: self.livePlaybackContext(pin: self.context.pin),
+                                                              inputHashes: inputHashes),
+                  DebridKeys.shared.revision == revision, target.stillOwnsCurrentContext(core: core) else { return }
+            VXProbe.log("sources", message)
+        }
     }
 
     // MARK: Rebuild (coalesced entry; snapshot on main, assemble off-main, publish once)
@@ -462,30 +639,23 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         pendingSignature = signature
         generation &+= 1
         let gen = generation
-        let previousQuickFilterIndex = quickFilterIdentity == outputIdentity(for: ctx)
-            && quickFilterProfileID == ProfileStore.shared.activeID ? quickFilterSession.index : .empty
-        // A typed search stays through a same-title rebuild, so the rebuild builds the new list's search words
-        // off the main actor. With no search typed they wait for the first keystroke.
-        let quickFilterSearchTyped = quickFilterSession.selection.search.isActive
+        let retainsQuickFilters = quickFilterIdentity == outputIdentity(for: ctx)
+            && quickFilterProfileID == ProfileStore.shared.activeID
+            && quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true
+        let previousQuickFilterIndex = retainsQuickFilters ? quickFilterSession.index : .empty
+        // Keep active chips and typed search ready on the worker during same-title rebuilds.
+        // A retired viewer's query must never delay a different title or profile.
+        let quickFilterSearchTyped = retainsQuickFilters && quickFilterSession.selection.search.isActive
+        let includeReportedTags = retainsQuickFilters && quickFilterSession.selection.requiresReportedTags
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
-        // The engine's answer lands in the release memory, whose change rebuilds this list with the rows marked.
-        // Rows with their own add-on servers are created on those first, so the engine never judges them here.
-        releaseLookups.ask(nzbURLs: UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
-                               group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? []) }
-                           }),
-                           list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
-        // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
-        // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.
-        let refusedHosts: Set<String> = ctx.metaId.isEmpty ? [] : UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)
-        let refusedIndexers: Set<String> = refusedHosts.isEmpty ? [] : UsenetIndexerRefusals.refusedIndexerNames(
-            in: raw.filter { $0.id.hasPrefix(UsenetIndexerRefusals.indexerGroupPrefix) }
-                .map { (id: $0.id, addon: $0.addon, nzbURLs: $0.streams.flatMap(\.usenetURLs)) },
-            refusedHosts: refusedHosts)
+        let lookupViewer = CredentialScopeRegistry.shared.capture()
+        let lookupProfile = ProfileStore.shared.activeID
+        let refusals = signature.refusals
         // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
         let providerPenalty: @Sendable (String) -> Bool = {
-            ProviderHealth.penaltyActive(addonName: $0) || refusedIndexers.contains($0.lowercased())
+            ProviderHealth.penaltyActive(addonName: $0)
         }
         let target = ctx.auxiliaryTarget
         let torboxAuthorization = SourceIndexIdentity.mergeAuthorization(
@@ -507,6 +677,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             page: mediaTarget
         )
         let mediaServerGroups = mediaAuthorization == nil ? [] : mediaServers.groups
+        let serverSettlement = mediaServers.settlementState(for: mediaTarget)
+        let manualOnlyGroups: Set<String> = serverSettlement == .pending ? Set(mediaServerGroups.map(\.id)) : []
         // Community JS providers: same IMDb-target authorization as TorBox, published per-provider groups like
         // the media-server lane. Nil source (feature dark / screen didn't opt in) => empty, pass-through merge.
         let jsProviderAuthorization = jsProvider.flatMap {
@@ -517,17 +689,17 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             ?? core.streamLoadProgress()
         let rawSettlement = core.streamContributorSettlement(metaId: ctx.metaId, streamId: ctx.streamId)
         if rawSettlement == .notDispatched, let streamId = ctx.streamId,
-           undispatchedReissueIdentity != outputIdentity(for: ctx) {
+           undispatchedReissueIdentity != pageIdentity(for: ctx) {
             // The page's one-shot Load for this episode was never admitted. Re-issue it once, off this
             // rebuild turn, instead of letting the list settle empty at the deadline.
-            undispatchedReissueIdentity = outputIdentity(for: ctx)
+            undispatchedReissueIdentity = pageIdentity(for: ctx)
             let metaId = ctx.metaId
             Task { @MainActor [weak core] in core?.reissueUndispatchedMetaLoad(metaId: metaId, streamId: streamId) }
         }
         let auxiliarySettlement = [
             torbox.settlementState(for: target),
             singularity.settlementState(for: target),
-            mediaServers.settlementState(for: mediaTarget),
+            serverSettlement,
             jsProvider?.settlementState(for: target) ?? .inactive,
         ]
         let hasPendingContributor = ([rawSettlement] + auxiliarySettlement).contains(where: \.isUnsettled)
@@ -541,15 +713,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             // otherwise a hung retry would leave auto-pick waiting forever.
             pendingSignature = nil
             publishedSettlement = .waiting
-            resetSettlementDeadline(for: outputIdentity(for: ctx))
+            resetSettlementDeadline(for: pageIdentity(for: ctx))
             trigger.send()
             return
         }
-        let settlement = SourceSettlementPolicy.decide(
-            raw: rawSettlement,
-            auxiliary: auxiliarySettlement,
-            deadlineExpired: settlementDeadlineExpired
-        )
         // Freeze every mutable ranking preference before the worker hop. The
         // worker entry accepts only these checked values, never a TaskLocal
         // branch that can fall back to a live actor/profile singleton.
@@ -560,7 +727,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 TrackPreferences.current.audioLanguages
             },
             isKids: ctx.isKids,
-            releases: UsenetReleaseMemory.shared.snapshot())
+            releases: UsenetReleaseMemory.shared.snapshot(),
+            indexerRefused: { refusals.penalizes($0) })
         // SourceListModel is a real MainActor reference (implicitly Sendable).
         // Carry only the original Bridge identity across the detached hop.
         let owner = self
@@ -608,21 +776,42 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
                 }
             }
-            var comparison: SourceOrderComparison.Input?
+            let settlement = SourceSettlementPolicy.decide(raw: rawSettlement, auxiliary: auxiliarySettlement,
+                deadlineExpired: signature.settlementDeadlineExpired) { pending, deadline in
+                SourceDecisions.settlement(current: !Task.isCancelled, pending: pending, deadline: deadline)
+            }
+            let orderRows: (([Int], [Int]) -> [Int]?)?
+            if SourceDecisions.orderingEnabled {
+                orderRows = { SourceDecisions.order(scores: $0, groupLengths: $1) }
+            } else {
+                orderRows = nil
+            }
+            var comparison: SourceOrderComparison.Batch?
             let (ranked, rankedBest, rankedTiers, rankedResOpts) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
                     titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold,
+                    manualOnlyGroups: manualOnlyGroups,
+                    orderRows: orderRows,
                     observeOrder: comparisonOwner != nil ? { admitted, eligible in
-                        comparison = SourceOrderComparison.Input(groups: admitted, ranked: eligible,
+                        comparison = SourceOrderComparison.Batch(groups: admitted, ranked: eligible,
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
             let sample = comparison
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
-                reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
+                includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
+
+            // Route only rows without their own add-on servers through the viewer’s
+            // saved providers. Parsing mirrors for every result belongs off the UI thread.
+            let releaseLinks = UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
+                group.streams.compactMap { stream -> (nzbURLs: [String], addonServers: [String])? in
+                    let urls = stream.usenetURLs
+                    return urls.isEmpty ? nil : (urls, stream.servers ?? [])
+                }
+            })
 
             // Freeze the weak actor reference before the nested Sendable hop;
             // MainActor.run never closes over mutable weak-capture storage.
@@ -636,7 +825,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 // complete receipt to a rank built from a different contributor generation.
                 guard core.streamsEpoch == signature.streamsEpoch,
                       workerPreferences.releases.revision == UsenetReleaseMemory.shared.revision,
+                      UsenetIndexerRefusals.shared.accepts(refusals, scope: core.indexerRefusalScope(for: ctx.metaId)),
                       torbox.epoch == signature.torboxEpoch,
+                      torbox.currentOwnerToken == signature.searchOwner,
                       singularity.epoch == signature.singularityEpoch,
                       mediaServers.epoch == signature.mediaServerEpoch,
                       torbox.settlementEpoch == signature.torboxSettlementEpoch,
@@ -657,6 +848,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     publicationOwner.pendingSignature = nil
                     publicationOwner.trigger.send()
                     return
+                }
+                // Only an accepted batch may start an engine lookup, under the same viewer
+                // who supplied the immutable raw groups. Empty lists also retire old scopes.
+                if publicationOwner.context == ctx, ProfileStore.shared.activeID == lookupProfile,
+                   CredentialScopeRegistry.shared.isCurrent(lookupViewer) {
+                    publicationOwner.releaseLookups.ask(nzbURLs: releaseLinks,
+                        list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
                 }
                 publicationOwner.pendingSignature = nil
                 publicationOwner.publishedSignature = signature
@@ -714,14 +912,72 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedSignature = nil
         publishedIdentity = nil
         publishedGroups = []
-        quickFilterSession.invalidate()
-        quickFilterIdentity = nil
-        quickFilterProfileID = nil
-        quickFilterCacheCapture = nil
+        retireQuickFilters()
         publishedBest = nil
         publishedTiers = []
         publishedResolutionOptions = []
         publishedSettlement = .waiting
         trigger.send()
+    }
+}
+
+extension SourceListModel {
+    var libraryGeneration: Int { generation }
+
+    /// Freeze the displayed occurrences and their exact account, episode and source generation at tap.
+    func libraryCheck(meta: PlaybackMeta, isEpisode: Bool, filter: String?) -> CloudSourceSession.Check? {
+        let listing = DebridLibraryItem.Listing.capture()
+        guard listing.isCurrent, let profile = ProfileStore.shared.active, !profile.isKids,
+              !ProfileStore.shared.needsPicker, profile.id == listing.profile, profile.id == quickFilterProfileID,
+              !context.directLinksOnly, !context.isKids, !meta.libraryId.isEmpty, meta.libraryId == context.metaId,
+              context.streamId == (isEpisode ? meta.videoId : nil),
+              let receipt = playbackReceipt(pin: context.pin),
+              DebridKeys.shared.owner == listing.owner.scope, DebridKeys.shared.isConfigured(.torBox),
+              let providers = debridCache?.providerSnapshot, providers.owner.credential == listing.owner,
+              providers.revision == listing.revision else { return nil }
+        let episode: DebridEpisode?
+        if isEpisode {
+            guard !meta.videoId.isEmpty, let season = meta.season, season >= 0,
+                  let number = meta.episode, number > 0 else { return nil }
+            episode = DebridEpisode(season: season, episode: number)
+        } else {
+            guard meta.type == "movie", meta.season == nil, meta.episode == nil else { return nil }
+            episode = nil
+        }
+        let selection = quickFilters
+        let rows = quickFilterGroups.lazy.filter { filter == nil || $0.id == filter }
+            .flatMap { $0.rows }.prefix(CloudSourceOrder.rowLimit)
+        var attributed = Set<String>()
+        var origins = Set<UUID>()
+        let candidates: [(UUID, CloudSourceFile)] = rows.compactMap { row -> (UUID, CloudSourceFile)? in
+            guard let file = CloudSourceFile(stream: row.stream),
+                  InstalledDebridAccess.shared.permits(row.stream.installedServiceID, .torBox) else { return nil }
+            if let evidence = providers.evidence(for: row.stream) {
+                guard evidence.service == .torBox else { return nil }
+                attributed.insert(file.hash)
+            }
+            if let id = row.stream.installedServiceID { origins.insert(id) }
+            return (row.id, file)
+        }
+        let routes = debridCache?.cachedProviderByHash
+        let current: @MainActor @Sendable () -> Bool = { [weak self, origins] in
+            guard let self, let cache = self.debridCache, listing.isCurrent, !ProfileStore.shared.needsPicker,
+                  ProfileStore.shared.active?.isKids == false, self.quickFilters == selection,
+                  self.playbackReceiptIsCurrent(receipt, pin: self.context.pin) else { return false }
+            // The published rows can lag a contributor or preference change. Use the same live
+            // receipt and credential-bound tags for reads, the final commit and every display.
+            return origins.allSatisfy { InstalledDebridAccess.shared.selection($0) != nil } &&
+                cache.cachedHashes == providers.hashes && cache.cachedProviderByHash == routes &&
+                cache.providerSnapshot.tags == providers.tags
+        }
+        return CloudSourceSession.Check(isCurrent: current) { [attributed] in
+            guard !candidates.isEmpty else { return CloudSourceOrder(ids: []) }
+            let matches = try await DebridCoordinator.shared.compareLibraryFiles(
+                candidates.map { $0.1 }, attributed: attributed, episode: episode, listing: listing) {
+                    guard await providers.owner.isCurrent() else { return false }
+                    return await current()
+                }
+            return CloudSourceOrder(ids: Set(candidates.compactMap { matches.contains($0.1) ? $0.0 : nil }))
+        }
     }
 }

@@ -8,6 +8,129 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CastSessionCoordinatorTest {
+    @Test fun refusingANewSelectionWithdrawsUnsentChoicesButKeepsAcceptedVideo() {
+        for (started in listOf(false, true)) {
+            val f = Fixture()
+            val sender = f.coordinator
+            assertTrue(sender.chooseRoute("owner", "A", 0L))
+            sender.starting(f.a, "A", 1L)
+            val old = if (started) sender.started(f.a, f.ca, "A", 2L, f.a)!! else null
+            sender.refuseChoice("other", CastFailure.AUDIO_ONLY)
+            if (old != null) assertTrue(sender.preparing(old))
+            sender.refuseChoice("owner", CastFailure.AUDIO_ONLY)
+            if (old == null) {
+                assertNull(sender.started(f.a, f.ca, "A", 3L, f.a))
+            } else {
+                assertFalse(sender.preparing(old))
+                assertFalse(sender.begin(old, "old", 3L, "https://media.invalid/a.mp4"))
+            }
+            sender.tick(true, 60_000L)
+            assertEquals(listOf("owner" to CastFailure.AUDIO_ONLY), f.failures)
+            assertTrue(f.events.isEmpty())
+        }
+        val playing = Fixture().active()
+        val sender = playing.coordinator
+        val accepted = sender.point
+        sender.refuseChoice("owner", CastFailure.AUDIO_ONLY)
+        assertTrue(sender.canControl)
+        assertEquals(accepted, sender.point)
+    }
+
+    @Test fun aSpeakerDetectedDuringPreparationCannotReceiveTheVideoOrRetireANewerSelection() {
+        val f = Fixture()
+        val failures = mutableListOf<CastFailure>()
+        val sender = f.coordinator
+        sender.onFailure = { _, reason -> failures += reason }
+        fun choose(): CastSessionCoordinator.LoadTicket {
+            assertTrue(sender.chooseRoute("owner", "A", 0L))
+            sender.starting(f.a, "A", 1L)
+            return checkNotNull(sender.started(f.a, f.ca, "A", 2L, f.a))
+        }
+        val old = choose()
+        assertTrue(sender.checkOutput(old, canSendVideo = true))
+        assertFalse(sender.checkOutput(old, canSendVideo = false))
+        assertFalse(sender.begin(old, "load", 3L, "https://media.invalid/a.mp4"))
+        assertEquals(listOf(CastFailure.AUDIO_ONLY), failures)
+        val next = choose()
+        assertFalse(sender.checkOutput(old, canSendVideo = false))
+        assertTrue(sender.checkOutput(next, canSendVideo = true))
+        assertTrue(sender.begin(next, "current", 3L, "https://media.invalid/b.mp4"))
+        assertEquals(listOf(CastFailure.AUDIO_ONLY), failures)
+    }
+
+    @Test fun `a replaced binding forgets the old ticket and its delayed failure`() {
+        val f = Fixture()
+        val messages = mutableListOf<CastFailure>()
+        f.coordinator.onFailure = { _, failure -> messages += failure }
+        assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
+        f.coordinator.starting(f.a, "A", 1L)
+        val first = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+        f.coordinator.observe(Any(), Any(), "B")
+        assertFalse(f.coordinator.preparing(first))
+        f.coordinator.tick(true, 60_000L)
+        f.coordinator.ended(f.a, failed = true)
+        assertTrue("Stale receiver alerts $messages", messages.isEmpty())
+    }
+
+    @Test fun `a delayed probe cannot authorise a retired receiver`() {
+        val retired = mutableSetOf<String>()
+        for (cause in listOf("switch", "stop", "leave", "suspend", "ended", "expired", "replacement", "detach")) {
+            val f = Fixture()
+            assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
+            f.coordinator.starting(f.a, "A", 1L)
+            val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+            when (cause) {
+                "switch" -> f.coordinator.select("other")
+                "stop" -> f.coordinator.retire(stopReceiver = true)
+                "leave" -> f.coordinator.prepareExit("owner", true)
+                "suspend" -> f.coordinator.suspended(f.a, f.ca, 8L)
+                "ended" -> f.coordinator.ended(f.a)
+                "expired" -> f.coordinator.tick(true, 60_000L)
+                "replacement" -> f.coordinator.chooseRoute("owner", "A", 9L)
+                "detach" -> f.coordinator.detach()
+            }
+            if (f.coordinator.begin(ticket, "late", if (cause == "expired") 60_001L else 10L, "https://receiver.invalid/file")) retired += cause
+            assertFalse(f.coordinator.isOwned)
+            assertTrue(f.events.isEmpty())
+        }
+        assertTrue("Late LOAD after $retired", retired.isEmpty())
+    }
+
+    @Test fun unconfirmedOrRevokedCaptionCannotTakePlaybackFromTheLocalViewer() {
+        for (mode in listOf("missing", "wrong", "revoked", "suspended", "valid")) {
+            val f = Fixture()
+            var selected = true
+            val approval = CastCaptionApproval("en") { selected }
+            assertTrue(f.coordinator.chooseRoute("owner", "A", 0L, approval))
+            f.coordinator.starting(f.a, "A", 1L)
+            val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+            val binding = f.coordinator.binding!!
+            assertTrue(f.coordinator.begin(ticket, "load-A", 3L, "https://receiver.invalid/file"))
+            if (mode == "revoked") selected = false
+            if (mode == "suspended") f.coordinator.suspended(f.a, f.ca, 4L)
+            val echo = status("load-A", 90_000L).copy(activeCaptionKey = when (mode) {
+                "missing" -> null
+                "wrong" -> "fr"
+                else -> "en"
+            })
+            val stop = f.coordinator.freshStatus(binding, echo, 5L)
+            if (mode == "valid") {
+                assertNull(stop)
+                assertTrue(f.coordinator.isOwned)
+                assertFalse(f.coordinator.awaitingCaption)
+                selected = false
+                f.coordinator.freshStatus(binding, echo.copy(activeCaptionKey = null), 6L)
+                assertTrue(f.coordinator.isOwned)
+                continue
+            }
+            assertFalse(mode, f.coordinator.isOwned)
+            assertTrue(mode, f.events.isEmpty())
+            assertNotNull(mode, stop)
+            val failure = if (mode == "missing" || mode == "wrong") CastFailure.MEDIA else CastFailure.CAPTION
+            assertEquals(listOf("owner" to failure), f.failures)
+        }
+    }
+
     @Test fun `an observed foreign session grants neither a load nor media authority`() {
         val f = Fixture()
         f.coordinator.observe(f.a, f.ca, "A")
@@ -253,6 +376,24 @@ class CastSessionCoordinatorTest {
         assertNull(source.coordinator.confirmed("other-episode"))
     }
 
+    @Test fun repeatedReceiverPressesUseThePendingTargetButOnlyPublishTheConfirmedPoint() {
+        val f = Fixture().active()
+        val session = f.coordinator
+        fun press(delta: Long, now: Long): Long? = session.relativeTarget(delta)?.let { session.seek(it, now) }
+        assertEquals(310_000L, press(10_000L, 10L))
+        assertEquals(320_000L, press(10_000L, 20L))
+        f.status(session.binding!!, "load-A", 310_000L, now = 30L)
+        assertEquals(300_000L, session.point!!.positionMs)
+        assertEquals(330_000L, press(10_000L, 40L))
+        f.status(session.binding!!, "load-A", 330_100L, now = 50L)
+        assertEquals(320_100L, press(-10_000L, 60L))
+        assertEquals(2_000_000L, press(Long.MAX_VALUE, 70L))
+        assertEquals(0L, press(Long.MIN_VALUE, 80L))
+        session.retire(false)
+        assertNull(session.relativeTarget(10_000))
+        assertEquals(330_100L, session.takeResume("owner")!!.positionMs)
+    }
+
     @Test fun `unconfirmed near-end seek is never the final history or local resume point`() {
         val f = Fixture().active()
         assertEquals(1_999_000L, f.coordinator.seek(1_999_000L, 100L))
@@ -278,6 +419,7 @@ class CastSessionCoordinatorTest {
         val f = Fixture().active()
         val old = f.coordinator.binding!!
         f.coordinator.select("same-url-other-episode")
+        assertNull(f.coordinator.takeResume("owner"))
         f.status(old, "load-A", 1_999_000L, now = 100L)
         assertFalse(f.coordinator.isOwned)
         assertTrue(f.coordinator.chooseRoute("same-url-other-episode", "B", 200L))
@@ -470,6 +612,67 @@ class CastSessionCoordinatorTest {
         }
     }
 
+    @Test fun `a VOD clock past duration cannot overwrite a confirmed pause and DVR positions remain independent`() {
+        for (live in listOf(false, true)) {
+            val f = Fixture().pending(isLive = live)
+            val binding = f.coordinator.binding!!
+            f.coordinator.freshStatus(binding, status("load-A", 304_000L).copy(playing = false, paused = true), 4L)
+            f.status(binding, "load-A", 2_900_000L)
+            f.coordinator.retire(true)
+            val result = f.coordinator.takeResume("owner")!!
+            assertEquals(if (live) 2_900_000L else 304_000L, result.positionMs)
+            assertEquals(live, result.wantsPlay)
+            assertEquals(result.positionMs, f.events.last().point?.positionMs)
+        }
+    }
+
+    @Test fun `handback keeps one accepted clock and transport through buffering and unconfirmed seeks`() {
+        val f = Fixture().active()
+        val binding = f.coordinator.binding!!
+        val paused = status("load-A", 304_000L).copy(playing = false, paused = true)
+        f.coordinator.freshStatus(binding, paused, 11L)
+        f.coordinator.freshStatus(binding, status("load-A", 305_000L).copy(buffering = true), 12L)
+        f.coordinator.seek(900_000L, 13L)
+        f.status(binding, "load-A", 310_000L, 14L)
+        f.coordinator.suspended(f.a, f.ca, 15L)
+        assertEquals(false, f.coordinator.point?.playing)
+        f.coordinator.retire(true)
+        assertNull(f.coordinator.takeResume("other"))
+        val result = f.coordinator.takeResume("owner")!!
+        assertFalse(result.wantsPlay)
+        assertEquals(304_000L, result.positionMs)
+        assertNull(f.coordinator.takeResume("owner"))
+    }
+
+    @Test fun `startup and idle cannot authorise a handback or replace a confirmed pause`() {
+        for (confirmed in listOf(false, true)) {
+            val f = Fixture().pending()
+            val binding = f.coordinator.binding!!
+            val idle = status("load-A", 999_000L).copy(playing = false)
+            if (confirmed) f.coordinator.freshStatus(binding, idle.copy(positionMs = 0, paused = true), 4L)
+            f.coordinator.freshStatus(binding, idle.copy(buffering = true), 5L)
+            f.coordinator.freshStatus(binding, idle, 6L)
+            f.coordinator.retire(false)
+            val handback = f.coordinator.takeResume("owner")
+            if (confirmed) {
+                assertFalse(handback!!.wantsPlay)
+                assertEquals(0L, handback.positionMs)
+            } else assertNull(handback)
+        }
+    }
+
+    @Test fun `confirmed successor cannot inherit a previous receipt when its clock is invalid`() {
+        val f = Fixture().active()
+        f.coordinator.retire(true)
+        assertTrue(f.coordinator.chooseRoute("owner", "B", 20L))
+        f.coordinator.starting(f.b, "B", 21L)
+        val ticket = f.coordinator.started(f.b, f.cb, "B", 22L, f.b)!!
+        assertTrue(f.coordinator.begin(ticket, "load-B", 23L, "https://receiver.invalid/file"))
+        f.coordinator.freshStatus(ticket.binding, status("load-B", -1L), 24L)
+        f.coordinator.retire(true)
+        assertNull(f.coordinator.takeResume("owner"))
+    }
+
     private class Fixture {
         val events = mutableListOf<CastTimelineUpdate>()
         val failures = mutableListOf<Pair<String, CastFailure>>()
@@ -478,10 +681,11 @@ class CastSessionCoordinatorTest {
         }
         val a = Any(); val ca = Any(); val b = Any(); val cb = Any()
         init { coordinator.select("owner") }
-        fun pending(): Fixture {
+        fun pending(isLive: Boolean = false): Fixture {
             check(coordinator.chooseRoute("owner", "A", 0L))
             coordinator.starting(a, "A", 1L)
-            check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L, "https://receiver.invalid/file"))
+            check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L,
+                "https://receiver.invalid/file", isLive = isLive))
             return this
         }
         fun active(): Fixture {

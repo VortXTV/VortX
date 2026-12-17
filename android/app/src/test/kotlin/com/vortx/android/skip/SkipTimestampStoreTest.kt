@@ -35,9 +35,24 @@ class SkipTimestampStoreTest {
         }
     }
 
+    @Test fun preSceneEntriesCannotBePromotedByAnUnrelatedWrite() = runBlocking {
+        val file = directory.newFile()
+        val now = System.currentTimeMillis()
+        val key = "skipdb:v3:tt1234567:1:2:102:102000"
+        file.writeText("""{"$key":{"fetchedAt":$now,"spans":[]}}""")
+        val store = SkipTimestampStore(file)
+        store.store(SkipTimestampStore.Entry.miss(), "other")
+        val disk = JSONObject(file.readText())
+        assertEquals(true, disk.getJSONObject("other").opt("storyAware"))
+        assertEquals(false, disk.getJSONObject(key).opt("storyAware"))
+        val cold = SkipTimestampStore(file)
+        assertEquals(store.entry(key), cold.entry(key))
+        assertEquals(store.entry("other"), cold.entry("other"))
+    }
+
     @Test fun compatibleSpansRetainEvidenceAcrossReopenAndLegacyRowsKeepTheirShape() = runBlocking {
         val file = directory.newFile()
-        val direct = "skipdb:v2:tt1234567:1:2:3600"
+        val direct = "skipdb:v3:tt1234567:1:2:3600:3600000"
         val legacy = "vortx:tt1234567:1:2:3600"
         val now = System.currentTimeMillis()
         file.writeText("""{
@@ -63,8 +78,8 @@ class SkipTimestampStoreTest {
 
     @Test fun malformedDirectCacheEvidenceCannotBecomeHighConfidenceOrANegativeEntry() = runBlocking {
         val file = directory.newFile()
-        val direct = "skipdb:v2:tt1234567:1:2:3600"
-        val custom = "customskip:v2:mirrorhash:tt1234567:1:2:3600"
+        val direct = "skipdb:v3:tt1234567:1:2:3600:3600000"
+        val custom = "customskip:v3:mirrorhash:tt1234567:1:2:3600:3600000"
         val missing = "skipdb:v2:tt1234567:1:3:3600"
         val now = System.currentTimeMillis()
         val bad = """{"kind":"intro","startMs":0,"endMs":19000,"confidence":"0.2"},
@@ -88,5 +103,15 @@ class SkipTimestampStoreTest {
         assertNull(reopened.entry(direct))
         assertEquals(listOf("credits"), reopened.entry(custom)?.spans?.map { it.kind })
         assertEquals(emptyList<StoredSpan>(), reopened.entry(missing)?.spans)
+    }
+
+    @Test fun promptOnlyLegacyEntriesAndProtectedScenesSurviveDiskReplay() = runBlocking {
+        val file = directory.newFile()
+        val key = "skipdb:v3:tt1234567:1:2:100:100000"
+        val rows = listOf(StoredSpan("intro", 0, 15000, 0.75, releaseMatched = true),
+            StoredSpan("credits", 75000, 100000, 0.9),
+            StoredSpan("post_credit", 88521, null, 0.6))
+        SkipTimestampStore(file).store(SkipTimestampStore.Entry(System.currentTimeMillis(), rows), key)
+        assertEquals(rows, SkipTimestampStore(file).entry(key)?.spans)
     }
 }

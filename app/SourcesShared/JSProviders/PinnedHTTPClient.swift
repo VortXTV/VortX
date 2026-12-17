@@ -16,6 +16,7 @@ enum PinnedHTTPClient {
         /// A separate stream policy cap. `Int.max` removes the former arbitrary 8 GiB rejection while
         /// retaining overflow-safe accounting and allowing a route to impose a smaller hard limit.
         var maximumStreamBytes = Int.max
+        var retryAfterSend = true
         var maximumPeers = 8
         var maximumPeersPerFamily = 4
         var minimumPeerAttempt: TimeInterval = 0.25
@@ -163,33 +164,39 @@ enum PinnedHTTPClient {
     /// Peers are retried only before a response head reaches the consumer: retrying after a head would create
     /// two downstream HTTP responses for one client request.
     static func stream(_ request: Request, limits: Limits = .init(), resolver: @escaping Resolver = PinnedHTTPClient.systemResolver,
+                       current: @escaping @Sendable () async -> Bool = { true },
                        onHead: @escaping @Sendable (ResponseHead) async throws -> Void,
                        onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
         try Task.checkCancellation()
         let deadline = ProcessInfo.processInfo.systemUptime + limits.timeout
         let (peers, bytes) = try await withTimeout(limits.timeout) {
-            try await prepare(request, limits: limits, resolver: resolver)
+            guard !Task.isCancelled, await current() else { throw Failure.cancelled }
+            return try await prepare(request, limits: limits, resolver: resolver)
         }
         try await stream(peers: peers, bytes: bytes, method: request.method, deadline: deadline, limits: limits,
-                         onHead: onHead, onBody: onBody)
+                         current: current, onHead: onHead, onBody: onBody)
     }
 
     /// A personal server may live on the LAN. Freeze its numeric peers once for this
     /// exact original file. Neither a playlist nor an add-on URL can enter this path.
-    struct JellyfinFile: Sendable {
+    typealias JellyfinFile = LinkedServerFile
+    struct LinkedServerFile: Sendable {
         let url: URL
         fileprivate let peers: [Endpoint]
+        private let plexPart: Bool
 
-        fileprivate init(url: URL, peers: [Endpoint]) {
+        fileprivate init(url: URL, peers: [Endpoint], plexPart: Bool = false) {
             self.url = url
             self.peers = peers
+            self.plexPart = plexPart
         }
 
         func request(method: String, range: String?, authorization: String) throws -> Request {
             guard method == "GET" || method == "HEAD",
-                  authorization.hasPrefix("MediaBrowser "), isValidFieldValue(authorization)
+                  !authorization.isEmpty, isValidFieldValue(authorization),
+                  plexPart || authorization.hasPrefix("MediaBrowser ")
             else { throw Failure.unsafeHeader }
-            var headers = ["Authorization": authorization]
+            var headers = [plexPart ? "X-Plex-Token" : "Authorization": authorization]
             if let range {
                 guard range.utf8.count <= 128, range.range(of: #"^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$"#,
                                                           options: .regularExpression) != nil,
@@ -227,6 +234,25 @@ enum PinnedHTTPClient {
         else { throw Failure.invalidURL }
         parts.query = nil
         guard parts.url?.absoluteString == "\(base)/Videos/\(itemID)/stream" else { throw Failure.invalidURL }
+        return JellyfinFile(url: url, peers: try await linkedPeers(host: host, url: url))
+    }
+
+    /// Pin the selected server once for the entire edition. Part paths cannot change the origin.
+    static func plexFiles(base: String, keys: [String]) async throws -> [LinkedServerFile] {
+        guard let root = URL(string: base), let host = root.host, !host.isEmpty, root.user == nil, root.password == nil,
+              root.query == nil, root.fragment == nil, (2...32).contains(keys.count), Set(keys).count == keys.count,
+              ["https", "http"].contains(root.scheme?.lowercased() ?? "") else { throw Failure.invalidURL }
+        let urls = try keys.map { key -> URL in
+            guard key.range(of: #"\A/library/parts/[1-9][0-9]*/[1-9][0-9]*/[A-Za-z0-9_-]+\.[A-Za-z0-9]+\z"#,
+                            options: .regularExpression) != nil,
+                  let url = URL(string: base + key), url.absoluteString == base + key else { throw Failure.invalidURL }
+            return url
+        }
+        let peers = try await linkedPeers(host: host, url: root)
+        return urls.map { LinkedServerFile(url: $0, peers: peers, plexPart: true) }
+    }
+
+    private static func linkedPeers(host: String, url: URL) async throws -> [Endpoint] {
         let limits = Limits()
         let addresses = try await withTimeout(limits.timeout) {
             #if MEDIA_SERVER_FIXTURES
@@ -237,7 +263,7 @@ enum PinnedHTTPClient {
         }
         guard addresses.allSatisfy({ $0.isPublic || $0.isPrivateLAN }),
               Set(addresses.map(\.isPublic)).count == 1 else { throw Failure.unsafeResolution }
-        return JellyfinFile(url: url, peers: try endpoints(for: url, addresses: addresses, limits: limits, allowsInsecureHTTP: true))
+        return try endpoints(for: url, addresses: addresses, limits: limits, allowsInsecureHTTP: true)
     }
 
     private static func stream(peers: [Endpoint], bytes: Data, method: String, deadline: TimeInterval, limits: Limits,
@@ -251,9 +277,9 @@ enum PinnedHTTPClient {
             let timeout = try peerAttemptTimeout(for: index, peers: peers, deadline: deadline, limits: limits)
             let operation = StreamingConnection(connection: makeConnection(endpoint), request: bytes, method: method,
                                                limits: limits, onHead: onHead, onBody: onBody)
-            do { try await operation.run(responseHeadTimeout: timeout, current: current); return }
+            do { try await operation.run(responseHeadTimeout: timeout, deadline: deadline, current: current); return }
             catch {
-                if operation.didDeliverHead { throw error }
+                if operation.didDeliverHead || (!limits.retryAfterSend && operation.didStartSending) { throw error }
                 lastFailure = error
             }
         }
@@ -1001,6 +1027,7 @@ private final class StreamingConnection: @unchecked Sendable {
     private var responseHeadTimer: DispatchWorkItem?
     private var hardLifetimeTimer: DispatchWorkItem?
     private var framer: StreamFramer
+    private var startedSending = false
     private var deliveredHead = false
     private var finished = false
 
@@ -1011,9 +1038,10 @@ private final class StreamingConnection: @unchecked Sendable {
         self.onHead = onHead; self.onBody = onBody; self.framer = StreamFramer(method: method, limits: limits)
     }
 
+    var didStartSending: Bool { lock.withLock { startedSending } }
     var didDeliverHead: Bool { lock.lock(); defer { lock.unlock() }; return deliveredHead }
 
-    func run(responseHeadTimeout: TimeInterval, current: @escaping @Sendable () async -> Bool) async throws {
+    func run(responseHeadTimeout: TimeInterval, deadline: TimeInterval, current: @escaping @Sendable () async -> Bool) async throws {
         try Task.checkCancellation()
         guard responseHeadTimeout > 0, responseHeadTimeout.isFinite else { throw PinnedHTTPClient.Failure.timedOut }
         try await withTaskCancellationHandler(operation: {
@@ -1021,6 +1049,15 @@ private final class StreamingConnection: @unchecked Sendable {
             armResponseHeadTimeout(responseHeadTimeout)
             try await start()
             guard await current(), !Task.isCancelled else { throw PinnedHTTPClient.Failure.cancelled }
+            // The fair share limits a failed TCP/TLS attempt. A resolver that
+            // can be sent only once gets the rest of the original deadline.
+            if !limits.retryAfterSend {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw PinnedHTTPClient.Failure.timedOut }
+                disarmResponseHeadTimeout()
+                armResponseHeadTimeout(remaining)
+            }
+            lock.withLock { startedSending = true }
             try await sendRequest()
             while true {
                 let received = try await receiveNext()

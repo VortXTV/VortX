@@ -34,6 +34,7 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
 @MainActor private final class Harness {
     typealias Model = ProfilePickerToolsController
     let model = Model()
+    var foreground = true
     var owner: Model.Owner? = .init(credential: CredentialScopeRegistry.shared.capture(), accountID: "fixture-account")
     var downloadGate: Gate<Data>?
     var readGate: Gate<Model.Selected>?
@@ -53,7 +54,7 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
     nonisolated static let data = Data("fixture immutable backup".utf8)
     nonisolated static let digest = "fixture-exact-digest"
     func services() -> Model.Services {
-        .init(owner: { self.owner }, isCurrent: { self.owner == $0 }, download: {
+        .init(owner: { self.owner }, isCurrent: { self.foreground && self.owner == $0 }, download: {
             self.downloads += 1
             if let gate = self.downloadGate { return await gate.value() }
             return Self.data
@@ -118,6 +119,29 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
         precondition(condition(), "owned fixture operation did not settle")
     }
     static func main() async throws {
+        do {
+            let h = Harness(), unrelated = Harness(), route = UUID()
+            h.foreground = false
+            h.model.present(route, services: h.services())
+            check(!h.model.accountActionsAvailable && !h.model.canRestore && h.discoveries == 0,
+                  "a Tools cover mounted while inactive cannot read backups")
+            h.foreground = true
+            // On returning from a system sheet onAppear can be the first active callback.
+            h.model.present(route, services: unrelated.services())
+            await settle { !h.model.isBusy }
+            check(h.model.canRestore && h.discoveries == 1 && unrelated.discoveries == 0,
+                  "same Tools cover must refresh original admission and finish restore discovery on reappearance")
+            h.model.begin(.repair, route: route)
+            let activePicker = h.model.picker
+            h.model.present(route, services: unrelated.services())
+            check(activePicker != nil && h.model.picker?.id == activePicker?.id && h.discoveries == 1,
+                  "reappearance keeps an active picker and does not repeat discovery")
+            h.model.cancel()
+            h.owner = nil
+            h.model.present(route, services: unrelated.services())
+            check(!h.model.accountActionsAvailable && unrelated.discoveries == 0,
+                  "reappearance cannot replace the original owner")
+        }
         do {
             let h = Harness(), route = UUID()
             h.model.present(route, services: h.services()); await settle { !h.model.isBusy }; h.model.begin(.repair, route: route)
@@ -269,10 +293,21 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
             let capture = authority.capture()
             let grant = ProfilePickerToolsDiagnosticGrant(allowed: true, credential: capture, admission: { policy.allowed })
             try await grant.requireForExport(); check(grant.permitsExport, "current captured diagnostic admission permits staging")
+            let admission = ProfilePickerToolsRouteAdmission(isForeground: true)
+            let granted = ProfilePickerToolsRoute(diagnostics: grant, focusDiagnostics: false, admission: admission)
+            let recovery = ProfilePickerToolsRoute(diagnostics: .init(allowed: true, credential: capture,
+                recoveryOnly: true, admission: { true }), focusDiagnostics: true, admission: admission)
+            check(granted.permitsPlaybackSummary && recovery.diagnostics.permitsExport &&
+                  !recovery.permitsPlaybackSummary, "recovery exports never authorize the device playback summary")
+            admission.setForeground(false)
+            check(!granted.permitsPlaybackSummary, "a hidden Tools route cannot reveal playback")
+            admission.setForeground(true)
             policy.allowed = false
+            check(!granted.permitsPlaybackSummary, "a newly protected roster hides playback")
             do { try await grant.requireForExport(); preconditionFailure("revoked PIN/failure admission accepted") }
             catch { check(true, "same credential with revoked PIN/failure policy denies staged export") }
             policy.allowed = true; authority.generation += 1
+            check(!granted.permitsPlaybackSummary, "credential ABA denies the playback summary")
             check(!grant.permitsExport, "credential ABA cannot revive a prior diagnostic grant")
             let denied = ProfilePickerToolsDiagnosticGrant(allowed: false, credential: authority.capture(), admission: { true })
             check(!denied.permitsExport, "captured refusal cannot become a diagnostic grant after navigation")

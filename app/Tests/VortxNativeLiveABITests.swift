@@ -124,7 +124,7 @@ private final class NativeFieldNotifications: @unchecked Sendable {
             let changed = Set(events.drain().flatMap { $0 })
             check(changed.contains("native_playback") && changed.contains("continue_watching_preview") && changed.contains("native_state"))
             check(changed.isDisjoint(with: ["ctx", "board", "search", "meta_details"]))
-            check(facade.cachedResumeSeconds(id: "notification-series:1:1") == Double(position) / 1000)
+            check(facade.cachedResumeSeconds(id: "notification-series:1:1", expected: facade.watchlistBinding!) == Double(position) / 1000)
             _ = try await facade.mergeSyncDocument(nil); check(events.drain().isEmpty)
         }
         let addLibrary: VortxJSON = .object(["action": .string("Ctx"), "args": .object(["action": .string("AddToLibrary"),
@@ -241,10 +241,19 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         let acceptedRegistry = try await session.resourceRegistry()
         check(acceptedRegistry.count == 1 && acceptedRegistry[0].transportUrl == addon.transportUrl)
         let facade = try await VortxNativeCoreFacade.create(session: session, registry: acceptedRegistry, changed: { _ in })
-        func dispatch(_ action: [String: Any], field: String) throws {
-            check(facade.dispatch(data: try JSONSerialization.data(withJSONObject: action), field: field))
+        func dispatch(_ action: [String: Any], field: String, line: Int = #line) throws {
+            check(facade.dispatch(data: try JSONSerialization.data(withJSONObject: action), field: field), line: line)
         }
         func field(_ name: String) throws -> VortxJSON { try JSONDecoder().decode(VortxJSON.self, from: facade.stateData(name)!) }
+        // The manager displays the accepted descriptor. The original network manifest may
+        // have unsupported fields and has not been through the kernel's canonicalisation.
+        func reviewed(_ url: String) throws -> [String: Any] {
+            guard let row = try field("addon_management")["profile"]?["addons"]?.array?.first(where: {
+                $0["transportUrl"] == .string(url)
+            }), let descriptor = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as? [String: Any]
+            else { throw VortxNativeError.invalidSnapshot }
+            return descriptor
+        }
         for screen in ["board", "search"] {
             try dispatch(["action": "Load", "args": ["model": "CatalogsWithExtra", "args": ["extra": screen == "search" ? [["search", "fixture"]] : []]]], field: screen)
             check(try field(screen)["catalogs"]?.array?.first?.array?.first?["content"]?["type"] == .string("Loading"))
@@ -340,7 +349,7 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         check(try field("native_playback")["watchedVideoIdsByTitle"]?["tt-fixture"]?.array?.contains(.string("tt-fixture:1:2")) == true)
         // Remove the temporary source before the next mutation. Its retained CRDT identity must
         // not poison subsequent owner-bucket order reconstruction.
-        try dispatch(["action": "Ctx", "args": ["action": "UninstallAddonLocal", "args": temporaryDescriptor]], field: "ctx")
+        try dispatch(["action": "Ctx", "args": ["action": "UninstallAddonLocal", "args": try reviewed(temporaryURL)]], field: "ctx")
         await facade.settled()
         // A native mutation republishes library, but must retain the selected type/sort even when
         // the matching type later has no rows.
@@ -397,8 +406,12 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         }
         check(try watchedOnlyLibrary() == ["unsaved-kid"])
         check(try field("continue_watching_preview")["items"]?.array?.first?["state"]?["video_id"] == .string("opaque-kid-episode"))
-        check(facade.cachedResumeSeconds(id: "opaque-kid-episode") == 3.001)
-        check(try await facade.resumeSeconds(id: "opaque-kid-episode", profileID: "kid", expectedAccountGeneration: facade.accountGeneration) == 3.001)
+        let kidResumeReader = facade.watchlistBinding!
+        let kidPosition = facade.episodePosition(id: "unsaved-kid", type: "series", expected: kidResumeReader)
+        check(kidPosition?.videoId == "opaque-kid-episode" && kidPosition?.timeOffsetMs == 3_001
+              && kidPosition?.durationMs == 100_001)
+        check(facade.cachedResumeSeconds(id: "opaque-kid-episode", expected: kidResumeReader) == 3.001)
+        check(try await facade.resumeSeconds(id: "opaque-kid-episode", expected: kidResumeReader) == 3.001)
         let watchedMovie: VortxJSON = .object(["type": .string("mark_watched"), "metaId": .string("unsaved-movie"), "name": .string("Watched without saving"),
                                               "metadata": .object(["type": .string("movie")])])
         check(facade.dispatchForProfile(watchedMovie, profileID: "kid", expectedAccountGeneration: facade.accountGeneration)); await facade.settled()
@@ -409,8 +422,15 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         // Ctx add-on mutations use the exact kernel actions. Invalid new descriptors are rejected before
         // old membership is considered; replacement, order and removal are committed through one FIFO.
         let replacementURL = "http://127.0.0.1:\(port)/replacement/manifest.json"
-        let originalDescriptor: [String: Any] = ["transportUrl": addon.transportUrl, "manifest": manifestObject]
+        let originalDescriptor = try reviewed(addon.transportUrl)
         let replacementDescriptor: [String: Any] = ["transportUrl": replacementURL, "manifest": manifestObject]
+        let sharedReplacement: [String: Any] = ["action": "Ctx", "args": [
+            "action": "ReplaceAddonLocal", "args": ["old": originalDescriptor, "new": replacementDescriptor],
+        ]]
+        check(!facade.dispatch(data: try JSONSerialization.data(withJSONObject: sharedReplacement), field: "ctx"))
+        check(facade.lastFailure == "stale_or_invalid_addon_owner")
+        try dispatch(["action": "Vortx", "args": ["type": "switch_profile", "id": scope.ownerProfileID]], field: "native_state")
+        await facade.settled()
         let invalidReplacement: [String: Any] = ["action": "Ctx", "args": [
             "action": "ReplaceAddonLocal", "args": ["old": originalDescriptor,
                                                         "new": ["transportUrl": replacementURL, "manifest": ["id": "bad"]]],
@@ -421,8 +441,17 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": originalDescriptor, "new": replacementDescriptor]]], field: "ctx")
         await facade.settled()
         check(try field("ctx")["profile"]?["addons"]?.array?.map { $0["transportUrl"] } == [.string(replacementURL)])
-        try dispatch(["action": "Ctx", "args": ["action": "UninstallAddonLocal", "args": replacementDescriptor]], field: "ctx")
+        let reviewedReplacement = try reviewed(replacementURL)
+        let removalGeneration = facade.registryBinding!.generation
+        let staleRemoval: [String: Any] = ["action": "Ctx", "args": ["action": "UninstallAddonLocal",
+            "expectedRegistry": UUID().uuidString, "args": reviewedReplacement]]
+        check(!facade.dispatch(data: try JSONSerialization.data(withJSONObject: staleRemoval), field: "ctx"))
+        check(!facade.confirmsRemovedAddon(replacementURL, from: removalGeneration))
+        try dispatch(["action": "Ctx", "args": ["action": "UninstallAddonLocal",
+                      "expectedRegistry": removalGeneration.uuidString, "args": reviewedReplacement]], field: "ctx")
         await facade.settled()
+        check(facade.confirmsRemovedAddon(replacementURL, from: removalGeneration))
+        check(!facade.confirmsRemovedAddon(addon.transportUrl, from: removalGeneration))
         check(try field("ctx")["profile"]?["addons"] == .array([]))
         // Removed identities remain in CRDT order. A fresh install and replacement must use the
         // kernel's filtered-live ordering rather than reject that ordinary tombstone history.
@@ -430,7 +459,7 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         let laterDescriptor: [String: Any] = ["transportUrl": laterURL, "manifest": manifestObject]
         try dispatch(["action": "Ctx", "args": ["action": "InstallAddonLocal", "args": laterDescriptor]], field: "ctx")
         await facade.settled()
-        try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": laterDescriptor, "new": originalDescriptor]]], field: "ctx")
+        try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": try reviewed(laterURL), "new": originalDescriptor]]], field: "ctx")
         await facade.settled()
         check(try field("ctx")["profile"]?["addons"]?.array?.map { $0["transportUrl"] } == [.string(addon.transportUrl)])
         // Kernel keys scheme/host case-insensitively but preserves descriptor spelling. A disabled
@@ -442,14 +471,14 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         await facade.settled()
         let caseOnlyURL = "http://localhost:\(port)/uppercase/manifest.json"
         let caseOnlyDescriptor: [String: Any] = ["transportUrl": caseOnlyURL, "manifest": manifestObject]
-        try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": uppercaseDescriptor, "new": caseOnlyDescriptor]]], field: "ctx")
+        try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": try reviewed(uppercaseURL), "new": caseOnlyDescriptor]]], field: "ctx")
         await facade.settled()
         check(try field("ctx")["profile"]?["addons"]?.array?.map { $0["transportUrl"] } == [.string(addon.transportUrl), .string(caseOnlyURL)])
-        try dispatch(["action": "Vortx", "args": ["type": "patch_profile", "id": "kid",
+        try dispatch(["action": "Vortx", "args": ["type": "patch_profile", "id": scope.ownerProfileID,
                                                         "edits": [["field": "disabledAddons", "value": [caseOnlyURL]]]]], field: "native_state")
         await facade.settled()
         check(try field("ctx")["profile"]?["addons"]?.array?.map { $0["transportUrl"] } == [.string(addon.transportUrl)])
-        try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": caseOnlyDescriptor, "new": laterDescriptor]]], field: "ctx")
+        try dispatch(["action": "Ctx", "args": ["action": "ReplaceAddonLocal", "args": ["old": try reviewed(caseOnlyURL), "new": laterDescriptor]]], field: "ctx")
         await facade.settled()
         check(try field("ctx")["profile"]?["addons"]?.array?.map { $0["transportUrl"] } == [.string(addon.transportUrl), .string(laterURL)])
         let lastState = try await session.stateJSON()

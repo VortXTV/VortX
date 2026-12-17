@@ -4,9 +4,11 @@ import Foundation
 struct DownloadRecord: Equatable {
     let id = UUID()
     var remoteURL = ""
+    var isTorrent = false
     var heldForOwner: Bool?
     var macDownloadLocationID: UUID?
     var bytesDone: Int64 = 200
+    var hlsProgress: Double?
     var hlsRelativePath: String?
     let groupingKey: String
     let name: String
@@ -41,16 +43,26 @@ struct AVURLAsset {
 final class ButtonHost {
     struct Source {
         struct Lease { let isClosed: Bool }
-        struct Owner { let isCurrent: Bool }
-        let lease: Lease
+        struct Owner {
+            let isCurrent: Bool
+            func ownsPeer(_ url: URL) -> Bool { isCurrent }
+        }
+        let url: URL
+        let lease: Lease?
         let owner: Owner
     }
     static let nativeSourceMarker = "native"
+    static let peerSourceMarker = "peer"
     var store: ButtonHost { self }
     var current: DownloadRecord?
     var resumeData: [UUID: Data] = [:]
     var nativeSources: [UUID: Source] = [:]
     var attempts: [UUID] = []
+    var retirements: [UUID] = []
+    func peerReturn(for record: DownloadRecord) -> UUID? {
+        viewerMayTransfer && record.remoteURL == Self.peerSourceMarker && nativeSources[record.id] == nil ? record.id : nil
+    }
+    func failNativeSource(id: UUID) { retirements.append(id) }
     enum Mode { case byte, hls }
     struct AssetTask {
         enum State { case suspended, completed }
@@ -132,6 +144,10 @@ enum DownloadQueueActionTests {
         host.current = row
         host.perform(.resume, for: row)
         precondition(host.attempts == [row.id] && host.retryAction(for: row) == nil)
+        row.remoteURL = ButtonHost.peerSourceMarker
+        host.current = row
+        host.perform(.resume, for: row)
+        precondition(host.retirements == [row.id] && host.attempts == [row.id])
         print("PASS no stale, held or expired-source retry and one deliberate action")
         host.viewerMayTransfer = false
         row.remoteURL = "byte"
@@ -163,8 +179,23 @@ enum DownloadQueueActionTests {
         precondition(host.attempts.count == 1)
         host.assetTaskForRecord[row.id] = nil
         precondition(host.retryAction(for: row) == .start)
-        let failed = DownloadRecord(groupingKey: "series", name: "02", state: .failed)
+        row.hlsProgress = 0.25
+        host.current = row
+        guard host.retryAction(for: row) == .restart else {
+            print("FAIL time-only HLS progress loses the restart warning")
+            exit(1)
+        }
+        host.assetTaskForRecord[row.id] = .init(state: .suspended)
+        precondition(host.retryAction(for: row) == .resume)
+        host.assetTaskForRecord[row.id] = nil
+        var failed = DownloadRecord(groupingKey: "series", name: "02", state: .failed)
         precondition(host.retryAction(for: failed) == .restart)
+        failed.bytesDone = 0
+        failed.hlsProgress = 0.25
+        precondition(host.retryAction(for: failed) == .restart)
+        failed.hlsProgress = 0
+        precondition(host.retryAction(for: failed) == .retry)
+        print("PASS cold and suspended HLS retries retain time coverage warnings")
         #else
         guard host.retryAction(for: row) == nil else {
             print("FAIL unsupported HLS has a retry button")
@@ -245,6 +276,20 @@ enum DownloadQueueActionTests {
         precondition(root.contains("if readyOnly {\n                iconButton(\"play.fill\", \"Play\") { onPlay(record) }"))
         precondition(root.contains("if !readyOnly {\n                    MacDownloadFolderButton()"))
         let tv = try String(contentsOfFile: "app/SourcesTV/TVDownloadsView.swift", encoding: .utf8)
+        let storeSource = try String(contentsOfFile: "app/SourcesShared/DownloadStore.swift", encoding: .utf8)
+        let tvDetails = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
+        require([root, queue, tv].allSatisfy { $0.contains("manager.peerReturn(for: record)") },
+                "the expired peer action is missing from a download surface")
+        require(root.contains("case .peerSource(let selection): PeerDownloadDestination(selection: selection)") &&
+                queue.contains("NavigationLink(value: iOSLibraryView.LibraryRoute.peerSource(selection))") &&
+                tv.contains("PeerDownloadDestination(selection: selection)"), "a peer return bypasses the current navigation stack")
+        let destination = storeSource.components(separatedBy: "struct PeerDownloadDestination: View {").last ?? ""
+        require(destination.contains("manager.peerTitle(for: selection)") && destination.contains("selection.episodeIndex(") &&
+                destination.contains("CoreEpisodeStreams(") && destination.contains("iOSEpisodeStreams(") &&
+                destination.components(separatedBy: "keepsDownloadEpisode: true").count == 3 &&
+                destination.components(separatedBy: "suppressPreferenceAutoPlay: true").count >= 4 &&
+                tvDetails.contains("suppressPreferenceAutoPlay: suppressPreferenceAutoPlay || randomPlayIntent != nil"),
+                "a fresh selection could choose an unrelated episode or auto-play")
         require(tv.contains("Label(\"Unavailable\", systemImage: \"lock.fill\")") &&
                 tv.contains(".focused($retryFocus, equals: .unavailable(record.id))") &&
                 tv.contains("retryFocus = .unavailable(record.id)"), "revoking a focused retry can land on Delete")

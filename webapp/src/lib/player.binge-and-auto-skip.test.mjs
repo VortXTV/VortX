@@ -65,14 +65,27 @@ dom.document.documentElement.style = { setProperty() {}, removeProperty() {} };
 
 /** A <video> as the player and its controls read it: a real fake element (so querySelector finds it) with the
  *  media fields and methods they use. */
+const createdVideos = [];
 function videoElement() {
   const video = new dom.FakeElement("video");
+  createdVideos.push(video);
+  video.srcAssignments = 0;
+  Object.defineProperty(video, "src", {
+    get() { return this.getAttribute("src") ?? undefined; },
+    set(value) { this.srcAssignments++; this.setAttribute("src", value); },
+  });
   Object.assign(video, {
     currentTime: 0, duration: 1500, paused: true, ended: false, seeking: false, readyState: 4, muted: false, volume: 1,
     playbackRate: 1, textTracks: [], error: null, plays: 0,
     buffered: { length: 0, start: () => 0, end: () => 0 },
   });
-  video.play = function play() { this.paused = false; this.plays += 1; this.dispatchEvent(new FakeEvent("play")); return Promise.resolve(); };
+  video.play = function play() {
+    if (state.blockAutoplay && !this.muted) return Promise.reject(new Error("Autoplay blocked"));
+    this.paused = false;
+    this.plays += 1;
+    this.dispatchEvent(new FakeEvent("play"));
+    return Promise.resolve();
+  };
   video.pause = function pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new FakeEvent("pause")); };
   video.load = () => {};
   video.canPlayType = () => "";
@@ -87,6 +100,7 @@ state.host = host;
 
 const player = await import("./player.ts");
 const still = await import("./stillWatching.ts");
+const { editingKey } = await import("./playerSeek.ts");
 const { updateSettings } = await import("./settings.ts");
 
 // The app's own exits, wired as main.ts wires them at start up (so before any controls mount): the Back button
@@ -95,7 +109,7 @@ dom.document.body.addEventListener("click", (e) => {
   if (e.target instanceof HTMLElement && e.target.closest('[data-action="close-player"]')) player.close();
 });
 dom.document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && player.isPlayerOpen()) player.close();
+  if (e.key === "Escape" && !e.defaultPrevented && !editingKey(e) && player.isPlayerOpen()) player.close();
 });
 
 const $ = (id) => host.querySelector(`#${id}`);
@@ -108,11 +122,11 @@ const press = (key) => {
 };
 
 /** One episode, started the way Detail starts it. `next` stands in for Detail's playEpisodeById. */
-async function playEpisode(name, { next, segments, fallbacks, continuity, sourceFacts, seriesId = "tt0000001" } = {}) {
+async function playEpisode(name, { next, segments, skipTimingPending, fallbacks, continuity, sourceFacts, seriesId = "tt0000001" } = {}) {
   await player.play(`https://media.test/${name}.mp4`, `Show · ${name}`, {
     item: { id: seriesId, type: "series", name: "Show", resumeId: name },
     onNextEpisode: next,
-    skipSegments: segments,
+    skipSegments: segments, skipTimingPending,
     fallbacks, continuity, sourceFacts,
   });
   const v = video();
@@ -144,9 +158,73 @@ beforeEach(() => {
   if (player.isPlayerOpen()) player.close();
   timers = new Map();
   state.viewer = "A";
+  state.blockAutoplay = false;
   state.progress = [];
   still.resetBingeStreak();
   updateSettings({ stillWatchingPrompt: true, stillWatchingAfterEpisodes: 4, autoSkipDelaySeconds: 5 });
+});
+
+test("ordinary early EOF and an unsettled seek cannot finish the episode", async () => {
+  let advances = 0;
+  const v = await playEpisode("Clock", { next: () => advances++ });
+  v.ended = true;
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+  v.ended = false;
+  v.seeking = true;
+  atCredits(v, 1440);
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+  v.seeking = false;
+  v.error = { code: 3 };
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+  v.error = null;
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 1, progress: [["Clock", 1500]] });
+});
+
+test("the last timeupdate and duplicate EOF finish once, then a replay can save a new point", async () => {
+  let advances = 0;
+  const v = await playEpisode("Replay", { next: () => advances++ });
+  atCredits(v, 1440);
+  assert.deepEqual(state.progress, [], "a sample near the end is not proof it ended");
+  end(v);
+  end(v);
+  assert.deepEqual(state.progress, [["Replay", 1500]]);
+  v.ended = false;
+  v.currentTime = 100;
+  v.dispatchEvent(new FakeEvent("playing"));
+  atCredits(v, 600);
+  assert.deepEqual(state.progress, [["Replay", 1500], ["Replay", 600]]);
+  end(v);
+  assert.deepEqual(state.progress.at(-1), ["Replay", 1500]);
+  assert.equal(advances, 1, "replaying the same video cannot queue a second Next");
+});
+
+test("Back keeps a settled credits finish, never an early EOF or unpresented seek", async () => {
+  for (const mode of ["seen", "buffering", "seeking", "truncated", "error"]) {
+    state.progress = [];
+    const v = await playEpisode(mode);
+    v.readyState = mode === "buffering" ? 1 : 4;
+    atCredits(v, 1440);
+    if (mode === "seeking") v.seeking = true;
+    if (mode === "truncated") { v.ended = true; v.dispatchEvent(new FakeEvent("ended")); }
+    if (mode === "error") v.error = { code: 2 };
+    player.close();
+    assert.deepEqual(state.progress, mode === "seen" ? [["seen", 1440]] : []);
+  }
+});
+
+test("an ended event alone cannot prove an invalid or unfinished clock", async () => {
+  let advances = 0;
+  const v = await playEpisode("Rejected", { next: () => advances++ });
+  for (const [time, duration, ended] of [[NaN, 1500, true], [0, 0, true], [1500, Infinity, true],
+    [1500, 1500, false], [1510, 1500, true], [1498, 1500, true]]) {
+    Object.assign(v, { currentTime: time, duration, ended });
+    v.dispatchEvent(new FakeEvent("ended"));
+  }
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
 });
 
 // ---- Stay here ----
@@ -535,6 +613,27 @@ async function intoIntro(options = {}) {
   return v;
 }
 
+for (const kind of ["intro", "recap", "credits", "preview"]) {
+  for (const delay of [0, 5]) {
+    test("the same prominent Skip action works for " + kind + (delay ? " during countdown" : " manually"), async () => {
+      updateSettings({ autoSkipDelaySeconds: delay });
+      const late = kind === "credits" || kind === "preview";
+      const segment = { kind, start: late ? 1300 : 30, end: late ? 1360 : 90 };
+      const v = await playEpisode("Skip-" + kind, { segments: [segment] });
+      v.paused = false;
+      v.currentTime = segment.start + 10;
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      const skip = $("pl-skipseg");
+      assert.equal(skip.hidden, false);
+      assert.ok(skip.classList.contains("pl-skipseg"));
+      assert.equal(skip.textContent, "Skip " + kind[0].toUpperCase() + kind.slice(1) + (delay ? " in 5s" : ""));
+      assert.equal($("pl-skipseg-cancel").hidden, !delay);
+      skip.click();
+      assert.equal(v.currentTime, segment.end);
+    });
+  }
+}
+
 test("a countdown runs on real playback only, shows its cancel button, then skips to the end of the intro", async () => {
   const v = await intoIntro();
   assert.equal($("pl-skipseg").hidden, false);
@@ -831,6 +930,12 @@ test("a stale owner or replacement source cannot receive a pending key or the ol
   current = false;
   fire(200);
   assert.deepEqual(first, []);
+  const before = [old.paused, old.muted, old.volume];
+  for (const event of [keydown("л", { code: "KeyK" }), keydown("m"), keydown("ArrowDown")]) {
+    document.body.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false, "a retired owner cannot claim playback shortcuts");
+  }
+  assert.deepEqual([old.paused, old.muted, old.volume], before);
   current = true;
   const rail = $("pl-seek");
   movePointer("pointerdown", 30);
@@ -1057,4 +1162,597 @@ test("Stay itself cancels Next even with an overlapping preview countdown", asyn
   assert.equal($("pl-skipseg-cancel").hidden, false);
   end(v);
   assert.equal(advances, 0);
+});
+
+test("a seek keeps its physical key and original direction across layouts, then retires at source change", async () => {
+  const writes = watchSeeks(await playEpisode("keyboard"));
+  const down = (key, code, repeat = false) => document.body.dispatchEvent(keydown(key, { code, repeat }));
+  const up = (key, code) => document.body.dispatchEvent(new FakeEvent("keyup", { key, code, bubbles: true }));
+  down("о", "KeyJ");
+  down("l", "KeyJ", true);
+  up("о", "KeyL");
+  assert.equal(waiting(200), 0);
+  assert.deepEqual(writes, [], "same label on a different key is unrelated");
+  up("x", "KeyJ");
+  assert.deepEqual(writes, [580]);
+  down("д", "KeyL");
+  up("д", "Unidentified");
+  fire(200);
+  assert.deepEqual(writes, [580, 590]);
+  down("j", "KeyL");
+  up("l", "KeyL");
+  fire(200);
+  assert.deepEqual(writes, [580, 590, 580], "Latin remapping wins on press");
+  down("д", "KeyL");
+  const replacement = watchSeeks(await playEpisode("keyboard-replacement"));
+  down("l", "KeyL", true);
+  up("l", "KeyL");
+  assert.equal(waiting(200), 0);
+  assert.deepEqual(replacement, []);
+  assert.deepEqual(writes, [580, 590, 580]);
+});
+
+test("player shortcuts work on non-Latin layouts without taking keys from an editor or composition", async () => {
+  const video = await playEpisode("typing");
+  const pause = (key = "л", init = {}) => {
+    const event = keydown(key, { code: "KeyK", ...init });
+    document.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(pause(), true);
+  assert.equal(video.paused, true);
+  assert.equal(pause("л", { repeat: true }), false);
+  for (const key of ["x", "é", "Dead", "Process", "Enter"]) assert.equal(pause(key), false, key);
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { metaKey: true }, { ctrlKey: true },
+    { altKey: true }, { shiftKey: true }, { code: "" }]) assert.equal(pause("л", init), false);
+  const editor = document.createElement("div");
+  editor.setAttribute("role", "textbox");
+  document.body.appendChild(editor);
+  const child = document.createElement("span");
+  editor.appendChild(child);
+  child.focus();
+  try {
+    assert.equal(pause("k"), false, "retargeted event with an editor focused");
+    const key = keydown("k");
+    child.dispatchEvent(key);
+    assert.equal(key.defaultPrevented, false);
+    assert.equal(video.paused, true);
+  } finally {
+    child.blur();
+    editor.remove();
+  }
+  assert.equal(pause("k", { code: "" }), true);
+  assert.equal(video.paused, false);
+});
+
+test("Escape reaches an editor without dismissing the open player menu or closing playback", async () => {
+  await playEpisode("editor");
+  $("pl-settings-btn").click();
+  const menu = host.querySelector(".pl-menu:not([hidden])");
+  assert.ok(menu);
+  const editor = document.createElement("textarea");
+  document.body.appendChild(editor);
+  let received = 0;
+  editor.addEventListener("keydown", () => { received++; });
+  editor.focus();
+  try {
+    editor.dispatchEvent(keydown("Escape"));
+    assert.equal(received, 1);
+    assert.equal(menu.hidden, false);
+    assert.equal(player.isPlayerOpen(), true);
+  } finally {
+    editor.blur();
+    editor.remove();
+  }
+  document.body.dispatchEvent(keydown("Escape", { keyCode: 229 }));
+  assert.equal(menu.hidden, false);
+  assert.equal(player.isPlayerOpen(), true);
+});
+
+for (const replacement of [false, true]) {
+  test("close unloads the actual direct video after its host is " + (replacement ? "replaced" : "removed"), async () => {
+    const media = await playEpisode("detached");
+    const calls = [];
+    media.pause = () => { media.paused = true; calls.push("pause"); };
+    media.removeAttribute = name => { if (name === "src") calls.push("clear"); };
+    media.load = () => { calls.push("unload"); };
+    const replacementHost = document.createElement("div");
+    const other = videoElement();
+    other.pause = () => calls.push("other");
+    replacementHost.appendChild(other);
+    host.remove();
+    state.host = replacement ? replacementHost : null;
+    try {
+      player.close();
+      assert.deepEqual(calls, ["pause", "clear", "unload"]);
+      assert.equal(replacementHost.querySelector("video"), other, "replacement video stays mounted");
+      assert.equal(replacementHost.classList.contains("hidden"), false);
+      media.dispatchEvent(new FakeEvent("timeupdate"));
+      media.dispatchEvent(new FakeEvent("ended"));
+      assert.deepEqual(state.progress, []);
+    } finally {
+      state.host = host;
+      host.innerHTML = "";
+      document.body.appendChild(host);
+      player.close();
+    }
+  });
+}
+
+test("events queued by the previous video cannot repaint its replacement or a closed player", async () => {
+  const retired = await playEpisode("first");
+  const active = await playEpisode("second");
+  active.currentTime = 100;
+  active.dispatchEvent(new FakeEvent("timeupdate"));
+  const snapshot = () => [$("pl-cur").textContent, $("pl-play").getAttribute("aria-label"), $("pl-vol").value];
+  const before = snapshot();
+  const late = () => {
+    for (const type of ["timeupdate", "progress", "durationchange", "pause", "play", "playing", "seeked",
+      "ratechange", "volumechange", "loadedmetadata", "seeking", "ended"]) retired.dispatchEvent(new FakeEvent(type));
+  };
+  retired.volume = 0;
+  late();
+  assert.deepEqual(snapshot(), before);
+  assert.ok(state.progress.every(([id]) => id === "second"));
+  player.close();
+  assert.doesNotThrow(late);
+});
+
+for (const cause of ["error", "silent", "viewer", "video"]) {
+  test("a retired source cannot start a fallback on " + cause, async () => {
+    const v = await playEpisode("A", { fallbacks: ["https://media.test/A.mp4", "https://media.test/B.mp4"] });
+    if (cause === "silent") {
+      v.webkitAudioDecodedByteCount = 0;
+      v.dispatchEvent(new FakeEvent("playing"));
+      v.currentTime += 2;
+    }
+    if (cause === "viewer") state.viewer = "B";
+    else if (cause === "video") v.remove();
+    else state.host = null;
+    try {
+      if (cause === "silent") fire(3000);
+      else v.dispatchEvent(new FakeEvent("error"));
+      assert.equal(video() === (cause === "video" ? null : v), true, "fallback stayed closed");
+    } finally {
+      state.host = host;
+      state.viewer = "A";
+      player.close();
+    }
+  });
+}
+
+test("a failure handler that starts a new play cannot also advance that new source", async () => {
+  let next;
+  await player.play("https://media.test/A.mp4", "A", {
+    onSourceOutcome() {
+      next = playEpisode("C", { fallbacks: ["https://media.test/C.mp4", "https://media.test/D.mp4"] });
+    },
+  });
+  video().dispatchEvent(new FakeEvent("error"));
+  await next;
+  assert.equal(video().src, "https://media.test/C.mp4");
+});
+
+test("a removed video cannot finish its episode, write progress or use Next before close", async () => {
+  let advances = 0;
+  const v = await playEpisode("A", { next: () => advances++ });
+  v.remove();
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+});
+
+test("the old video cannot measure the first picture or receive shortcuts after child replacement", async () => {
+  let measured = 0, advances = 0;
+  const v = await playEpisode("A", {
+    next: () => advances++,
+    continuity: { current: () => true, automatic: () => true, measured: () => measured++ },
+  });
+  v.remove();
+  host.appendChild(videoElement());
+  Object.assign(v, { videoWidth: 1920, videoHeight: 1080 });
+  v.dispatchEvent(new FakeEvent("playing"));
+  press("n");
+  assert.deepEqual({ measured, advances }, { measured: 0, advances: 0 });
+});
+
+for (const change of ["viewer", "selection", "video", "none"]) {
+  test("Next preparation requires a current picture and viewer after change to " + change, async () => {
+    let prepared = 0, selected = true;
+    await player.play("https://media.test/A.mp4", "A", {
+      item: { id: "show", type: "series", name: "Show", resumeId: "A" },
+      continuity: { current: () => selected, automatic: () => true, measured() {} },
+      onPrepareNextEpisode: () => prepared++,
+    });
+    const v = video();
+    if (change === "viewer") state.viewer = "B";
+    if (change === "selection") selected = false;
+    if (change === "video") v.remove();
+    for (const position of [800, 810, 1499, 1500]) atCredits(v, position);
+    assert.equal(prepared, change === "none" ? 2 : 0);
+  });
+}
+
+for (const removed of ["host", "video"]) {
+  test("Continue checks the original " + removed + " again after the end prompt opens", async () => {
+    updateSettings({ stillWatchingAfterEpisodes: 2 });
+    const asked = await bingeRun(2);
+    end();
+    assert.equal(dialog().hidden, false);
+    if (removed === "host") state.host = null;
+    else video().remove();
+    try {
+      $("pl-still-go").click();
+      assert.equal(asked.count, 1);
+    } finally {
+      state.host = host;
+      player.close();
+    }
+  });
+}
+
+for (const change of ["host", "viewer", "selection", "video", "none"]) {
+  test("a fallback rechecks its owner before metadata and the switch notice after change to " + change, async () => {
+    const fallbacks = ["https://media.test/A.mp4", "https://media.test/B.mp4"];
+    let selected = true, choices = 0;
+    const first = await playEpisode("A", {
+      fallbacks,
+      sourceFacts: new Map(fallbacks.map(url => [url, { resolution: 1080, p2p: false }])),
+      continuity: change === "viewer" ? undefined : {
+        current: () => selected, automatic: () => true, measured() {}, choose: () => choices++,
+      },
+    });
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080, paused: false });
+    first.dispatchEvent(new FakeEvent("playing"));
+    first.dispatchEvent(new FakeEvent("error"));
+    const fallback = video();
+    assert.notEqual(fallback, first);
+    if (change === "host") {
+      state.host = document.createElement("div");
+      fallback.duration = 601; // A live guarded fallback would reopen Sources here.
+    }
+    if (change === "viewer") state.viewer = "B";
+    if (change === "selection") selected = false;
+    if (change === "video") fallback.remove();
+    try {
+      fallback.dispatchEvent(new FakeEvent("loadedmetadata"));
+      await Promise.resolve();
+      const notice = host.querySelector(".pl-flash");
+      assert.deepEqual([choices, fallback.currentTime, !!notice], change === "none" ? [0, 600, true] : [0, 0, false]);
+    } finally {
+      state.host = host;
+      state.viewer = "A";
+      player.close();
+    }
+  });
+}
+
+for (const removed of [true, false]) {
+  test("the first key restores autoplay audio only for the mounted video, removed " + removed, async () => {
+    state.blockAutoplay = true;
+    const v = await playEpisode("A");
+    assert.equal(v.muted, true);
+    if (removed) v.remove();
+    press("z");
+    assert.equal(v.muted, removed);
+  });
+}
+
+for (const change of ["viewer", "selection", "video", "host"]) {
+  test("idle Continue cannot restart the old video after a change of " + change, async () => {
+    let selected = true;
+    const v = await playEpisode("Idle", { continuity: { current: () => selected, automatic: () => true, measured() {} } });
+    now += 4 * HOUR;
+    fire(still.STILL_WATCHING_POLL_MS);
+    assert.equal(dialog().hidden, false);
+    assert.equal(v.paused, true);
+    const before = v.plays;
+    if (change === "viewer") state.viewer = "B";
+    if (change === "selection") selected = false;
+    if (change === "video") v.remove();
+    if (change === "host") state.host = null;
+    try {
+      $("pl-still-go").click();
+      assert.equal(v.plays, before);
+    } finally {
+      state.host = host;
+      player.close();
+    }
+  });
+}
+
+test("stale player buttons cannot restart, unmute or seek a removed video", async () => {
+  state.blockAutoplay = true;
+  const v = await intoIntro();
+  v.pause();
+  v.remove();
+  for (const id of ["pl-unmute", "pl-play", "pl-skipseg", "pl-ff"]) $(id).click();
+  assert.deepEqual([v.paused, v.muted, v.currentTime], [true, true, 40]);
+});
+
+for (const change of ["video", "viewer"]) {
+  test("time updates cannot finish the automatic skip countdown after changing " + change, async () => {
+    const v = await intoIntro();
+    if (change === "video") v.remove();
+    else state.viewer = "B";
+    playFor(5, v);
+    assert.equal(v.currentTime, 45);
+  });
+}
+
+test("idle Continue can resume the same video over its subtitle menu", async () => {
+  const v = await playEpisode("Idle");
+  assert.equal(player.handlePlayerGamepad({ action: "tracks" }), true);
+  now += 4 * HOUR;
+  fire(still.STILL_WATCHING_POLL_MS);
+  assert.equal(v.paused, true);
+  $("pl-still-go").click();
+  assert.equal(v.paused, false);
+  assert.equal($("pl-menu-subs").hidden, false);
+});
+
+test("a mounted story holds Up Next and the finish threshold, then genuine EOF still advances", async () => {
+  let next = 0;
+  const v = await playEpisode("Story", { next: () => next++ });
+  v.paused = false;
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline({
+    outro: { start_ms: 1410000, end_ms: 1500000 }, post_credit: { start_ms: 1460125, end_ms: null },
+  }));
+  atCredits(v, 1428);
+  playFor(6);
+  assert.equal(v.currentTime, 1434, "an unverified provider cannot automate a seek");
+  assert.equal($("pl-skipseg").textContent, "Skip Credits");
+  assert.equal($("pl-stay").hidden, true);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1460.125, "manual action stops at the story");
+  atCredits(v, 1495);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.deepEqual(state.progress, []);
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(next, 0, "a truncated signal before the story ends cannot launch the next episode");
+  assert.deepEqual(state.progress, []);
+  end(v);
+  assert.equal(next, 1);
+  assert.deepEqual(state.progress, [["Story", 1500]]);
+});
+
+test("a chapter protects this source only and a late title lookup cannot replace a fallback", async () => {
+  const v = await playEpisode("Story", { next() {}, fallbacks: ["https://media.test/Story.mp4", "https://media.test/other.mp4"] });
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "End credits", startTime: 1310, endTime: 1500 },
+    { text: "Mid-credits scene", startTime: 1450, endTime: 1496 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  v.paused = false;
+  atCredits(v, 1400);
+  playFor(6);
+  assert.equal(v.currentTime, 1451, "verified chapter still counts down to the safe boundary");
+  assert.equal($("pl-stay").hidden, true);
+  atCredits(v, 1496);
+  assert.equal($("pl-stay").hidden, false);
+  const token = player.currentPlayToken();
+  v.dispatchEvent(new FakeEvent("error"));
+  assert.notEqual(v, video());
+  player.setSkipSegments(token, normaliseSkipTimeline({ outro: { start_ms: 1300000, end_ms: 1500000 } }));
+  atCredits(video(), 1410);
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
+test("opening a file near the end waits for story timing before spending automatic credits", async () => {
+  const v = await playEpisode("Near", { next() {}, skipTimingPending: true });
+  v.paused = false;
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Credits", startTime: 1410, endTime: 1500 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 1428);
+  playFor(6);
+  assert.equal(v.currentTime, 1434);
+  assert.equal($("pl-skipseg").textContent, "Skip Credits");
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline({
+    post_credit: { start_ms: 1465000, end_ms: 1500000 },
+  }));
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1465);
+});
+
+test("credits cannot cross a chapter added to the same track, even without track or duration events", async () => {
+  for (const change of ["append", "enable", "replace"]) {
+    const v = await playEpisode("Late " + change, { next() {} });
+    const chapter = { text: "Stinger", startTime: 1465, endTime: 1498 };
+    const credits = { kind: "chapters", mode: "hidden", cues: [
+      { text: "Credits", startTime: 1350, endTime: 1500 },
+    ] };
+    const scenes = { kind: "chapters", mode: change === "enable" ? "disabled" : "hidden",
+      cues: change === "append" ? [] : [{ ...chapter, text: change === "enable" ? "Stinger" : "Scene" }] };
+    v.textTracks = [credits, scenes];
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    v.paused = false;
+    atCredits(v, 1400);
+    playFor(4);
+    if (change === "enable") scenes.mode = "hidden";
+    else if (change === "replace") scenes.cues[0].text = "Stinger";
+    else scenes.cues.push(chapter);
+    playFor(7);
+    assert.ok(v.currentTime >= 1465 && v.currentTime < 1498, change + " still reaches the story");
+    assert.equal($("pl-stay").hidden, true);
+  }
+});
+
+test("a button press and an early EOF both ask for the current chapter boundary", async () => {
+  let next = 0;
+  const v = await playEpisode("Late manual", { next: () => next++ });
+  const cues = [{ text: "Credits", startTime: 1350, endTime: 1500 }];
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  v.paused = false;
+  atCredits(v, 1400);
+  assert.equal($("pl-skipseg").hidden, false);
+  cues.push({ text: "Stinger", startTime: 1465, endTime: 1475 });
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1465);
+  v.currentTime = 1485;
+  cues[1].endTime = 1498;
+  v.ended = true;
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(next, 0);
+  assert.deepEqual(state.progress, [["Late manual", 1400]], "only the earlier resume point was saved");
+  end(v);
+  assert.equal(next, 1);
+  assert.deepEqual(state.progress, [["Late manual", 1400], ["Late manual", 1500]]);
+});
+
+const warmURL = "https://media.test/second.mp4";
+const secondItem = { id: "tt0001", type: "series", name: "Show", resumeId: "two" };
+const warmed = () => createdVideos.find(v => v.src === warmURL);
+const waitOffer = () => new Promise(resolve => setImmediate(resolve));
+async function warmPlay(offer, onNextEpisode = () => {}) {
+  createdVideos.length = 0;
+  await player.play("https://media.test/one.mp4", "First", {
+    item: { ...secondItem, resumeId: "one" }, onNextEpisode, onPreloadNextEpisode: offer,
+  });
+  const first = video();
+  first.videoHeight = 1080;
+  first.videoWidth = 1920;
+  first.buffered = { length: 1, start: () => 0, end: () => 1480 };
+  first.dispatchEvent(new FakeEvent("playing"));
+  return first;
+}
+function clockTick(v, position) {
+  v.currentTime = position;
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+}
+
+test("the player opens one silent detached video and adopts that element without another src assignment", async () => {
+  const row = {};
+  let asks = 0;
+  const v = await warmPlay(async () => {
+    asks++;
+    return { url: warmURL, episodeId: "two", row, retained: () => true, current: () => true };
+  });
+  clockTick(v, 1139);
+  assert.equal(asks, 0);
+  v.seeking = true;
+  clockTick(v, 1140);
+  v.seeking = false;
+  v.paused = true;
+  clockTick(v, 1140);
+  v.paused = false;
+  v.buffered.end = () => 1141;
+  clockTick(v, 1140);
+  assert.equal(asks, 0, "foreground playback has priority");
+  v.buffered.end = () => 1480;
+  clockTick(v, 1140);
+  clockTick(v, 1141);
+  await waitOffer();
+  const warm = warmed();
+  assert.ok(warm);
+  assert.equal(asks, 1);
+  assert.equal(video(), v);
+  assert.equal(warm.preload, "auto");
+  assert.equal(warm.plays, 0);
+  assert.ok(!warm.isConnected && !warm.autoplay);
+  assert.equal(warm.paused, true);
+  assert.equal(warm.srcAssignments, 1);
+  warm.dispatchEvent(new FakeEvent("loadedmetadata"));
+  warm.dispatchEvent(new FakeEvent("timeupdate"));
+  clockTick(v, 1410);
+  assert.equal(asks, 1);
+  assert.ok(state.progress.every(([id]) => id === "one"));
+  await player.play(warmURL, "Second", { item: secondItem, preloadedRow: row });
+  assert.equal(video(), warm);
+  assert.equal(warm.srcAssignments, 1);
+  assert.equal(warm.plays, 1);
+  assert.equal(warm.muted, false);
+});
+
+for (const first of ["end", "Next"]) {
+  test(first + " followed by the other action adopts the prepared episode once", async () => {
+    const row = {};
+    let requests = 0, advances = 0;
+    const old = await warmPlay(async () => {
+      requests++;
+      return { url: warmURL, episodeId: "two", row, retained: () => true, current: () => true };
+    }, () => advances++);
+    clockTick(old, 1140);
+    await waitOffer();
+    const warm = warmed(), next = $("pl-next");
+    assert.ok(warm);
+    if (first === "end") end(old);
+    else next.click();
+    assert.equal(advances, 1);
+    now += 99;
+    next.click();
+    end(old);
+    next.click();
+    assert.equal(advances, 1, "a pending choice owns this transition");
+    let later = 0;
+    await player.play(warmURL, "Second", { item: secondItem, preloadedRow: row, onNextEpisode: () => later++ });
+    next.click();
+    end(old);
+    assert.equal(advances, 1);
+    assert.equal(later, 0);
+    assert.equal(video(), warm);
+    assert.equal(requests, 1);
+    assert.equal(warm.srcAssignments, 1);
+    assert.equal(warm.plays, 1);
+    $("pl-next").click();
+    assert.equal(later, 1, "the new episode can still advance");
+  });
+}
+
+test("a retired or mismatched media request is torn down even if the URL is identical", async () => {
+  for (const reason of ["account", "row", "episode", "revoked", "error", "encrypted", "rewind", "closed", "late"]) {
+    const row = {};
+    let valid = true;
+    let resolve;
+    const request = new Promise(done => { resolve = done; });
+    const v = await warmPlay(() => request);
+    clockTick(v, 1140);
+    if (reason === "late") player.close();
+    resolve({ url: warmURL, episodeId: "two", row, retained: () => valid, current: () => valid });
+    await waitOffer();
+    if (reason === "late") {
+      assert.equal(warmed(), undefined);
+      continue;
+    }
+    const warm = warmed();
+    assert.ok(warm, reason);
+    if (reason === "account") state.viewer += "x";
+    if (reason === "revoked") valid = false;
+    if (reason === "error" || reason === "encrypted") warm.dispatchEvent(new FakeEvent(reason));
+    if (reason === "rewind") clockTick(v, 500);
+    if (reason === "closed") player.close();
+    await player.play(warmURL, "Second", {
+      item: { ...secondItem, resumeId: reason === "episode" ? "other" : "two" },
+      preloadedRow: reason === "row" ? {} : row,
+    });
+    assert.notEqual(video(), warm, reason);
+    assert.equal(warm.plays, 0);
+    assert.equal(warm.src, undefined, reason);
+  }
+});
+
+test("retiring a prepared source unloads the paused element before any further play", async () => {
+  for (const event of ["vortx:addons-changed", "vortx:profile-changed", "vortx:account-sync-changed", "storage", "tick"]) {
+    let valid = true;
+    const v = await warmPlay(async () => ({
+      url: warmURL, episodeId: "two", row: {}, current: () => valid, retained: () => valid,
+    }));
+    clockTick(v, 1140);
+    await waitOffer();
+    const warm = warmed();
+    assert.ok(warm);
+    v.pause();
+    valid = false;
+    if (event === "tick") clockTick(v, 1141);
+    else window.dispatchEvent(new Event(event));
+    assert.equal(warm.src, undefined, event);
+    assert.equal(warm.plays, 0);
+    assert.equal(video(), v);
+    player.close();
+  }
 });

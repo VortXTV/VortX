@@ -37,6 +37,29 @@ enum ReleaseAgendaTests {
         let changed = Row(id: "one", date: spring.addingTimeInterval(3600))
         let second = Row(id: "two", date: spring.addingTimeInterval(60))
         let expired = Row(id: "three", date: now)
+        let released = [old, second, expired]
+        let members = [["series", "one"], ["movie", "two"], ["movie", "three"]]
+        let off = ReleaseAgenda.LibraryFilter()
+        let on = ReleaseAgenda.LibraryFilter(library: members, enabled: true)
+        check(!off.enabled && on.enabled, "saved-only releases are opt-in")
+        check(off.visible(released, type: "series", by: \.date, now: now) == [old, second],
+              "watchlist and SIMKL results remain available by default")
+        check(on.visible(released, type: "series", by: \.date, now: now) == [old],
+              "episode cards use saved series identities and exclude colliding movie identifiers")
+        check(on.visible(released, type: "movie", by: \.date, now: now) == [second],
+              "saved movies exclude both external titles and expired dates")
+        let empty = ReleaseAgenda.LibraryFilter(library: [], enabled: true)
+        check(empty.visible(released, type: "series", by: \.date, now: now).isEmpty,
+              "a new empty profile cannot reuse another profile's matches")
+        let changedLibrary = ReleaseAgenda.LibraryFilter(
+            library: [["series", "two"], ["movie", "one"], ["movie", "three"]], enabled: true)
+        check(changedLibrary.visible(released, type: "series", by: \.date, now: now) == [second],
+              "replacing the active membership updates the rail even at the same count")
+        check(off.visible(released, type: "movie", by: \.date, now: now) == [old, second],
+              "removing the filter restores the original pool in order without refetching")
+        check(ReleaseAgenda.libraryKey("one") == "vortx.releaseLibrary.one"
+              && ReleaseAgenda.libraryKey("one") != ReleaseAgenda.libraryKey("two"),
+              "the existing account and profile key remains isolated")
         func merge(_ fresh: [Row], unavailable: Set<String>) -> [Row] {
             ReleaseAgenda.merged(fresh, cached: [old, second, expired], unavailable: unavailable, by: \.date, now: now)
         }

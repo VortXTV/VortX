@@ -98,6 +98,7 @@ import com.vortx.android.party.WatchPartyClientSession.UiState.Phase
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.LocalVortXColors
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.theme.rememberGlassOpaque
@@ -128,9 +129,10 @@ internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifi
         else if (compact) " · ${state.members}" else " · ${state.members} joined"
     Button(
         onClick = open,
+        elevation = ButtonDefaults.elevatedButtonElevation(),
         colors = ButtonDefaults.buttonColors(
-            containerColor = VortXTheme.colors.control,
-            disabledContainerColor = VortXTheme.colors.control,
+            containerColor = VortXTheme.colors.artworkFill(),
+            disabledContainerColor = VortXTheme.colors.artworkFill(),
             contentColor = Color.White,
         ),
         border = if (focused) BorderStroke(3.dp, Color.White) else BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
@@ -886,7 +888,10 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
                         if (deciding) {
                             Text(checkNotNull(view.code), style = MaterialTheme.typography.headlineMedium)
                             Text("Only approve if you see these digits on your phone. The phone can read and send new chat messages.")
-                            if (view.host && session.canControlPhone()) Text("Controls let this phone play, pause or skip during this party, including future episodes. Controls wait while you browse.")
+                            if (view.host && session.canControlPhone()) {
+                                Text(if (view.television) "This phone can see playback time, play, pause, skip and change TV audio and subtitles during this party, including future episodes. Controls wait while you browse."
+                                    else "Controls let this phone play, pause or skip during this party, including future episodes. Controls wait while you browse.")
+                            }
                             Text("${view.secondsLeft} seconds left.")
                             GlassButton(onClick = { session.approvePhone(view.ticket, controls = false) },
                                 modifier = Modifier.fillMaxWidth()) { Text(if (view.host) "Chat only" else "Allow chat") }

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.net.URI
+import java.util.UUID
 
 /**
  * What the on-device engine remembers about one link or post (`POST /nzb/outcomes`). A dead verdict comes only
@@ -56,16 +57,13 @@ internal fun interface UsenetOutcomeEngine {
 
 /** Ties the engine's release outcomes to this device's release memory. Mirrors the Apple `UsenetReleaseOutcomes`. */
 internal object UsenetReleaseOutcomes {
-    /**
-     * The memory's reading of one engine answer, link by link. Dead comes only from the link's own entry; played
-     * from the link or from its post, since played stands for the whole post; a dead hint, a known link or no
-     * entry carries no verdict.
-     */
+    /** Dead must be direct. Only an unknown link in legacy mode can inherit a positive from its post. */
     fun engineAnswers(
         urls: List<String>,
         knownPostHashes: List<String?>,
         outcomes: ReleaseOutcomes,
         postHashes: List<String>,
+        releaseOutcomes: Boolean = false,
     ): List<UsenetReleaseMemory.EngineAnswer> {
         val posts = postHashes.withIndex()
             .mapNotNull { (index, hash) -> outcomes.posts.getOrNull(index)?.let { hash to it } }
@@ -79,7 +77,7 @@ internal object UsenetReleaseOutcomes {
                     UsenetReleaseMemory.EngineAnswer(url, link.postHash, UsenetReleaseMemory.Verdict.DEAD, link.at, link.expires)
                 link is ReleaseOutcome.Played ->
                     UsenetReleaseMemory.EngineAnswer(url, link.postHash, UsenetReleaseMemory.Verdict.PLAYED, link.at, link.expires)
-                post is ReleaseOutcome.Played ->
+                !releaseOutcomes && link == null && post is ReleaseOutcome.Played ->
                     UsenetReleaseMemory.EngineAnswer(url, post.postHash, UsenetReleaseMemory.Verdict.PLAYED, post.at, post.expires)
                 else -> UsenetReleaseMemory.EngineAnswer(url, hash, null, 0, 0)
             }
@@ -122,8 +120,6 @@ internal class UsenetOutcomeLookups(
     private var generation = 0L
     /** Link digests asked (or being asked) for the current list. */
     private val asked = HashSet<String>()
-    /** Link digests in a lookup that has not finished. */
-    private val pending = HashSet<String>()
     private var notAdvertised = false
 
     /** Ask about the links of [list] not asked yet for it, or that a play attempt may have changed. */
@@ -132,9 +128,8 @@ internal class UsenetOutcomeLookups(
         if (protectedRuntime != null && session?.readable() != true) return null
         val generation = memory.engineGeneration
         val stale = memory.staleEngineLinks()
-        val wanted = ArrayList<String>()
-        val keys = ArrayList<String>()
-        synchronized(lock) {
+        val candidates = UsenetReleaseOutcomes.lookupLinks(urls).associateBy(UsenetReleaseMemory::linkKey)
+        val keys = synchronized(lock) {
             if (list != this.list || generation != this.generation) {
                 this.list = list
                 this.generation = generation
@@ -142,23 +137,20 @@ internal class UsenetOutcomeLookups(
                 notAdvertised = false
             }
             if (notAdvertised) return null
-            for (url in UsenetReleaseOutcomes.lookupLinks(urls)) {
-                val key = UsenetReleaseMemory.linkKey(url)
-                if (key in pending || key in keys || (key in asked && key !in stale)) continue
-                wanted += url
-                keys += key
-            }
-            if (wanted.isEmpty()) return null
-            asked += keys
-            pending += keys
+            candidates.keys.filterTo(linkedSetOf()) { it !in asked || it in stale }
         }
+        if (keys.isEmpty()) return null
+        val id = UUID.randomUUID()
+        val granted = memory.beginLookup(keys, generation, id)
+        if (granted.isEmpty()) return null
+        val wanted = granted.mapNotNull(candidates::get)
+        synchronized(lock) { if (list == this.list && generation == this.generation) asked += granted }
+        var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
         return scope.launch(Dispatchers.IO) {
-            var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
-            try {
-                answer = if (session != null) session.lookup(memory, generation, wanted) else lookUp(wanted, generation)
-            } finally {
-                finished(keys, answer, list, generation)
-            }
+            answer = if (session != null) session.lookup(memory, generation, wanted, id) else lookUp(wanted, generation, id)
+        }.also { job ->
+            // This also runs when the scope is cancelled before the coroutine ever enters its body.
+            job.invokeOnCompletion { finished(memory.finishLookup(granted, id), answer, list, generation) }
         }
     }
 
@@ -261,7 +253,7 @@ internal class UsenetOutcomeLookups(
      * provider the engine is never asked: it would judge by the providers it last used, which may be another
      * account's, so nothing is learned and the list does not ask again until the providers change.
      */
-    private suspend fun lookUp(urls: List<String>, generation: Long): UsenetOutcomeEngine.Answer {
+    private suspend fun lookUp(urls: List<String>, generation: Long, id: UUID): UsenetOutcomeEngine.Answer {
         val saved = runCatching(servers).getOrDefault(emptyList())
         if (NativeNzbTransport.outcomeLookup(emptyList(), emptyList(), saved).servers.isEmpty()) {
             return UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(emptyList(), emptyList()))
@@ -270,29 +262,31 @@ internal class UsenetOutcomeLookups(
         // is taken (with no engine running, an engine without release outcomes, or a failed forget alike).
         if (!payEngineForget()) return UsenetOutcomeEngine.Answer.Unreachable
         var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
-        for (batch in urls.chunked(NativeNzbTransport.OUTCOME_LOOKUP_LIMIT)) {
+        for (chunk in urls.chunked(NativeNzbTransport.OUTCOME_LOOKUP_LIMIT)) {
+            val batch = chunk.filter { memory.isPending(it, id) }
+            if (batch.isEmpty()) continue
             val known = memory.knownPostHashes(batch).filterNotNull().distinct()
             val request = NativeNzbTransport.outcomeLookup(batch, known, saved)
             if (request.nzbUrls.isEmpty()) continue
             answer = engine.lookUp(request)
+            if (batch.none { memory.isPending(it, id) }) continue
             if (answer == UsenetOutcomeEngine.Answer.NotAdvertised) memory.noteEngineMarksMissing(false)
             if (answer !is UsenetOutcomeEngine.Answer.Answered) return answer
             memory.noteEngineMarksMissing(true)
             memory.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(request.nzbUrls,
-                memory.knownPostHashes(request.nzbUrls), answer.outcomes, request.postHashes), generation)
+                memory.knownPostHashes(request.nzbUrls), answer.outcomes, request.postHashes, memory.releaseOutcomes), generation, id)
         }
         return answer
     }
 
-    private fun finished(keys: List<String>, answer: UsenetOutcomeEngine.Answer, list: Any, generation: Long) =
+    private fun finished(keys: Set<String>, answer: UsenetOutcomeEngine.Answer, list: Any, generation: Long) =
         synchronized(lock) {
-            pending -= keys.toSet()
-            if (list != this.list || generation != this.generation) return@synchronized
+            if (keys.isEmpty() || list != this.list || generation != this.generation) return@synchronized
             when (answer) {
                 is UsenetOutcomeEngine.Answer.Answered -> Unit
                 UsenetOutcomeEngine.Answer.NotAdvertised -> notAdvertised = true
                 // Nothing was learned: the next rebuild of this list asks again.
-                UsenetOutcomeEngine.Answer.Unreachable -> asked -= keys.toSet()
+                UsenetOutcomeEngine.Answer.Unreachable -> asked -= keys
             }
         }
 

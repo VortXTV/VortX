@@ -25,6 +25,7 @@ internal class ReferenceTrial(
     private val generation: Long,
     private val ageMs: () -> Long,
     private val current: () -> Boolean,
+    private val retainedRoute: () -> Boolean,
 ) {
     private enum class State { NEW, CHECKING, ATTEMPT, REQUESTING, LICENSED, CLOSED }
     private val state = AtomicReference(State.NEW)
@@ -59,7 +60,9 @@ internal class ReferenceTrial(
             State.LICENSED -> 120_000L
             else -> return false
         }
-        if (!valid(cap)) close()
+        // A route can change during a read, before the display listener is delivered. Check
+        // the admitted owner and output again on every handoff, including the platform callback.
+        if (!valid(cap) || !runCatching(retainedRoute).getOrDefault(false) || !valid(cap)) close()
         return state.get() != State.CLOSED
     }
 

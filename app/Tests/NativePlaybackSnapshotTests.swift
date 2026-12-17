@@ -80,6 +80,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     // PRODUCTION_FACADE
     func replaceProjection(_ projection: VortxJSON?) { lock.withLock { values["native_playback"] = projection } }
     func setPending(_ value: Int) { lock.withLock { pendingProfileTransitions = value } }
+    func setUncertain(_ value: Bool) { lock.withLock { checkpointReopenRequired = value } }
     func rotateAccount() { lock.withLock { accountEpoch = UUID() } }
     func select(_ profile: String) {
         lock.withLock {
@@ -174,6 +175,10 @@ extension LegacyCoreBridge {
         check(bridge.nativePlaybackSnapshot() == nil, "bridge rejects pending transition")
         facade.setPending(0)
         check(facade.playbackSnapshot(expected: receipt) == value, "cleared pending transition remains fresh")
+        facade.setUncertain(true)
+        check(facade.playbackSnapshot(expected: receipt) == nil, "uncertain store hides the last published projection")
+        check(bridge.nativePlaybackSnapshot() == nil, "reader refuses uncertain state before reopen")
+        facade.setUncertain(false)
         let wrongProfile = VortxNativeCoreFacade.WatchlistBinding(scope: receipt.scope, profileID: "wrong-profile", accountGeneration: receipt.accountGeneration, profileGeneration: receipt.profileGeneration)
         check(facade.playbackSnapshot(expected: wrongProfile) == nil, "profile mismatch rejected independently of generations")
         let wrongCase = VortxNativeCoreFacade.WatchlistBinding(scope: receipt.scope, profileID: profile.uuidString.lowercased(), accountGeneration: receipt.accountGeneration, profileGeneration: receipt.profileGeneration)

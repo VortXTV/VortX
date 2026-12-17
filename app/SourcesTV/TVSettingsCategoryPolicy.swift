@@ -130,16 +130,108 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                   "streaming services", "discover & region", "budget & box office", "spoiler",
                                   "blur", "dolby vision", "hdr", "match frame rate", "frame rate", "judder",
                                   "24p", "refresh rate", "text size", "performance",
-                                  "top shelf", "tv home screen", "home screen", "continue watching",
+                                  "top shelf", "topshelf", "top-shelf", "tv home screen", "home screen", "continue watching",
+                                  "top shelf extension", "app groups", "signing", "sideload",
                                   // INS-260722-02: the re-homed Home rows editor ("Customize Home"),
                                   // so search reaches it under Appearance.
                                   "customize home", "home rows", "top picks", "collections", "order", "hide"]
         case .audioSubtitle: return ["audio language", "fallback audio", "subtitle language", "fallback subtitle",
-                                     "subtitles", "forced", "match audio to subtitle"]
+                                     "subtitles", "forced", "match audio to subtitle", "SDH", "CC", "captions"]
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]
         case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit"]
         }
+    }
+}
+
+/// A search result only navigates. Recheck the viewer and capability when the remote opens it.
+struct TVSettingsSearch {
+    enum Action: CaseIterable, Hashable {
+        case topShelf, addServer, watchParty, subtitleTiming, subtitleStyle
+
+        // The first phrase is the control name. A matching title outranks an alias.
+        var phrases: [String] {
+            switch self {
+            case .topShelf: return ["Top Shelf", "topshelf", "TV Home screen", "Top Shelf extension",
+                                    "app group", "app groups", "signing", "sideload"]
+            case .addServer: return ["Add Server", "add a server", "media server", "Plex", "Jellyfin", "Emby"]
+            case .watchParty: return ["Watch Party", "party chat", "invitations"]
+            case .subtitleTiming: return ["Automatic subtitle timing", "subtitle delay", "subtitles delay",
+                                          "caption delay", "subtitle sync", "subtitle offset"]
+            case .subtitleStyle: return ["Subtitle Style", "subtitle font", "caption size", "subtitle colour"]
+            }
+        }
+    }
+
+    struct Destination: Hashable {
+        let action: Action
+        let profileID: UUID
+        let accountGeneration: UInt64
+        let vortxGeneration: UInt64
+    }
+
+    private let profileID: UUID
+    private let accountGeneration: UInt64
+    private let vortxGeneration: UInt64
+    private let canAddServer: () -> Bool
+    private let shipsTopShelf: Bool
+
+    init?(profileID: UUID?, accountGeneration: UInt64, vortxGeneration: UInt64, unlocked: Bool, isKids: Bool,
+          canAddServer: @autoclosure @escaping () -> Bool, shipsTopShelf: Bool) {
+        guard let profileID, unlocked, !isKids else { return nil }
+        self.profileID = profileID
+        self.accountGeneration = accountGeneration
+        self.vortxGeneration = vortxGeneration
+        self.canAddServer = canAddServer
+        self.shipsTopShelf = shipsTopShelf
+    }
+
+    func admits(_ destination: Destination) -> Bool {
+        guard destination.profileID == profileID, destination.accountGeneration == accountGeneration,
+              destination.vortxGeneration == vortxGeneration else { return false }
+        switch destination.action {
+        case .topShelf: return shipsTopShelf
+        case .addServer: return canAddServer()
+        case .watchParty, .subtitleTiming, .subtitleStyle: return true
+        }
+    }
+
+    func matches(_ query: String) -> [Destination] {
+        guard query.utf8.count <= 256 else { return [] }
+        let key = Self.fold(query)
+        guard !key.isEmpty else { return [] }
+        var ranked: [(destination: Destination, score: Int)] = []
+        for action in Action.allCases {
+            let destination = Destination(action: action, profileID: profileID, accountGeneration: accountGeneration,
+                                          vortxGeneration: vortxGeneration)
+            let scores = action.phrases.enumerated().compactMap { index, phrase -> Int? in
+                let term = Self.fold(phrase)
+                if term == key { return index == 0 ? 0 : 1 }
+                if term.hasPrefix(key) { return index == 0 ? 2 : 3 }
+                if term.contains(key) { return 4 }
+                return key.count >= 5 && Self.oneEdit(key, term) ? 5 : nil
+            }
+            // The server permission check can initialise an account store. Only request it for a hit.
+            if let score = scores.min(), admits(destination) { ranked.append((destination, score)) }
+        }
+        return ranked.sorted { $0.score < $1.score }.map(\.destination)
+    }
+
+    private static func fold(_ input: String) -> String {
+        input.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+    }
+
+    /// Only a single insertion, deletion, substitution or adjacent swap across a complete phrase.
+    private static func oneEdit(_ key: String, _ term: String) -> Bool {
+        let a = Array(key), b = Array(term)
+        guard abs(a.count - b.count) <= 1 else { return false }
+        let i = zip(a, b).prefix(while: { $0 == $1 }).count
+        if a.count < b.count { return a[i...] == b[(i + 1)...] }
+        if a.count > b.count { return a[(i + 1)...] == b[i...] }
+        guard i < a.count else { return true }
+        if a[(i + 1)...] == b[(i + 1)...] { return true }
+        return i + 1 < a.count && a[i] == b[i + 1] && a[i + 1] == b[i] && a[(i + 2)...] == b[(i + 2)...]
     }
 }

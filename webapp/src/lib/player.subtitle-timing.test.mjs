@@ -1256,3 +1256,281 @@ test("series add-on choice follows the exact installation, never a list position
   assert.equal(ambiguous.ctx.subtitleMenu().series.remember, undefined, "truncated duplicate results are not a stable choice");
   assert.equal(ambiguous.ctx.subtitleMenu().series.forget(), true);
 });
+
+test("installed captions respect the full dialogue language chain without replacing manual choices", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  const { fetchSubtitles } = await import("./addon.ts");
+  t.after(() => {
+    player.close();
+    updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always", subOnlyPreferred: false });
+  });
+  const id = "tt1234567", base = "https://installed.test";
+  const addon = { transportUrl: base + "/manifest.json", manifest: { id: "captions", resources: ["subtitles"], types: ["movie"] } };
+  const data = [
+    { lang: "zh-Hans", subtitleFileName: "Other.srt" },
+    { lang: "zh-Hant", subtitleFileName: "Private.Title_FORCED.srt" },
+    { lang: "en", subtitleFileName: "Unforced.srt", label: "Forced", user: "forced" },
+  ].map((row, i) => ({ ...row, id: String(i), url: base + "/" + i + ".srt" }));
+  for (const { url } of data) serve(url, FILE_CUES);
+  routes.set(base + "/subtitles/movie/" + id + ".json", () => Response.json({ subtitles: data }));
+  const files = await fetchSubtitles([addon], "movie", id);
+  assert.doesNotMatch(JSON.stringify(files), /Private\.Title/);
+  const open = async (mode, granted = true) => {
+    updateSettings({ subtitleLang: "zh-Hant", subtitleFallbackLang: "en", subtitlesMode: mode, subOnlyPreferred: false });
+    await player.play("https://media.test/choice.mp4", "Choice", { item: { type: "movie", id, resumeId: id, name: "Choice" },
+      subtitleChoiceCurrent: () => granted, subtitles: Promise.resolve(files) });
+    const control = state.controls.at(-1);
+    await waitFor(() => control.video.children.length === files.length, "all three subtitle files attach");
+    return control;
+  };
+  const showing = ({video}) => video.textTracks.filter(track => track.mode === "showing").map(track => track.language);
+  const first = await open("always");
+  assert.deepEqual(showing(first), ["en"], "the matching script is forced only, so use configured full dialogue");
+  assert.match(first.ctx.subtitleMenu().reason, /backup/i);
+  first.video.textTracks[0].language = "zh-Hant";
+  first.video.textTracks[1].label = "Dialogue";
+  first.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(showing(first), ["en"], "a browser language or role disagreement cannot promote a file");
+  first.video.textTracks[0].language = "zh-Hans";
+  first.ctx.onSelectSubtitle(first.video.textTracks[0]);
+  first.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(showing(first), ["zh-Hans"]);
+  first.ctx.onSelectSubtitle(null);
+  first.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(showing(first), []);
+  assert.deepEqual(showing(await open("forced")), ["zh-Hant"]);
+  assert.deepEqual(showing(await open("off")), []);
+  assert.deepEqual(showing(await open("always", false)), [], "retired listing cannot choose a track");
+  updateSettings({ subtitleLang: "en", subtitleFallbackLang: "", subOnlyPreferred: true });
+  assert.deepEqual(player.__playerTestHooks.listedSubtitles(files).map(track => track.lang), ["en"],
+    "provider roles do not add any file requests excluded by the viewer");
+});
+
+test("an authored browser default remains selected when installed caption files arrive", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "en", subtitleFallbackLang: "", subtitlesMode: "always" });
+  const file = { id: "1", lang: "en", url: "https://subs.test/installed.srt" };
+  serve(file.url, FILE_CUES);
+  let publish;
+  await player.play("https://media.test/authored.mp4", "Choice", {
+    subtitleChoiceCurrent: () => true, subtitles: new Promise(resolve => { publish = resolve; }),
+  });
+  const { video } = state.controls.at(-1);
+  const authored = new FakeTextTrack("forced", "fr");
+  authored.mode = "showing";
+  video.builtins.push(authored);
+  publish([file]);
+  await waitFor(() => video.children.length === 1, "installed caption arrives after the authored selection");
+  assert.equal(authored.mode, "showing");
+  assert.equal(video.children[0].track.mode, "disabled");
+});
+
+test("a disallowed script cannot reappear as the automatic first subtitle", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "zh-Hant", subtitleFallbackLang: "", subtitlesMode: "always" });
+  const file = { id: "1", lang: "zh-Hans", url: "https://subs.test/other-script.srt" };
+  serve(file.url, FILE_CUES);
+  await player.play("https://media.test/no-script.mp4", "Choice", {
+    subtitleChoiceCurrent: () => true, subtitles: Promise.resolve([file]),
+  });
+  const { video, ctx } = state.controls.at(-1);
+  await waitFor(() => video.children.length === 1, "other script stays available in the menu");
+  assert.equal(video.textTracks[0].mode, "disabled");
+  assert.match(ctx.subtitleMenu().reason, /no matching/i);
+  const installed = video.textTracks[0];
+  video.builtins.push(new FakeTextTrack("subtitles", "es"));
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(installed.mode, "disabled", "an unrelated embedded track cannot bypass language checks");
+  ctx.onSelectSubtitle(installed);
+  assert.equal(installed.mode, "showing");
+  updateSettings({ subtitleFallbackLang: "zh-Hans" });
+  await player.play("https://media.test/other-script.mp4", "Backup", {
+    subtitleChoiceCurrent: () => true, subtitles: Promise.resolve([file]),
+  });
+  const backup = state.controls.at(-1);
+  await waitFor(() => backup.video.children.length === 1, "the same script can be explicitly requested as backup");
+  assert.equal(backup.video.textTracks[0].mode, "showing");
+  assert.match(backup.ctx.subtitleMenu().reason, /backup/i);
+});
+
+for (const mode of ["always", "forced"]) {
+  test(`a provisional embedded track yields to the preferred installed caption in ${mode} mode`, async t => {
+    const { updateSettings } = await import("./settings.ts");
+    t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always" }); });
+    updateSettings({ subtitleLang: "en", subtitleFallbackLang: "fr", subtitlesMode: mode });
+    const file = { id: "1", lang: "en", url: "https://subs.test/preferred.srt", forcedLines: mode === "forced" };
+    serve(file.url, FILE_CUES);
+    const pending = deferred();
+    await player.play("https://media.test/late.mp4", "Late", { subtitleChoiceCurrent: () => true, subtitles: pending.promise });
+    const { video } = state.controls.at(-1);
+    const embedded = new FakeTextTrack("subtitles", "fr");
+    if (mode === "forced") embedded.mode = "showing";
+    video.builtins.push(embedded);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    if (mode === "always") assert.equal(embedded.mode, "showing", "the policy chooses the backup until English arrives");
+    pending.resolve([file]);
+    await waitFor(() => video.children.length === 1, "the preferred caption arrives");
+    assert.equal(embedded.mode, "disabled");
+    assert.equal(video.children[0].track.mode, "showing");
+  });
+}
+
+for (const changed of ["owner", "missing", "script", "mode", "preferred", "manual", "off"]) {
+  test(`an installed caption rechecks automatic choices on source fallback after a change in ${changed}`, async t => {
+    const { updateSettings } = await import("./settings.ts");
+    t.after(() => {
+      player.close();
+      updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always", subOnlyPreferred: false });
+    });
+    updateSettings({ subtitleLang: "zh-Hant", subtitleFallbackLang: "", subtitlesMode: "always", subOnlyPreferred: false });
+    const files = ["zh-Hant", "zh-Hans", "zh-Hant"].map((lang, n) =>
+      ({ id: String(n), lang, forcedLines: n === 2, url: "https://subs.test/recheck/" + n + ".srt" }));
+    if (changed === "preferred") files.push({ id: "3", lang: "en", url: "https://subs.test/recheck/en.srt" });
+    const requests = [];
+    for (const file of files) routes.set(file.url, () => {
+      requests.push(file.lang);
+      return new Response(srt(FILE_CUES));
+    });
+    let current = true;
+    const fallbacks = ["https://media.test/start.mp4", "https://media.test/fallback.mp4"];
+    await player.play(fallbacks[0], "Retry", { fallbacks, subtitleChoiceCurrent: () => current, subtitles: Promise.resolve(files) });
+    const first = state.controls.at(-1);
+    await waitFor(() => first.video.children.length === files.length, "source A has all files");
+    assert.equal(first.video.textTracks[0].mode, "showing");
+    if (changed === "owner") current = false;
+    if (changed === "missing") routes.set(files[0].url, () => new Response("", { status: 503 }));
+    if (changed === "script") files[0].lang = "zh-Hans";
+    if (changed === "mode") updateSettings({ subtitlesMode: "off" });
+    if (changed === "preferred") updateSettings({ subtitleLang: "en", subOnlyPreferred: true });
+    if (changed === "manual") first.ctx.onSelectSubtitle(first.video.textTracks[1]);
+    if (changed === "off") first.ctx.onSelectSubtitle(null);
+    requests.length = 0;
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    const expected = changed === "missing" ? 2 : changed === "preferred" ? 1 : files.length;
+    await waitFor(() => second.video.children.length >= expected, "source B has its available files");
+    if (changed === "preferred") assert.deepEqual(requests, ["en"], "download only the current preferred language");
+    assert.equal(second.video.children.length, expected, "an old automatic choice cannot widen the current filter");
+    assert.deepEqual(second.video.textTracks.filter(track => track.mode === "showing").map(track => track.language),
+      changed === "manual" ? ["zh-Hans"] : changed === "preferred" ? ["en"] : []);
+  });
+}
+
+test("only a browser-owned default can outlive a withdrawn automatic backup", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "en", subtitleFallbackLang: "fr", subtitlesMode: "always" });
+  await player.play("https://media.test/changed.mp4", "Changed", { subtitleChoiceCurrent: () => true });
+  const { video } = state.controls.at(-1);
+  const backup = new FakeTextTrack("subtitles", "fr");
+  video.builtins.push(backup);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(backup.mode, "showing");
+  updateSettings({ subtitleFallbackLang: "" });
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(backup.mode, "disabled");
+  updateSettings({ subtitleFallbackLang: "fr" });
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(backup.mode, "showing");
+  const external = Object.assign(new FakeTextTrack("forced", "es"), { mode: "showing" });
+  video.builtins.push(external);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(video.textTracks.map(track => track.mode), ["disabled", "showing"]);
+});
+
+for (const action of ["choose", "off", "other file", "retired viewer", "new source"]) {
+  test("stream captions are manual and source-bound during " + action, async t => {
+    t.after(() => player.close());
+    const urls = ["https://media.example.org/feature.mp4", "https://media.example.org/next.mp4"];
+    const tracks = [
+      { id: "normal", lang: "fr", label: "FR", url: "https://media.example.org/dialogue.srt" },
+      { id: "signs", lang: "fr", label: "FR · Signs", url: "https://media.example.org/signs.vtt", forcedLines: true },
+    ];
+    let current = true;
+    const gate = deferred();
+    const reads = [];
+    const original = globalThis.fetch;
+    t.after(() => { globalThis.fetch = original; });
+    globalThis.fetch = async (address, options) => {
+      reads.push([address, options]);
+      if (address === tracks[0].url) await gate.promise;
+      return new Response(srt(FILE_CUES));
+    };
+    await player.play(urls[0], "Attached", {
+      fallbacks: urls,
+      subtitleChoiceCurrent: () => current,
+      streamSubtitles: url => url === urls[0] ? tracks : [],
+    });
+    const { video, ctx } = state.controls.at(-1);
+    const offered = ctx.subtitleMenu().offered ?? [];
+    assert.deepEqual(offered.map(row => row.label), ["FR", "FR · Signs"]);
+    assert.equal(reads.length, 0, "opening the menu never reads a track");
+    const pending = offered[0].choose();
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0][0], tracks[0].url);
+    const options = reads[0][1];
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.headers, undefined);
+    if (action === "off") ctx.onSelectSubtitle(null);
+    if (action === "other file") await offered[1].choose();
+    if (action === "retired viewer") current = false;
+    if (action === "new source") {
+      ctx.onTryNextSource();
+      assert.equal(state.controls.at(-1).ctx.subtitleMenu().offered?.length ?? 0, 0);
+    }
+    gate.resolve();
+    await pending;
+    const visible = video.children.filter(row => row.track.mode === "showing");
+    assert.deepEqual(visible.map(row => row.label), action === "choose" ? ["FR"] : action === "other file" ? ["FR · Signs"] : []);
+    if (action === "choose") {
+      assert.deepEqual((await browserLoads(visible[0])).map(cue => cue.text.trimEnd()), ["One", "Two", "Three"]);
+      assert.deepEqual(ctx.subtitleMenu().offered.map(row => row.label), ["FR · Signs"]);
+    } else if (action === "retired viewer" || action === "new source") {
+      await offered[1].choose();
+      assert.equal(reads.length, 1, "stale action cannot fetch");
+    }
+  });
+}
+
+for (const mode of ["pending index", "language limit", "total limit"]) {
+  test("stream and indexed captions share available tracks at " + mode, async t => {
+    const lang = mode === "total limit" ? ["en", "es", "ja", "pt", "it", "nl", "ar", "hi", "zh", "ko", "ru", "de"] :
+      ["fr", "fr-CA", "fre"];
+    const rows = lang.map((language, n) => ({
+      id: String(n), url: "https://indexed.example.org/" + n + ".srt", label: "Indexed " + n, lang: language,
+    }));
+    const files = [{ id: "stream", lang: "fr", label: "Current source", url: "https://media.example.org/dialogue.srt" }];
+    const waiting = deferred();
+    t.after(() => { waiting.resolve(); player.close(); });
+    let directReads = 0;
+    for (const row of rows) routes.set(row.url, async () => {
+      if (mode === "pending index") await waiting.promise;
+      return new Response(srt(FILE_CUES));
+    });
+    routes.set(files[0].url, () => { directReads++; return new Response(srt(FILE_CUES)); });
+    await player.play("https://media.example.org/feature.mp4", "Attached", {
+      subtitles: Promise.resolve(rows), subtitleChoiceCurrent: () => true,
+      streamSubtitles: (_url, installed) => installed.length === rows.length ? files : [],
+    });
+    const { video, ctx } = state.controls.at(-1);
+    if (mode === "pending index") await new Promise(resolve => setImmediate(resolve));
+    else {
+      await waitFor(() => video.children.length === rows.length, "all unrequested indexed options stay available");
+      ctx.onSelectSubtitle(video.children.at(-1).track);
+    }
+    const manual = ctx.subtitleMenu().offered;
+    assert.equal(manual.length, 1, "manual options become available when the index is known");
+    assert.equal(directReads, 0);
+    await manual[0].choose();
+    assert.equal(directReads, 1);
+    waiting.resolve();
+    await waitFor(() => video.children.length >= rows.length, "indexed responses settle");
+    assert.equal(video.children.length, rows.length, "the track budget includes the selected stream file");
+    assert.deepEqual(video.children.filter(item => item.track.mode === "showing").map(item => item.label), ["Current source"]);
+    if (mode !== "pending index") assert.ok(video.trackLabelled(rows.at(-1).label), "retain the previous visible choice");
+  });
+}

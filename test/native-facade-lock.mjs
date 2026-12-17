@@ -58,7 +58,11 @@ assert.match(initializer, /sourceChangedDelivery = \{ \[weak self\] fields, rece
 assert.match(initializer, /sourceAcceptedDelivery = \{ \[weak self\] progressOnly in\s*guard let self else \{ return nil \}\s*let event = SourceEvent\(producer: self, kind: progressOnly \? \.progressAccepted : \.mutationAccepted\)/);
 // 00acaaa6f added the host-carrier builder for playlist cloud receipts; it follows the same retained-envelope shape.
 assert.match(initializer, /sourceHostChangeDelivery = \{ \[weak self\] receipt in\s*guard let self else \{ return nil \}\s*let event = SourceEvent\(producer: self, kind: \.hostCarrierChanged\(receipt\)\)/);
-assert.equal((initializer.match(/return \{ sourceEvent\(event\) \}/g) ?? []).length, 3, 'all three builders return retained original envelopes without invoking the client');
+assert.match(initializer, /sourceProgressNoticeDelivery = \{ \[weak self\] in\s*guard let self else \{ return nil \}\s*let event = SourceEvent\(producer: self, kind: \.progressSaveNoticeChanged\)/);
+assert.equal((initializer.match(/return \{ sourceEvent\(event\) \}/g) ?? []).length, 4, 'all four builders return retained original envelopes without invoking the client');
+const warning = declaration('facade', 'private func stageProgressNotice(');
+assert.match(warning, /guard let deliver = sourceProgressNoticeDelivery\?\(\) else \{ return \}\s*lock\.afterOutermostUnlock\(deliver\)/);
+assert.doesNotMatch(warning, /sourceAcceptedDelivery|stageAccepted|mutationAccepted|progressAccepted/);
 assert.match(source.fifo, /private let lock: any NSLocking & Sendable\b/);
 assert.match(source.fifo, /init\(lock: any NSLocking & Sendable\)/);
 const makeReceipt = declaration('facade', 'private func makeChangeReceipt(');

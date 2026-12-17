@@ -2,6 +2,7 @@ package com.vortx.android.cast
 
 import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.MediaTrack
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -31,6 +32,17 @@ private fun MediaTrack.track(): ReceiverTrack {
 /** A receiver can reuse custom data while switching to an ad or a different queue item. */
 internal fun receiverOwnsContent(expected: String?, contentId: String?, contentUrl: String?, ad: Boolean) =
     !ad && !expected.isNullOrBlank() && contentId == expected && (contentUrl.isNullOrBlank() || contentUrl == expected)
+
+internal fun MediaStatus.activeCaptionKey(): String? {
+    val tracks = mediaInfo?.mediaTracks?.takeIf { it.size in 1..ReceiverInventory.LIMIT } ?: return null
+    val active = activeTrackIds?.takeIf { it.size in 1..tracks.size } ?: return null
+    if (active.distinct().size != active.size || active.any { id -> tracks.count { it.id == id } != 1 }) return null
+    val text = tracks.singleOrNull { it.type == MediaTrack.TYPE_TEXT && it.id in active } ?: return null
+    if (text.id != CastMediaRequest.SUBTITLE_TRACK_ID || text.subtype != MediaTrack.SUBTYPE_SUBTITLES ||
+        !text.contentType.equals("text/vtt", ignoreCase = true)) return null
+    val address = text.contentId?.takeIf { it.length in 1..512 && it == it.trim() } ?: return null
+    return SubtitleTimingMemory.addonSubtitleKey(address)
+}
 
 internal fun MediaStatus.receiverFrame(
     binding: CastSessionCoordinator.Binding, owner: String, load: String, sessionId: String, expectedContent: String,

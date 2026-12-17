@@ -42,7 +42,40 @@ struct WatchPartyPhoneTests {
         var pair = ""
         var key = Data()
 
-        init(host: Bool = true) { access = .init(ticket: UUID(), host: host) }
+        let television: Bool
+        var snapshot: Phone.TV?
+        var selections: [Phone.Choice] = []
+        init(host: Bool = true, television: Bool = false) {
+            self.television = television
+            access = .init(ticket: UUID(), host: host)
+        }
+
+        func mount(_ load: UUID = UUID(), audio: [Phone.Track]? = nil) {
+            let sound = audio ?? [.init(id: 74219, language: "EN-us", title: "Main", selected: true),
+                                  .init(id: 75219, language: "en", title: "Commentary https://private.test/file", selected: false)]
+            let sub = Phone.Track(id: 81234, language: "https://private.test", title: "Forced", selected: true)
+            snapshot = Phone.TV(load: load, state: .playing, position: 81000, duration: 3605000,
+                audio: sound, subtitles: [sub], off: false, select: { [weak self] in self?.selections.append($0); return true })
+        }
+
+        func read(_ seq: Int) throws -> [String: Any] {
+            now += 750
+            command("tvStatus", seq)
+            guard let box = outbound["box"] as? String else { check(false); return [:] }
+            check(outbound["ok"] as? Bool == true && box.count <= 1024 && outbound.count == 6)
+            let sealed = try AES.GCM.SealedBox(combined: unpack(box))
+            let aad = Data("vortx/watch-party/phone/status/v1\n\(generation)\n\(browser)\n\(seq)".utf8)
+            let data = try AES.GCM.open(sealed, using: SymmetricKey(data: key), authenticating: aad)
+            check((try? AES.GCM.open(sealed, using: SymmetricKey(data: root), authenticating: aad)) == nil)
+            let text = String(decoding: data, as: UTF8.self)
+            check(!text.contains("74219") && !text.contains("private") && !text.contains("81234"))
+            return try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        }
+
+        var readTV: (@MainActor () -> Phone.TV?)? {
+            guard television else { return nil }
+            return { [unowned self] in self.snapshot }
+        }
 
         lazy var model: Phone = Phone(roomID: room, roomGeneration: generation, roomKey: root, now: { [unowned self] in self.now },
             access: { [unowned self] in self.access }, perform: { [unowned self] command in
@@ -54,7 +87,8 @@ struct WatchPartyPhoneTests {
                     check(self.model.maySend(frame))
                     self.model.sent(frame)
                 }
-            }, show: { [unowned self] view in self.view = view })!
+            }, show: { [unowned self] view in self.view = view },
+            tv: readTV)!
 
         var outbound: [String: Any] {
             guard let data = frames.last?.data else { return [:] }
@@ -306,12 +340,170 @@ struct WatchPartyPhoneTests {
         }
     }
 
+    private static func tvTracks() throws {
+        for (row, expected) in [("a01", Phone.Choice.audio(75219)), ("s00", .subtitle(81234)), ("off", .off)] {
+            let f = Fixture(television: true)
+            f.mount()
+            f.linked()
+            check(f.kind == "chat.phone.tv" && f.outbound.count == 3)
+            let data = try f.read(1)
+            let audio = data["audio"] as! [[Any]], subtitles = data["subtitles"] as! [[Any]]
+            check(data["state"] as? String == "playing" && data["duration"] as? Int == 3605000 &&
+                  data["position"] as? Int == 81000 && data["off"] as? Bool == false)
+            check(audio.count == 2 && audio[0][0] as? String == "en" && audio[0][1] as? Int == 1 &&
+                  audio[1][1] as? Int == 2 && subtitles[0][0] as? String == "und" && subtitles[0][1] as? Int == 5)
+            let menu = data["menu"] as! String
+            check(unpack(menu).count == 16)
+            let pick = "pick:\(menu):\(row)"
+            f.now += 750
+            f.command(pick, 2)
+            check(f.selections == [expected] && f.commands.isEmpty && f.outbound["ok"] as? Bool == true)
+            f.now += 750
+            f.command(pick, 3)
+            check(f.selections == [expected] && f.outbound["ok"] as? Bool == false)
+        }
+        for change in ["load", "inventory", "expiry", "revoked", "role", "empty", "fresh", "scope", "index", "gap"] {
+            let f = Fixture(television: true)
+            let id = UUID()
+            f.mount(id)
+            f.linked()
+            let data = try f.read(1)
+            let menu = data["menu"] as! String
+            switch change {
+            case "load": f.mount()
+            case "inventory": f.mount(id, audio: [.init(id: 74219, language: "de", title: "Changed", selected: true)])
+            case "expiry": f.now += 15_000
+            case "revoked": f.access = nil
+            case "role": f.access = .init(ticket: f.access!.ticket, host: false)
+            case "empty": f.snapshot = nil
+            case "fresh": _ = try f.read(2)
+            default: break
+            }
+            f.now += 750
+            f.command("pick:\(menu):" + (change == "index" ? "a99" : "a00"),
+                      change == "fresh" || change == "gap" ? 3 : 2, generationID: change == "scope" ? "wrong" : generation)
+            check(f.selections.isEmpty && f.outbound["ok"] as? Bool != true)
+        }
+        for host in [true, false] {
+            let f = Fixture(host: host, television: true)
+            f.mount()
+            f.linked(remote: false)
+            check(f.kind == "chat.phone.approve")
+            f.command("tvStatus", 1)
+            check(f.outbound["box"] == nil && f.selections.isEmpty && f.kind == "chat.phone.cancel")
+        }
+        let many = Fixture(television: true)
+        many.mount(audio: (0..<50).map { .init(id: $0, language: "eng", title: "", selected: $0 == 49) })
+        many.linked()
+        let data = try many.read(1)
+        let rows = data["audio"] as! [[Any]]
+        check(rows.count == 20 && rows.last?[1] as? Int == 1 && data["more"] as? Bool == true)
+        let fast = Fixture(television: true)
+        fast.mount()
+        fast.pending()
+        fast.approve(true)
+        fast.hold = true
+        fast.inbound("on", ["remote": true, "phone": browser])
+        let announcement = fast.frames.last!
+        fast.command("play", 1)
+        check(fast.kind == "chat.phone.result" && fast.commands == [.play] && fast.view?.state == .linked)
+        check(fast.model.maySend(announcement) && !fast.model.maySend(announcement))
+        for change in ["load", "expiry", "unavailable", "forgotten", "revoked", "socket"] {
+            let old = Fixture(television: true)
+            old.mount()
+            old.linked()
+            old.hold = true
+            old.command("tvStatus", 1)
+            let frame = old.frames.last!
+            switch change {
+            case "load": old.mount()
+            case "expiry": old.now += 15_000
+            case "unavailable": old.snapshot = nil
+            case "forgotten": old.model.forgetTV()
+            case "revoked": old.access = nil
+            default: break
+            }
+            check(old.model.maySend(frame) == (change == "socket"))
+            old.model.sendFailed(frame)
+            if change == "revoked" || change == "socket" {
+                check(old.view == nil && old.kind == "chat.phone.cancel")
+                continue
+            }
+            check(old.view?.state == .linked && old.kind == "chat.phone.result" &&
+                  old.outbound["seq"] as? Int == 1 && old.outbound["ok"] as? Bool == false &&
+                  old.outbound["box"] == nil && old.outbound.count == 5)
+            guard old.view?.state == .linked else { continue }
+            let replacement = old.frames.last!
+            check(!old.model.maySend(frame) && old.model.maySend(replacement))
+            old.model.sent(replacement)
+            old.hold = false
+            old.mount()
+            let fresh = try old.read(2)
+            check(fresh["menu"] != nil && old.view?.state == .linked)
+        }
+    }
+
+    private static func resumedRead() throws {
+        for state in ["queued", "onWire", "unavailable", "stale", "refresh", "pick", "gap", "repeat", "tampered"] {
+            let f = Fixture(television: true)
+            f.mount()
+            f.linked()
+            f.hold = true
+            var menu = ""
+            if state == "unavailable" {
+                f.snapshot = nil
+                f.command("tvStatus", 1)
+                f.mount()
+            } else {
+                menu = try f.read(1)["menu"] as! String
+            }
+            if state == "stale" {
+                f.model.forgetTV()
+                let stale = f.frames.last!
+                check(!f.model.maySend(stale))
+                f.model.sendFailed(stale)
+            }
+            let old = f.frames.last!
+            if state == "onWire" { check(f.model.maySend(old)) }
+
+            // On resume the relay drops an outstanding read but retains its sequence number.
+            f.now += 750
+            let verb = state == "refresh" ? "tvStatus" : state == "pick" ? "pick:\(menu):a01" : "play"
+            f.command(verb, state == "gap" ? 3 : state == "repeat" ? 1 : 2, alter: state == "tampered")
+            if ["gap", "repeat", "tampered"].contains(state) {
+                check(f.view == nil && f.commands.isEmpty && f.kind == "chat.phone.cancel")
+                continue
+            }
+            check(f.view?.state == .linked && f.kind == "chat.phone.result" && f.outbound["seq"] as? Int == 2)
+            guard f.view?.state == .linked else { continue }
+            check(f.commands == (verb == "play" ? [.play] : []) && f.selections.isEmpty)
+            check(f.outbound["ok"] as? Bool == (state != "pick"))
+            let current = f.frames.last!
+            check(!f.model.maySend(old))
+            f.model.sendFailed(old)
+            f.model.sent(old)
+            check(f.view?.state == .linked && f.model.maySend(current) && !f.model.maySend(current))
+            f.model.sent(current)
+            f.hold = false
+            f.now += 750
+            f.command("pause", 3)
+            check(f.commands.last == .pause && f.view?.state == .linked)
+        }
+    }
+
     static func main() throws {
         try consent()
         lifecycle()
         malformed()
         writeOrder()
         controls()
+        try tvTracks()
+        try resumedRead()
+        let unavailable = Fixture()
+        unavailable.linked()
+        unavailable.command("tvStatus", 1)
+        check(unavailable.kind == "chat.phone.result" && unavailable.outbound["ok"] as? Bool == false &&
+              unavailable.outbound["box"] == nil && unavailable.commands.isEmpty && unavailable.view?.state == .linked)
         if !failures.isEmpty {
             print("WatchPartyPhone failures on lines \(failures)")
             exit(1)

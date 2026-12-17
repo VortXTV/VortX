@@ -11,6 +11,7 @@ enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} 
 enum TerminalAction { case handleCommitted, handlePending, markSupersededTerminal, ignoreOutgoingError, ignoreStale, persistOutgoingCompletionOnly }
 enum TerminalKind { case error }
 class Player { var activeLoadToken: Int? = 2 }
+final class AVPlayerEngineController: Player {}
 final class MPVMetalViewController: Player {
     var disarmedOwners: [PlayerLoadToken?] = []
     func disarmBingePrefetch(owner: PlayerLoadToken?, reason: String) {
@@ -36,9 +37,15 @@ struct Superseded { var pending = Pending() }
     var currentTime = 2499.0, loadErrorMsg = ""
     var autoRetryTask: Task<Void,Never>?, loadTimeout: Task<Void,Never>?, recoveryDeadline: Task<Void,Never>?
     var completionEvidence = PlaybackCompletionEvidence<Int>()
+    var skipTimingPending = false
+    var skipTimeline = FixtureTimeline()
     var pendingAdvance: Pending?, supersededAdvance: Superseded?, uncommittedIdentityBlocked = false
     var ordinaryMidPlayCalls = 0, ordinaryStartupCalls = 0, hops = 0, overlays = 0
     var alternateAvailable = true, hoppedResume: Double?
+    var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
+    var retryResets = [Bool]()
+    let isAetherEngineActive = false
+    func retryLoad(resetAutoRetries: Bool) { retryResets.append(resetAutoRetries) }
     func terminalAction(for token: Int?, kind: TerminalKind) -> TerminalAction { route }
     func retryResumeTarget(confirmedPositionOverride: Double? = nil) -> Double { confirmedPositionOverride ?? currentTime }
     func recoveryResumeTarget(confirmedPositionOverride: Double? = nil) -> Double { confirmedPositionOverride ?? currentTime }
@@ -85,10 +92,11 @@ struct Superseded { var pending = Pending() }
                   "owned attributed restored landing finishes transport transaction")
             return policy
         }
-        func seed(_ view: ChromeFixture, position: Double, duration: Double? = 2608) {
-            view.completionEvidence.begin(owner: 2, mountGeneration: 0)
-            view.completionEvidence.recordPosition(position, owner: 2)
-            if let duration { view.completionEvidence.recordDuration(duration, owner: 2) }
+        func seed(_ view: ChromeFixture, position: Double, duration: Double? = 2608,
+                  owner: Int = 2, generation: UInt64 = 0) {
+            view.completionEvidence.begin(owner: owner, mountGeneration: generation)
+            view.completionEvidence.recordPosition(position, owner: owner)
+            if let duration { view.completionEvidence.recordDuration(duration, owner: owner) }
         }
 
         // Incident A: target2499, internal reopen times out. It has already consumed the one retry;
@@ -155,6 +163,14 @@ struct Superseded { var pending = Pending() }
         check(!naturalTV.rejectPrematureEOFIfNeeded(loadToken: 2)
                 && naturalTV.disarmedOwners.isEmpty && naturalTV.bingePrefetchArm != nil,
               "a normal TV end keeps the next episode for the handoff")
+        let unresolved = SharedChrome(); seed(unresolved, position: 2598)
+        unresolved.skipTimingPending = true
+        check(unresolved.rejectPrematureEOFIfNeeded(loadToken: 2),
+              "unresolved skip markers do not discard the final ten seconds")
+        let protectedTV = TVChrome(); seed(protectedTV, position: 2598)
+        protectedTV.skipTimeline.protectedUntil = 2605
+        check(protectedTV.rejectPrematureEOFIfNeeded(loadToken: 2) && protectedTV.disarmedOwners == [2],
+              "an unfinished protected scene cannot auto-advance on a truncated TV source")
         let missingSharedDuration = SharedChrome(); seed(missingSharedDuration, position: 2498.579, duration: nil)
         check(missingSharedDuration.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated)
                 && missingSharedDuration.overlays == 1 && missingSharedDuration.ordinaryMidPlayCalls == 0,
@@ -247,6 +263,33 @@ struct Superseded { var pending = Pending() }
         _ = pending.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated)
         check(pending.pendingAdvance?.terminal == true && pending.uncommittedIdentityBlocked && pending.ordinaryStartupCalls == 1,
               "pending episode retains original terminal/recovery ownership")
+
+        func checkBufferedEOF(_ view: ChromeFixture, reject: (Int) -> Bool) {
+            view.route = .handlePending
+            view.pendingAdvance = Pending()
+            view.hasStartedPlaying = false
+            view.finalTransportFallback.arm(owner: 2)
+            seed(view, position: 1)
+            check(reject(1) && view.retryResets.isEmpty,
+                  "stale EOF cannot spend the incoming load's fallback")
+            check(reject(2) && view.retryResets == [false] && view.pendingAdvance?.terminal == false
+                  && !view.uncommittedIdentityBlocked && view.ordinaryStartupCalls == 0,
+                  "early buffered EOF reopens the pending original once without resetting retries")
+            check(reject(2) && view.retryResets == [false] && view.pendingAdvance?.terminal == false
+                  && view.ordinaryStartupCalls == 0, "duplicate EOF on the same mount is ignored")
+            // mpv retires the token. AVPlayer can reuse it on a new physical item.
+            let nextOwner = view.coordinator.player is AVPlayerEngineController ? 2 : 3
+            view.coordinator.player?.activeLoadToken = nextOwner
+            seed(view, position: 1, owner: nextOwner, generation: 1)
+            check(reject(nextOwner) && view.retryResets == [false] && view.pendingAdvance?.terminal == true
+                  && view.uncommittedIdentityBlocked && view.ordinaryStartupCalls == 1,
+                  "a spent fallback cannot loop on another early EOF")
+        }
+        let bufferedShared = SharedChrome()
+        checkBufferedEOF(bufferedShared) { bufferedShared.rejectPrematureEOFIfNeeded(loadToken: $0) }
+        let bufferedTV = TVChrome()
+        bufferedTV.coordinator.player = AVPlayerEngineController()
+        checkBufferedEOF(bufferedTV) { bufferedTV.rejectPrematureEOFIfNeeded(loadToken: $0) }
 
         let natural = SharedChrome(); seed(natural, position: 2607)
         check(!natural.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && natural.overlays == 0,

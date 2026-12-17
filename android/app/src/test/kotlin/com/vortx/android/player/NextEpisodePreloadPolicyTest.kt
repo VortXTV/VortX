@@ -20,10 +20,10 @@ class NextEpisodePreloadPolicyTest {
     fun `first attempt waits for forty percent or two durationless minutes`() {
         val policy = NextEpisodePreloadPolicy()
 
-        assertNull(policy.evaluate(first, positionMs = 39_999L, durationMs = 100_000L, nowMs = 0L))
+        assertNull(policy.evaluate(first, positionMs = 399_999L, durationMs = 1_000_000L, nowMs = 0L))
         assertEquals(
             AttemptKind.REGULAR,
-            policy.evaluate(first, positionMs = 40_000L, durationMs = 100_000L, nowMs = 1L)?.kind,
+            policy.evaluate(first, positionMs = 400_000L, durationMs = 1_000_000L, nowMs = 1L)?.kind,
         )
 
         policy.invalidate()
@@ -123,16 +123,15 @@ class NextEpisodePreloadPolicyTest {
     }
 
     @Test
-    fun `warm failure reserves only the final credits attempt`() {
+    fun `an expired selection gets one replacement when six minutes remain`() {
         val policy = NextEpisodePreloadPolicy()
-        val regular = requireNotNull(policy.evaluate(first, 200_000L, 400_000L, nowMs = 0L))
+        val regular = requireNotNull(policy.evaluate(first, 1_200_000L, DURATION, nowMs = 0L))
         assertEquals(Completion.READY, policy.complete(regular, success = true, nowMs = 1L))
-
         assertTrue(policy.warmFailed(first))
         assertFalse(policy.isReady(first))
-        assertNull(policy.evaluate(first, 250_000L, 400_000L, nowMs = 2L))
-        assertNull(policy.evaluate(first, 300_000L, 400_000L, nowMs = 3L))
-        val credits = requireNotNull(policy.evaluate(first, 330_000L, 400_000L, nowMs = 4L))
+        assertNull(policy.evaluate(first, 2_250_000L, DURATION, nowMs = 2L))
+        assertNull(policy.evaluate(first, 2_639_999L, DURATION, nowMs = 3L))
+        val credits = requireNotNull(policy.evaluate(first, 2_640_000L, DURATION, nowMs = 4L))
 
         assertEquals(AttemptKind.NEAR_CREDITS, credits.kind)
         assertFalse(policy.warmFailed(first))
@@ -153,29 +152,27 @@ class NextEpisodePreloadPolicyTest {
 
     @Test
     fun `the forty percent gate rounds up and never overflows`() {
-        // 40 percent of 7 ms is 2.8 ms, so the gate opens at 3 ms; 40 percent of 5 ms is exactly 2 ms.
-        assertFalse(NextEpisodePreloadPolicy.isCommitted(2L, 7L))
-        assertTrue(NextEpisodePreloadPolicy.isCommitted(3L, 7L))
-        assertFalse(NextEpisodePreloadPolicy.isCommitted(1L, 5L))
-        assertTrue(NextEpisodePreloadPolicy.isCommitted(2L, 5L))
-        assertTrue(NextEpisodePreloadPolicy.isCommitted(1L, 1L))
-        assertFalse(NextEpisodePreloadPolicy.isCommitted(0L, 1L))
+        assertFalse(NextEpisodePreloadPolicy.isCommitted(400_000L, 1_000_002L))
+        assertTrue(NextEpisodePreloadPolicy.isCommitted(400_001L, 1_000_002L))
+        assertFalse(NextEpisodePreloadPolicy.isCommitted(119_999L, 480_000L))
+        assertTrue(NextEpisodePreloadPolicy.isCommitted(120_000L, 480_000L))
+        assertFalse(NextEpisodePreloadPolicy.isCommitted(0L, 300_000L))
         val huge = Long.MAX_VALUE
         assertFalse(NextEpisodePreloadPolicy.isCommitted(huge / 5L * 2L - 1L, huge))
         assertTrue(NextEpisodePreloadPolicy.isCommitted(huge / 5L * 2L + 1L, huge))
     }
 
     @Test
-    fun `a ready link the slot probes is re-warmed at seventy five percent and refreshed in the last 150 s`() {
+    fun `a ready link the slot probes is re-warmed at six minutes remaining and refreshed in the last 150 s`() {
         val policy = readyAt(positionMs = 1_200_000L, durationMs = DURATION, nowMs = 10_000L)
 
-        assertNull(policy.evaluate(first, 2_249_999L, DURATION, nowMs = 900_000L, retained = Retained.TRANSPORT))
+        assertNull(policy.evaluate(first, 2_639_999L, DURATION, nowMs = 900_000L, retained = Retained.TRANSPORT))
         assertFalse(policy.isTransportSettled(first, Retained.TRANSPORT))
-        val rewarm = requireNotNull(policy.evaluate(first, 2_250_000L, DURATION, nowMs = 1_000_000L,
+        val rewarm = requireNotNull(policy.evaluate(first, 2_640_000L, DURATION, nowMs = 1_000_000L,
             retained = Retained.TRANSPORT))
         assertEquals(AttemptKind.REWARM, rewarm.kind)
         assertEquals(NextEpisodePreloadPolicy.REWARM_TIMEOUT_MS, rewarm.deadlineMs - rewarm.startedAtMs)
-        assertNull("one re-warm runs at a time", policy.evaluate(first, 2_260_000L, DURATION, nowMs = 1_001_000L,
+        assertNull("one re-warm runs at a time", policy.evaluate(first, 2_650_000L, DURATION, nowMs = 1_001_000L,
             retained = Retained.TRANSPORT))
         assertFalse("a running re-warm may still change the link", policy.isTransportSettled(first, Retained.TRANSPORT))
         assertFalse("the value stays ready while it runs", policy.warmFailed(first))
@@ -196,20 +193,20 @@ class NextEpisodePreloadPolicyTest {
 
     @Test
     fun `a value that became ready moments ago is already the fresh link each window wants`() {
-        val policy = readyAt(positionMs = 2_260_000L, durationMs = DURATION, nowMs = 1_000_000L)
+        val policy = readyAt(positionMs = 2_650_000L, durationMs = DURATION, nowMs = 1_000_000L)
 
-        assertNull(policy.evaluate(first, 2_270_000L, DURATION, nowMs = 1_119_999L, retained = Retained.TRANSPORT))
-        assertNull("the window decided once", policy.evaluate(first, 2_400_000L, DURATION, nowMs = 1_300_000L,
+        assertNull(policy.evaluate(first, 2_660_000L, DURATION, nowMs = 1_119_999L, retained = Retained.TRANSPORT))
+        assertNull("the window decided once", policy.evaluate(first, 2_700_000L, DURATION, nowMs = 1_300_000L,
             retained = Retained.TRANSPORT))
         assertNotNull("the refresh in the last 150 s still runs", policy.evaluate(first, 2_850_000L, DURATION,
             nowMs = 1_800_000L, retained = Retained.TRANSPORT))
     }
 
     @Test
-    fun `a raw torrent is warmed again at seventy five percent and once more near the credits`() {
+    fun `a raw torrent is warmed again at six minutes remaining and once more near the credits`() {
         val policy = readyAt(positionMs = 1_200_000L, durationMs = DURATION, nowMs = 0L)
 
-        val rewarm = requireNotNull(policy.evaluate(first, 2_250_000L, DURATION, nowMs = 1_000_000L,
+        val rewarm = requireNotNull(policy.evaluate(first, 2_640_000L, DURATION, nowMs = 1_000_000L,
             retained = Retained.RAW_TORRENT))
         assertEquals(Completion.READY, policy.complete(rewarm, success = true, nowMs = 1_001_000L))
         assertNull("no transport refresh for a torrent", policy.evaluate(first, 2_850_000L, DURATION,
@@ -246,44 +243,59 @@ class NextEpisodePreloadPolicyTest {
     }
 
     @Test
-    fun `a re-warm that finds the link gone reopens only the final credits preparation`() {
+    fun `a vanished link is replaced once while there is still time to buffer video`() {
         val policy = readyAt(positionMs = 1_200_000L, durationMs = DURATION, nowMs = 0L)
-        val rewarm = requireNotNull(policy.evaluate(first, 2_250_000L, DURATION, nowMs = 1_000_000L,
+        val rewarm = requireNotNull(policy.evaluate(first, 2_640_000L, DURATION, nowMs = 1_000_000L,
             retained = Retained.TRANSPORT))
 
         assertEquals(Completion.EXHAUSTED, policy.complete(rewarm, success = false, nowMs = 1_001_000L))
         // The slot dropped the value, so the host's freshness check reopens the credits attempt.
         assertTrue(policy.warmFailed(first))
-        assertNull(policy.evaluate(first, 2_929_999L, DURATION, nowMs = 1_100_000L))
-        assertEquals(AttemptKind.NEAR_CREDITS, policy.evaluate(first, 2_930_000L, DURATION, nowMs = 1_200_000L)?.kind)
+        val replacement = requireNotNull(policy.evaluate(first, 2_641_000L, DURATION, nowMs = 1_100_000L))
+        assertEquals(AttemptKind.NEAR_CREDITS, replacement.kind)
+        assertEquals(Completion.READY, policy.complete(replacement, success = true, nowMs = 1_101_000L))
+        assertFalse(policy.warmFailed(first))
+        assertNull(policy.evaluate(first, 2_930_000L, DURATION, nowMs = 1_200_000L))
     }
 
     @Test
     fun `a re-warm past its deadline frees the policy without a second one`() {
         val policy = readyAt(positionMs = 1_200_000L, durationMs = DURATION, nowMs = 0L)
-        val rewarm = requireNotNull(policy.evaluate(first, 2_250_000L, DURATION, nowMs = 1_000_000L,
+        val rewarm = requireNotNull(policy.evaluate(first, 2_640_000L, DURATION, nowMs = 1_000_000L,
             retained = Retained.TRANSPORT))
 
-        assertNull(policy.evaluate(first, 2_260_000L, DURATION, nowMs = rewarm.deadlineMs, retained = Retained.TRANSPORT))
+        assertNull(policy.evaluate(first, 2_650_000L, DURATION, nowMs = rewarm.deadlineMs, retained = Retained.TRANSPORT))
         assertTrue(policy.isTransportSettled(first, Retained.NONE))
         assertEquals(Completion.STALE, policy.complete(rewarm, success = true, nowMs = rewarm.deadlineMs + 1L))
     }
 
     @Test
-    fun `durationless files re-warm at four minutes and refresh at five`() {
-        val policy = readyAt(positionMs = 120_000L, durationMs = 0L, nowMs = 0L)
-
-        assertNull(policy.evaluate(first, 239_999L, 0L, nowMs = 200_000L, retained = Retained.TRANSPORT))
-        val rewarm = requireNotNull(policy.evaluate(first, 240_000L, 0L, nowMs = 200_001L, retained = Retained.TRANSPORT))
-        assertEquals(Completion.READY, policy.complete(rewarm, success = true, nowMs = 200_002L))
-        assertNull(policy.evaluate(first, 299_999L, 0L, nowMs = 400_000L, retained = Retained.TRANSPORT))
-        assertNotNull(policy.evaluate(first, 300_000L, 0L, nowMs = 400_001L, retained = Retained.TRANSPORT))
+    fun `only a known positive time left within six minutes admits video`() {
+        val gate = NextEpisodePreloadPolicy.Companion::isTransportRewarmEligible
+        assertFalse(gate(2_250_000L, DURATION))
+        assertFalse(gate(2_639_999L, DURATION))
+        assertTrue(gate(2_640_000L, DURATION))
+        assertTrue(gate(2_640_001L, DURATION))
+        assertTrue(gate(120_000L, 480_000L))
+        assertTrue(gate(1L, 150_000L))
+        assertFalse(gate(0L, 280_000L))
+        assertFalse(gate(300_000L, 0L))
+        assertFalse(gate(1L, -1L))
+        assertFalse(gate(-1L, 1L))
+        assertFalse(gate(DURATION, DURATION))
+        assertFalse(gate(Long.MAX_VALUE, 1L))
+        assertFalse(gate(Long.MIN_VALUE, Long.MAX_VALUE))
+        assertTrue(gate(Long.MAX_VALUE - 1L, Long.MAX_VALUE))
     }
 
     @Test
-    fun `the near credits and refresh timings stay as they were`() {
+    fun `a durationless link can refresh without preloading any video`() {
+        val policy = readyAt(positionMs = 120_000L, durationMs = 0L, nowMs = 0L)
+        assertNull(policy.evaluate(first, 240_000L, 0L, nowMs = 200_001L, retained = Retained.TRANSPORT))
+        assertNull(policy.evaluate(first, 299_999L, 0L, nowMs = 400_000L, retained = Retained.TRANSPORT))
+        assertNotNull(policy.evaluate(first, 300_000L, 0L, nowMs = 400_001L, retained = Retained.TRANSPORT))
+        assertFalse(policy.transportRewarmSettled)
         assertEquals(100_000L, NextEpisodePreloadPolicy.NEAR_CREDITS_REMAINING_MS)
-        assertEquals(70_000L, NextEpisodePreloadPolicy.REFRESH_REMAINING_MS)
         assertEquals(120_000L, NextEpisodePreloadPolicy.DURATIONLESS_START_MS)
     }
 

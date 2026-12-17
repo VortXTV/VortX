@@ -25,16 +25,20 @@ final class CommunityStreamGateway: @unchecked Sendable {
         case community
         case debrid
         case jellyfin
+        case buffered
     }
 
     struct Route: Sendable, Equatable {
         let upstream: URL
         let headers: [String: String]
         let scope: RouteScope
-        let expiresAt: Date
+        var expiresAt: Date
         let hardExpiresAt: Date
         let providerID: String?
         var linkedFile: LinkedFile?
+        var bufferedFile: BufferedFile?
+        var communityGrant: UUID?
+        var authorized: Bool { communityGrant.map(JSProviderPlaybackAuthority.shared.accepts) ?? true }
     }
 
     private let lock = NSLock()
@@ -42,7 +46,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
     private var listener: NWListener?
     private var port: UInt16?
     private var routes: [String: Route] = [:]
-    private var starting = false
+    private var bufferedClients: [String: [ObjectIdentifier: NWConnection]] = [:]
     private let routeLifetime: TimeInterval = 60 * 30
     private let maximumRouteLifetime: TimeInterval = 60 * 60 * 6
     private let maximumRoutes = 256
@@ -65,50 +69,50 @@ final class CommunityStreamGateway: @unchecked Sendable {
 
     /// Starts a listener bound to 127.0.0.1 only. It is intentionally never exposed on LAN interfaces.
     func start() async throws {
-        switch beginStart() {
-        case .alreadyReady: return
-        case .waiting: return try await waitForStart()
-        case .start: break
-        }
-
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try NWListener(using: parameters)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let completion = GatewayStartCompletion(continuation)
+        try Task.checkCancellation()
+        let pending = try lock.withLock { () throws -> NWListener in
+            if let listener { return listener }
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            let listener = try NWListener(using: parameters)
+            self.listener = listener
+            // Both handlers must be installed before start. A stale callback
+            // from a stopped listener cannot publish a port for its replacement.
+            listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
             listener.stateUpdateHandler = { [weak self, weak listener] state in
-                switch state {
-                case .ready:
-                    guard let self, let listener, let port = listener.port?.rawValue else {
-                        completion.fail(Failure.unavailable); return
+                guard let self, let listener else { return }
+                self.lock.withLock {
+                    guard self.listener === listener else { return }
+                    switch state {
+                    case .ready: self.port = listener.port?.rawValue
+                    case .failed, .cancelled, .waiting:
+                        self.port = nil
+                        self.listener = nil
+                        listener.cancel()
+                    default: break
                     }
-                    self.lock.lock()
-                    self.listener = listener
-                    self.port = port
-                    self.starting = false
-                    self.lock.unlock()
-                    listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-                    completion.succeed()
-                case .failed(let error):
-                    self?.lock.lock(); self?.starting = false; self?.lock.unlock()
-                    completion.fail(error)
-                default:
-                    break
                 }
             }
             listener.start(queue: queue)
+            return listener
         }
-    }
-
-    private enum StartDecision { case alreadyReady, waiting, start }
-
-    private func beginStart() -> StartDecision {
-        lock.lock(); defer { lock.unlock() }
-        if listener != nil { return .alreadyReady }
-        if starting { return .waiting }
-        starting = true
-        return .start
+        for _ in 0..<100 {
+            try Task.checkCancellation()
+            let ready = try lock.withLock {
+                guard listener === pending else { throw Failure.unavailable }
+                return port != nil
+            }
+            if ready { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try lock.withLock {
+            guard listener === pending else { throw Failure.unavailable }
+            if port != nil { return }
+            listener = nil
+            pending.cancel()
+            throw Failure.unavailable
+        }
     }
 
     /// Launch paths call this early; route registration remains synchronous for existing player APIs.
@@ -119,22 +123,13 @@ final class CommunityStreamGateway: @unchecked Sendable {
         }
     }
 
-    private func waitForStart() async throws {
-        for _ in 0..<100 {
-            try Task.checkCancellation()
-            if isStarted() { return }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
-        throw Failure.unavailable
-    }
-
     func stop() {
         lock.lock()
         let listener = self.listener
         self.listener = nil
         self.port = nil
-        self.starting = false
         self.routes.removeAll()
+        cancelBufferedClientsLocked()
         lock.unlock()
         listener?.cancel()
     }
@@ -198,12 +193,16 @@ final class CommunityStreamGateway: @unchecked Sendable {
         }
     }
 
-    func registerJellyfin(_ file: LinkedFile) async throws -> URL {
+    func prepareLinkedFile() async throws {
         #if MEDIA_SERVER_FIXTURES
         lock.withLock { port = 18765 }
         #else
         try await start()
         #endif
+    }
+
+    func registerJellyfin(_ file: LinkedFile) async throws -> URL {
+        try await prepareLinkedFile()
         guard await file.current(), !Task.isCancelled else { throw Failure.expired }
         return try register(upstream: file.file.url, headers: [:], providerID: nil, scope: .jellyfin, linkedFile: file)
     }
@@ -220,12 +219,53 @@ final class CommunityStreamGateway: @unchecked Sendable {
     }
 
     #if MEDIA_SERVER_FIXTURES
+    func bufferedFileForFixture(_ url: URL) -> BufferedFile? { route(for: url.lastPathComponent)?.bufferedFile }
     func linkedFileForFixture(_ url: URL) -> LinkedFile? { route(for: url.lastPathComponent)?.linkedFile }
     #endif
 
+    /// One player and one file. Only an accepted buffer can mint this route. A
+    /// URL on its own (including a playlist child) cannot recreate the token.
+    final class BufferedFile: Sendable, Equatable {
+        typealias Reader = @Sendable (@escaping @Sendable () -> Bool) -> StreamOperation
+        let stream: Reader
+
+        init(stream: @escaping Reader) { self.stream = stream }
+
+        static func == (lhs: BufferedFile, rhs: BufferedFile) -> Bool { lhs === rhs }
+    }
+
+    func registerBufferedFile(upstream: URL, file: BufferedFile) throws -> URL {
+        try register(upstream: upstream, headers: [:], providerID: nil, scope: .buffered, bufferedFile: file)
+    }
+
+    func retireBufferedFile(_ url: URL) {
+        lock.withLock {
+            let key = url.lastPathComponent
+            guard let port, url.absoluteString == "http://127.0.0.1:\(port)/buffered/\(key)",
+                  routes[key]?.scope == .buffered else { return }
+            routes[key] = nil
+            cancelBufferedClientsLocked(key)
+        }
+    }
+
+    private func cancelBufferedClientsLocked(_ key: String? = nil) {
+        if let key {
+            bufferedClients.removeValue(forKey: key)?.values.forEach { $0.cancel() }
+        } else {
+            for clients in bufferedClients.values { clients.values.forEach { $0.cancel() } }
+            bufferedClients.removeAll()
+        }
+    }
+
     private func register(upstream: URL, headers: [String: String], providerID: String?, scope: RouteScope,
-                          linkedFile: LinkedFile? = nil, now: Date = Date()) throws -> URL {
-        guard scope == .jellyfin ? linkedFile?.file.url == upstream : isAllowed(upstream, scope: scope) else { throw Failure.invalidStream }
+                          linkedFile: LinkedFile? = nil, bufferedFile: BufferedFile? = nil,
+                          communityGrant: UUID? = nil, now: Date = Date()) throws -> URL {
+        guard communityGrant.map(JSProviderPlaybackAuthority.shared.accepts) != false else { throw Failure.expired }
+        switch scope {
+        case .jellyfin: guard linkedFile?.file.url == upstream else { throw Failure.invalidStream }
+        case .buffered: guard bufferedFile != nil else { throw Failure.invalidStream }
+        default: guard isAllowed(upstream, scope: scope) else { throw Failure.invalidStream }
+        }
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: now)
@@ -233,23 +273,30 @@ final class CommunityStreamGateway: @unchecked Sendable {
         if let token = routes.first(where: {
             $0.value.upstream == upstream && $0.value.headers == safeHeaders(headers)
                 && $0.value.providerID == providerID && $0.value.scope == scope && $0.value.linkedFile == linkedFile
+                && $0.value.bufferedFile == bufferedFile && $0.value.communityGrant == communityGrant
         })?.key {
             return URL(string: "http://127.0.0.1:\(port)/\(scope.rawValue)/\(token)")!
         }
-        if routes.count >= maximumRoutes, let oldest = routes.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+        if routes.count >= maximumRoutes {
+            // A player owns its buffered file until it is replaced or closed.
+            // Listing hundreds of add-on sources must not break a later seek.
+            guard let oldest = routes.lazy.filter({ $0.value.bufferedFile == nil })
+                .min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key else { throw Failure.unavailable }
             routes[oldest] = nil
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         routes[token] = Route(upstream: upstream, headers: safeHeaders(headers), scope: scope, expiresAt: now.addingTimeInterval(routeLifetime),
-                              hardExpiresAt: now.addingTimeInterval(maximumRouteLifetime), providerID: providerID, linkedFile: linkedFile)
+                              hardExpiresAt: now.addingTimeInterval(maximumRouteLifetime), providerID: providerID, linkedFile: linkedFile,
+                              bufferedFile: bufferedFile, communityGrant: communityGrant)
         return URL(string: "http://127.0.0.1:\(port)/\(scope.rawValue)/\(token)")!
     }
 
     /// Adapts only streams carrying the community-provider provenance marker. This is the integration seam for
     /// iOS, macOS, tvOS, download, subtitle, and warm callers without altering other provider behavior.
     func localURL(for stream: CoreStream, upstream: URL, now: Date = Date()) throws -> URL? {
-        guard stream.isCommunityJavaScriptProvider else { return nil }
-        return try register(upstream: upstream, headers: stream.requestHeaders ?? [:], providerID: stream.vortxProvider, now: now)
+        guard stream.isCommunityJavaScriptProvider, let grant = stream.communityPlaybackGrant else { return nil }
+        return try register(upstream: upstream, headers: stream.requestHeaders ?? [:], providerID: stream.vortxProvider,
+                            scope: .community, communityGrant: grant, now: now)
     }
 
     /// Compatibility bridge for the existing synchronous `CoreStream.playableURL` contract. Launch starts
@@ -261,10 +308,14 @@ final class CommunityStreamGateway: @unchecked Sendable {
         catch { return nil }
     }
 
+    func invalidateCommunity() {
+        lock.withLock { routes = routes.filter { $0.value.scope != .community } }
+    }
+
     func invalidate(providerID: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         if let providerID { routes = routes.filter { $0.value.providerID != providerID } }
-        else { routes.removeAll() }
+        else { routes.removeAll(); cancelBufferedClientsLocked() }
     }
 
     private func accept(_ connection: NWConnection) {
@@ -347,18 +398,47 @@ final class CommunityStreamGateway: @unchecked Sendable {
     }
 
     private func serve(_ connection: NWConnection, request: ClientRequest) async {
-        guard let route = route(for: request.token), route.scope == request.scope else { reply(connection, status: "404 Not Found"); return }
-        if request.scope == .jellyfin {
-            guard let file = route.linkedFile else { reply(connection, status: "404 Not Found"); return }
+        guard let route = route(for: request.token), route.scope == request.scope, route.authorized else { reply(connection, status: "404 Not Found"); return }
+        if request.scope == .jellyfin || request.scope == .buffered {
             let state = ForwardState(method: request.method, upstream: route.upstream, headers: [:], maximumPlaylistBytes: 0)
             do {
-                try await file.forward(method: request.method, range: request.range, live: { [weak self] in
-                    self?.route(for: request.token)?.linkedFile === file
-                }, onHead: { [self] head in
+                let sendHead: @Sendable (PinnedHTTPClient.ResponseHead) async throws -> Void = { [self] head in
                     try await state.accept(head: head) { status, fields in
                         try await self.sendHead(connection, status: status, headers: fields)
                     }
-                }, onBody: { [self] bytes in try await self.sendBody(connection, body: bytes) })
+                }
+                let sendBody: @Sendable (Data) async throws -> Void = { [self] bytes in
+                    try await self.sendBody(connection, body: bytes)
+                }
+                if let file = route.linkedFile {
+                    try await file.forward(method: request.method, range: request.range, live: { [weak self] in
+                        self?.route(for: request.token)?.linkedFile === file
+                    }, onHead: sendHead, onBody: sendBody)
+                } else if let file = route.bufferedFile {
+                    let id = ObjectIdentifier(connection)
+                    try lock.withLock {
+                        guard routes[request.token]?.bufferedFile === file else { throw Failure.expired }
+                        bufferedClients[request.token, default: [:]][id] = connection
+                    }
+                    defer {
+                        lock.withLock {
+                            bufferedClients[request.token]?[id] = nil
+                            if bufferedClients[request.token]?.isEmpty == true { bufferedClients[request.token] = nil }
+                        }
+                    }
+                    var fields = [String: String]()
+                    if let range = request.range { fields["Range"] = range }
+                    let live: @Sendable () -> Bool = { [self] in
+                        refreshBufferedFile(request.token, file: file)
+                    }
+                    try await file.stream(live)(.init(url: route.upstream, method: request.method, headers: fields), { head in
+                        guard live() else { throw Failure.expired }
+                        try await sendHead(head)
+                    }, { bytes in
+                        guard live() else { throw Failure.expired }
+                        try await sendBody(bytes)
+                    })
+                } else { throw Failure.invalidStream }
                 connection.cancel()
             } catch {
                 if state.hasSentHead { connection.cancel() }
@@ -394,6 +474,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
         var currentURL = route.upstream
         var currentHeaders = headers
         for hop in 0...3 {
+            guard route.authorized else { throw Failure.expired }
             let state = ForwardState(method: request.method, upstream: currentURL, headers: currentHeaders,
                                      maximumPlaylistBytes: maximumPlaylistBytes)
             do {
@@ -401,22 +482,23 @@ final class CommunityStreamGateway: @unchecked Sendable {
                     .init(url: currentURL, method: request.method, headers: currentHeaders,
                           allowsInsecureHTTP: route.scope == .debrid),
                     { [weak self] head in
-                        guard let self else { throw Failure.unavailable }
+                        guard let self, route.authorized else { throw Failure.unavailable }
                         if (300...399).contains(head.statusCode) { throw RedirectReceived(head: head) }
                         try await state.accept(head: head, send: { status, responseHeaders in
                             try await self.sendHead(connection, status: status, headers: responseHeaders)
                         })
                     },
                     { [weak self] bytes in
-                        guard let self else { throw Failure.unavailable }
+                        guard let self, route.authorized else { throw Failure.unavailable }
                         try await state.accept(bytes: bytes, send: { body in
                             try await self.sendBody(connection, body: body)
                         })
                     }
                 )
+                guard route.authorized else { throw Failure.expired }
                 if let body = try state.finish(rewrite: { body, base, routeHeaders, responseHeaders in
                     try self.rewritePlaylistIfNeeded(body, upstream: base, routeHeaders: routeHeaders,
-                                                     responseHeaders: responseHeaders, scope: route.scope)
+                                                     responseHeaders: responseHeaders, route: route)
                 }) {
                     let sent = request.method == "HEAD" ? Data() : body
                     try await sendHead(connection, status: state.status,
@@ -444,40 +526,54 @@ final class CommunityStreamGateway: @unchecked Sendable {
         throw PinnedHTTPClient.Failure.redirect(310)
     }
 
+    /// Renew during a long GET so a subsequent seek can still use this route.
+    /// Avoid rebuilding or pruning the entire table on every network block.
+    private func refreshBufferedFile(_ token: String, file: BufferedFile) -> Bool {
+        lock.withLock {
+            let now = Date()
+            guard var route = routes[token], route.bufferedFile === file,
+                  route.expiresAt > now, route.hardExpiresAt > now else { return false }
+            if route.expiresAt < route.hardExpiresAt, route.expiresAt.timeIntervalSince(now) < routeLifetime / 2 {
+                route.expiresAt = min(route.hardExpiresAt, now.addingTimeInterval(routeLifetime))
+                routes[token] = route
+            }
+            return true
+        }
+    }
+
     private func route(for token: String, now: Date = Date()) -> Route? {
         lock.lock(); defer { lock.unlock() }
         pruneLocked(now: now)
         guard var route = routes[token], route.hardExpiresAt > now else { routes[token] = nil; return nil }
         // Renew only an active route, never beyond its immutable hard lifetime. This lets a long HLS session
         // survive normal token rotation while a forgotten token still disappears deterministically.
-        route = Route(upstream: route.upstream, headers: route.headers, scope: route.scope,
-                      expiresAt: min(route.hardExpiresAt, now.addingTimeInterval(routeLifetime)),
-                      hardExpiresAt: route.hardExpiresAt, providerID: route.providerID, linkedFile: route.linkedFile)
+        route.expiresAt = min(route.hardExpiresAt, now.addingTimeInterval(routeLifetime))
         routes[token] = route
         return route
     }
 
-    private func pruneLocked(now: Date) { routes = routes.filter { $0.value.hardExpiresAt > now && $0.value.expiresAt > now } }
-
-    private func isStarted() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return listener != nil
+    private func pruneLocked(now: Date) {
+        routes = routes.filter { token, route in
+            let live = route.hardExpiresAt > now && route.expiresAt > now
+            if !live, route.bufferedFile != nil { cancelBufferedClientsLocked(token) }
+            return live
+        }
     }
 
     private func rewritePlaylistIfNeeded(_ body: Data, upstream: URL, routeHeaders: [String: String], responseHeaders: [String: String],
-                                         scope: RouteScope) throws -> Data {
+                                         route: Route) throws -> Data {
         let contentType = responseHeaders["content-type"]?.lowercased() ?? ""
         guard contentType.contains("mpegurl") || upstream.path.lowercased().hasSuffix(".m3u8"),
               let playlist = String(data: body, encoding: .utf8) else { return body }
         let rewritten = try playlist.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { line -> String in
             let text = String(line)
-            if text.hasPrefix("#") { return try rewriteURIAttributes(in: text, upstream: upstream, headers: routeHeaders, scope: scope) }
-            return try rewriteChild(text, upstream: upstream, headers: routeHeaders, scope: scope)
+            if text.hasPrefix("#") { return try rewriteURIAttributes(in: text, upstream: upstream, headers: routeHeaders, route: route) }
+            return try rewriteChild(text, upstream: upstream, headers: routeHeaders, route: route)
         }.joined(separator: "\n")
         return Data(rewritten.utf8)
     }
 
-    private func rewriteURIAttributes(in line: String, upstream: URL, headers: [String: String], scope: RouteScope) throws -> String {
+    private func rewriteURIAttributes(in line: String, upstream: URL, headers: [String: String], route: Route) throws -> String {
         // RFC 8216 URI attributes occur on KEY, MAP, MEDIA, I-FRAME-STREAM-INF, RENDITION-REPORT,
         // PRELOAD-HINT and SESSION-KEY variants. Match the attribute grammar rather than a small tag list.
         let expression = try? NSRegularExpression(pattern: "(?i)URI=(?:\\\"([^\\\"]*)\\\"|'([^']*)'|([^,\\s]*))")
@@ -490,28 +586,30 @@ final class CommunityStreamGateway: @unchecked Sendable {
                 let r = match.range(at: index); return r.location == NSNotFound ? nil : Range(r, in: output)
             }.first
             guard let captured else { continue }
-            output.replaceSubrange(captured, with: try rewriteChild(String(output[captured]), upstream: upstream, headers: headers, scope: scope))
+            output.replaceSubrange(captured, with: try rewriteChild(String(output[captured]), upstream: upstream, headers: headers, route: route))
         }
         return output
     }
 
-    private func rewriteChild(_ value: String, upstream: URL, headers: [String: String], scope: RouteScope) throws -> String {
+    private func rewriteChild(_ value: String, upstream: URL, headers: [String: String], route: Route) throws -> String {
         guard !value.isEmpty, let child = URL(string: value, relativeTo: upstream)?.absoluteURL else {
-            if scope == .debrid { throw PinnedHTTPClient.Failure.unsafeResolution }
+            if route.scope == .debrid || (!value.isEmpty && route.communityGrant != nil) {
+                throw PinnedHTTPClient.Failure.unsafeResolution
+            }
             return value
         }
         do {
             return try register(upstream: child, headers: CommunityGatewayTransportPolicy.childHeaders(headers, parent: upstream, child: child),
-                                providerID: nil, scope: scope).absoluteString
+                                providerID: nil, scope: route.scope, communityGrant: route.communityGrant).absoluteString
         } catch {
-            if scope == .debrid { throw PinnedHTTPClient.Failure.unsafeResolution }
+            if route.scope == .debrid || route.communityGrant != nil { throw PinnedHTTPClient.Failure.unsafeResolution }
             return value
         }
     }
 
     private func isAllowed(_ url: URL, scope: RouteScope) -> Bool {
         switch scope {
-        case .jellyfin: return false // Never permit URL-only registration or playlist children.
+        case .jellyfin, .buffered: return false // Never permit URL-only registration or playlist children.
         case .community:
             return url.scheme?.lowercased() == "https" && JSProviderURLPolicy.default.isAllowed(url)
         case .debrid:
@@ -563,21 +661,6 @@ final class CommunityStreamGateway: @unchecked Sendable {
 
     private func statusText(_ code: Int) -> String {
         switch code { case 200: return "OK"; case 206: return "Partial Content"; case 404: return "Not Found"; default: return "OK" }
-    }
-}
-
-private final class GatewayStartCompletion: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    init(_ continuation: CheckedContinuation<Void, Error>) { self.continuation = continuation }
-
-    func succeed() { finish(.success(())) }
-    func fail(_ error: Error) { finish(.failure(error)) }
-
-    private func finish(_ result: Result<Void, Error>) {
-        lock.lock(); let continuation = self.continuation; self.continuation = nil; lock.unlock()
-        continuation?.resume(with: result)
     }
 }
 

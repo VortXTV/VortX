@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.sources.SHARED_PATTERN_FIELD
+import com.vortx.android.sources.SourcePatternList
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
@@ -18,6 +20,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -819,6 +823,21 @@ internal class VortxNativeSession private constructor(
 
     companion object {
         private val nextRevision = AtomicLong()
+
+        // A newer clean merge clears an earlier hint in the same batch.
+        internal fun watchClockWarning(response: JSONObject): Boolean? {
+            if (response.opt("ok") != true) return null
+            val event = response.optJSONArray("events")?.optJSONObject(0) ?: return null
+            if (event.opt("event") != "native_sync_merged") return null
+            return event.opt("watchOrderUnresolved") == true
+        }
+
+        internal fun reportWatchClock() {
+            // A diagnostic writer failure must not invalidate an accepted checkpoint.
+            runCatching {
+                com.vortx.android.diagnostics.DiagnosticsLog.probe("native-sync") { "watch_order=unresolved clock=ahead" }
+            }
+        }
         fun open(scope: VortxAccountScope, ownerName: String, bindings: VortxRuntimeBindings,
                  store: VortxCheckpointStore, transport: VortxResourceTransport,
                  allowNewAccount: Boolean = false, bootstrapActions: List<JSONObject> = emptyList(),
@@ -884,9 +903,14 @@ internal class VortxNativeSession private constructor(
                 }
                 var heldBootstrap: JSONObject? = null
                 var heldBootstrapReason: String? = null
+                var clockWarning = false
                 for (action in bootstrapActions) {
                     val result = runtime.dispatch(action.toString())
-                    if (JSONObject(result).optBoolean("ok")) continue
+                    val response = JSONObject(result)
+                    if (response.optBoolean("ok")) {
+                        clockWarning = watchClockWarning(response) ?: clockWarning
+                        continue
+                    }
                     check(NativeLegacyReconciliationPolicy.holdable(action) && heldBootstrap == null) { "Native account bootstrap rejected" }
                     heldBootstrap = action; heldBootstrapReason = NativeLegacyReconciliationPolicy.rejectionCode(result)
                 }
@@ -970,6 +994,7 @@ internal class VortxNativeSession private constructor(
                                 check(read.plaintext == snapshot) { "Native checkpoint changed after admission" }
                                 if (firstCommit != null) store.requireCurrentCheckpoint(scope, read)
                             }
+                            if (clockWarning) reportWatchClock()
                         }
                     }
             } catch (error: Throwable) { runtime.close(); throw error }
@@ -1650,6 +1675,23 @@ internal class VortxNativeSession private constructor(
             genericCheckpoint = genericCheckpoint, prospectiveGlobalChanges = prospectiveGlobalChanges)
     }
 
+    /** Only canonical, explicitly reviewed terms or a deletion, with the complete account budget. */
+    @Synchronized internal fun dispatchBudgetedSourcePatterns(
+        owner: VortxNativeOwner,
+        wire: String?,
+        beforeCommit: () -> Unit,
+        prospectiveGlobalChanges: JSONObject?,
+        genericAdmission: ((ByteArray, ByteArray, () -> Unit) -> Unit)?,
+        genericCheckpoint: NativeCheckpointRead?,
+    ) {
+        require(SourcePatternList.shared(wire) != null)
+        val fields = JSONObject().put(SHARED_PATTERN_FIELD, wire ?: JSONObject.NULL)
+        dispatchInternal(emptyList(), owner, null, true, null, null, null, null, null, null,
+            beforeCommit, fields, emptyMap(), false, requireCompleteAccountExportBudget = true,
+            genericAdmission = genericAdmission, genericCheckpoint = genericCheckpoint,
+            prospectiveGlobalChanges = prospectiveGlobalChanges)
+    }
+
     private fun dispatchInternal(
         actions: List<JSONObject>,
         owner: VortxNativeOwner,
@@ -1675,6 +1717,11 @@ internal class VortxNativeSession private constructor(
         xperienceAdmission: ((ByteArray, XperienceHostPreview, () -> Unit) -> Unit)? = null,
         checkpointCASOnly: NativeCheckpointRead? = null,
     ): List<String> = owned(owner) {
+        if (profileFieldChanges != null && profileFieldChanges.has(SHARED_PATTERN_FIELD)) {
+            check(requireCompleteAccountExportBudget && profileFieldChanges.length() == 1) {
+                "Shared Avoid changes require complete account admission"
+            }
+        }
         // This check precedes fork, host Lamport minting and every durable side effect. The later
         // commit flag prevents a future refactor from falling back to the generic local store.
         check(!requireCompleteAccountExportBudget || runtime.isTyped ||
@@ -1703,9 +1750,14 @@ internal class VortxNativeSession private constructor(
         try {
             var heldAction: JSONObject? = null
             var heldReason: String? = null
+            var clockWarning = false
             val results = actions.map { action ->
                 candidate.dispatch(action.toString()).also { result ->
-                    if (JSONObject(result).optBoolean("ok")) return@also
+                    val response = JSONObject(result)
+                    if (response.optBoolean("ok")) {
+                        clockWarning = watchClockWarning(response) ?: clockWarning
+                        return@also
+                    }
                     check(NativeLegacyReconciliationPolicy.holdable(action) && heldAction == null) { "Native action rejected" }
                     heldAction = action; heldReason = NativeLegacyReconciliationPolicy.rejectionCode(result)
                 }
@@ -1820,6 +1872,7 @@ internal class VortxNativeSession private constructor(
                 signalPlaylistInvalidation()
             changes.value += 1
             if (notifyMutation) { if (progressOnly) onProgressMutation() else onMutation() }
+            if (clockWarning) reportWatchClock()
             results
         } catch (failure: Throwable) {
             // A producer failure after a durable callback cannot leave an old view writable.
@@ -1972,6 +2025,11 @@ internal class VortxNativeSession private constructor(
         !closed && !requiresRecovery() && owner.revision == revision &&
             slots["meta"]?.let { it.ticket == ticket && it.owner == owner } == true
 
+    /** A source continuation belongs to the exact search batch, including a repeated query. */
+    @Synchronized internal fun retainsSearchTicket(owner: VortxNativeOwner, ticket: UUID): Boolean =
+        !closed && !requiresRecovery() && owner.revision == revision &&
+            slots["search"]?.let { it.ticket == ticket && it.owner == owner } == true
+
     /** Parsing may occur off-lock; publication must still belong to the exact latest consumer load. */
     @Synchronized fun <T> publish(name: String, owner: VortxNativeOwner, pages: List<VortxResourceSnapshot>, action: () -> T): T =
         publish(name, owner, pages, null, action)
@@ -1985,11 +2043,16 @@ internal class VortxNativeSession private constructor(
 
     /** An auxiliary result may race the next provider receipt. Defer only that receipt mismatch;
      * a replaced slot/owner is still an error and must retire the entire request, never be swallowed. */
-    @Synchronized fun <T : Any> publishIfLatestReceipt(name: String, owner: VortxNativeOwner,
-        pages: List<VortxResourceSnapshot>, ticket: UUID, action: () -> T): T? = owned(owner) {
-        val slot = slots[name]
-        check(slot != null && slot.ticket == ticket) { "Native request superseded" }
-        if (slot.completed != pages.map { it.requestId to it.generation }) null else action()
+    suspend fun <T : Any> publishIfLatestReceipt(name: String, owner: VortxNativeOwner,
+        pages: List<VortxResourceSnapshot>, ticket: UUID, action: () -> T): T? {
+        val consumer = currentCoroutineContext()
+        return owned(owner) {
+            // first() may cancel the provider and retire its slot while we wait for the session lock.
+            consumer.ensureActive()
+            val slot = slots[name]
+            check(slot != null && slot.ticket == ticket) { "Native request superseded" }
+            if (slot.completed != pages.map { it.requestId to it.generation }) null else action()
+        }
     }
 
     /** A new request replaces only its own consumer slot. Close/profile/account changes fence all slots. */
@@ -2018,11 +2081,12 @@ internal class VortxNativeSession private constructor(
     /** One batch lease, independent bridges, and serialized receipts for incremental search. */
     suspend fun loadIncrementally(name: String, owner: VortxNativeOwner,
                                   requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>,
+                                  publishUnavailable: Boolean = false,
                                   onUpdate: suspend (List<VortxResourceSnapshot>, Boolean, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
-            collectNativeResourceBatch(requests.size, load = { index ->
+            collectNativeResourceBatch(requests.size, publishUnavailable = publishUnavailable, load = { index ->
                 val bridge = bridge(name, slot)
                 val (request, addons) = requests[index]
                 try {
@@ -2044,12 +2108,22 @@ internal class VortxNativeSession private constructor(
     /** Source/metadata fanout has one publication lease, but one fresh native budget per provider. */
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
                               remainingPeerMs: (() -> Long?)? = null,
+                              issueInitialReceipt: Boolean = false,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
             val observeRows = NativeStreamRows.enabled() &&
                 legs.count { it.request.resource == VortxResourceRequest.Resource.STREAM } in 1..32
+            if (issueInitialReceipt && legs.isNotEmpty()) {
+                // Linked servers may answer before any add-on. Bind those results to the same latest
+                // request without inventing a completed provider or advancing the selection barrier.
+                synchronized(this) {
+                    check(current(name, slot)) { "Native request superseded" }
+                    slot.completed = emptyList()
+                }
+                onUpdate(NativeProviderUpdate(emptyList(), 0, legs.size), slot.ticket)
+            }
             collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
                 val bridge = bridge(name, slot)
                 try {

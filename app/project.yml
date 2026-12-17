@@ -128,6 +128,17 @@ packages:
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
     exactVersion: "7.82.0"
+  # AetherEngine allows newer patches. On a fresh resolve, request the same versions
+  # whose commits we verify. Only AetherEngine should link these packages.
+  FFmpegBuild:
+    url: https://github.com/superuser404notfound/FFmpegBuild
+    exactVersion: "4.1.3"
+  LibDovi:
+    url: https://github.com/superuser404notfound/LibDovi
+    exactVersion: "2.2.0"
+  SMBClient:
+    url: https://github.com/kishikawakatsumi/SMBClient
+    exactVersion: "0.3.1"
   GoogleCast:
     url: https://github.com/googlecast/google-cast-ios-sdk
     exactVersion: "4.8.6"
@@ -300,7 +311,7 @@ targets:
         # slice is kernel-only (the script's --no-server fallback): it would fail at link.
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_ENGINE_SERVER VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "306"
+        CURRENT_PROJECT_VERSION: "307"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "YES"
@@ -462,7 +473,7 @@ targets:
         SWIFT_INCLUDE_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/include/vortx"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "306"
+        CURRENT_PROJECT_VERSION: "307"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "YES"
         # Base plist (merged under the generated keys) carrying the ATS arbitrary-loads exception +
@@ -604,7 +615,7 @@ targets:
         # VortxNativeServer body (see the VortXiOSNative note).
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_ENGINE_SERVER VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "306"
+        CURRENT_PROJECT_VERSION: "307"
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_FILE: ResourcesTV/Info-tvOS.plist
@@ -646,7 +657,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.stremiox.tv.topshelf
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "306"
+        CURRENT_PROJECT_VERSION: "307"
         # BASE plist carrying the NSExtension dict (the extension point + principal class), which has no
         # INFOPLIST_KEY_* equivalent and so cannot be expressed as build settings. Xcode merges its
         # GENERATED keys on top, exactly as ResourcesTV/Info-tvOS.plist does for the app: that merge is
@@ -690,7 +701,7 @@ targets:
         # so nothing outside it ever loads AetherEngine's AetherLib* FFmpeg modules next to MPVKit's.
         BUILD_LIBRARY_FOR_DISTRIBUTION: "YES"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "306"
+        CURRENT_PROJECT_VERSION: "307"
         GENERATE_INFOPLIST_FILE: "YES"
         SWIFT_VERSION: "6.0"
         DEFINES_MODULE: "YES"
@@ -795,11 +806,13 @@ targets:
       base:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) CONFIG_VERSION=\\\"2025-09-13\\\""
         PRODUCT_BUNDLE_IDENTIFIER: com.stremiox.tv.lite
+        # Lite shares the Full archive. Keep optional server calls out of dynamic lookup.
+        OTHER_LDFLAGS: "$(inherited) -Wl,-unexported_symbol,_vortx_server_*"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Player/VortX-Bridging.h
         SWIFT_INCLUDE_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/include/vortx"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_NO_EMBEDDED_SERVER VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "306"
+        CURRENT_PROJECT_VERSION: "307"
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_FILE: ResourcesTV/Info-tvOS.plist

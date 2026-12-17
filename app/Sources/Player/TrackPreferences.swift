@@ -223,6 +223,8 @@ struct TrackPreferences: Equatable {
         /// Opt-in: list only add-on / community subtitles whose language is in the preferred subtitle chain.
         static let subOnlyPreferred = "stremiox.tracks.subOnlyPreferred"
         static let preferAddonSubtitles = "stremiox.tracks.preferAddonSubtitles"
+        static let addonSDHPrefix = "vortx.preferAddonSDH."
+        static func preferAddonSDH(_ profileID: UUID) -> String { addonSDHPrefix + profileID.uuidString }
         /// "Automatic subtitle timing" (subtitle timing design S1 and 5.9): "stremiox.tracks.autoSubtitleTiming".
         static let autoSubtitleTiming = SubtitleTimingContract.SETTING_NATIVE_KEY
     }
@@ -236,6 +238,13 @@ struct TrackPreferences: Equatable {
 
     static var prefersAddonSubtitles: Bool {
         UserDefaults.standard.bool(forKey: Key.preferAddonSubtitles)
+    }
+
+    /// Local to this profile on this device. An absent or malformed preference leaves provider order intact.
+    static func prefersAddonSDH(for profileID: UUID, in defaults: UserDefaults = .standard) -> Bool {
+        guard let value = defaults.object(forKey: Key.preferAddonSDH(profileID)) as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
     }
 
     /// "Automatic subtitle timing", default ON. Off means VortX never changes subtitle timing by itself: no

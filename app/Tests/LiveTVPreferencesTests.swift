@@ -26,6 +26,7 @@ enum LiveTVPreferencesTests {
         numbers()
         reminders()
         store()
+        playback()
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll Live TV memory checks passed")
     }
@@ -35,8 +36,30 @@ enum LiveTVPreferencesTests {
     }
 
     static func library() {
-        check("a channel key joins type and id like the guide's de-duplication",
-              channel("1", "One").key == "tv|1" && LiveChannelKey.make(type: "channel", id: "x") == "channel|x")
+        let stations = LiveGuidePolicy.channels(from: [
+            ("https://a.example/privateA/manifest.json", [("1", "tv", "One", nil)]),
+            ("https://b.example/privateB/manifest.json", [("1", "tv", "Two", nil)])])
+        check("each provider gets an opaque station identity",
+              Set(stations.map(\.key)).count == 2 && stations.allSatisfy { $0.key.hasPrefix("station.") && $0.key.count == 72 })
+        check("an ambiguous old favourite opens neither provider",
+              LiveTVLibraryPolicy.channels(for: ["tv|1"], in: stations).isEmpty)
+        check("a station follows its provider across reordering and cannot follow its replacement",
+              LiveTVLibraryPolicy.channels(for: stations.map(\.key), in: stations.reversed()) == stations &&
+              LiveTVLibraryPolicy.channels(for: [stations[1].key], in: [stations[0]]).isEmpty)
+        let restored = LiveGuidePolicy.channels(from: [
+            ("https://b.example/privateB/manifest.json", [("1", "tv", "Two", nil)])])
+        let prefs = LiveTVPreferences(storage: MemoryStorage(), profileID: "A", now: Date(timeIntervalSince1970: 1_800_000_000))
+        prefs.toggleFavourite("tv|1")
+        prefs.toggleFavourite(stations[1].key)
+        check("the old and new favourites resolve once when the other provider leaves",
+              LiveTVLibraryPolicy.channels(for: prefs.favourites, in: restored) == restored)
+        prefs.toggleFavourite(restored[0].key, legacy: restored[0].legacyKey)
+        check("one removal clears both aliases for the restored station", prefs.favourites.isEmpty)
+        check("numbers remain separate across providers", LiveChannelNumbers.numbers(for: stations)[stations[1].key] == 2)
+        check("a bare station ID is ambiguous", LiveGuidePolicy.channelSteps(
+            in: stations, type: "tv", id: "1", includingSingle: true) == nil)
+        check("the selected provider can still restart its station", LiveGuidePolicy.channelSteps(
+            in: stations, type: "tv", id: "1", stationKey: stations[1].stationKey, includingSingle: true)?.current == stations[1])
 
         var favourites = LiveTVLibraryPolicy.toggled("tv|1", in: [])
         favourites = LiveTVLibraryPolicy.toggled("tv|2", in: favourites)
@@ -68,7 +91,7 @@ enum LiveTVPreferencesTests {
     static func numbers() {
         let channels = (1...25).map { channel("\($0)", "Channel \($0)") }
         let numbers = LiveChannelNumbers.numbers(for: channels)
-        check("channel numbers are list positions from one", numbers["tv|1"] == 1 && numbers["tv|25"] == 25)
+        check("channel numbers are list positions from one", numbers[channels[0].key] == 1 && numbers[channels[24].key] == 25)
         check("a number finds its channel and out of range finds none",
               LiveChannelNumbers.channel(number: 7, in: channels)?.name == "Channel 7"
                   && LiveChannelNumbers.channel(number: 0, in: channels) == nil
@@ -159,10 +182,58 @@ enum LiveTVPreferencesTests {
         check("unreadable reminder data reads as none", LiveReminderPolicy.decode(Data("nope".utf8)).isEmpty && LiveReminderPolicy.decode(nil).isEmpty)
     }
 
+    static func playback() {
+        let storage = MemoryStorage()
+        let prefs = LiveTVPreferences(storage: storage, profileID: "A")
+        let a = channel("a", "News")
+        let b = channel("b", "Sport")
+        func confirm(_ visit: LiveTVPreferences.Visit, _ channel: LiveGuideChannel) {
+            prefs.confirmPlayback(visit, type: channel.type, libraryID: channel.id, videoID: channel.id)
+        }
+        let cancelled = prefs.beginPlayback(a)
+        check("choosing a source does not record a visit", prefs.recents.isEmpty && storage.values.isEmpty)
+        let current = prefs.beginPlayback(b)
+        confirm(cancelled, a)
+        confirm(current, a)
+        prefs.confirmPlayback(current, type: b.type, libraryID: b.id, videoID: "recording")
+        prefs.confirmPlayback(current, type: "movie", libraryID: b.id, videoID: b.id)
+        check("superseded, mismatched and on-demand callbacks are inert", prefs.recents.isEmpty)
+        confirm(current, b)
+        check("a confirmed station is restored from its opaque key",
+              LiveTVPreferences(storage: storage, profileID: "A").recents == [b.stationKey])
+        prefs.recordOpened("tv|a")
+        confirm(prefs.beginPlayback(a), a)
+        confirm(current, b)
+        check("a legacy alias migrates and late frames leave previous stable",
+              prefs.recents == [a.stationKey, b.stationKey] && prefs.previousKey == b.stationKey)
+        confirm(prefs.beginPlayback(b), b)
+        confirm(prefs.beginPlayback(b), b)
+        let other = channel("a", "Cup", type: "sport")
+        confirm(prefs.beginPlayback(other), other)
+        check("repeat playback deduplicates and events stay out", prefs.recents == [b.stationKey, a.stationKey])
+        let old = prefs.beginPlayback(a)
+        prefs.bind(profileID: "B")
+        confirm(old, a)
+        check("a frame from another viewer cannot write", prefs.recents.isEmpty)
+        prefs.bind(profileID: "A")
+        confirm(old, a)
+        let erased = prefs.beginPlayback(a)
+        prefs.reload()
+        confirm(erased, a)
+        check("profile round trips and reload retire pending visits", prefs.previousKey == a.stationKey)
+    }
+
     static func store() {
         let storage = MemoryStorage()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let prefs = LiveTVPreferences(storage: storage, profileID: "A", now: now)
+        let original = prefs.binding
+        prefs.bind(profileID: "B")
+        prefs.bind(profileID: "A")
+        check("a previous profile menu cannot regain authority", prefs.binding != original)
+        let owner = prefs.binding
+        prefs.reload(now: now)
+        check("an account memory purge also retires menus", prefs.binding != owner)
         prefs.toggleFavourite("tv|1")
         prefs.recordOpened("tv|1")
         prefs.recordOpened("tv|2")

@@ -786,7 +786,7 @@ struct AddonMetaResponse: Decodable {
         let runtime: String?
         let genres: [String]?
         let logo: String?
-        let trailerStreams: [TrailerStream]?
+        let trailerStreams: [CoreStream.Trailer]?
         /// Meta-level `behaviorHints`; carries `defaultVideoId` (the imdb id for a tmdb:/kitsu: title),
         /// which the hero needs so `ResolvedTitleLogo` can map a logo for a non-IMDb catalog title.
         let behaviorHints: BehaviorHints?
@@ -801,11 +801,6 @@ struct AddonMetaResponse: Decodable {
             guard let id = behaviorHints?.defaultVideoId, !id.isEmpty else { return nil }
             return id
         }
-    }
-
-    /// A single trailer stream entry; we only read its YouTube id.
-    struct TrailerStream: Decodable {
-        let ytId: String?
     }
 
     /// Meta-level `behaviorHints`, only `defaultVideoId` (the imdb id for a tmdb:/kitsu: title) is read.

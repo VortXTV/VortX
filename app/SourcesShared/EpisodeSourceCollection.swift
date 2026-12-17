@@ -257,7 +257,8 @@ enum EpisodeSourceCollection {
 
     @MainActor
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
-                        defaultVideoID: String? = nil, providers: [EpisodeSourceProvider], wantedAddon: String?,
+                        indexSeasonFallback: Int? = nil, defaultVideoID: String? = nil,
+                        providers: [EpisodeSourceProvider], wantedAddon: String?,
                         deadline: TimeInterval, isSignedIn: Bool,
                         fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) },
                         fetchMetadata: @escaping MetadataFetch = { await fetchMetadataStreams($0, titleID: $1, episodeID: $2, timeout: $3) },
@@ -268,8 +269,9 @@ enum EpisodeSourceCollection {
         let roles = SourceIndexIdentity.Roles(catalogID: seriesID, defaultVideoID: defaultVideoID,
                                                currentVideoID: videoID, kind: .series)
         let titleID = SourceIndexIdentity.resolve(roles).titleID
-        let target = SourceIndexIdentity.publicationTarget(roles, season: season, episode: episode)
-        let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: seriesID, videoID: videoID)
+        let target = SourceIndexIdentity.publicationTarget(roles, season: season ?? indexSeasonFallback, episode: episode)
+        let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: seriesID, videoID: videoID,
+                                                               season: season, episode: episode)
         // A snapshot is usable only for the title whose owner admitted this request.
         let exactProviders = providers.map {
             EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
@@ -284,11 +286,23 @@ enum EpisodeSourceCollection {
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
-            let decision = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [
-                torbox.settlementState(for: target), sourceIndex.settlementState(for: target),
-                mediaServers.settlementState(for: mediaTarget)
-            ], deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline)
-            if decision.isSettled { break }
+            let expired = ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline
+            let auxiliary = [torbox.settlementState(for: target), sourceIndex.settlementState(for: target),
+                             mediaServers.settlementState(for: mediaTarget)]
+            let decision = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: auxiliary, deadlineExpired: expired)
+            if decision.isSettled {
+                #if canImport(VortxEngine)
+                if SourceDecisions.settlementEnabled {
+                    let current = isCurrent() && !Task.isCancelled
+                    let answer = await Task.detached(priority: .utility) {
+                        SourceDecisions.settlement(current: current, pending: decision == .settledDeadline,
+                                                   deadline: expired)
+                    }.value
+                    guard answer != "wait" else { return nil }
+                }
+                #endif
+                break
+            }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
         }
         guard !Task.isCancelled, isCurrent() else { return nil }
@@ -296,7 +310,7 @@ enum EpisodeSourceCollection {
         guard !Task.isCancelled, isCurrent() else { return nil }
         groups = TorBoxSearchSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target), torbox.streams, into: groups)
         groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), sourceIndex.streams, into: groups)
-        groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), mediaServers.groups, into: groups)
+        groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), mediaServers.settledGroups, into: groups)
         let result = displayGroups(groups)
         receipt?.accept(result, videoID: videoID)
         return result

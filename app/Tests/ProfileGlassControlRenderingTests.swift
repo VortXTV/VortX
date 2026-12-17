@@ -28,6 +28,15 @@ enum ProfileGlassControlRenderingTests {
         Double(abs(a.redComponent - b.redComponent) + abs(a.greenComponent - b.greenComponent)
             + abs(a.blueComponent - b.blueComponent))
     }
+    @MainActor
+    static func checkActionInk(_ dark: NSColor, _ bright: NSColor, _ label: String) {
+        let ink = luminance(NSColor(Theme.Palette.onAccent).usingColorSpace(.sRGB)!)
+        for background in [dark, bright] {
+            let fill = luminance(background)
+            let ratio = (max(fill, ink) + 0.05) / (min(fill, ink) + 0.05)
+            check(ratio >= 4.5, "\(label) text contrast is \(ratio) over \(background)")
+        }
+    }
     static func luminance(_ value: NSColor) -> Double {
         func linear(_ c: CGFloat) -> Double {
             let c = Double(c)
@@ -100,6 +109,223 @@ enum ProfileGlassControlRenderingTests {
             }
         }
     }
+
+    private static func click(_ panel: NSPanel, x: Int, y: Int) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            panel.sendEvent(event)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.012))
+        }
+    }
+
+    // The title can truncate. Both actions must fit at their natural width
+    // and take a single click, even near the edges of the visible glass.
+    private static func checkUpNext() {
+        final class Taps { var credits = 0, play = 0 }
+        for width in [272, 327, 480] {
+            let taps = Taps()
+            let card = PlayerUpNextCard(
+                nextEpisodeLabel: "S3 E12 · The long journey back to the station", creditSeconds: 12, upNextRemaining: nil,
+                watchCredits: { taps.credits += 1 }, goToNextEpisode: { taps.play += 1 })
+                .frame(width: CGFloat(width), height: 210, alignment: .bottom)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .environment(\.layoutDirection, .leftToRight)
+                .environmentObject(ThemeManager.shared)
+            let panel = NSPanel(contentRect: NSRect(x: -5000, y: -5000, width: width, height: 210),
+                                styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.contentView = NSHostingView(rootView: card)
+            panel.orderBack(nil)
+            defer { panel.orderOut(nil) }
+            panel.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            for (index, offset) in [0, -30, 30].enumerated() {
+                click(panel, x: width - 184 + offset, y: 35)
+                check(taps.credits == index + 1 && taps.play == index,
+                      "Watch Credits at \(width), offset \(offset) should fire alone")
+                click(panel, x: width - 65 + offset, y: 35)
+                check(taps.credits == index + 1 && taps.play == index + 1,
+                      "Play Now at \(width), offset \(offset) should fire alone")
+            }
+        }
+    }
+
+    // Deliver to our own offscreen panel only. A Button with clear padding
+    // can pass centre-only tests while clicks on its visible face fall through.
+    private static func checkMacPresses() {
+        final class Presses {
+            var watch = 0, play = 0, row = 0, download = 0
+            var counts: [Int] { [watch, play, row, download] }
+        }
+        let presses = Presses()
+        let tested = VStack(spacing: 0) {
+            Button { presses.watch += 1 } label: {
+                Label("Watch in 1080p", systemImage: "play.fill")
+            }
+            .buttonStyle(PrimaryActionStyle())
+            .frame(height: 80)
+            Button { presses.play += 1 } label: { Label("Play", systemImage: "play.fill") }
+                .buttonStyle(HeroPlayButtonStyle())
+                .frame(width: 400, height: 80)
+            HStack(spacing: 10) {
+                Button { presses.row += 1 } label: {
+                    HStack {
+                        Image(systemName: "play.circle.fill")
+                        Text("Source")
+                        Spacer()
+                    }.padding(20).frame(width: 340, height: 84)
+                }
+                .buttonStyle(iOSSourceRowFocusStyle(reduceTransparency: false, highContrast: false))
+                .contextMenu { Button("Options") {} }
+                Button { presses.download += 1 } label: {
+                    Image(systemName: "arrow.down.circle").frame(width: 50, height: 50).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }.frame(height: 100)
+        }
+        .frame(width: 440, height: 260)
+        .environmentObject(ThemeManager.shared)
+        let panel = NSPanel(contentRect: NSRect(x: -5000, y: -5000, width: 440, height: 260),
+                            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = NSHostingView(rootView: tested)
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.10))
+        let tests: [(Int?, [Int], [Int])] = [
+            (0, [145, 220, 295], [202, 220, 238]),
+            (1, [34, 170, 220, 265, 406], [122, 140, 158]),
+            (2, [33, 52, 160, 310, 347], [27, 50, 73]),
+            (3, [391, 401, 414], [50]),
+            (nil, [6, 365, 433], [50])
+        ]
+        var missed: [String] = []
+        for (target, xs, ys) in tests {
+            for x in xs {
+                for y in ys {
+                    var expected = presses.counts
+                    if let target { expected[target] += 1 }
+                    click(panel, x: x, y: y)
+                    if presses.counts != expected { missed.append("\(target ?? -1) at \(x),\(y)") }
+                }
+            }
+        }
+        print("Mac first presses \(presses.counts) missed \(missed)")
+        check(missed.isEmpty, "Wrong first press \(missed)")
+    }
+    private static func checkArtwork() {
+        // Run the TV face helpers on the Mac host. Sample the text band, including nested badges.
+        // Shadows around text and the focus stroke must not be needed for the reading contrast.
+        var minimum = Double.infinity, failures = 0, count = 0
+        let secondary = luminance(NSColor(Theme.Palette.textSecondary).usingColorSpace(.sRGB)!)
+        let primary = luminance(NSColor(Theme.Palette.textPrimary).usingColorSpace(.sRGB)!)
+        for option in ThemeManager.accents {
+            ThemeManager.shared.accentID = option.id
+            let backgrounds = [Color.white, .yellow, .cyan, Color(.sRGB, red: 1, green: 0, blue: 1), .black]
+            let modes = backgrounds.map { ($0, false, false) } + [
+                (Color.white, true, false), (.black, true, false), (.white, false, true), (.black, false, true)
+            ]
+            for (backdrop, reduced, contrast) in modes {
+                let sample = VStack(spacing: 12) {
+                    Color.clear.frame(width: 134, height: 44)
+                        .vortxTVChip(selected: false, tint: Theme.Palette.accent)
+                        .frame(height: 66)
+                    Color.clear.frame(width: 134, height: 38)
+                        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                        .frame(width: 150, height: 66).vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12))
+                    Color.clear.frame(width: 150, height: 66)
+                        .overlay { Theme.Palette.textPrimary.opacity(0.88).frame(width: 8, height: 24).offset(x: 24) }
+                        .vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12))
+                    Color.clear.frame(width: 150, height: 66)
+                        .vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12), focused: true)
+                    Color.clear.frame(width: 150, height: 66)
+                        .vortxTVArtwork(in: RoundedRectangle(cornerRadius: 12)).environment(\.hasGlassAncestor, true)
+                    Color.clear.frame(width: 134, height: 44)
+                        .vortxTVChip(selected: true, tint: Theme.Palette.accent)
+                        .frame(height: 66)
+                }
+                .frame(width: 190, height: 456)
+                .background(backdrop)
+                .environment(\._accessibilityReduceTransparency, reduced)
+                .environment(\._colorSchemeContrast, contrast ? .increased : .standard)
+                .environmentObject(ThemeManager.shared)
+                let bitmap = render(sample, width: 190, height: 456)
+                for row in 0..<6 {
+                    let ink = row == 5 ? luminance(NSColor(Theme.Palette.onAccent).usingColorSpace(.sRGB)!)
+                        : row < 2 ? primary : secondary
+                    for dy in [-7, 0, 7] {
+                        let fill = luminance(rgb(bitmap, 95, row * 78 + 33 + dy))
+                        let ratio = (max(fill, ink) + 0.05) / (min(fill, ink) + 0.05)
+                        minimum = min(minimum, ratio)
+                        count += 1
+                        if row == 2 {
+                            let locked = luminance(rgb(bitmap, 119, row * 78 + 33 + dy))
+                            let lockedRatio = (locked + 0.05) / (fill + 0.05)
+                            count += 1
+                            minimum = min(minimum, lockedRatio)
+                            if lockedRatio < 4.5 { failures += 1 }
+                        }
+                        if ratio < 4.5 {
+                            if failures < 4 { print("FAIL artwork", option.id, backdrop, row, dy, ratio) }
+                            failures += 1
+                        }
+                    }
+                }
+            }
+        }
+        print("TV artwork control and source contrast, samples", count, "minimum", minimum, "failures", failures)
+        if failures > 0 { exit(1) }
+        ThemeManager.shared.accentID = "vortx"
+    }
+
+    private static func renderSourceControls(in out: String) throws {
+        func chip(_ label: String, _ systemImage: String, selected: Bool = false) -> some View {
+            Label(label, systemImage: systemImage)
+                .font(Theme.Typography.label)
+                .padding(.horizontal, Theme.Space.md).padding(.vertical, Theme.Space.xs + 2)
+                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+                .vortxGlassInk(!selected)
+                .vortxTVChip(selected: selected, tint: Theme.Palette.accent)
+        }
+        let controls = VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                chip("Surprise me", "shuffle")
+                chip("Watch Party", "person.2.fill")
+                chip("Play from start", "arrow.counterclockwise")
+                chip("Queue", "text.badge.plus")
+            }
+            HStack(spacing: 14) {
+                chip("Quality", "chevron.up.chevron.down")
+                chip("Player", "play.rectangle")
+                chip("Audio", "captions.bubble")
+                chip("Download", "arrow.down.circle")
+                chip("All sources", "list.bullet", selected: true)
+                chip("Re-find sources", "arrow.clockwise")
+            }
+            HStack {
+                Text("4K").font(.caption.bold()).padding(7)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                    .overlay(Capsule().strokeBorder(Theme.Palette.accent))
+                Text("SAMPLE PROVIDER").font(.caption.weight(.semibold)).padding(7)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                Text("HDR · 7.1 · 18 GB").font(Theme.Typography.label)
+                Spacer()
+            }
+            .padding(14).foregroundStyle(Theme.Palette.textPrimary)
+            .vortxTVArtwork(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
+        .padding(18)
+        .frame(width: 850, height: 244)
+        .background(LinearGradient(colors: [.yellow, .white, .cyan, .pink], startPoint: .leading, endPoint: .trailing))
+        .environmentObject(ThemeManager.shared)
+        let bitmap = render(controls, width: 850, height: 244)
+        try bitmap.representation(using: .png, properties: [:])!
+            .write(to: URL(fileURLWithPath: out + "/artwork-controls.png"))
+    }
+
     static func main() throws {
         _ = NSApplication.shared
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -112,6 +338,29 @@ enum ProfileGlassControlRenderingTests {
             print("NOTE shared compact shell is generated proposal; shipping safe-area routing is source-checked only")
             check(source.contains(".safeAreaInset(edge: .bottom, spacing: 0) { bottomTabBarRow }"),
                   "shipping compact branch contains the intended inset")
+        }
+        checkArtwork()
+        try renderSourceControls(in: out)
+        checkMacPresses()
+        checkUpNext()
+        for backdrop in [Color.white, Color.black, Color.yellow] {
+            let bar = render(ZStack {
+                backdrop
+                Color.clear.frame(width: 142, height: 48).vortxNavigationGlass(in: Capsule())
+            }, width: 180, height: 110)
+            let disc = render(ZStack {
+                backdrop
+                Color.clear.frame(width: 44, height: 44).vortxNavigationDisc()
+            }, width: 180, height: 110)
+            let party = render(ZStack {
+                backdrop
+                Button(action: {}) { Color.clear.frame(width: 75, height: 23) }
+                    .buttonStyle(ChipButtonStyle(profileTinted: true, overArtwork: true))
+            }, width: 180, height: 110)
+            for control in [disc, party] {
+                check(delta(rgb(bar, 90, 55), rgb(control, 90, 55)) < 0.04,
+                      "toolbar actions use the menu's backing over \(backdrop)")
+            }
         }
         let foreground = NSColor(Theme.Palette.textPrimary).usingColorSpace(.sRGB)!
         for oled in [false, true] {
@@ -129,9 +378,13 @@ enum ProfileGlassControlRenderingTests {
                         if reduced || contrast {
                             check(delta(a, b) < 0.025 && b.alphaComponent >= 0.98,
                                   "opaque \(option.id)/oled=\(oled)/active=\(active)/\(mode) ignores backdrop")
-                            let fg = luminance(foreground), bg = luminance(b)
+                            let fg = luminance(active ? NSColor(Theme.Palette.onAccent).usingColorSpace(.sRGB)! : foreground), bg = luminance(b)
                             check((max(fg, bg) + 0.05) / (min(fg, bg) + 0.05) >= 4.5,
                                   "accessible control ink in \(option.id)/\(mode)")
+                        } else if active {
+                            checkActionInk(a, b, "selected \(option.id), OLED \(oled)")
+                            check((0.25...0.74).contains(delta(a, b)),
+                                  "selection has a clear profile fill and still transmits the scene in \(option.id): \(a), \(b)")
                         } else {
                             check(delta(a, b) > 2.30 && b.redComponent > 0.78,
                                   "glass keeps the scene visible in \(option.id)/active=\(active)")
@@ -140,6 +393,42 @@ enum ProfileGlassControlRenderingTests {
                 }
             }
         }
+        for option in ThemeManager.accents {
+            ThemeManager.shared.accentID = option.id
+            let sample: (Color) -> NSColor = { backdrop in
+                let view = ZStack {
+                    backdrop
+                    Color.clear.frame(width: 90, height: 44)
+                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: 14))
+                }.frame(width: 120, height: 66)
+                return rgb(render(view, width: 120, height: 66), 60, 33)
+            }
+            let a = sample(.black), b = sample(.white)
+            checkActionInk(a, b, "primary \(option.id)")
+            let accent = NSColor(Theme.Palette.accent).usingColorSpace(.sRGB)!
+            check(delta(a, accent) < 0.19 && delta(b, accent) < 0.19 && (0.08...0.29).contains(delta(a, b)),
+                  "prominent \(option.id) stays filled over both bright and dark backgrounds")
+        }
+        // Imported highlights may be white even when the validated accent needs white ink.
+        let importedBase = Color(.sRGB, white: 96.0 / 255, opacity: 1)
+        ThemeManager.shared.localAppearance = .init(
+            accent: importedBase, bright: .white, onAccent: .white, canvas: .black,
+            surface1: .black, surface2: .black, surface3: .black, hairline: .gray, focusRing: .white,
+            playerAccent: importedBase, oled: true, textScale: 1, isCurrent: { true })
+        for background in [Color.white, .black] {
+            let selected = render(face(active: true, reduced: false, contrast: false,
+                                       enabled: true, backdrop: background), width: 180, height: 110)
+            let primary = render(ZStack {
+                background
+                Color.clear.frame(width: 100, height: 48)
+                    .vortxGlassProminent(in: Capsule(), tint: Theme.Palette.accentBright)
+            }, width: 180, height: 110)
+            for panel in [selected, primary] {
+                check(1.05 / (luminance(rgb(panel, 90, 55)) + 0.05) >= 4.5,
+                      "imported accent must not put light ink on a white highlight")
+            }
+        }
+        ThemeManager.shared.localAppearance = nil
         for enabled in [true, false] {
             ThemeManager.shared.accentID = "ocean"
             let blue = render(face(active: true, reduced: false, contrast: false, enabled: enabled, backdrop: .white),
@@ -214,12 +503,13 @@ enum ProfileGlassControlRenderingTests {
         // Compare in ImageRenderer's output colour space, including its wide-gamut conversion.
         let reference = renderShell(ZStack {
             Color(.sRGB, red: 1, green: 0, blue: 1)
-            Theme.Palette.accent.opacity(0.1)
+            Theme.Palette.accent.opacity(0.24)
+            Color.black.opacity(0.38)
         })
         let expectedMenu = rgb(reference, 190, 815)
         let pill = rgb(bitmap, 190, 815)
         check(margin.alphaComponent >= 0.98 && delta(margin, pill) > 0.08 && delta(pill, expectedMenu) < 0.07,
-              "the pill shows the profile at 10% over magenta, sampled \(pill) expected \(expectedMenu)")
+              "the menu protects its 24% profile tint over magenta, sampled \(pill) expected \(expectedMenu)")
         check(inset.menuHeight > 0 && inset.reserved == inset.menuHeight && inset.viewport + inset.reserved == 844,
               "the compact screen reserves the measured navigation height")
         try bitmap.representation(using: .png, properties: [:])!

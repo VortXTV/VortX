@@ -1,13 +1,18 @@
 import type { CatalogRef } from "./addon";
 import type { MetaItem } from "./types";
-import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
 import { homeProfile, libraryText } from "./store";
 import { canDisplaySavedPosters, sessionOwner } from "./vault";
 
 export interface HomeChoices {
   featured: string[];
   dismissed: string[];
+  tasteEnabled?: boolean;
+  tasteGrant?: string;
 }
+
+// Preserve revocation in this tab even when the browser refuses a storage write.
+const unsavedOptOuts = new Set<string>();
 
 // A manifest id alone cannot distinguish two installations of the same add-on.
 // Neither configured URLs nor the viewer's title list belong in another local document.
@@ -51,7 +56,10 @@ export function openHomeChoices() {
       raw = localStorage.getItem(key);
       const value = raw === null ? { featured: [], dismissed: [] } : JSON.parse(raw);
       if (!validList(value.featured, 3) || !validList(value.dismissed, 100)) return false;
-      choices = value;
+      if (value.tasteEnabled !== undefined && typeof value.tasteEnabled !== "boolean") return false;
+      if (value.tasteEnabled === true && (typeof value.tasteGrant !== "string" ||
+          !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.tasteGrant))) return false;
+      choices = unsavedOptOuts.has(key) ? { ...value, tasteEnabled: false, tasteGrant: undefined } : value;
       return true;
     } catch {
       return false;
@@ -60,12 +68,24 @@ export function openHomeChoices() {
   if (!reload()) return null;
   return {
     key, current, reload, get choices() { return choices; },
+    allowsTaste(): boolean {
+      try { return choices.tasteEnabled === true && !unsavedOptOuts.has(key) && !!current() && localStorage.getItem(key) === raw; }
+      catch { return false; }
+    },
     save(next: HomeChoices): boolean {
       try {
-        if (!current() || localStorage.getItem(key) !== raw) return false;
+        if (!current()) return false;
+        if (choices.tasteEnabled && !next.tasteEnabled) {
+          choices = { ...choices, tasteEnabled: false, tasteGrant: undefined };
+          unsavedOptOuts.add(key);
+        }
+        if (localStorage.getItem(key) !== raw) return false;
+        // A rapid off/on in another tab must change the grant before its first storage event.
+        next = { ...next, tasteGrant: next.tasteEnabled ? choices.tasteGrant ?? newProfileEditEventID() : undefined };
         const encoded = JSON.stringify(next);
         localStorage.setItem(key, encoded);
         if (localStorage.getItem(key) !== encoded || !current()) return false;
+        unsavedOptOuts.delete(key);
         raw = encoded;
         choices = next;
         return true;

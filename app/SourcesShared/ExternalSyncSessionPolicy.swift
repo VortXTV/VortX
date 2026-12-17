@@ -40,6 +40,12 @@ struct PlaybackScrobbleSessionOwnership<TraktSession: Equatable & Sendable,
         return true
     }
 
+    /// Only a real start may replace the mounted title. A late stop cannot reset another play's latches.
+    func owns(itemKey: String, playbackToken: String) -> Bool {
+        !self.playbackToken.isEmpty && self.itemKey == itemKey &&
+            self.playbackToken == playbackToken
+    }
+
     mutating func invalidateTrakt() {
         traktSessionID = nil
     }

@@ -1,8 +1,10 @@
+import { HEIGHT, isHeight, LABELLED_SEEDERS } from "./releaseHeights";
+import { hasArchive } from "./archiveSource";
 import type { Stream } from "./types";
 import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceSort, SourceType } from "./settings";
-import { torrentFile, torrentsAvailable } from "./desktop";
+import { torrentsAvailable } from "./desktop";
 import { EMPTY_RELEASES, type ReleaseSnapshot } from "./usenetReleaseMemory";
 
 // Ranks loaded streams so the strongest source surfaces first and "Watch" can auto-pick one, and
@@ -33,12 +35,13 @@ export interface RankedGroup {
 
 /** A torrent stream: no direct url, but an infoHash a streaming server would be needed to play. */
 export function isTorrent(stream: Stream): boolean {
-  return !stream.url && !!stream.infoHash;
+  return !hasArchive(stream) && !stream.url && !!stream.infoHash;
 }
 
 /** A playable stream: any direct/debrid HTTP(S) url, plus torrents inside the desktop shell once its
  *  streaming server is up. YouTube-only streams are handled separately. */
 export function isPlayable(stream: Stream): boolean {
+  if (hasArchive(stream)) return false;
   if (stream.url) return /^https?:\/\//i.test(stream.url);
   return isTorrent(stream) && torrentsAvailable();
 }
@@ -55,33 +58,36 @@ export function countPlayableStreams(groups: readonly StreamGroup[]): number {
 /** Whether at least one source exists but none are playable (torrents only) - drives the empty-state
  *  copy that explains the web client needs direct/debrid links. */
 export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
-  const all = groups.flatMap((g) => g.streams);
-  if (!all.length) return false;
-  return !all.some(isPlayable);
+  const all = groups.flatMap((g) => g.streams).filter(s => !hasArchive(s));
+  return all.length > 0 && all.every(isTorrent) && !all.some(isPlayable);
 }
 
 // ---- Quality text parsing ----------------------------------------------------------------------
 
-/** The lower-cased name + title + description + filename, where add-ons put their quality tags. Ranking,
- *  Watch, the quality picker and the Streams filters read this text as it is; only the row facts leave out
- *  add-on template blobs (see rowText). */
+/** Read the same release text for display, ranking, eligibility and the picker.
+ *  Real file extensions must survive for the browser's container checks. */
 function qualityText(s: Stream): string {
-  return lowerText([s.name, s.title, s.description, s.behaviorHints?.filename]);
+  return measurementText(s).replaceAll("\0", " ");
 }
 
 /** The given fields joined and lower-cased, the way qualityText reads a whole stream. */
-function lowerText(fields: readonly (string | undefined)[]): string {
+function lowerText(fields: readonly (string | undefined)[], separator = " "): string {
   return fields
     .filter(Boolean)
-    .join(" ")
+    .join(separator)
     .toLowerCase()
     .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
+}
+
+function reportedText(s: Stream, separator = " "): string {
+  return lowerText([s.name, s.title, s.description, s.behaviorHints?.filename], separator);
 }
 
 /** A stream's add-on name, then the rest of its text (title, description, file name), each read as qualityText
  *  reads the whole, so the two joined are qualityText. */
 function nameAndRest(s: Stream): readonly [string, string] {
-  return [lowerText([s.name]), lowerText([s.title, s.description, s.behaviorHints?.filename])];
+  return [withoutTemplates(lowerText([s.name])),
+    withoutTemplates(lowerText([s.title, s.description, s.behaviorHints?.filename], "\0")).replaceAll("\0", " ")];
 }
 
 /** A token matched only at delimiter boundaries (no alphanumeric either side). */
@@ -89,42 +95,36 @@ function bounded(text: string, pattern: string): boolean {
   return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`).test(text);
 }
 
-/** Explicit numeric resolution token; wins over marketing tokens (a "UHD.1080p" is a 1080p encode). */
-function explicitResolution(t: string): number | null {
-  const table: ReadonlyArray<readonly [string, number]> = [
-    ["2160", 4000],
-    ["1440", 1440],
-    ["1080", 1080],
-    ["720", 720],
-    ["576", 576],
-    ["540", 540],
-    ["480", 480],
-  ];
-  for (const [token, value] of table) {
-    if (bounded(t, `${token}p?`)) return value;
-  }
-  return null;
+// A line break can wrap one field's measurement. A different field starts a new claim.
+function measurementText(s: Stream): string {
+  return withoutTemplates(reportedText(s, "\0"));
 }
 
-function resolution(t: string): number {
-  const r = explicitResolution(t);
-  if (r !== null) return r;
-  if (bounded(t, "4k") || bounded(t, "uhd")) return 4000;
-  return 100; // unknown: below any labelled stream
+const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, LABELLED_SEEDERS];
+// Seeds without a colon only before a peers or leechers count, so "The Bad Seed 2018" is never 2018 seeders.
+const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/;
+
+/** Explicit numeric resolution wins over marketing tokens (a "UHD.1080p" is a 1080p encode). */
+function resolution(t: string): number | null {
+  let highest = 0;
+  for (const match of t.matchAll(HEIGHT)) {
+    if (!isHeight(t, match)) continue;
+    const height = Number(match[1]);
+    if (height === 2160) return 2160;
+    if (height < 480 && match[0] === match[1]) continue;
+    highest = Math.max(highest, height);
+  }
+  return highest || (bounded(t, "4k|uhd") ? 2160 : null);
 }
 
 /** A short resolution tag ("4K" / "1080p" / ...), or "Other" when the release names none: an untagged
  *  source is of unknown quality, not the best one, so its row draws no quality pill. A 4K tag, numeric or
  *  not, is only believed when the file is not far too small for 4K (implausibleFor4K), as on the apps. */
 export function qualityLabel(s: Stream): string {
-  const t = qualityText(s);
-  const r = explicitResolution(t);
-  if (r !== null) {
-    if (r >= 4000) return implausibleFor4K(t) ? "Other" : "4K";
-    return `${r}p`;
-  }
-  if ((bounded(t, "4k") || bounded(t, "uhd")) && !implausibleFor4K(t)) return "4K";
-  return "Other";
+  const t = measurementText(s);
+  const r = resolution(t);
+  if (r === 2160) return implausibleFor4K(t) ? "Other" : "4K";
+  return r === null ? "Other" : `${r}p`;
 }
 
 const EPISODE_RE = /s\d{1,2}[ ._-]?e\d{1,2}/;
@@ -137,43 +137,58 @@ function implausibleFor4K(t: string): boolean {
 
 /** The apps' implausibleForResolution: a 4K tag on a file too small for 4K, or a 1080p tag on a file under
  *  150 MB for an episode or 600 MB for a film. 720p and below are never doubted: small files are normal there. */
-function implausibleForResolution(t: string): boolean {
-  if (t.includes("2160") || bounded(t, "4k") || bounded(t, "uhd")) return implausibleFor4K(t);
-  if (bounded(t, "1080p?")) return smallerThan(t, 150, 600);
+function implausibleForResolution(t: string, height: number | null): boolean {
+  if (height === 2160) return implausibleFor4K(t);
+  if (height === 1080) return smallerThan(t, 150, 600);
   return false;
 }
 
 /** Whether the stated file size is under the episode or film floor in MB; an unknown size is never doubted. */
 function smallerThan(t: string, episodeMB: number, filmMB: number): boolean {
-  const gb = sizeGB(t);
-  const mb = gb > 0 ? gb * 1024 : sizeMB(t);
+  const mb = (statedSize(t)?.gb ?? 0) * 1024;
   if (!(mb > 0)) return false;
   const isEpisode = EPISODE_RE.test(t) || t.includes("season") || t.includes("episode");
   return mb < (isEpisode ? episodeMB : filmMB);
 }
 
-function sizeGB(t: string): number {
-  const m = t.match(/(\d+(?:\.\d+)?)\s*g(i)?b/);
-  return m ? parseFloat(m[1]) : 0;
+// File sizes, never transfer rates. A grouped number must be read in full.
+// Keep the existing GB preference and the GB-only score bonus and default cap.
+const FILE_SIZE = /(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2}|\d+)(?:\.\d+)?)\s*([mg])i?b(?![a-z0-9]|\s*\/)/gu;
+// A height in “1280 x 720 500 MB” is not the thousands group. Separate
+// recognised labels before parsing, retaining the decimal and grouping
+// guards for all other numbers. A year or layout needs an actual space.
+const NUMERIC_LABEL_BEFORE_SIZE = /(?<![a-z0-9])(?:(?:[xh][._-]?26[45]|av1|\d{3,5}\s*[x×]\s*\d{3,5}[pi]?)(?=[._\p{Zs}]+\d)|(?:(?:19|20)\d\d|[257]\.[01])(?=\p{Zs}+\d))/gu;
+function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "preferGB") {
+  if (!/[mg]i?b/.test(text)) return null;
+  const measures = text.replace(NUMERIC_LABEL_BEFORE_SIZE, "|");
+  let mb = null;
+  for (const match of measures.matchAll(FILE_SIZE)) {
+    const isMB = match[2] === "m";
+    if (isMB && (mode === "onlyGB" || mb)) continue;
+    // Check only the adjacent number, not the whole prefix for every size.
+    const before = measures.slice(Math.max(0, match.index - 24), match.index);
+    if (/(?<![a-z0-9])\d+\p{Zs}+$/u.test(before) &&
+      !/(?<!\d)(?:2160|1440|1080|720|576|540|480)\p{Zs}+$/u.test(before)) continue;
+    const gb = Number(match[1].replace(/\p{Zs}/gu, "")) / (isMB ? 1024 : 1);
+    if (!(gb > 0 && gb <= SIZE_SORT_CEILING_GB)) continue;
+    const size = { gb, label: match[0].toUpperCase().replace("IB", "B") };
+    if (!isMB || mode === "first") return size;
+    mb ??= size;
+  }
+  return mb;
 }
 
-function sizeMB(t: string): number {
-  const m = t.match(/(\d+(?:\.\d+)?)\s*m(i)?b/);
-  return m ? parseFloat(m[1]) : 0;
+function sizeGB(t: string): number {
+  return statedSize(t, "onlyGB")?.gb ?? 0;
 }
 
 /** Whether this stream plays instantly (an explicit add-on cache marker, or a plain url). */
 function isCached(s: Stream, text: string): boolean {
-  if (
-    text.includes("⏳") || // hourglass
-    text.includes("⬇") || // down arrow
-    text.includes("uncached") ||
-    text.includes("not ready") ||
-    bounded(text, "download")
-  ) {
-    return false;
-  }
-  return cacheMarker(text) || (!!s.url && !s.infoHash);
+  if (!cacheMarker(text) && (!s.url || s.infoHash)) return false;
+  // Positive claims require real release text. An explicit refusal, even in
+  // a leaked formatter, must veto the bonus, inferred type and instant pick.
+  const reported = reportedText(s, "\n");
+  return !negativeCacheClaim(text) && (reported === text || !negativeCacheClaim(reported));
 }
 
 function cacheMarker(text: string): boolean {
@@ -197,29 +212,22 @@ export function score(s: Stream): number {
   const cached = scoreCache.get(s);
   if (cached !== undefined) return cached;
   const t = qualityText(s);
-  let value = resolution(t);
-  // Source ladder: remux > bluray > web-dl > webrip > hdtv > dvdrip > tv captures.
-  if (t.includes("remux")) value += 250;
-  else if (t.includes("bluray") || t.includes("blu-ray") || bounded(t, "b[dr][ .\\-_]?rip")) value += 120;
-  else if (bounded(t, "web[ .\\-_]?dl")) value += 100;
-  else if (bounded(t, "web[ .\\-_]?rip")) value += 40;
-  else if (bounded(t, "web")) value += 100;
-  else if (t.includes("hdtv")) value -= 150;
-  else if (bounded(t, "dvd[ .\\-_]?rip")) value -= 200;
-  if (t.includes("hdr") || t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi")) {
-    value += 80;
-  }
+  const measures = measurementText(s);
+  const height = resolution(measures);
+  let value = height === 2160 ? 4000 : height ?? 100;
+  value += releaseClass(t).points;
+  if (isHDRish(t)) value += 80;
   // File size is the strongest objective signal WITHIN a resolution tier (capped so it never lifts a
   // 1080p over a 4K).
-  value += Math.min(Math.round(sizeGB(t) * 6), 600);
-  if (t.includes("atmos") || t.includes("truehd") || t.includes("true-hd")) value += 70;
+  value += Math.min(Math.round(sizeGB(measures) * 6), 600);
+  if (affirmed(t, ATMOS_RE) || t.includes("truehd") || t.includes("true-hd")) value += 70;
   else if (t.includes("dts-hd") || t.includes("dts hd") || t.includes("dts-ma")) value += 50;
   else if (t.includes("dts")) value += 20;
   // Cached/instant dominates within its tier.
   if (isCached(s, t)) value += 8000;
   // A file far too small for the resolution it states sinks below every real source, whatever its type, as on
   // the apps, so Watch never picks a doubted 4K file over a real 1080p one.
-  if (implausibleForResolution(t)) value -= IMPLAUSIBLE_SIZE_SINK;
+  if (implausibleForResolution(measures, height)) value -= IMPLAUSIBLE_SIZE_SINK;
   scoreCache.set(s, value);
   return value;
 }
@@ -372,7 +380,7 @@ export function isMobileBrowser(): boolean {
  *  container / HEVC video / lossless-or-undecodable audio codec that mobile Safari/Chrome can't handle. A
  *  SOFT heuristic on the quality text + url; never a hard block (callers fall back to the best source). */
 export function isMobileFriendly(s: Stream): boolean {
-  if (s.behaviorHints?.notWebReady) return false;
+  if (hasArchive(s) || s.behaviorHints?.notWebReady) return false;
   const t = (qualityText(s) + " " + (s.url ?? "")).toLowerCase();
   if (/(?<![a-z0-9])(mkv|matroska)(?![a-z0-9])|x-matroska/.test(t)) return false;
   if (/(?<![a-z0-9])(hevc|h\.?265|x265)(?![a-z0-9])/.test(t)) return false;                 // mobile HEVC-in-mp4 is spotty; prefer H.264
@@ -417,7 +425,7 @@ export function hasDecodableAudio(s: Stream): boolean {
  *  ranked best when nothing is web-ready, so it never strands the user. Unlike isMobileFriendly (mobile-only)
  *  this holds on desktop too, because desktop browsers share the same missing decoders and demuxer. */
 export function isWebReady(s: Stream): boolean {
-  if (s.behaviorHints?.notWebReady === true) return false;
+  if (hasArchive(s) || s.behaviorHints?.notWebReady === true) return false;
   if (!hasDecodableAudio(s)) return false;
   const t = (qualityText(s) + " " + (s.url ?? "")).toLowerCase();
   if (/(?<![a-z0-9])(hevc|h\.?265|x265)(?![a-z0-9])/.test(t)) return false; // no reliable browser HEVC decode
@@ -480,10 +488,7 @@ function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: reado
  *  one. It reads the tag as given, even on a file too small for it, so the quality cap, the resolution floor
  *  and Hide unknown resolution judge what the add-on claims, as on the apps; only the row's pill doubts it. */
 export function resolutionOf(s: Stream): number | null {
-  const t = qualityText(s);
-  const r = explicitResolution(t);
-  if (r !== null) return r >= 4000 ? 2160 : r;
-  return bounded(t, "4k") || bounded(t, "uhd") ? 2160 : null;
+  return resolution(measurementText(s));
 }
 
 /** Auto-pick honoring a preferred max resolution: the highest-SCORED playable stream at or under `maxRes`
@@ -513,10 +518,9 @@ export function watchLabel(s: Stream): string {
   const label = qualityLabel(s);
   const tags = [label === "Other" ? "Best" : label];
   if (isDolbyVisionDisplay(t)) tags.push("DV");
-  else if (t.includes("hdr")) tags.push("HDR");
-  if (t.includes("remux")) tags.push("Remux");
-  else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (WEB_CLASS_RE.test(t)) tags.push("WEB");
+  else if (hdrLabel(t)) tags.push("HDR");
+  const { tag } = releaseClass(t);
+  if (tag) tags.push(tag);
   return tags.join(" · ");
 }
 
@@ -538,7 +542,7 @@ function tierOf(s: Stream): string {
 /** The resolution tiers that actually have playable sources, in fixed order. */
 export function tiers(groups: RankedGroup[]): string[] {
   const present = new Set<string>();
-  for (const s of groups.flatMap((g) => g.streams)) present.add(tierOf(s));
+  for (const s of groups.flatMap((g) => g.streams)) if (!hasArchive(s)) present.add(tierOf(s));
   return ["4K", "1080p", "720p", "Others"].filter((t) => present.has(t));
 }
 
@@ -554,7 +558,7 @@ export function variantOptions(
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
 ): QualityOption[] {
-  const playable = groups.flatMap((g) => g.streams).filter((s) => tierOf(s) === wanted);
+  const playable = groups.flatMap((g) => g.streams).filter((s) => !hasArchive(s) && tierOf(s) === wanted);
   const prefer = preferWords(preferKeywords);
   // A known-dead usenet link only stands for its flavor when no other source of that flavor exists; a release
   // with a Prefer word stands for its flavor over a plainer one.
@@ -564,12 +568,11 @@ export function variantOptions(
   for (const s of playable) {
     const t = qualityText(s);
     const tags: string[] = [];
-    if (t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi")) tags.push("Dolby Vision");
-    else if (t.includes("hdr")) tags.push("HDR");
-    if (t.includes("remux")) tags.push("Remux");
-    else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-    else if (t.includes("web")) tags.push("WEB");
-    if (t.includes("atmos")) tags.push("Atmos");
+    if (isDolbyVisionDisplay(t)) tags.push("Dolby Vision");
+    else if (hdrLabel(t)) tags.push("HDR");
+    const { tag } = releaseClass(t);
+    if (tag) tags.push(tag);
+    if (affirmed(t, ATMOS_RE)) tags.push("Atmos");
     else if (t.includes("truehd")) tags.push("TrueHD");
     else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
     const key = tags.length ? tags.join(" · ") : "Standard";
@@ -579,8 +582,7 @@ export function variantOptions(
   }
   return Object.entries(bestByKey)
     .map(([key, v]) => {
-      const sizeMatch = qualityText(v.stream).match(/(\d+(?:\.\d+)?)\s*(gb|gib)/);
-      const size = sizeMatch ? sizeMatch[0].toUpperCase().replace("GIB", "GB") : null;
+      const size = statedSize(measurementText(v.stream), "onlyGB")?.label;
       return { label: size ? `${key}  ·  ${size}` : key, stream: v.stream };
     })
     .sort((a, b) => rank(b.stream) - rank(a.stream))
@@ -588,48 +590,70 @@ export function variantOptions(
 }
 
 // ---- Row facts: the pills and the quiet facts line on one source row ------------------------------
-// The same rules as the Apple and Android rankers (StreamRanking.flavorTags and rowFacts there). The shared
-// corpus test/fixtures/source-row-facts-v1.json holds all three to the same pills and facts. Display only:
-// ranking, Watch, the quality picker and the Streams filters keep reading qualityText exactly as before.
+// The shared corpus test/fixtures/source-row-facts-v1.json holds all three platforms to the same pills and facts.
 
 /** A pattern matched only at delimiter boundaries, compiled once. */
 function boundedPattern(pattern: string): RegExp {
   return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`);
 }
 
-const TEMPLATE_BLOB_RE = /\{[^{}]*\}/g;
-const MAX_TEMPLATE_PASSES = 4;
 const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
 
-/** The quality text the way the Apple and Android rows read it: add-on template blobs ("{...}") and container
- *  extensions removed, so a leaked "{replace('2160p','4k')}" is not a format and a ".ts" file is not a
- *  TeleSync release. Row facts only: ranking and the filters keep reading qualityText, and the web-ready
- *  checks must still see ".mkv". Blobs come out innermost first, a few passes deep so nesting cannot loop. */
+/** A .ts container must not become a TeleSync tag. Only the display parser drops extensions. */
 function rowText(s: Stream): string {
-  return withoutRowNoise(qualityText(s));
+  return qualityText(s).replace(CONTAINER_EXTENSION_RE, "");
 }
 
-/** Text with the add-on template blobs and container extensions taken out (see rowText). */
-function withoutRowNoise(raw: string): string {
-  let text = raw;
-  for (let pass = 0; pass < MAX_TEMPLATE_PASSES && text.includes("{"); pass++) {
-    const next = text.replace(TEMPLATE_BLOB_RE, " ");
-    if (next === text) break;
-    text = next;
+/** Skip balanced formatters in one pass regardless of nesting depth.
+ *  Leave unmatched braces visible to the link admission check. */
+function withoutTemplates(raw: string): string {
+  if (!raw.includes("{")) return raw;
+  let depth = 0, open = 0, next = 0;
+  let clean = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\0") depth = 0; // Never complete a formatter using the next field.
+    else if (raw[i] === "{") {
+      if (depth === 0) open = i;
+      depth++;
+    } else if (raw[i] === "}" && depth > 0 && --depth === 0) {
+      clean += raw.slice(next, open) + " ";
+      next = i + 1;
+    }
   }
-  return text.replace(CONTAINER_EXTENSION_RE, "");
+  return clean + raw.slice(next);
+}
+
+function withoutRowNoise(raw: string): string {
+  return withoutTemplates(raw).replace(CONTAINER_EXTENSION_RE, "");
 }
 
 // Dolby Vision as the row and the Watch text show it. A profile number counts only next to DV ("dv p8",
 // "dvp8.1") or with its FEL or MEL layer ("p7 fel"), so a bare "p5" in a release name is not DV.
 const DOLBY_VISION_DISPLAY_RE =
-  /(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)/;
+  /(?<![a-z0-9])(?:dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel))(?![a-z0-9])/g;
+const ATMOS_RE = /(?<![a-z0-9])(?:dolby[ ._-]?)?atmos(?![a-z0-9])/g;
+const HDR_RE = /(?<![a-z0-9])(?:dv|dovi)?hdr(10(?:\+|plus|p)?)?(?![a-z0-9])/g;
 
-export function isDolbyVisionDisplay(text: string): boolean {
-  return DOLBY_VISION_DISPLAY_RE.test(text.toLowerCase());
+function affirmed(text: string, pattern: RegExp): boolean {
+  for (const match of text.matchAll(pattern)) if (!negated(text, match.index)) return true;
+  return false;
 }
 
-const HDR10_PLUS_SHORT_RE = boundedPattern("hdr10p");
+function hdrLabel(text: string): string | null {
+  let label = null;
+  for (const match of text.matchAll(HDR_RE)) {
+    if (negated(text, match.index)) continue;
+    if (match[1] && match[1] !== "10") return "HDR10+";
+    if (match[1]) label = "HDR10";
+    else label ??= "HDR";
+  }
+  return label;
+}
+
+export function isDolbyVisionDisplay(text: string): boolean {
+  return affirmed(text.toLowerCase(), DOLBY_VISION_DISPLAY_RE);
+}
+
 const DTS_HD_MA_RE = /dts[ .-]?hd[ .-]?ma/;
 // "DD5.1" and "DD 2.0" are Dolby Digital; "DDP5.1" is not (it reads as DD+ first).
 const DOLBY_DIGITAL_RE = /(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))/;
@@ -637,15 +661,37 @@ const DOLBY_DIGITAL_RE = /(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))/;
 const CHANNELS_7_1_RE = /(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
 const CHANNELS_5_1_RE = /(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
 const AVC_RE = boundedPattern("avc");
-/** WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release. */
-const WEB_CLASS_RE = boundedPattern(String.raw`web[ .\-_]?(dl|rip|hd|cap)?`);
+const DISC_RIP_RE = boundedPattern("b[dr][ ._-]?rip");
+const WEB_DOWNLOAD_RE = boundedPattern("web[ ._-]?(?:dl|hd|cap)");
+const WEB_RIP_RE = boundedPattern("web[ ._-]?rip");
+// A title can contain Web. Keep a standalone label, a service tag or a tag
+// following a height, with an optional codec, container or file size.
+const WEB_RE = /(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:(?:aac|eac3|ac3|dts|ddp?)(?:[12567][.][01])?|[xh][._-]?26[45]|av1|hevc|atmos|hdr10\+?|dv)(?![a-z0-9])|[\s·]+(?:💾\s*)?[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/)))(?![a-z0-9])/;
+const HDTV_RE = boundedPattern("hdtv");
+const DVD_RIP_RE = boundedPattern("dvd[ ._-]?rip");
+
+/** Use one source ladder for rows, Watch, the picker and scoring. An explicit
+ *  HDTV release outweighs a lone title word such as “Web” in “The Web”. */
+function releaseClass(t: string): { tag: string; points: number } {
+  if (t.includes("remux")) return { tag: "Remux", points: 250 };
+  if (t.includes("bluray") || t.includes("blu-ray")) return { tag: "BluRay", points: 120 };
+  if (DISC_RIP_RE.test(t)) return { tag: "", points: 120 };
+  if (WEB_DOWNLOAD_RE.test(t)) return { tag: "WEB", points: 100 };
+  if (WEB_RIP_RE.test(t)) return { tag: "WEB", points: 40 };
+  if (HDTV_RE.test(t)) return { tag: "", points: -150 };
+  // Row facts remove the extension. Apply the same rule to the raw text
+  // used by scoring, the picker and Watch, including a size after a file name.
+  if (t.includes("web") && WEB_RE.test(t.replace(CONTAINER_EXTENSION_RE, ""))) return { tag: "WEB", points: 100 };
+  if (DVD_RIP_RE.test(t)) return { tag: "", points: -200 };
+  return { tag: "", points: 0 };
+}
 /** No letter on either side: "AAC2.0" and "HE-AAC" read AAC, a name such as Isaac does not. */
 const AAC_RE = /(?<![a-z])aac(?![a-z])/;
 /** A whole token, as the Hide AV1 filter reads it: "SVT-AV1" is AV1, the dav1d decoder's name is not. */
 const AV1_RE = boundedPattern("av1");
 
 function audioFormatTag(t: string): string | null {
-  if (t.includes("atmos")) return "Atmos";
+  if (affirmed(t, ATMOS_RE)) return "Atmos";
   if (t.includes("truehd") || t.includes("true-hd")) return "TrueHD";
   if (DTS_HD_MA_RE.test(t)) return "DTS-HD MA";
   if (t.includes("dts-hd") || t.includes("dts hd") || t.includes("dtshd")) return "DTS-HD";
@@ -707,14 +753,12 @@ function junkClass(t: string): string | null {
  *  junk class. "Cached" uses the same cache reading as ranking and the instant-only filter. */
 function flavorTagsIn(s: Stream, t: string): string[] {
   const tags: string[] = [];
-  if (t.includes("remux")) tags.push("Remux");
-  else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (WEB_CLASS_RE.test(t)) tags.push("WEB");
+  const { tag } = releaseClass(t);
+  if (tag) tags.push(tag);
   // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so DV is additive.
   if (isDolbyVisionDisplay(t)) tags.push("DV");
-  if (t.includes("hdr10+") || t.includes("hdr10plus") || HDR10_PLUS_SHORT_RE.test(t)) tags.push("HDR10+");
-  else if (t.includes("hdr10")) tags.push("HDR10");
-  else if (t.includes("hdr")) tags.push("HDR");
+  const hdr = hdrLabel(t);
+  if (hdr) tags.push(hdr);
   const parsed = [audioFormatTag(t), channelTag(t), videoCodecTag(t)];
   for (const tag of parsed) if (tag) tags.push(tag);
   if (isCached(s, qualityText(s))) tags.push("Cached");
@@ -727,18 +771,8 @@ export function flavorTags(s: Stream): string[] {
   return flavorTagsIn(s, rowText(s));
 }
 
-function sizeText(t: string): string | null {
-  const gb = /(\d+(?:\.\d+)?)\s*(gb|gib)/.exec(t);
-  if (gb) return gb[0].toUpperCase().replace("GIB", "GB");
-  const mb = /(\d+(?:\.\d+)?)\s*(mb|mib)/.exec(t);
-  return mb ? mb[0].toUpperCase().replace("MIB", "MB") : null;
-}
-
 const SEEDER_CAP = 1_000_000;
 const INT64_MAX_DIGITS = "9223372036854775807";
-const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, /(?<![a-z0-9])seed(er)?s?\s*:\s*([0-9]+)/];
-// Seeds without a colon only before a peers or leechers count, so "The Bad Seed 2018" is never 2018 seeders.
-const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/;
 
 /** The colon or emoji seeder count ("Seeders: 47", "👤 47"), read the way the app rankers read it: a count
  *  past the largest whole number they hold is no count, any other is capped at a million. */
@@ -761,33 +795,9 @@ function displaySeedersIn(t: string): number | null {
   return match ? Math.min(Number(match[1]), SEEDER_CAP) : null;
 }
 
-// Sorting keeps its historical cap and permissive parser. A badge is a claim about an actual swarm:
-// admit raw torrent transport only, and never print a capped, truncated or contradictory number.
-function reportedSeeders(s: Stream, t: string, movie?: Parameters<typeof torrentFile>[1]): number | null {
-  if (s.externalUrl || s.ytId || sourceTypeOf(s) !== "torrent" || !torrentFile(s, movie) ||
-      cacheMarker(t.replace(/\buncached\b/g, ""))) return null;
-  // A marker and count must come from a single field. Only a whole number terminated by a
-  // known separator or another fact is evidence. Grouped digits and ranges are ambiguous.
-  const markers = /(?:👤[: \t]*|(?<![a-z0-9])seed(?:er)?s?[ \t]*:[ \t]*)([^\s|]*)|(?<![a-z0-9])seed(?:s|ers)[ \t]+([^\s|,/]+)(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/g;
-  const boundary = /^(?:$|[|·👥]|[,/]?\s*(?:peers?|leech(?:ers|es)?|audio|size|languages?)(?![a-z]))/u;
-  let count: number | null = null;
-  for (const raw of [s.name, s.title, s.description, s.behaviorHints?.filename]) {
-    if (typeof raw !== "string" || /[{}]/.test(raw)) continue;
-    const field = lowerText([raw]);
-    for (const match of field.matchAll(markers)) {
-      const token = match[1] ?? match[2];
-      if (!/^[0-9]{1,7}$/.test(token) || !boundary.test(field.slice(match.index + match[0].length).trimStart())) return null;
-      const value = Number(token);
-      if (!value || value > SEEDER_CAP || (count !== null && count !== value)) return null;
-      count = value;
-    }
-  }
-  return count;
-}
-
 /** The seeder count a row shows: the colon or emoji count first, else "Seeds 212 Peers 19". Display only. */
 export function displaySeeders(s: Stream): number | null {
-  return displaySeedersIn(rowText(s));
+  return displaySeedersIn(withoutRowNoise(measurementText(s)));
 }
 
 // ---- Source list sort (Best / Size / Seeders) -----------------------------------------------------
@@ -798,10 +808,7 @@ const SIZE_SORT_CEILING_GB = 10_000;
 /** The file size a Size sort orders by, in GB: the stated GB, else MB, else 0 so an unknown size sorts last. A
  *  number no file could be is read as unknown too, so junk never jumps to the top. */
 export function sizeForSort(s: Stream): number {
-  const t = qualityText(s);
-  const gb = sizeGB(t);
-  const size = gb > 0 ? gb : sizeMB(t) / 1024;
-  return size > SIZE_SORT_CEILING_GB ? 0 : size;
+  return statedSize(measurementText(s))?.gb ?? 0;
 }
 
 /** The seeder count a Seeders sort orders by: the count the row shows, else -1 so an unknown count sorts last. */
@@ -908,13 +915,18 @@ const AUDIO_ISO_CODES: Readonly<Record<string, string>> = {
 };
 
 // A link or a positive add-on claim can inform the instant filter. Neither proves an account cache hit.
+function negativeCacheClaim(text: string): boolean {
+  return text.includes("⏳") || text.includes("⬇") || text.includes("uncached") || text.includes("not ready") ||
+    text.includes("❌") || text.includes("🎟") || PENDING_SERVICE.test(text) ||
+    /(?<![a-z0-9])(?:download|not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss)(?![a-z0-9])/.test(text) ||
+    /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(text) ||
+    /(?:^|[^a-z0-9])(?:not|non|no|un)[\s_-]*(?:yet[\s_-]*)?(?:cached?|instant|ready)(?![a-z0-9])/.test(text) ||
+    /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text);
+}
+
 function instantTier(stream: Stream, text: string): "direct" | "cached" | null {
   if (!stream.url || !/^https?:\/\//i.test(stream.url) || stream.behaviorHints?.notWebReady) return null;
-  // Ranking tolerates loose markers. Automatic playback cannot accept a negative
-  // or contradictory cache claim, even beside a lightning bolt or service tag.
-  if (!isCached(stream, text) || text.includes("❌") ||
-    /(?:^|[^a-z0-9])(?:not|non|no|un)[\s_-]*(?:yet[\s_-]*)?(?:cached?|instant|ready)(?![a-z0-9])/.test(text) ||
-    /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text)) return null;
+  if (!isCached(stream, text)) return null;
   const cached = text.includes("⚡") || text.includes("+]") || bounded(text, "cached|instant");
   if (!cached && cacheMarker(text)) return null;
   return cached ? "cached" : "direct";
@@ -926,14 +938,10 @@ const INSTANT_CLAIM = new RegExp(String.raw`⚡|\[(?:(?:${DEBRID_CODES}|putio)\+
 const PENDING_SERVICE = new RegExp(String.raw`\[(?:${DEBRID_CODES}|putio)(?:\s+u|🔄)\]`, "u");
 
 export function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
-  if (!stream.url || stream.ytId || stream.externalUrl) return null;
-  const text = qualityText(stream);
-  if (!instantTier(stream, text) || text.includes("🎟") || PENDING_SERVICE.test(text) ||
-      bounded(text, "not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss")) return null;
-  const claims = [stream.name, stream.title, stream.description, stream.behaviorHints?.filename].join("\n").toLowerCase().replace(/\uFE0F/g, "");
-  const clean = withoutRowNoise(claims);
-  if (/[{}]/.test(clean) ||
-      /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(claims)) return null;
+  if (hasArchive(stream) || !stream.url || stream.ytId || stream.externalUrl) return null;
+  if (!instantTier(stream, qualityText(stream))) return null;
+  const clean = measurementText(stream).replaceAll("\0", "\n").replace(CONTAINER_EXTENSION_RE, "");
+  if (/[{}]/.test(clean)) return null;
   if (INSTANT_CLAIM.test(clean) || DEBRID_INSTANT_RE.test(clean)) return "Instant per add-on";
   return stream.infoHash ? null : "Web link";
 }
@@ -941,12 +949,15 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
 export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+  if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
   if (!tier) return null;
   if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
     !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
-  const sizes = new Set(Array.from(text.matchAll(/(?<![a-z0-9])(?:\d{3,5}[x×])?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g), match => match[1]));
+  const measures = measurementText(stream);
+  const sizes = new Set<string>();
+  for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
   if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
   if (sizes.size > 1) return null;
   const tags = streamTechnicalTags(stream, withoutRowNoise);
@@ -1018,7 +1029,7 @@ function languageSubtag(tag: string): string {
 /** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none), or
  *  a list of the viewer's languages in their order, leads the advertised language codes. */
 export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
-  display?: { movie?: Parameters<typeof torrentFile>[1] }): SourceRowFacts {
+  display?: "live"): SourceRowFacts {
   const t = rowText(s);
   const tags = flavorTagsIn(s, t);
   const label = qualityLabel(s);
@@ -1030,9 +1041,11 @@ export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
   const lastPill = junkWord ?? audioPill;
   const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
 
-  const size = sizeText(t);
-  const seeders = !isTorrent(s) ? null : !display ? displaySeedersIn(t)
-    : tags.includes("Cached") ? null : reportedSeeders(s, t, display.movie);
+  const measures = withoutRowNoise(measurementText(s));
+  const size = statedSize(measures)?.label ?? null;
+  // Retain the shared v1 parser for ordering and fixtures. Web only receives cache hits.
+  // An absent hit or an add-on's text cannot establish an uncached swarm for this viewer.
+  const seeders = !display && isTorrent(s) ? displaySeedersIn(measures) : null;
   const languages = viewerLanguageFirst(audioLanguageCodes(streamTechnicalTags(s, withoutRowNoise)), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
@@ -1116,13 +1129,14 @@ function isAV1(t: string): boolean {
 }
 
 function isHDRish(t: string): boolean {
-  return t.includes("hdr") || t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi");
+  return hdrLabel(t) !== null || isDolbyVisionDisplay(t);
 }
 
 /** A torrent source advertising zero seeders (so it would never start). Torrents are unplayable on web
  *  regardless, but this still prunes them from the surfaced (greyed) list when the user asks. */
-function isDeadTorrent(s: Stream, t: string): boolean {
+function isDeadTorrent(s: Stream): boolean {
   if (!isTorrent(s)) return false;
+  const t = measurementText(s);
   return /(?<![a-z0-9])0\s*(?:seed|seeds|seeders|peers)(?![a-z0-9])/.test(t) || /👤\s*0(?![0-9])/.test(t);
 }
 
@@ -1177,15 +1191,20 @@ function csvWords(raw: string): string[] {
 
 const negated = (text: string, index: number): boolean =>
   /(?:^|[^a-z0-9])(?:no|not|without|non)[ ._-]*$/.test(text.slice(Math.max(0, index - 24), index));
-const LOW_QUALITY_TAG = /(?<![a-z0-9])(?:hd[ ._-]?cam(?:[ ._-]?rip)?|cam[ ._-]?rip|hd[ ._-]?ts|tele[ ._-]?(?:sync|cine)|screener|workprint|sdtv|(?:240|360|480|540|576)[pi]|[0-9]{3,5}\s*[x×]\s*(?:240|360|480|540|576)[pi]?)(?![a-z0-9])/g;
+const LOW_QUALITY_TAG = /(?<![a-z0-9])(?:hd[ ._-]?cam(?:[ ._-]?rip)?|cam[ ._-]?rip|hd[ ._-]?ts|tele[ ._-]?(?:sync|cine)|screener|workprint|sdtv)(?![a-z0-9])/g;
 const SHORT_QUALITY_TAG = /(?<![a-z0-9])(?:sd|cam|ts|tc|scr|wp)(?![a-z0-9])/g;
 const RELEASE_START = /(?<![a-z0-9])(?:(?:19|20)\d\d|(?:2160|1440|1080|720|576|540|480|360|240)[pi]|4k|uhd)(?![a-z0-9])/;
 
 /** Automatic choices only. Short markers inside a title, a .ts container, a size and SDR are not release tags. */
 export function automaticQualityAllowed(stream: Stream): boolean {
+  if (hasArchive(stream)) return false;
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
-    const text = withoutRowNoise(field.toLowerCase().replace(/\.ts(?=\.[a-z0-9])/g, " ts")).trim();
+    const text = withoutRowNoise(lowerText([field]).replace(/\.ts(?=\.[a-z0-9])/g, " ts")).trim();
+    for (const height of text.matchAll(HEIGHT)) {
+      if (Number(height[1]) <= 576 && isHeight(text, height) && !negated(text, height.index) &&
+          (height[0] !== height[1] || Number(height[1]) >= 480)) return false;
+    }
     for (const tag of text.matchAll(LOW_QUALITY_TAG)) if (!negated(text, tag.index)) return false;
     const start = text.search(RELEASE_START);
     for (const tag of text.matchAll(SHORT_QUALITY_TAG)) {
@@ -1200,17 +1219,7 @@ export function automaticQualityAllowed(stream: Stream): boolean {
 
 /** Keep missing details distinct from a zero-byte file, a transfer rate or a language match. */
 function statedSizeGB(stream: Stream): number | null {
-  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
-    if (typeof field !== "string") continue;
-    const text = withoutRowNoise(field.toLowerCase());
-    // Grouped thousands may use a narrow or non-breaking space. An incomplete
-    // grouping is uncertain, never a smaller size made from its trailing digits.
-    const match = text.match(/(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2}|\d+)(?:\.\d+)?)\s*([mg])i?b(?![a-z0-9]|\s*\/)/u);
-    if (!match || /\d\p{Zs}+$/u.test(text.slice(0, match.index))) continue;
-    const size = Number(match[1].replace(/\p{Zs}/gu, "")) / (match[2] === "m" ? 1024 : 1);
-    if (size > 0 && size <= SIZE_SORT_CEILING_GB) return size;
-  }
-  return null;
+  return statedSize(measurementText(stream), "first")?.gb ?? null;
 }
 
 // Read fields independently. A quality in the add-on name does not turn a movie
@@ -1268,10 +1277,11 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
   const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
   const filterOne = (stream: Stream): boolean => {
+    if (hasArchive(stream)) return false;
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
     if (s.instantOnly && !linkAvailability(stream)) return false;
-    if (s.hideDeadTorrents && isDeadTorrent(stream, t)) return false;
+    if (s.hideDeadTorrents && isDeadTorrent(stream)) return false;
     if (s.hdrOnly && !isHDRish(t)) return false;
     if (s.hideAV1 && isAV1(t)) return false;
     if (s.safetyFilter !== "off" && CAM_RE.test(t)) return false;
@@ -1281,7 +1291,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
       if (r !== null && r > s.maxQuality) return false;
     }
     if (s.maxFileSizeGB) {
-      const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(t);
+      const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(measurementText(stream));
       if (gb > 0 && gb > s.maxFileSizeGB) return false;
     }
     if (s.minResolution) {

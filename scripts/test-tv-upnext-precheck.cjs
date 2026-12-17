@@ -21,6 +21,7 @@ const entries = [
   [actual + '/app/SourcesShared/ManualEpisodeNavigationPolicy.swift', null],
   [fixturePath, 'd249cc8a1fe7603a4b536606f7e660b0c92fd7575b756f5e062d0736ed77261d'],
   [actual + '/scripts/native-migration-supervisor.cjs', '8564725ba74e292810a1512ca7723966578e126f2ac4f6aa66312de1ef9657fe'],
+  [actual + '/app/Sources/Player/SkipSegments.swift', null],
 ];
 const captured = entries.map(([file, expected]) => {
   const bytes = fs.readFileSync(file);
@@ -68,10 +69,44 @@ if (mode === 'current') {
     '        a.rawID == b.rawID && a.rawSeason == b.rawSeason && a.rawEpisode == b.rawEpisode',
     '    }'
   ].join('\n'));
+  // A negative clock is now before even the default zero boundary. It
+  // must dismiss stale credits. Keep the previous fixture immutable.
+  for (const clock of ['"t-neg-inf",600,-.infinity', '"t-negative",600,-1']) {
+    const probe = clock + ',true,false,false,true,nil,true)';
+    one(fixture, probe);
+    fixture = fixture.replace(probe, clock + ',true,false,false,true,nil,false)');
+  }
+  // Keep the 111 cost rows comparable. Exercise each new reason to withhold
+  // automatic advance separately, without counting those probes as navigation.
+  fixture = fixture.replace('struct FixtureSkip { let kind: FixtureSkipKind }',
+    'struct FixtureSkip { let kind: FixtureSkipKind; var manualOnly = false }');
   fixture = fixture.replace('final class Fixture {', [
+    'struct FixtureTimeline {',
+    '    var protectedUntil = 0.0',
+    member(captured[5].bytes.toString(), '    func holdsAdvance(at position:'),
+    '}',
     'final class Fixture {',
+    '    var skipTimingPending = false, skipTimeline = FixtureTimeline()',
     '    private let episodeOrder = AppleEpisodeNavigationOrder<CoreVideo>()',
     member(tv, '    private var episodeSnapshot:')
+  ].join('\n'));
+  const probes = '            let identities:';
+  one(fixture, probes);
+  fixture = fixture.replace(probes, [
+    '            f.metadata = meta("e1", 1, 1)',
+    '            precondition(f.measured() == (20, true, true))',
+    '            f.skipTimingPending = true',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.skipTimingPending = false',
+    '            f.currentSkip?.manualOnly = true',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.currentSkip?.manualOnly = false',
+    '            f.skipTimeline.protectedUntil = f.currentTime + 1',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.skipTimeline.protectedUntil = f.currentTime',
+    '            precondition(f.measured() == (20, true, true))',
+    '            f.skipTimeline.protectedUntil = 0',
+    probes
   ].join('\n'));
   for (const marker of [markers[1], markers[2], ...markers.slice(5)]) {
     fixture = fixture.replace(member(fixture, marker), member(tv, marker));
@@ -155,7 +190,8 @@ function ledgers(output) {
     result.ledgers = ledgers(result.runtime[0].output);
     if (mode === 'current') for (let i = 0; i < 111; i++) {
       const current = result.ledgers[i], prior = baseline.ledgers[i];
-      if (current.value !== prior.value || current.cost.some((n, j) => n > prior.cost[j])) throw Error('Result/cost regression');
+      const expected = prior.value.replace(/^(PASS (?:20|1000|5000)\/t-(?:neg-inf|negative) r=nil) c=true hidden=true$/, '$1 c=false hidden=false');
+      if (current.value !== expected || current.cost.some((n, j) => n > prior.cost[j])) throw Error('Result/cost regression');
       if (/\/(far|suppressed|short60) /.test(current.value) &&
           (current.cost.some(n => n !== 0) || !prior.cost.some(n => n > 0))) throw Error('Required work reduction absent');
       if (/\/final20 /.test(current.value) &&

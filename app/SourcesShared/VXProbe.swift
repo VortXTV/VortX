@@ -113,7 +113,7 @@ struct VXProbeLogSnapshot: Sendable {
 /// timestamp) so the owner can grab the whole session later. ALL work runs async on a dedicated serial
 /// background queue, so callers (the main/render thread, player callbacks, the engine worker) never block
 /// on disk I/O or NSLog. A persistent file handle is kept open so each line is a single write() syscall
-/// instead of open+seek+close, and the front is trimmed only occasionally (once the file passes maxBytes)
+/// instead of open+seek+close, and the front is trimmed only occasionally (before an append would pass maxBytes)
 /// rather than on every line. Every append/snapshot/consume operation is ordered on the dedicated serial
 /// queue; the checked lock owns the mutable writer state for Swift concurrency as well.
 final class VXProbeFileLog: Sendable {
@@ -170,43 +170,22 @@ final class VXProbeFileLog: Sendable {
     func append(category: String, message: String) { record(category: category, message: message) }
 
     private func write(_ data: Data, state: inout State) {
-        if state.handle == nil {
-            if !FileManager.default.fileExists(atPath: fileURL.path) {
-                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-            }
-            state.handle = try? FileHandle(forWritingTo: fileURL)
-            if let handle = state.handle { state.bytesWritten = Int((try? handle.seekToEnd()) ?? 0) }
+        guard let handle = state.handle, state.bytesWritten <= Self.maxBytes - data.count else {
+            try? state.handle?.close()
+            state.handle = nil
+            do {
+                try DiagnosticLogFile.append(data, to: fileURL, limit: Self.maxBytes, keep: Self.keepBytes)
+                reopenForAppend(state: &state)
+            } catch { return }
+            return
         }
-        guard let handle = state.handle else { return }
         do {
             try handle.write(contentsOf: data)
             state.bytesWritten += data.count
         } catch {
             try? handle.close()
             state.handle = nil
-            return
         }
-        if state.bytesWritten > Self.maxBytes { trimFront(state: &state) }
-    }
-
-    private func trimFront(state: inout State) {
-        try? state.handle?.close()
-        state.handle = nil
-        guard let data = try? Data(contentsOf: fileURL) else { state.bytesWritten = 0; return }
-        let dropCount = data.count - Self.keepBytes
-        guard dropCount > 0, dropCount < data.count else {
-            state.handle = try? FileHandle(forWritingTo: fileURL)
-            _ = try? state.handle?.seekToEnd()
-            return
-        }
-        var tail = data.subdata(in: dropCount..<data.count)
-        if let newline = tail.firstIndex(of: 0x0A) {
-            tail = tail.subdata(in: (newline + 1)..<tail.count)
-        }
-        try? tail.write(to: fileURL, options: .atomic)
-        state.handle = try? FileHandle(forWritingTo: fileURL)
-        _ = try? state.handle?.seekToEnd()
-        state.bytesWritten = tail.count
     }
 
     func snapshot() -> VXProbeLogSnapshot {
@@ -214,8 +193,11 @@ final class VXProbeFileLog: Sendable {
         queue.sync {
             state.withLock { state in
                 try? state.handle?.synchronize()
-                let bytes = (try? Data(contentsOf: fileURL)) ?? Data()
-                return VXProbeLogSnapshot(contents: String(decoding: bytes, as: UTF8.self), bytes: bytes)
+                let tail = try? DiagnosticLogFile.tail(of: fileURL, limit: Self.maxBytes)
+                let bytes = tail?.data ?? Data()
+                // A clipped or incomplete image cannot authorize removal of a prefix.
+                return VXProbeLogSnapshot(contents: String(decoding: bytes, as: UTF8.self),
+                                          bytes: tail?.isWholeFile == true ? bytes : Data())
             }
         }
     }
@@ -227,30 +209,29 @@ final class VXProbeFileLog: Sendable {
                 try? state.handle?.synchronize()
                 try? state.handle?.close()
                 state.handle = nil
-                let current = (try? Data(contentsOf: self.fileURL)) ?? Data()
+                guard let tail = try? DiagnosticLogFile.tail(of: self.fileURL, limit: Self.maxBytes),
+                      tail.isWholeFile else { return }
+                let current = tail.data
+                defer { self.reopenForAppend(state: &state) }
                 // Consume only the exact delivered prefix. A mismatch means trimming/replacement occurred,
                 // so preserve the entire current log rather than risk deleting newer history.
                 guard let remaining = VXDiagExportPolicy.remainingLogAfterSuccessfulSnapshot(
                     snapshot: snapshot.bytes,
                     current: current
-                ) else {
-                    self.reopenForAppend(state: &state, byteCount: current.count)
-                    return
-                }
-                do {
-                    try remaining.write(to: self.fileURL, options: .atomic)
-                    self.reopenForAppend(state: &state, byteCount: remaining.count)
-                } catch {
-                    self.reopenForAppend(state: &state, byteCount: current.count)
-                }
+                ) else { return }
+                try? remaining.write(to: self.fileURL, options: .atomic)
             }
         }
     }
 
-    private func reopenForAppend(state: inout State, byteCount: Int) {
-        state.handle = try? FileHandle(forWritingTo: fileURL)
-        _ = try? state.handle?.seekToEnd()
-        state.bytesWritten = byteCount
+    private func reopenForAppend(state: inout State) {
+        guard let handle = try? FileHandle(forWritingTo: fileURL) else { return }
+        guard let size = try? handle.seekToEnd(), size <= Self.maxBytes else {
+            try? handle.close()
+            return
+        }
+        state.handle = handle
+        state.bytesWritten = Int(size)
     }
 
     func clear() {

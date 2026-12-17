@@ -2,6 +2,8 @@ package com.vortx.android.iptv
 
 import android.content.Context
 import android.view.KeyEvent
+import com.vortx.android.model.Catalog
+import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import java.security.MessageDigest
@@ -12,18 +14,50 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
-// The Live TV memory each profile keeps on this device: favourite channels, the last ten channels opened (and so
+// The Live TV memory each profile keeps on this device: favourite channels, the last ten channels played (and so
 // the previous channel), and reminders for programmes in the guide. The same rules, limits and storage keys as
 // Apple (LiveTVPreferences.swift) and the web (liveGuide.ts). Nothing here syncs: it lives in its own
 // preferences file, which the settings backup does not list and Android backup and device transfer leave out.
 // The owner profile has the same id in every account, so the memory also names the device owner it belongs to.
 
-/** A channel's identity across the list, the guide and the memory: its type and id. */
+/** Older local entries had only the channel type and ID. Resolve those only for a unique station. */
 object LiveChannelKey {
     fun make(type: String, id: String): String = "$type|$id"
 }
 
-val LiveGuideChannel.key: String get() = LiveChannelKey.make(type, id)
+val LiveGuideChannel.key: String get() = "station.$stationKey"
+val LiveGuideChannel.legacyKey: String? get() = if (legacyAllowed) LiveChannelKey.make(type, id) else null
+
+/** Keep the original metadata object for playback, even when two providers list the same channel ID. */
+class LiveStationBoard(catalogs: List<Catalog>) {
+    data class Listing(val channel: LiveGuideChannel, val item: MetaItem)
+    data class Rail(val id: String, val title: String, val items: List<Listing>)
+
+    val channels = LiveGuidePolicy.channels(catalogs)
+    val rows: List<Rail>
+    val byKey: Map<String, Listing>
+
+    init {
+        val byStation = channels.associateBy { Triple(it.addonBase, it.type, it.id) }
+        val index = mutableMapOf<String, Listing>()
+        rows = catalogs.map { catalog ->
+            val base = LiveGuidePolicy.listingBase(catalog).orEmpty()
+            val items = catalog.items.map { item ->
+                val channel = byStation.getValue(Triple(base, item.type.id, item.id))
+                val listing = Listing(channel, item)
+                index.putIfAbsent(channel.key, listing)
+                channel.legacyKey?.let { index.putIfAbsent(it, listing) }
+                listing
+            }.distinctBy { it.channel.key }
+            Rail("rail." + guideDigest(catalog.id), catalog.title, items)
+        }
+        byKey = index
+    }
+
+    fun saved(keys: List<String>): List<Listing> = keys.mapNotNull(byKey::get).distinctBy { it.channel.key }
+    fun reminderTarget(reminder: LiveReminder): Listing? =
+        channels.singleOrNull { reminder.matches(it) }?.let { byKey[it.key] }
+}
 
 /** Favourites and recent channels. Favourites keep the order they were added; recents put the newest first. */
 object LiveTVLibraryPolicy {
@@ -45,7 +79,10 @@ object LiveTVLibraryPolicy {
     fun channels(keys: List<String>, channels: List<LiveGuideChannel>): List<LiveGuideChannel> {
         val byKey = LinkedHashMap<String, LiveGuideChannel>()
         channels.forEach { byKey.putIfAbsent(it.key, it) }
-        return keys.mapNotNull { byKey[it] }
+        byKey.values.groupBy { it.legacyKey }.forEach { (key, stations) ->
+            if (key != null && stations.size == 1) byKey[key] = stations.single()
+        }
+        return keys.mapNotNull { byKey[it] }.distinctBy { it.key }
     }
 }
 
@@ -120,7 +157,9 @@ data class LiveReminder(
 ) {
     val id: String get() = LiveReminderPolicy.id(channelKey, startMs, occurrence, stationKey)
     fun matches(channel: LiveGuideChannel): Boolean =
-        channel.key == channelKey && (stationKey == null || stationKey == channel.stationKey) &&
+        (channel.key == channelKey || channel.legacyKey == channelKey ||
+            (stationKey == channel.stationKey && channelKey == LiveChannelKey.make(channel.type, channel.id))) &&
+            (stationKey == null || stationKey == channel.stationKey) &&
             (occurrence == null || occurrence.station == channel.stationKey)
 }
 
@@ -199,7 +238,7 @@ object LiveReminderPolicy {
                 current.title != saved.title) return@mapNotNull saved
             val slot = id(channel.key, current.startMs)
             if (current.endMs <= current.startMs || slots[slot] != 1 || list.any { other ->
-                    other !== saved && other.matches(channel) && id(other.channelKey, other.startMs) == slot
+                    other !== saved && other.matches(channel) && id(channel.key, other.startMs) == slot
                 }) return@mapNotNull saved
             if (current.endMs <= nowMs) return@mapNotNull null
             if (current.startMs == saved.startMs && current.endMs == saved.endMs) saved
@@ -311,6 +350,14 @@ class LiveTVPreferences(
         internal val binding: Any = Any(),
     ) {
         val previousKey: String? get() = LiveTVLibraryPolicy.previous(recents)
+        fun favouriteKey(channel: LiveGuideChannel): String =
+            channel.legacyKey?.takeIf { it in favourites } ?: channel.key
+        fun reminderKey(channel: LiveGuideChannel, programme: LiveGuideProgramme): String {
+            val legacy = LiveChannelKey.make(channel.type, channel.id)
+            val slot = LiveReminderPolicy.id(legacy, programme.startMs)
+            return if (reminders.any { it.channelKey == legacy && it.matches(channel) &&
+                    LiveReminderPolicy.id(legacy, it.startMs) == slot }) legacy else channel.key
+        }
         private fun slot(key: String, programme: LiveGuideProgramme) =
             LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
         fun reminded(key: String, programme: LiveGuideProgramme): Boolean =
@@ -340,31 +387,33 @@ class LiveTVPreferences(
     fun isFavourite(key: String): Boolean = key in mutableState.value.favourites
 
     @Synchronized
-    fun toggleFavourite(key: String) {
+    fun toggleFavourite(key: String, legacy: String? = null) {
         val state = owned() ?: return
-        val favourites = LiveTVLibraryPolicy.toggled(key, state.favourites)
+        val favourites = if (legacy != null && legacy in state.favourites) {
+            state.favourites.filterNot { it == key || it == legacy }
+        } else LiveTVLibraryPolicy.toggled(key, state.favourites)
         writeList(FAVOURITES_KEY, state.profileId, favourites)
         mutableState.value = state.copy(favourites = favourites)
     }
 
-    /** Files a channel the viewer just opened in the recents. */
+    /** Remembers a confirmed station on this device. */
     @Synchronized
-    fun recordOpened(key: String) {
+    fun recordOpened(key: String, legacy: String? = null) {
         val state = owned() ?: return
-        recordOpenedFor(state, key)
+        recordOpenedFor(state, key, legacy)
     }
 
-    private fun recordOpenedFor(state: State, key: String) {
-        val recents = LiveTVLibraryPolicy.opened(key, state.recents)
+    private fun recordOpenedFor(state: State, key: String, legacy: String?) {
+        val recents = LiveTVLibraryPolicy.opened(key, state.recents.filterNot { it == legacy })
         if (recents == state.recents) return
         writeList(RECENTS_KEY, state.profileId, recents)
         mutableState.value = state.copy(recents = recents)
     }
 
     @Synchronized
-    internal fun recordOpened(expected: State, key: String): Boolean {
+    internal fun recordOpened(expected: State, key: String, legacy: String? = null): Boolean {
         if (!isCurrent(expected)) return false
-        recordOpenedFor(mutableState.value, key)
+        recordOpenedFor(mutableState.value, key, legacy)
         return isCurrent(expected)
     }
 

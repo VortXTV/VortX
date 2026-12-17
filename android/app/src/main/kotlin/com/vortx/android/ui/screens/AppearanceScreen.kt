@@ -43,6 +43,7 @@ import com.vortx.android.ui.prefs.AppLanguage
 import com.vortx.android.ui.prefs.AppearancePrefs
 import com.vortx.android.ui.theme.LocalProfileTheme
 import com.vortx.android.ui.theme.VortXAccents
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassButtonColors
@@ -66,7 +67,7 @@ fun AppearanceScreen(
                 title = { Text("Appearance", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
             )

@@ -286,8 +286,21 @@ struct RemoteConfigData: Decodable {
         }
         let sourceOrderComparison: OptionalSwitch?
         let sourceGradeComparison: OptionalSwitch?
+        let sourceOrderPolicy: OptionalSwitch?
+        let directMediaWarm: OptionalSwitch?
+        let ownedResolution: OptionalSwitch?
+        let playbackRepair: OptionalSwitch?
+        let sourceSettlement: OptionalSwitch?
+        let trackerReceipts: OptionalSwitch?
         let protectedUsenetControl: OptionalSwitch?
+        let torrentSession: OptionalSwitch?
+        let releaseOutcomes: OptionalSwitch?
         let usenetSegmentHealth: OptionalSwitch?
+        let homeProjection: OptionalSwitch?
+        let subtitleChoice: OptionalSwitch?
+        let localFirstOpen: OptionalSwitch?
+        let serverSelection: OptionalSwitch?
+        let verifiedArchiveRepair: OptionalSwitch?
         // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
         // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
         let ambientScreen: Bool?
@@ -714,11 +727,37 @@ actor RemoteConfig {
     nonisolated(unsafe) private static var _snapshot: ResolvedConfig = .baked
     nonisolated(unsafe) private static var subtitleContributionRevision: UInt64 = 0
     nonisolated(unsafe) private static var protectedControlRevision = UUID()
+    nonisolated(unsafe) private static var repairRevision = UUID()
+    nonisolated(unsafe) private static var installed = false
     private static let snapshotLock = NSLock()
 
-    static var protectedUsenetGate: UUID? {
+    // The server can start before the shell. Share one cache admission so an early read
+    // honours a saved rollback without counting a second launch against cache health.
+    private static let launchConfig: (raw: Data?, config: ResolvedConfig) = {
+        guard let raw = loadCachedJSON(), admitCachedConfig(hash: stableHash(raw)),
+              let decoded = try? JSONDecoder().decode(RemoteConfigData.self, from: raw)
+        else { return (nil, .baked) }
+        return (raw, validate(decoded))
+    }()
+
+    private static var serverState: (config: ResolvedConfig, provider: UUID, repair: UUID) {
+        let initial = launchConfig.config
         snapshotLock.lock(); defer { snapshotLock.unlock() }
-        return _snapshot.isFeatureOn("protectedUsenetControl", default: false) ? protectedControlRevision : nil
+        return (installed ? _snapshot : initial, protectedControlRevision, repairRevision)
+    }
+
+    static var serverSnapshot: ResolvedConfig { serverState.config }
+
+    static var protectedUsenetGate: UUID? {
+        let state = serverState
+        return state.config.isFeatureOn("protectedUsenetControl", default: true) ? state.provider : nil
+    }
+
+    static var verifiedArchiveRepairGate: UUID? {
+        let state = serverState
+        guard state.config.isFeatureOn("protectedUsenetControl", default: true),
+              state.config.isFeatureOn("verifiedArchiveRepair", default: true) else { return nil }
+        return state.repair
     }
 
     static var snapshot: ResolvedConfig {
@@ -769,6 +808,7 @@ actor RemoteConfig {
     /// Atomically replace the snapshot, then synchronously retire the old Source Index generation on this
     /// installing thread. The later MainActor notification only clears UI state; stale work is fenced now.
     private static func install(_ resolved: ResolvedConfig) -> SourceIndexInstallEvent {
+        let initial = launchConfig.config
         snapshotLock.lock()
         let oldValue = _snapshot.isFeatureOn(
             "sourceIndex", default: RemoteConfigDefaults.featureSourceIndex
@@ -783,12 +823,18 @@ actor RemoteConfig {
             _snapshot.endpoint("subtitles") != resolved.endpoint("subtitles") {
             subtitleContributionRevision &+= 1
         }
-        if _snapshot.isFeatureOn("protectedUsenetControl", default: false) !=
-            resolved.isFeatureOn("protectedUsenetControl", default: false) {
-            protectedControlRevision = UUID()
+        let previous = installed ? _snapshot : initial
+        let providerChanged = previous.isFeatureOn("protectedUsenetControl", default: true) !=
+            resolved.isFeatureOn("protectedUsenetControl", default: true)
+        if providerChanged { protectedControlRevision = UUID() }
+        if providerChanged || previous.isFeatureOn("verifiedArchiveRepair", default: true) !=
+            resolved.isFeatureOn("verifiedArchiveRepair", default: true) {
+            repairRevision = UUID()
         }
         _snapshot = resolved
+        installed = true
         snapshotLock.unlock()
+        UsenetReleaseMemory.shared.setReleaseOutcomes(resolved.isFeatureOn("releaseOutcomes", default: true))
         let transition = oldValue && !newValue ? SourceIndexLifecycleClock.closeSource() : nil
         return SourceIndexInstallEvent(oldValue: oldValue, newValue: newValue, transition: transition)
     }
@@ -825,18 +871,8 @@ actor RemoteConfig {
     /// (1) Synchronously load the last-good cached JSON from Application Support and build the snapshot (else
     /// all-baked). (2) Kick a background refresh. Never throws.
     func bootstrap() async {
-        // The launch-health guard sits BETWEEN loading the cache and applying it: a cached config that has
-        // already failed `unhealthyStartThreshold` consecutive launches is dropped here and never reaches
-        // `validate`. See `admitCachedConfig` for why "abnormal" is deliberately imprecise.
-        if let cached = Self.loadCachedJSON(),
-           Self.admitCachedConfig(hash: Self.stableHash(cached)),
-           let decoded = try? JSONDecoder().decode(RemoteConfigData.self, from: cached) {
-            currentRaw = cached
-            await installAndAnnounce(Self.validate(decoded))   // clamp once at swap time
-        } else {
-            currentRaw = nil
-            await installAndAnnounce(.baked)
-        }
+        currentRaw = Self.launchConfig.raw
+        await installAndAnnounce(Self.launchConfig.config)
         startPeriodicIfNeeded()
         Self.scheduleLaunchHealthMark()
         Task { await refresh() }
@@ -1134,8 +1170,21 @@ actor RemoteConfig {
             put("bingePrefetchHandoff", f.bingePrefetchHandoff)
             put("sourceOrderComparison", f.sourceOrderComparison?.value)
             put("sourceGradeComparison", f.sourceGradeComparison?.value)
+            put("sourceOrderPolicy", f.sourceOrderPolicy?.value)
+            put("directMediaWarm", f.directMediaWarm?.value)
+            put("ownedResolution", f.ownedResolution?.value)
+            put("playbackRepair", f.playbackRepair?.value)
+            put("sourceSettlement", f.sourceSettlement?.value)
+            put("trackerReceipts", f.trackerReceipts?.value)
             put("protectedUsenetControl", f.protectedUsenetControl?.value)
+            put("torrentSession", f.torrentSession?.value)
+            put("releaseOutcomes", f.releaseOutcomes?.value)
             put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
+            put("homeProjection", f.homeProjection?.value)
+            put("subtitleChoice", f.subtitleChoice?.value)
+            put("localFirstOpen", f.localFirstOpen?.value)
+            put("serverSelection", f.serverSelection?.value)
+            put("verifiedArchiveRepair", f.verifiedArchiveRepair?.value)
             put("ambientScreen", f.ambientScreen)
         }
 

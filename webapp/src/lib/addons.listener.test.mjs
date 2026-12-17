@@ -334,6 +334,216 @@ test("a failed guest save cannot announce an installation or request a reload", 
   } finally { localStorage.setItem = set; }
 });
 
+function healthView(t, count, respond) {
+  const rows = Array.from({ length: count }, (_, i) => ({
+    transportUrl: `https://addon${i}.example.org/manifest.json`,
+    manifest: { id: String(i), name: "Example " + i },
+  }));
+  values.set(installed, JSON.stringify(rows.map(row => row.transportUrl)));
+  const view = directory(t, respond);
+  view.render(rows);
+  return { ...view, rows, badges: () => [...view.host.querySelectorAll("[data-health-url]")],
+    recheck: () => view.host.querySelector('[data-action="recheck-health"]').click() };
+}
+
+function heldBody(t) {
+  let sink, cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(controller) { sink = controller; },
+    cancel() { cancelled = true; },
+  }));
+  const finish = () => {
+    if (!cancelled && sink) { sink.enqueue(new Uint8Array([1])); sink.close(); sink = null; }
+  };
+  t.after(finish);
+  return { response, finish, cancelled: () => cancelled };
+}
+
+test("health checks admit four full reads at a time and start the next as soon as a slot frees", async t => {
+  const bodies = Array.from({ length: 10 }, () => heldBody(t));
+  const { calls, badges } = healthView(t, 10, (_, n) => bodies[n - 1].response);
+  await turn();
+  assert.equal(calls.length, 4);
+  bodies[2].finish(); await turn();
+  assert.equal(calls.length, 5);
+  assert.equal(badges()[2].textContent, "Online");
+  assert.equal(badges()[4].textContent, "Checking…");
+  for (const body of bodies) body.finish();
+  await turn();
+  assert.equal(calls.length, 10);
+  assert.ok(badges().every(b => b.textContent === "Online"));
+});
+
+test("health reads count bytes without decoding, reject excessive lengths and release oversized or invalid streams", async t => {
+  const cap = 2 * 1024 * 1024;
+  let decoded = 0;
+  const replies = [];
+  function streamed(chunks, headers = {}, status = 200) {
+    const read = { pulls: 0, cancelled: false };
+    const body = new ReadableStream({
+      pull(c) {
+        const chunk = chunks[read.pulls++];
+        if (chunk) c.enqueue(chunk); else c.close();
+      },
+      cancel() { read.cancelled = true; },
+    }, { highWaterMark: 0 });
+    const response = new Response(body, { headers, status });
+    for (const method of ["text", "json", "arrayBuffer", "blob"]) response[method] = async () => { decoded++; };
+    replies.push(response);
+    return read;
+  }
+  const page = new Uint8Array(16384).fill(255);
+  const full = streamed(Array(128).fill(page));
+  const declared = streamed([page], { "content-length": String(cap + 1) });
+  const overflow = streamed([new Uint8Array(cap), new Uint8Array([42]), page], { "content-length": "1" });
+  const invalid = streamed(["not a byte chunk"]);
+  const refused = streamed([page], {}, 429);
+  const { badges } = healthView(t, replies.length, (_, n) => replies[n - 1]);
+  await turn();
+  assert.equal(decoded, 0);
+  assert.deepEqual(full, { pulls: 129, cancelled: false });
+  assert.deepEqual(declared, { pulls: 0, cancelled: true });
+  assert.deepEqual(overflow, { pulls: 2, cancelled: true });
+  assert.ok(invalid.cancelled && refused.cancelled);
+  assert.deepEqual(badges().map(b => b.textContent), ["Online", "Too large", "Too large", "Unreachable", "Unreachable"]);
+});
+
+test("repeated rechecks retire previous reads and late replies cannot paint the latest badges", async t => {
+  const old = heldBody(t), delayed = Promise.withResolvers();
+  const { calls, badges, recheck } = healthView(t, 1, (_, n) =>
+    n === 1 ? old.response : n === 2 ? delayed.promise : new Response(null, { status: 503 }));
+  await turn();
+  recheck(); recheck();
+  delayed.resolve(Response.json({}));
+  await turn();
+  old.finish(); await turn();
+  assert.ok(old.cancelled());
+  assert.deepEqual(calls.map(c => c.init.signal.aborted), [true, true, false]);
+  assert.equal(badges()[0].textContent, "Unreachable");
+});
+
+test("inherited and default health rows work read-only without serialising unchanged manifests", async t => {
+  const { setNativeProfiles } = await import("./profiles.ts");
+  const { captureAddonRemoval } = await import("./store.ts");
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const id = activeProfileId(), scope = "account.example";
+  const entry = { identity: "films", addon: structuredClone(listing) };
+  const project = (record, binding = "shared") => {
+    const ownerAddons = [record];
+    setNativeProfiles(scope, [{ id, name: "Viewer", binding, look: {}, restricted: false }]);
+    setNativeAccountProjection({
+      scope, profiles: [{ id, binding, main: false, settings: { disabledAddons: [] } }], ownerAddons,
+      addonsByProfile: { [id]: ownerAddons }, addonOrderByProfile: { [id]: [record.identity] },
+    });
+  };
+  project(entry);
+  t.after(() => setNativeProfiles("", null));
+  const { calls, host, render } = directory(t, () => Response.json({}));
+  const stringify = JSON.stringify;
+  let copies = 0;
+  t.mock.method(JSON, "stringify", (value, ...args) => {
+    if (value === entry) copies++;
+    return stringify(value, ...args);
+  });
+  render([entry.addon, { transportUrl: CINEMETA_URL, manifest: { id: "default", name: "Default" } }]);
+  await turn();
+  assert.deepEqual(calls.map(c => c.url), [transportUrl, CINEMETA_URL]);
+  assert.equal(host.querySelector('[data-action="remove-addon"]'), null);
+  assert.deepEqual([...host.querySelectorAll("[data-health-url]")].map(b => b.textContent), ["Online", "Online"]);
+  assert.equal(copies, 0);
+
+  const current = captureAddonRemoval();
+  project(structuredClone(entry));
+  assert.equal(current(transportUrl), true);
+  const changed = structuredClone(entry);
+  changed.addon.manifest.name = "Other";
+  project(changed);
+  assert.equal(current(transportUrl), false);
+  project(entry, "replacement");
+  assert.equal(current(transportUrl), false);
+  project(entry);
+  entry.addon.transportUrl = "https://changed.example.org/manifest.json";
+  assert.equal(current(transportUrl), false, "an in-place URL edit retires the previous address");
+});
+
+test("changing a profile binding while retaining the same profile ID stops its health check", async t => {
+  const { setNativeProfiles } = await import("./profiles.ts");
+  const id = activeProfileId();
+  const scope = "account.example";
+  globalThis.window = new EventTarget();
+  t.after(() => { setNativeProfiles("", null); delete globalThis.window; });
+  function project(binding) {
+    setNativeProfiles(scope, [{ id, name: "Viewer", binding, look: {}, restricted: false }]);
+    setNativeAccountProjection({
+      scope, profiles: [{ id, binding, main: true, settings: { disabledAddons: [] } }],
+      addonsByProfile: { [id]: [{ identity: "films", addon: listing }] }, addonOrderByProfile: { [id]: ["films"] },
+    });
+  }
+  project("first");
+  const body = heldBody(t);
+  const { host, calls, render } = directory(t, () => body.response);
+  render([listing]);
+  await turn();
+  assert.equal(calls.length, 1);
+  project("second");
+  await turn();
+  assert.ok(calls[0].init.signal.aborted && body.cancelled());
+  assert.equal(host.querySelector("[data-health-url]").textContent, "Checking…");
+});
+
+test("switching a mounted Add-ons view to a blocked profile cancels pending bodies and skips the queue", async t => {
+  globalThis.window = new EventTarget();
+  t.after(() => { delete globalThis.window; });
+  const bodies = Array.from({ length: 6 }, () => heldBody(t));
+  const { calls, badges } = healthView(t, 6, (_, n) => bodies[n - 1].response);
+  await turn();
+  blockNativeAccountProjection("account.example");
+  await turn();
+  assert.ok(calls.every(c => c.init.signal.aborted));
+  assert.equal(calls.length, 4);
+  assert.ok(bodies.slice(0, 4).every(body => body.cancelled()));
+  assert.ok(badges().every(b => b.textContent === "Checking…"));
+});
+
+test("an old badge cannot publish after a route change, detach or replacement", async t => {
+  globalThis.window = new EventTarget();
+  t.after(() => { delete globalThis.window; });
+  const bodies = Array.from({ length: 3 }, () => heldBody(t));
+  const { host, calls, render, rows, badges } = healthView(t, 1, (_, n) => bodies[n - 1].response);
+  const first = badges()[0]; await turn();
+  render(rows);
+  const second = badges()[0]; await turn();
+  window.dispatchEvent(new Event("hashchange"));
+  render(rows);
+  const third = badges()[0]; await turn();
+  host.remove();
+  for (const body of bodies) body.finish();
+  await turn();
+  assert.ok(calls[0].init.signal.aborted && calls[1].init.signal.aborted);
+  assert.ok([first, second, third].every(b => b.textContent === "Checking…"));
+});
+
+test("slow timing includes the complete body, and a timed-out stream frees its place", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const bodies = Array.from({ length: 4 }, () => heldBody(t));
+  const { calls, badges } = healthView(t, 6, (_, n) => bodies[n - 1]?.response ?? Response.json({}));
+  await turn();
+  now = 2501;
+  t.mock.timers.tick(2501);
+  bodies[0].finish(); await turn();
+  assert.equal(badges()[0].textContent, "Slow");
+  assert.equal(badges()[0].title, "Responded in 2501 ms");
+  now = 6000;
+  bodies[1].finish(); await turn();
+  t.mock.timers.tick(3499);
+  await turn();
+  assert.equal(calls.length, 6);
+  assert.ok(bodies[2].cancelled());
+  assert.deepEqual(badges().map(b => b.textContent), ["Slow", "Unreachable", "Unreachable", "Unreachable", "Online", "Online"]);
+});
+
 test("disabled and installed rows stay unavailable and a rebound or restricted viewer cannot use the old listing", async t => {
   const id = activeProfileId();
   const { setNativeProfiles } = await import("./profiles.ts");

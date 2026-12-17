@@ -8,6 +8,8 @@ struct SkipDBSubmitView: View {
     let mediaType: String
     let isCurrent: @MainActor () -> Bool
     let imdbId: String
+    let videoId: String
+    let saved: Bool
     let season: Int?
     let episode: Int?
     let episodeTitle: String
@@ -48,12 +50,15 @@ struct SkipDBSubmitView: View {
         case report(SkipDBClient.Report)
     }
 
-    init(mediaType: String, isCurrent: @escaping @MainActor () -> Bool, imdbId: String, season: Int?, episode: Int?, episodeTitle: String,
+    init(mediaType: String, isCurrent: @escaping @MainActor () -> Bool, imdbId: String, videoId: String,
+         saved: Bool, season: Int?, episode: Int?, episodeTitle: String,
          currentTimeSec: Double, durationSec: Double,
          existingSegments: [SkipDBSegmentItem], onSubmitted: @escaping () -> Void) {
         self.mediaType = mediaType
         self.isCurrent = isCurrent
         self.imdbId = imdbId
+        self.videoId = videoId
+        self.saved = saved
         self.season = season
         self.episode = episode
         self.episodeTitle = episodeTitle
@@ -227,7 +232,8 @@ struct SkipDBSubmitView: View {
     // MARK: - Submit
 
     private var edit: SkipEditPolicy.Submission {
-        .init(mediaType: mediaType, imdbId: imdbId, season: season, episode: episode, kind: selectedType.rawValue,
+        .init(mediaType: mediaType, imdbId: imdbId, videoId: videoId, saved: saved,
+              declaredSeason: season, episode: episode, kind: selectedType.rawValue,
               startSeconds: startSec, endSeconds: endSec,
               durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: durationSec, fallbackRuntimeSeconds: nil))
     }
@@ -239,13 +245,8 @@ struct SkipDBSubmitView: View {
         guard let destinations, current(), !submitting, submitResult == nil, draft.issue == nil else { return }
         submitting = true
         Task { @MainActor in
-            let report = await SkipDBClient.submit(draft, to: destinations, current: current)
+            let report = await SkipDBClient.submit(draft, to: destinations, current: current, lookupDuration: durationSec)
             guard current() else { return }
-            if report.stored {
-                await SkipDBClient.invalidateCache(imdbId: imdbId, season: season,
-                                                   episode: episode, durationSeconds: durationSec)
-                guard current() else { return }
-            }
             submitting = false
             submitResult = .report(report)
             if report.stored { onSubmitted() }

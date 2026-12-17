@@ -44,7 +44,9 @@ internal class WatchPartyPlayer(
     val apply: (WatchPartyWire.Control, WatchPartyApplyPermit, WatchPartyClientPolicy) -> Boolean,
     val phone: (WatchPartyOwnerStamp, String) -> Boolean,
     val waiting: (Boolean) -> Unit,
-)
+) {
+    var tv: (WatchPartyOwnerStamp) -> WatchPartyPhone.TV? = { null }
+}
 
 internal enum class PartyStage { BROWSING, SELECTING, WATCHING }
 
@@ -587,6 +589,14 @@ internal class WatchPartyClientSession(
                 conversation?.visible(view) != true) return null
             return view.ticket
         }
+        val tvHost = lobby && originalMember.leader &&
+            runCatching { chatAccess(original)?.device == WatchPartyChat.Device.TV }.getOrDefault(false)
+        fun readTV(): WatchPartyPhone.TV? {
+            val stamp = boundPlayer ?: return null
+            if (!tvHost || !activeRoom() || activeChat() == null || mutableChat.value?.device != WatchPartyChat.Device.TV ||
+                stamp != playerOwner()) return null
+            return player?.tv?.invoke(stamp)
+        }
         phoneBridge = WatchPartyPhone(originalMember.room, p.room, roomKey, originalMember.leader, now,
             access = ::activeChat,
             send = { frame ->
@@ -600,7 +610,7 @@ internal class WatchPartyClientSession(
                     stamp != null && stamp == playerOwner() && player?.phone?.invoke(stamp, command) == true
                 } else phoneControl(original, command)
             },
-            show = { mutablePhone.value = it })
+            show = { mutablePhone.value = it }, tv = if (tvHost) ::readTV else null)
     }
 
     fun openPhone(ticket: Any): Boolean { main(); return phoneBridge?.open(ticket) == true }
@@ -741,6 +751,7 @@ internal class WatchPartyClientSession(
         val next = playerOwner()
         if (!replaced && boundPlayer == next) return
         phoneBridge?.dismissSetup()
+        phoneBridge?.forgetTV()
         publicationEpoch = Any()
         boundPlayer = next
         policy?.bindPlayer(next)

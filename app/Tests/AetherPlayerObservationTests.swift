@@ -29,6 +29,8 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
     }
     static func main() async throws {
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
+        var observed: [(UInt64, VortXAetherSeekPhase, Double, Double)] = []
+        player.onSeekEvent = { observed.append(($0, $1, $2, $3)) }
         do {
             // The app decides whether playback continues in the background; the wrapper hands that choice
             // to the engine unchanged and leaves the engine default alone until told.
@@ -95,6 +97,9 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             engine.isSeeking = false; send(engine, 3, .landed(renderedTime: 302))
             let sample = await read.value()
             check(sample.time == 302 && sample.settled, "current seek's own landing restores settlement")
+            check(observed.last?.0 == 3 && observed.last?.1 == .landed && observed.last?.3 == 302
+                && !observed.contains(where: { $0.0 == 2 && $0.1 == .landed }),
+                "observations use rendered time with a matching SDK receipt")
         }
         do {
             let read = watching(player)
@@ -147,8 +152,13 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             // There are no I/O jobs or engine timers in this test-only module.
             try await Task.sleep(for: .milliseconds(10))
             check(retired.result == nil, "queued predecessor clock and inventory do not publish after synchronous stop")
+            let source = URL(string: "https://example.invalid/retry")!
+            try await player.load(url: source, headers: nil, live: false, startPosition: nil, audioDelaySeconds: -0.4)
+            check(engine.audioDelaySeconds == -0.4 && player.requestedAudioDelaySeconds == -0.4,
+                  "a retry carries the requested offset into the opening options")
             try await player.load(url: URL(string: "https://example.invalid/new")!, headers: nil,
                                   live: false, startPosition: nil)
+            check(player.requestedAudioDelaySeconds == 0, "the next load starts with fresh audio timing")
             let time = watching(player)
             let tracks = Receipt<[String]>()
             player.onTracksChanged = { tracks.record(player.audioTracks.map(\.title)) }

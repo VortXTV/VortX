@@ -10,6 +10,17 @@ import Foundation
 @main
 enum SourceSettlementPolicyTests {
     static func main() {
+        var queries = 0
+        let wait: (Bool, Bool) -> String? = { _, _ in queries += 1; return "wait" }
+        expect(SourceSettlementPolicy.decide(raw: .pending, auxiliary: [], deadlineExpired: false,
+                                             resolve: wait) == .waiting && queries == 0,
+               "a pending contributor suppresses the query until the deadline")
+        expect(SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [], deadlineExpired: false,
+                                             resolve: wait) == .waiting && queries == 1,
+               "a wait decision vetoes an otherwise complete automatic selection")
+        expect(SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [], deadlineExpired: true,
+                                             resolve: { _, _ in nil }) == .settledAll,
+               "a missing decision preserves the normal completion priority")
         expect(
             SourceSettlementPolicy.decide(
                 raw: .pending,

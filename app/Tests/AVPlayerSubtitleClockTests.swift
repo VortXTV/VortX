@@ -50,7 +50,12 @@ enum AVSubtitleRequestRetirementCause: Equatable {
     var text: String?
     var styleApplications = 0
     var updates = 0
+    var followsControls: Bool?
     func setText(_ value: String?) { text = value; updates += 1 }
+    func setCue(_ cue: SubtitleCue?) {
+        followsControls = cue?.followsControls
+        setText(cue?.text)
+    }
     func applyStyle() { styleApplications += 1 }
 #if VORTX_AVKIT_ALIGNMENT_REQUEST
     func setPreparedPresentation(_ value: SubtitleReferencePresentation.Presentation?) {
@@ -99,7 +104,7 @@ enum AVSubtitleRequestRetirementCause: Equatable {
 #endif
         engine.subtitleRenderer.load(cues: [
             .init(start: 1006, end: 1008, text: "earlier source cue"),
-            .init(start: 1009, end: 1011, text: "current source cue"),
+            .init(start: 1009, end: 1011, text: "current source cue", followsControls: false),
             .init(start: 1012, end: 1014, text: "later source cue"),
             .init(start: 2009, end: 2011, text: "wrong double-origin cue")
         ])
@@ -110,6 +115,7 @@ enum AVSubtitleRequestRetirementCause: Equatable {
 #endif
         check("paused remux activation immediately displays the source-time cue",
               engine.subtitleOverlay?.text == "current source cue")
+        check("remux activation retains authored cue positioning", engine.subtitleOverlay?.followsControls == false)
         check("activation retains external/native rendering handoff and style",
               engine.externalSubActive && engine.nativeOverlayInvalidations == 1
                 && engine.subtitleOverlay?.styleApplications == 1)
@@ -155,6 +161,7 @@ enum AVSubtitleRequestRetirementCause: Equatable {
 #endif
         check("paused positive sync immediately displays earlier source cue",
               engine.subtitleOverlay?.text == "earlier source cue" && engine.subtitleRenderer.offset == 3)
+        check("sync restores clearance for an ordinary cue", engine.subtitleOverlay?.followsControls == true)
         engine.setSubDelay(-3)
 #if VORTX_CURRENT_ALIGNMENT
         check("negative timing edit retires alignment", engine.subtitleAlignmentRevision != afterPositiveSync)

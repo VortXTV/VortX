@@ -95,6 +95,7 @@ fun CastButton(state: CastPlaybackState, emberAccent: Color, onClick: () -> Unit
 }
 
 private fun PlayerEngine.selectedCastCaption(): String? {
+    if (hasUnlistedPrimarySubtitle || secondarySubtitleId >= 0) return null
     val track = state.value.subtitleTracks.singleOrNull { it.selected } ?: return null
     return castSubtitleKey(track.id)
 }
@@ -112,6 +113,7 @@ internal fun CastRouteChooserSheet(
     engine: PlayerEngine,
     tracks: List<PlayerTrack>,
     mounted: () -> Boolean,
+    permitsCaption: () -> Boolean,
     onDismiss: () -> Unit,
 ) {
     if (!CastEligibility.isCastable(playable) || !playable.providerIsCurrent()) {
@@ -124,12 +126,12 @@ internal fun CastRouteChooserSheet(
         return
     }
     val caption = remember(owner, engine, playable, tracks) {
-        if (!mounted()) return@remember null
+        if (!mounted() || !permitsCaption()) return@remember null
         val selection = engine.captureSubtitleSelection() ?: return@remember null
         val key = engine.selectedCastCaption() ?: return@remember null
         if (CastEligibility.permittedCaption(playable, key) == null) return@remember null
         CastCaptionApproval(key) {
-            mounted() && engine.isSubtitleSelectionCurrent(selection) && engine.selectedCastCaption() == key
+            permitsCaption() && mounted() && engine.isSubtitleSelectionCurrent(selection) && engine.selectedCastCaption() == key
         }
     }
     var shareCaption by remember(caption) { mutableStateOf(false) }
@@ -198,8 +200,8 @@ internal fun CastRouteChooserSheet(
                                 .clickable {
                                     if (mounted()) {
                                         val approval = caption?.takeIf { shareCaption }
-                                        val deviceId = runCatching { CastDevice.getFromBundle(route.extras)?.deviceId }.getOrNull()
-                                        manager.requestCast(owner, deviceId, route.isSelected, approval) {
+                                        val device = runCatching { CastDevice.getFromBundle(route.extras) }.getOrNull()
+                                        manager.requestCast(owner, device, route.isSelected, approval) {
                                             requireNotNull(router).selectRoute(route)
                                         }
                                     }
@@ -259,17 +261,10 @@ fun CastOverlay(
             if (panel == null) {
                 Text(stringResource(R.string.cast_receiver_checking), color = Color.White)
             } else {
-                // Only catalogue metadata from the mounted item, never a receiver URL or a source label.
-                val context = playable.playbackContext
-                val ref = playable.mediaRef
-                val name = (context?.title ?: ref?.title)?.takeIf { it.isNotBlank() && it.length <= 120 &&
-                    "://" !in it && !it.contains("magnet:", ignoreCase = true) &&
-                    it.none { c -> c.isISOControl() || c.category == CharCategory.FORMAT } }
-                    ?: stringResource(R.string.cast_receiver_video)
-                val season = if (context != null) context.season else ref?.season
-                val episode = if (context != null) context.episode else ref?.episode
-                val title = if (season != null && season >= 0 && episode != null && episode > 0)
-                    stringResource(R.string.cast_receiver_episode, name, season, episode) else name
+                val name = CastEligibility.catalogueTitle(playable) ?: stringResource(R.string.cast_receiver_video)
+                val episode = CastEligibility.episode(playable)
+                val title = if (episode?.season != null && episode.number != null)
+                    stringResource(R.string.cast_receiver_episode, name, episode.season, episode.number) else name
                 Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, maxLines = 2)
                 val status = stringResource(when {
                     state.isBuffering -> R.string.cast_buffering

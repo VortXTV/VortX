@@ -91,8 +91,10 @@ class ServerTelevisionTest {
         }
     }
 
-    @Test fun optInIsJellyfinOnlyAndOrdinaryShelvesNeverDiscoverTelevision() = runBlocking {
-        assertEquals(listOf("Libraries"), Fixture(MediaServerKind.PLEX).library.shelves.map { it.label })
+    @Test fun ordinaryShelvesNeverDiscoverTelevisionAndEachProviderHasItsOwnGuide() = runBlocking {
+        val plex = Fixture(MediaServerKind.PLEX)
+        assertEquals(listOf("Libraries", "DVR schedule"), plex.library.shelves.map { it.label })
+        assertTrue(plex.requests.isEmpty())
         assertEquals(listOf("Movies", "Series"), Fixture(MediaServerKind.EMBY).library.shelves.map { it.label })
         val f = Fixture()
         assertEquals(listOf("Movies", "Series", "TV guide", "Recordings", "Access and limits"), f.library.shelves.map { it.label })

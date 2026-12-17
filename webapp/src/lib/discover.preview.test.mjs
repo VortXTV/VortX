@@ -1,5 +1,6 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { Locks } from "./auth-adoption.fixtures.mjs";
 import { registerHooks } from "node:module";
 import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
@@ -37,7 +38,9 @@ globalThis.localStorage = {
 const rosterKey = "vortx.web.profiles.v1";
 const roster = [{ id: "one", name: "Owner", look: {} }, { id: "two", name: "Guest", look: {} }];
 saved.set(rosterKey, JSON.stringify(roster));
-globalThis.sessionStorage = { getItem: () => null };
+globalThis.sessionStorage = { getItem: () => null, removeItem: () => {} };
+// A real logout takes the exclusive browser lock even on test runners without Web Locks.
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: { locks: new Locks() } });
 const sessionKey = "vortx.session.v1";
 const synthetic = JSON.stringify({ account: { id: "fixture" }, token: "synthetic", dataKey: btoa("x".repeat(32)) });
 saved.set(sessionKey, synthetic);
@@ -53,7 +56,7 @@ host.id = "main";
 document.body.appendChild(host);
 const addon = { transportUrl: "https://catalog.invalid/private/manifest.json", manifest: {
   id: "catalog", name: "Catalog", resources: ["catalog"], catalogs: [
-    { type: "movie", id: "recent" }, { type: "movie", id: "next" }, { type: "series", id: "shows" },
+    { type: "movie", id: "recent", extra: [{ name: "skip" }] }, { type: "movie", id: "next" }, { type: "series", id: "shows", extraSupported: ["skip"] },
   ],
 } };
 const film = {
@@ -101,6 +104,86 @@ afterEach(() => {
   for (const field of ["kids", "restricted", "nativeBinding", "badgeAccount"]) delete activeProfile()[field];
   store.setNativeAccountProjection(null);
   document.activeElement = document.body;
+});
+
+test("switching to an unavailable catalogue clears the previous featured title and action", async () => {
+  await setup();
+  const hero = document.getElementById("featured");
+  assert.ok(!hero.hidden && hero.querySelector("a.btn-primary"));
+  const next = host.querySelectorAll(".catalog-switch .chip")[1];
+  const held = Promise.withResolvers();
+  globalThis.fetch = () => held.promise;
+  const selection = selectDiscoverCatalog(next.dataset.key);
+  const cleared = hero.hidden && !hero.querySelector("a.btn-primary");
+  held.resolve(new Response("", { status: 503 }));
+  await selection;
+  const retired = hero.hidden && !hero.querySelector("a.btn-primary");
+  globalThis.fetch = async () => Response.json({ metas: [film] });
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[0].dataset.key);
+  assert.ok(cleared && retired);
+});
+
+test("a malformed title cannot hide a later valid copy or corrupt the raw offset", async () => {
+  await setup([{ ...film, name: 5 }, { ...film, poster: 4, genres: [false] }]);
+  assert.equal(triggers().length, 1);
+  await loadMoreDiscover();
+  assert.ok(requests[1].endsWith("/skip=2.json"));
+  assert.equal(triggers().length, 1);
+});
+
+test("a retired Discover button cannot advance the new selection", async () => {
+  await setup();
+  const retired = document.getElementById("discover-more-wrap").querySelector("button");
+  await setup();
+  await loadMoreDiscover(retired);
+  assert.equal(requests.length, 1);
+});
+
+test("Discover retries an identical offset, keeps typed overlaps, and retires a reordered repeat", async () => {
+  const b = { ...film, id: "b" }, series = { ...film, type: "series" };
+  await setup([film, null, b, film]);
+  const more = () => document.getElementById("discover-more-wrap").textContent;
+  assert.equal(triggers().length, 2);
+  const responses = [new Response("", { status: 503 }), Response.json({ metas: [film, series] }),
+    Response.json({ metas: [b, film] })];
+  globalThis.fetch = async url => { requests.push(url); return responses.shift(); };
+  await loadMoreDiscover();
+  assert.match(more(), /Retry/);
+  document.getElementById("discover-more-wrap").querySelector("button").focus();
+  await loadMoreDiscover();
+  assert.equal(document.activeElement, host.querySelectorAll("a.poster")[2]);
+  assert.equal(triggers().length, 3);
+  await loadMoreDiscover();
+  await loadMoreDiscover();
+  assert.equal(more(), "");
+  assert.equal(triggers().length, 3);
+  assert.deepEqual(requests.slice(1).map(url => url.split("/").pop()), ["skip=4.json", "skip=4.json", "skip=6.json"]);
+});
+
+test("Discover ignores concurrent end events and completions after a route or owner change", async () => {
+  for (const change of [() => { location.hash = "#/home"; },
+    () => { saved.set("vortx.web.activeProfile.v1", "missing"); }]) {
+    await setup();
+    const work = Promise.withResolvers();
+    globalThis.fetch = async url => { requests.push(url); return work.promise; };
+    const load = loadMoreDiscover();
+    await loadMoreDiscover();
+    change();
+    work.resolve(Response.json({ metas: [{ ...film, id: "late" }] }));
+    await load;
+    assert.equal(requests.length, 2);
+    assert.equal(host.querySelectorAll("a.poster").length, 1);
+    saved.delete("vortx.web.activeProfile.v1");
+  }
+});
+
+test("a catalogue without skip never sends a speculative offset", async () => {
+  await setup();
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[1].dataset.key);
+  await loadMoreDiscover();
+  assert.equal(requests.length, 2);
+  assert.equal(document.getElementById("discover-more-wrap").textContent, "");
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[0].dataset.key);
 });
 
 test("Preview is a separate action. Focus and return leave the loaded grid, scroll, media, storage and route alone", async () => {
@@ -464,7 +547,7 @@ const channel = { type: "tv", id: "ch:1/east", name: "East & West" };
 const station = (path) => ({
   transportUrl: "https://tv.invalid/" + path + "/manifest.json",
   manifest: { id: "shared", name: "Live", resources: ["catalog", { name: "meta", types: ["tv"], idPrefixes: ["ch:"] }],
-    catalogs: [{ id: "news", type: "tv", name: "News" }] },
+    catalogs: [{ id: "news", type: "tv", name: "News", extraSupported: ["skip"] }] },
 });
 const guides = () => host.querySelectorAll(".discover-guide-trigger");
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -723,5 +806,27 @@ test("same-tab logout hides the synopsis synchronously before any replacement ma
   assert.ok(!modal());
   assert.equal(location.hash, "#/discover/movie");
   assert.equal(requests.length, 1);
-  await leaving;
+  assert.equal((await leaving).status, "not-persisted");
+  assert.equal(saved.has(sessionKey), false);
+});
+
+test("Discover gestures stay with the current catalogue and yield to the open preview", async () => {
+  await setup([film, { ...film, name: "Next title", id: "tt124" }]);
+  const featured = document.getElementById("featured");
+  const title = () => featured.querySelector(".featured-title").textContent;
+  const scroll = timeStamp => featured.dispatchEvent(new FakeEvent("wheel", {
+    bubbles: true, deltaX: 85, deltaY: 2, deltaMode: 0, timeStamp,
+  }));
+  assert.equal(scroll(1), false);
+  assert.equal(title(), "Next title");
+  open();
+  assert.equal(scroll(1001), true);
+  assert.equal(title(), "Next title");
+  back().click();
+  assert.equal(scroll(2001), false);
+  assert.equal(title(), film.name);
+  location.hash = "#/discover/series";
+  assert.equal(scroll(3001), true);
+  assert.equal(title(), film.name);
+  assert.equal(requests.length, 1);
 });

@@ -16,13 +16,12 @@ struct VortxCABI: VortxRuntimeABI {
 // No settings or credentials are read. The separate configuration tests exercise the actual decoder.
 @MainActor enum RemoteConfig {
     struct Snapshot {
-        var on = false
-        var grades = false
+        var on: Bool?
+        var grades: Bool?
         func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
-            precondition(!fallback)
             switch key {
-            case "sourceOrderComparison": return on
-            case "sourceGradeComparison": return grades
+            case "sourceOrderComparison": return on ?? fallback
+            case "sourceGradeComparison": return grades ?? fallback
             default: preconditionFailure()
             }
         }
@@ -218,7 +217,16 @@ struct VortxCABI: VortxRuntimeABI {
                       ("720p 2160 seeds", "720p"), ("1024×576 H264", "576p H.264"),
                       ("960 x 540 AV1", "540p AV1"), ("UHD {720p}", "2160p"),
                       ("4K HDTV Web", "2160p HDTV"), ("uhd hdr10", "2160p HDR10"),
-                      ("x1080p 540 seeds", "Other"), ("480p HDR avc", "480p HDR H.264")]
+                      ("x1080p 540 seeds", "Other"), ("480p HDR avc", "480p HDR H.264"),
+                      ("Edition.1440.AMZN.WEB", "1440p WEB-DL"), ("UHD 1080 2160 seeders", "1080p"),
+                      ("720 × 576 HDTV", "576p HDTV"), ("540p WEBHD", "540p WEB-DL"),
+                      ("BDRemux DVHDR", "Other Remux DV HDR"), ("Film.1080p.BDRip", "1080p BluRay"),
+                      ("1080p WEB", "1080p WEB-DL"), ("2160p P7 FEL", "2160p DV"),
+                      ("720 × 404", "Other"), ("Film.1080p.SDR.No.DV", "1080p"),
+                      ("Film_DV_1080p", "1080p DV"), ("The.Web.2024.1080p", "1080p"),
+                      ("1080p DolbyAtmos HDR10+", "1080p HDR10+ Atmos"), ("4K Show.S01E02.1080i", "1080p"),
+                      ("1080p No.HDR10+", "1080p"), ("1080p No.DVHDR", "1080p"),
+                      ("1080p No.DoViHDR", "1080p"), ("1080p HDR10.No.DV", "1080p HDR10")]
         for episode in [false, true] {
             for examples in [vectors, extras] {
                 let streams = try examples.enumerated().map { try row($0.element.0, file: $0.offset) }
@@ -238,11 +246,13 @@ struct VortxCABI: VortxRuntimeABI {
             }
         }
         let direct = ["1080p", "1080p not cached ⚡", "1080p non-cached", "1080p [RD download]",
-                      "1080p not instant", "1080p cached ❌", "1080p cached false", "1080p ⏳"]
+                      "1080p not instant", "1080p cached ❌", "1080p cached false", "1080p ⏳", "2160p {uncached}"]
         var streams = try direct.map { name in
             let data = try JSONSerialization.data(withJSONObject: ["url": "https://fixture.invalid/opaque", "name": name])
             return try JSONDecoder().decode(CoreStream.self, from: data)
         }
+        streams.append(try JSONDecoder().decode(CoreStream.self, from: Data(
+            #"{"name":"No","behaviorHints":{"filename":"DV.1080p.mkv"},"infoHash":"split"}"#.utf8)))
         streams.append(try row("1080p ⚡ [RD+] cached"))
         streams.append(try stream(#"{"name":"1080p ⚡","infoHash":"unconfirmed"}"#))
         let group = CoreStreamSourceGroup(id: "A", addon: "private", streams: streams)
@@ -251,10 +261,12 @@ struct VortxCABI: VortxRuntimeABI {
         let report = await gradeReports(sample) { request in
             let fields = try OwnerHistoryExactJSON.Object(Data(request.utf8))
             let flags = try JSONDecoder().decode([Bool].self, from: fields.required("cached"))
-            precondition(flags == [true] + Array(repeating: false, count: 9))
-            return #"{"kind":"compare_streams","version":1,"order":[0,1,2,3,4,5,6,7,8,9]}"#
+            let titles = try JSONDecoder().decode([[String: String]].self, from: fields.required("streams"))
+            precondition(titles[direct.count]["title"] == "1080p DV")
+            precondition(flags == [true] + Array(repeating: false, count: 11))
+            return #"{"kind":"compare_streams","version":1,"order":[0,1,2,3,4,5,6,7,8,9,10,11]}"#
         }
-        precondition(report.first?.agreement == 10)
+        precondition(report.first?.agreement == 12)
     }
 
     @MainActor static func main() async throws {
@@ -265,6 +277,12 @@ struct VortxCABI: VortxRuntimeABI {
         let fresh = DebridCacheAwareness(confirmedCacheSnapshot: (1, []))
         func accepted() -> Int? { Trial.admission(for: cached, rankedHashes: ["instant"])?.capture }
         require(accepted() == nil, "no default opt-in")
+        VXProbe.enabled = true
+        require(accepted() == nil, "logging alone does not start a second ranking")
+        RemoteConfig.snapshot.grades = true
+        require(accepted() == nil, "grade switch alone does not open a comparison")
+        RemoteConfig.snapshot.grades = nil
+        VXProbe.enabled = false
         RemoteConfig.snapshot.on = true
         require(accepted() == nil, "probe disabled")
         VXProbe.enabled = true
@@ -273,12 +291,75 @@ struct VortxCABI: VortxRuntimeABI {
         require(accepted() == nil && Trial.admission(for: fresh, rankedHashes: ["instant"]) == nil &&
                 Trial.admission(for: fresh, rankedHashes: [])?.capture == 1, "retired owner or inherited cache excluded")
         let many = Set((0...64).map(String.init))
-        require(Trial.admission(for: .init(confirmedCacheSnapshot: (1, many)), rankedHashes: many) == nil,
-                "oversized cache is skipped")
+        require(Trial.admission(for: .init(confirmedCacheSnapshot: (1, many)), rankedHashes: many)?.capture == 1,
+                "oversized cache can report a skipped batch to the current diagnostic owner")
         RemoteConfig.snapshot.on = false
         require(Trial.admission(for: fresh, rankedHashes: []) == nil, "feature revoked while diagnostics still on")
         let first = try row("1080p WEB-DL", file: 1)
         let second = try row("2160p WEB-DL", file: 2)
+        let displayWorker = StreamRanking.WorkerPreferences(source: prefs(avoid: [], behavior: "rank"),
+                                                             audioLanguages: [], isKids: false)
+        let provisional = StreamRanking.capturedPresentation([group([second], id: "waiting")],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+            providerPenalty: nil, debridCachedHashes: [], manualOnlyGroups: ["waiting"])
+        require(provisional.0.flatMap(\.streams) == [second] && provisional.1 == nil,
+                "a playable provisional server row is manual only")
+        let mixed = StreamRanking.capturedPresentation([group([second], id: "waiting"), group([first])],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+            providerPenalty: nil, debridCachedHashes: [], manualOnlyGroups: ["waiting"])
+        require(mixed.0.count == 2 && mixed.1 == first, "the waiting server leaves eligible settled picks intact")
+        let fallback = try row("Unrelated.Movie.2021.1080p.WEB-DL")
+        let matching = try row("Ocean.Festival.2026.2160p.WEB-DL")
+        let strict = StreamRanking.capturedPresentation([group([fallback]), group([matching], id: "pending")],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+            providerPenalty: nil, debridCachedHashes: [],
+            titleMatch: SourceTitleMatch.Target(title: "Private Ocean Festival", year: 2026),
+            titleMatchThreshold: 90, manualOnlyGroups: ["pending"])
+        require(strict.0.count == 2 && strict.1 == fallback, "a provisional title match cannot hide the only settled fallback")
+        let archive = try stream(#"{"rarUrls":[["opaque",4]]}"#)
+        let low = try stream(#"{"name":"Film.2024.480p.CAM","url":"https://fixture.invalid/cam.mp4"}"#)
+        let sorted = StreamRanking.capturedPresentation([group([archive, low])], preferences: displayWorker,
+            continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        require(sorted.0.flatMap(\.streams) == [low, archive] && sorted.1 == low,
+            "an unavailable archive cannot outrank an admitted low quality row")
+        let provider = "https://one.invalid/manifest.json"
+        let ordinary = try stream(#"{"name":"Movie","url":"https://fixture.invalid/unknown.mp4"}"#)
+        var otherPin = SourcePin(addon: "private", quality: "Other", flavor: "", bingeGroup: "")
+        otherPin.installation = PlaybackInstallation.pinToken(for: provider, profile: "owner")
+        let entry = ResolvedPin(pin: otherPin, scope: .entry, profile: "owner")
+        require(score(low, displayWorker.source) < 0 && StreamRanking.qualityLabel(low) != "Other"
+            && StreamRanking.qualityLabel(archive) == "Other", "fixture has a negative film and a same-provider Other notice")
+        for bound in [entry, ResolvedPin(pin: otherPin, scope: .global, profile: "owner")] {
+            require(StreamRanking.pinBonus(ordinary, addon: "private", groupID: provider, pin: bound) == 1_000_000,
+                    "an ordinary Other row keeps the saved pin")
+            require(!SourcePinStore.matches(archive, addon: "private", groupID: provider, pin: bound)
+                && StreamRanking.pinBonus(archive, addon: "private", groupID: provider, pin: bound) == 0,
+                    "an unavailable archive cannot match the saved pin")
+        }
+        let pinnedSort = StreamRanking.capturedPresentation([group([archive, low], id: provider)], preferences: displayWorker,
+            continuity: nil, pin: entry, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        require(pinnedSort.0.flatMap(\.streams) == [low, archive] && pinnedSort.1 == low,
+                "a saved Other pin cannot float a notice above a negative-scoring film")
+        let movie = SourceTitleMatch.Target(title: "Example Movie", year: 2024)
+        let other = try stream(#"{"name":"Different.Film.2024.1080p.mkv","url":"https://fixture.invalid/other.mp4"}"#)
+        let exact = try stream(#"{"name":"Example.Movie.2024.1080p.mkv","url":"https://fixture.invalid/exact.mp4"}"#)
+        for order in [[other, archive], [archive, other]] {
+            let restored = StreamRanking.titleMatched([group(order)], target: movie, threshold: 90)
+            require(restored.flatMap(\.streams) == order, "a refusal cannot suppress the title fallback")
+            let kept = StreamRanking.titleMatched([group(order), group([exact], id: "exact")], target: movie, threshold: 90)
+            require(kept.flatMap(\.streams) == [archive, exact], "a real title match still filters the other film")
+            let pending = StreamRanking.capturedPresentation([group(order), group([exact], id: "waiting")],
+                preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+                providerPenalty: nil, debridCachedHashes: [], titleMatch: movie, titleMatchThreshold: 90,
+                manualOnlyGroups: ["waiting"])
+            require(pending.1 == other && pending.0.flatMap(\.streams).contains(archive)
+                && pending.0.flatMap(\.streams).contains(exact),
+                "a refusal next to a pending match preserves the settled choice")
+        }
+        let separate = StreamRanking.capturedPresentation([group([archive]), group([other], id: "other")],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil, providerPenalty: nil,
+            debridCachedHashes: [], titleMatch: movie, titleMatchThreshold: 90)
+        require(separate.1 == other && separate.0.count == 2, "an archive-only provider cannot hide a film")
         let third = try row("1080p WEB-DL", file: 3, hash: "instant")
         let hidden = try row("hidden 2160p")
         let cam = try row("1080p CAM")
@@ -345,6 +426,47 @@ struct VortxCABI: VortxRuntimeABI {
         #endif
         RemoteConfig.snapshot.on = true
         let always = { @MainActor @Sendable () -> Bool in true }
+        let oversizeReports = OSAllocatedUnfairLock(initialState: [String]())
+        let skip: @MainActor @Sendable (Trial.Report) -> Void = { report in
+            precondition(report.overLimit && report.agreement == nil)
+            oversizeReports.withLock { $0.append(report.diagnostic) }
+        }
+        let neverOpen: @Sendable () throws -> Trial.Connection = { preconditionFailure("Opened an oversized comparison") }
+        let worker = StreamRanking.WorkerPreferences(source: prefs(avoid: ["hidden"], behavior: "rank"), audioLanguages: [], isKids: true)
+        for count in [63, 64, 65, 112] {
+            let preferred = try row("2160p BluRay", file: count)
+            let groups = [group(Array(repeating: first, count: count - 1) + [preferred])]
+            var batch: Trial.Batch?
+            let host = StreamRanking.capturedPresentation(groups, preferences: worker,
+                continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+            let observed = StreamRanking.capturedPresentation(groups, preferences: worker,
+                continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [],
+                observeOrder: { rows, chosen in
+                    batch = Trial.Batch(groups: rows, ranked: chosen, cachedHashes: [], episode: false)
+                })
+            precondition(host.0 == observed.0 && host.1 == observed.1)
+            precondition(observed.0.flatMap(\.streams).count == count && observed.1 == preferred)
+            guard let batch else { preconditionFailure("Dropped batch") }
+            if count <= 64 {
+                precondition(batch.input?.ranked.count == count)
+            } else {
+                precondition(batch.input == nil)
+                _ = Trial.start(batch, mode: .legacy, current: always, open: neverOpen, consume: skip)
+                _ = Trial.start(batch, mode: .legacy, current: { false }, open: neverOpen, consume: skip)
+                VXProbe.enabled = false
+                _ = Trial.start(batch, mode: .legacy, current: always, open: neverOpen, consume: skip)
+                VXProbe.enabled = true
+            }
+        }
+        precondition(oversizeReports.withLock { $0 } == Array(repeating: "source order skipped=over_limit", count: 2))
+        let cacheBatch = Trial.Batch(groups: pair.groups, ranked: pair.ranked, cachedHashes: many, episode: false)!
+        precondition(cacheBatch.input == nil && fixture(pair.groups, cached: many) == nil)
+        RemoteConfig.snapshot.grades = true
+        let prior = Trial.oversizedGrades
+        _ = Trial.start(cacheBatch, mode: .grades, current: always, open: neverOpen, consume: { Trial.recordGrade($0) })
+        precondition(Trial.oversizedGrades == prior + 1 && Trial.latestGradeReport?.overLimit == true)
+        RemoteConfig.snapshot.grades = false
+        print("PASS: 63/64/65/112 rows keep the late preferred release, skips require consent and never open the runtime")
         let messages = OSAllocatedUnfairLock(initialState: [String]())
         let record: @MainActor @Sendable (Trial.Report) -> Void = { report in
             messages.withLock { $0.append(report.diagnostic) }

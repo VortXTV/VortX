@@ -85,22 +85,14 @@ enum SIMKLContinueWatchingFold {
     }
     /// Paused playback wins over up-next for the same typed identity, regardless of list activity.
     static func merge(watching: [SIMKLContinueWatchingSeed], playback: [SIMKLContinueWatchingSeed]) -> [SIMKLContinueWatchingSeed] {
-        var kept: [SIMKLContinueWatchingSeed] = []
-        let pauses = playback.sorted {
-            let a = ContinueWatchingPreferences.activity($0.activity) ?? .distantPast
-            let b = ContinueWatchingPreferences.activity($1.activity) ?? .distantPast
-            return a == b ? $0.key < $1.key : a > b
+        let pauses = ContinueWatchingRows.ordered(playback,
+            activity: { $0.activity }, identity: { $0.key }).map(\.element)
+        let candidates = pauses + watching.sorted { $0.key < $1.key }
+        return ContinueWatchingRows.merge(candidates, type: { $0.type }, ids: { [$0.id] + $0.aliases }) {
+            var winner = $0
+            winner.aliases = $1.sorted()
+            return winner
         }
-        for seed in pauses + watching.sorted(by: { $0.key < $1.key }) {
-            let identities = Set([seed.id] + seed.aliases)
-            let duplicates = kept.indices.filter { kept[$0].type == seed.type && !identities.isDisjoint(with: Set([kept[$0].id] + kept[$0].aliases)) }
-            guard let first = duplicates.first else { kept.append(seed); continue }
-            var union = identities
-            for index in duplicates { union.formUnion([kept[index].id] + kept[index].aliases) }
-            kept[first].aliases = union.filter { $0 != kept[first].id }.sorted()
-            for index in duplicates.dropFirst().reversed() { kept.remove(at: index) }
-        }
-        return kept
     }
     private static func identity(_ media: [String: Any], series: Bool) -> (key: String, id: String, aliases: [String])? {
         guard let ids = media["ids"] as? [String: Any] else { return nil }

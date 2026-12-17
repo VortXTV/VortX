@@ -13,7 +13,7 @@ enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 @main
 @MainActor
 enum LiveGuideTests {
-    static func main() {
+    static func main() async {
         let base = Date(timeIntervalSince1970: 1_800_000_000)   // 2027-01-15T08:00:00Z
         func iso(_ offsetMinutes: Double) -> String {
             let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -36,6 +36,44 @@ enum LiveGuideTests {
         check("on-air is start-inclusive, end-exclusive",
               programmes[0].isOn(at: base) && !programmes[0].isOn(at: base.addingTimeInterval(3600)))
 
+        let showing = programmes[0]
+        let now = base.addingTimeInterval(600)
+        let from = base.addingTimeInterval(-60)
+        let edge = now.addingTimeInterval(-9)
+        func restart(_ rows: [LiveGuideProgramme], at time: Date = now) -> LiveGuideProgramme? {
+            LiveGuidePolicy.restartProgramme(in: rows, channelID: "ch", at: time)
+        }
+        let offsetSlots = LiveGuidePolicy.programmes(from: [
+            .init(id: "east", title: "News", name: nil, released: "2027-01-15T13:30:00+05:30", overview: nil),
+            .init(id: "next", title: "Sport", name: nil, released: "2027-01-15T09:00:00Z", overview: nil),
+        ])
+        check("an offset change keeps the provider clock", restart(offsetSlots)?.start == base)
+        check("a fractional timestamp cannot round into a restart boundary",
+              LiveGuidePolicy.exactProgrammeTime("2027-01-15T13:30:00.000+05:30") &&
+              !LiveGuidePolicy.exactProgrammeTime("2027-01-15T13:30:00.0001Z") &&
+              !LiveGuidePolicy.exactProgrammeTime("2027-01-15"))
+        check("only a unique bounded event can restart", restart(programmes) == showing &&
+              restart([showing]) == nil && restart(programmes + [showing]) == nil)
+        check("the programme changes at the exact boundary", restart(programmes, at: showing.end) == programmes[1])
+        func target(_ first: Date, _ last: Date, _ time: Date = now) -> Double? {
+            LiveGuidePolicy.restartOffset(for: showing, from: first, to: last, now: time)
+        }
+        check("seek the programme, not the start of the buffer", target(from, edge) == 60 && target(base, edge) == 0)
+        check("no restart beyond the time window or with an old clock",
+              target(base.addingTimeInterval(1), edge) == nil && target(from, now.addingTimeInterval(1)) == nil &&
+              target(from, now.addingTimeInterval(-31)) == nil && target(from, base) == nil &&
+              target(from, showing.end, showing.end) == nil && target(from, now.addingTimeInterval(-30)) == 60)
+        func dvr(start: Double = 50, position: Double = 700, end: Double = 701, delay: Double = 9)
+        -> LiveGuidePolicy.SeekWindow? {
+            LiveGuidePolicy.SeekWindow(start: start, position: position, end: end, date: now.addingTimeInterval(-10),
+                                       recommendedDelay: delay, now: now)
+        }
+        check("map the programme clock from the current media time, including a nonzero window start",
+              dvr()?.first == from && dvr()?.edge == edge && dvr()?.live == now.addingTimeInterval(-18))
+        check("a default live latency stays inside the window", dvr(delay: .nan)?.live == now.addingTimeInterval(-12))
+        check("unusable, rolling or impossible media times do not authorise a seek",
+              dvr(position: 702) == nil && dvr(end: .infinity) == nil && dvr(start: .nan) == nil &&
+              dvr(end: 711) == nil && dvr(start: 700, end: 700) == nil)
         let preview = LiveGuidePolicy.nowAndNext(programmes, at: base.addingTimeInterval(3600))
         check("the preview follows the programme boundary even when viewing another time",
               preview.current == programmes[1] && preview.next == programmes[2])
@@ -73,12 +111,16 @@ enum LiveGuideTests {
               LiveGuidePolicy.metaURL(for: channel)?.absoluteString == "https://iptv.vortx.tv/c/slug/meta/tv/vortx-iptv:ab%2Fc%20d.json")
         check("a non-manifest add-on address has no guide",
               LiveGuidePolicy.metaURL(for: LiveGuideChannel(id: "x", type: "tv", name: "x", logo: nil, addonBase: "https://a.example/")) == nil)
+        check("a single station can offer restart without a fictional neighbour",
+              LiveGuidePolicy.channelSteps(in: [channel], type: "tv", id: channel.id) == nil &&
+              LiveGuidePolicy.channelSteps(in: [channel], type: "tv", id: channel.id, includingSingle: true)?.current == channel)
         let channels = LiveGuidePolicy.channels(from: [
             (base: "https://a/manifest.json", items: [(id: "1", type: "tv", name: "One", logo: nil), (id: "2", type: "tv", name: "Two", logo: nil)]),
+            (base: "https://a/manifest.json", items: [(id: "1", type: "tv", name: "Same provider", logo: nil)]),
             (base: "https://b/manifest.json", items: [(id: "1", type: "tv", name: "One again", logo: nil), (id: "1", type: "channel", name: "Other type", logo: nil)]),
         ])
-        check("channels are unique by type and id, first row wins",
-              channels.map(\.name) == ["One", "Two", "Other type"] && channels[0].addonBase == "https://a/manifest.json")
+        check("each provider keeps its own station and its first listing wins",
+              channels.map(\.name) == ["One", "Two", "One again", "Other type"] && channels[0].addonBase == "https://a/manifest.json")
 
         let third = LiveGuideChannel(id: "3", type: "channel", name: "Three", logo: nil, addonBase: "provider")
         check("a station id reused under another type is not a safe launch or destination",
@@ -87,7 +129,7 @@ enum LiveGuideTests {
               LiveGuidePolicy.channelSteps(in: channels, type: "tv", id: "2") == nil)
         let ambiguous = LiveGuidePolicy.channelSteps(in: channels + [third], type: "tv", id: "2")
         check("an ambiguous adjacent station does not skip ahead to a different station", ambiguous == nil)
-        let oneSided = LiveGuidePolicy.channelSteps(in: [third, channels[1], channels[0], channels[2]],
+        let oneSided = LiveGuidePolicy.channelSteps(in: [third, channels[1], channels[0], channels.last!],
                                                      type: "tv", id: "2")
         check("a safe neighbour remains available when the other side is ambiguous",
               oneSided?.previous == third && oneSided?.next == nil)
@@ -116,7 +158,146 @@ enum LiveGuideTests {
         check("replacing the current provider invalidates an existing channel action",
               steps?.permits(channels[0], in: [channels[0], replaced, third]) == false)
 
+        await exerciseLoader(base: base, channels: channels)
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll TV guide checks passed")
+    }
+
+    private static func exerciseLoader(base: Date, channels: [LiveGuideChannel]) async {
+        // Every response is in memory. Give the main actor's queued loader tasks a bounded turn.
+        func drain() async { for _ in 0..<20 { await Task.yield() } }
+        let a = channels[0], b = channels[2]
+        var now = base, active = true, requests: [String] = []
+        var reject = Set(["a"]), id = "1"
+        var listed: Set<LiveGuideChannel>?, year = "2027"
+        var wait = false, held: [CheckedContinuation<Void, Never>] = []
+        func model() -> LiveGuideModel {
+            LiveGuideModel(current: { active }, listed: { listed?.contains($0) ?? true }, clock: { now }) { request in
+                let url = request.url!, host = url.host!
+                requests.append(host)
+                if wait { await withCheckedContinuation { held.append($0) } }
+                guard !reject.contains(host) else { throw URLError(.timedOut) }
+                let json = """
+                    {"meta":{"id":"\(id)","type":"tv","videos":[
+                        {"id":"early","title":"Earlier","released":"\(year)-01-15T08:00:00Z"},
+                        {"id":"current","title":"\(host)","released":"\(year)-01-15T08:10:00Z"}]}}
+                    """
+                return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+        let guide = model()
+        func titles(_ channel: LiveGuideChannel) -> [String] {
+            if case let .loaded(rows) = guide.schedules[channel] { return rows.map(\.title) }
+            return []
+        }
+        for _ in 0..<10 { guide.request(a); guide.request(b) }
+        await drain()
+        check("same station id on two providers loads independently, duplicate presses coalesce",
+              requests.sorted() == ["a", "b"] && guide.schedules[a] == .unavailable && titles(b) == ["Earlier", "b"])
+        now = base.addingTimeInterval(29)
+        reject = []
+        guide.request(a)
+        await drain()
+        check("a failed read has a short quiet period", requests.count == 2)
+        now = base.addingTimeInterval(30)
+        for _ in 0..<10 { guide.request(a); guide.request(b) }
+        await drain()
+        check("the failed provider can recover while the successful provider stays cached",
+              requests.count == 3 && requests.last == "a" && titles(a) == ["Earlier", "a"])
+        now = base.addingTimeInterval(900)
+        reject = ["b"]
+        for _ in 0..<10 { guide.request(b) }
+        check("a refresh keeps the current programme on screen", titles(b).last == "b")
+        await drain()
+        check("a failed refresh keeps only unexpired programmes and never fans out",
+              titles(b) == ["b"] && requests.filter { $0 == "b" }.count == 2)
+        now = now.addingTimeInterval(30)
+        reject = []
+        year = "2026"
+        guide.request(b)
+        await drain()
+        check("kept rows do not make the failed refresh count as fresh",
+              requests.filter { $0 == "b" }.count == 3 && titles(b) == ["b"])
+        now = now.addingTimeInterval(30)
+        year = "2027"
+        guide.request(b)
+        await drain()
+        check("an entirely expired HTTP 200 does not replace the on-air row or delay recovery",
+              requests.filter { $0 == "b" }.count == 4 && titles(b).last == "b")
+        now = base.addingTimeInterval(4_200)
+        id = "another-channel"
+        guide.request(b)
+        await drain()
+        check("a different channel cannot replace expired guide data", guide.schedules[b] == .unavailable)
+        now = base
+        id = "1"
+        guide.request(b)
+        await drain()
+        check("moving the clock backward cannot suppress a new lookup", titles(b).last == "b")
+        let before = requests.count
+        let renamed = LiveGuideChannel(id: "1", type: "tv", name: "Renamed", logo: nil, addonBase: a.addonBase)
+        let unique = LiveGuideChannel(id: "1", type: "tv", name: b.name, logo: nil, addonBase: b.addonBase)
+        listed = [renamed, unique]
+        guide.request(a)
+        guide.request(b)
+        await drain()
+        check("renamed listings and changed legacy ambiguity retire even fresh rows without a read",
+              requests.count == before && guide.schedules[a] == nil && guide.schedules[b] == nil)
+        listed = nil
+
+        let retiring = model()
+        wait = true
+        requests = []
+        let six = (0..<6).map { i in
+            LiveGuideChannel(id: "1", type: "tv", name: "\(i)", logo: nil, addonBase: "https://host\(i)/manifest.json")
+        }
+        six.forEach { retiring.request($0) }
+        await drain()
+        check("the guide permits four concurrent reads", held.count == 4 && requests.count == 4)
+        active = false
+        wait = false
+        held.forEach { $0.resume() }
+        await drain()
+        retiring.request(a)
+        await drain()
+        check("a retired viewer cannot publish, drain old queued URLs or start another read",
+              requests.count == 4 && retiring.schedules.isEmpty)
+        let next = model()
+        active = true
+        next.request(a)
+        await drain()
+        check("a new viewer has an independent retry budget", requests.count == 5 && next.schedules[a] != nil)
+
+        held = []
+        requests = []
+        wait = true
+        let mounted = model()
+        six.forEach { mounted.request($0) }
+        await drain()
+        mounted.suspendReads()
+        wait = false
+        held.forEach { $0.resume() }
+        await drain()
+        check("popping the guide discards late responses and leaves queued stations untouched",
+              requests.count == 4 && mounted.schedules.isEmpty)
+        mounted.request(six[0])
+        await drain()
+        check("reopening the guide can read a previously cancelled station",
+              requests.count == 5 && mounted.schedules[six[0]] != nil)
+
+        now = base.addingTimeInterval(4_199)
+        requests = []
+        let ending = model()
+        ending.request(a)
+        await drain()
+        now = base.addingTimeInterval(4_200)
+        for _ in 0..<10 { ending.request(a) }
+        await drain()
+        check("the last programme ending reopens a recent success before the normal cache interval",
+              requests.count == 2 && ending.schedules[a] == .unavailable)
+        now = now.addingTimeInterval(29)
+        ending.request(a)
+        await drain()
+        check("an empty replacement keeps the failure quiet period", requests.count == 2)
     }
 }

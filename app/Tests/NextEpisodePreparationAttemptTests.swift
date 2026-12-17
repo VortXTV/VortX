@@ -265,6 +265,12 @@ enum SourceIndexIdentity {
         .init(key: target.key)
     }
 
+    static func mediaServerTarget(preferring target: TargetResolution, metaID: String,
+                                  videoID: String, season: Int?, episode: Int?) -> MediaServerTarget? {
+        guard let season, let episode, season >= 0, episode > 0 else { return nil }
+        return .init(key: target.key)
+    }
+
     static func mergeAuthorization(published: Publication?, page: TargetResolution) -> String? {
         published?.key == page.key ? page.key : nil
     }
@@ -541,9 +547,10 @@ final class MediaServerSource: @unchecked Sendable {
     private let probe = FixtureWorld.probes.make(kind: "media-server")
 
     var groups: [CoreStreamSourceGroup] { probe.groupsValue() }
+    var settledGroups: [CoreStreamSourceGroup] { groups }
     var publishedTarget: SourceIndexIdentity.Publication? { probe.publishedTargetValue() }
 
-    func refresh(imdb: String, season: Int, episode: Int?, title: String,
+    func refresh(imdb: String, season: Int?, episode: Int?, title: String,
                  publicationTarget target: SourceIndexIdentity.MediaServerTarget?) {
         if let target {
             let publicationTarget = SourceIndexIdentity.TargetResolution(key: target.key)

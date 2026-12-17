@@ -36,6 +36,7 @@ import com.vortx.android.model.StoreAddon
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
@@ -59,7 +60,7 @@ fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifie
         TopAppBar(
             title = { Text("Discover add-ons", style = VortXTheme.type.screenTitle) },
             navigationIcon = {
-                IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
             },
         )
         LazyColumn(

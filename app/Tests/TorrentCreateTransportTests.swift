@@ -120,7 +120,9 @@ final class TorrentCreateRedirectProbe: URLProtocol, @unchecked Sendable {
                 "Content-Length": "0",
             ]
         )!
-        client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+        if (300..<400).contains(status) {
+            client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+        }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -218,6 +220,46 @@ struct TorrentCreateTransportTests {
             TorrentCreateRedirectProbe.snapshot().slowStops == 1,
             "canceling create stops its underlying URL loading exactly once"
         )
+
+        TorrentCreateRedirectProbe.reset()
+        var refused = 0
+        for status in redirectStatuses {
+            do {
+                _ = try await transport.movieFiles(url: URL(string: "https://create.test/\(status)")!, jsonBody: body)
+            } catch let error as URLError where error.code == .badServerResponse {
+                refused += 1
+            } catch { break }
+        }
+        let listings = TorrentCreateRedirectProbe.snapshot()
+        expect(refused == redirectStatuses.count, "movie listings refuse every redirect status")
+        expect(listings.originalRequests.map(\.path) == redirectStatuses.map { "/\($0)" } &&
+               listings.originalRequests.allSatisfy { $0.method == "POST" && $0.body == body },
+               "movie listings issue exactly one original request per endpoint")
+        expect(listings.targetHits == 0 && listings.targetBodies.isEmpty, "movie listings never forward a body")
+
+        TorrentCreateRedirectProbe.reset()
+        for (status, message) in [
+            (422, "The server could not verify this source. Choose another source."),
+            (503, "The server is busy. Select the source to retry."),
+            (504, "The server took too long to find the files. Select the source to retry.")
+        ] {
+            do {
+                _ = try await transport.movieFiles(url: URL(string: "https://create.test/\(status)")!, jsonBody: body)
+                expect(false, "a failed listing cannot select a file")
+            } catch {
+                expect(error.localizedDescription == message, "safe file listing message for HTTP \(status)")
+            }
+        }
+        for status in [404, 405, 501, 500] {
+            do {
+                _ = try await transport.movieFiles(url: URL(string: "https://create.test/\(status)")!, jsonBody: body)
+                expect(false, "an unavailable listing cannot select a file")
+            } catch {
+                let code: URLError.Code = status == 500 ? .badServerResponse : .unsupportedURL
+                expect((error as? URLError)?.code == code, "keeps capability and transient failures separate")
+            }
+        }
+        expect(TorrentCreateRedirectProbe.snapshot().originalRequests.count == 7, "failed listings are never replayed")
 
         if failures > 0 {
             exit(1)

@@ -36,6 +36,7 @@ import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
@@ -64,6 +65,7 @@ fun DownloadQueueScreen(
     onBack: () -> Unit,
     onShowReady: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
     val records = com.vortx.android.downloads.visibleDownloads()
     val maxConcurrent by DownloadManager.maxConcurrentDownloads.collectAsStateWithLifecycle()
@@ -127,10 +129,10 @@ fun DownloadQueueScreen(
                 }
             }
             queueSection("Paused", VortXIcons.arrowDownCircle, paused, keyPrefix = "pause") { record ->
-                QueueRow(record)
+                QueueRow(record, onChooseSource = onChooseSource)
             }
             queueSection("Failed", VortXIcons.close, failed, keyPrefix = "fail") { record ->
-                QueueRow(record)
+                QueueRow(record, onChooseSource = onChooseSource)
             }
         }
     }
@@ -251,8 +253,9 @@ private fun SectionHeader(title: String, icon: ImageVector, count: Int) {
 /// gate the reorder arrows); every other state passes the defaults and shows no arrows.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Boolean = true) {
-    val retry = rememberDownloadRetryAction(record)
+private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Boolean = true,
+                     onChooseSource: ((MetaItem) -> Unit)? = null) {
+    val retry = rememberDownloadRetryAction(record, onChooseSource)
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(

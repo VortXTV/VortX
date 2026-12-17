@@ -234,6 +234,18 @@ enum MPVSeekSettlementPolicyTests {
         doubleScrub.observeSeek(owner: 11)
         doubleScrub.observeRestart(owner: 11, seeking: false)
         let ambiguousScrub = doubleScrub.evidence(owner: 11, seeking: false)
+        let hop = PlayerSeekStep(owner: 11, generation: 0, position: 94.146, delta: 10,
+                                 limit: 300, now: 1, previous: nil)!
+        let physical = PlayerTimePositionEvent(seconds: 105.146, loadToken: PlayerLoadToken(),
+                                              mpvSeekSettlement: ambiguousScrub)
+        check(physical.positionSettled && !physical.transportSettled,
+              "overlapping jumps can settle on another keyframe without an attributable command")
+        func receipt(at time: Double) -> PlayerSeekStep<Int>.Receipt {
+            hop.receipt(owner: 11, generation: 0, position: physical.seconds, physical: physical.positionSettled,
+                        attributed: physical.transportSettled, now: time)
+        }
+        check(receipt(at: 1.1) == .observed && receipt(at: 3.1) == .retired,
+              "a moving mpv clock must not stall or force a seek save while attribution is ambiguous")
         check(ambiguousScrub.generation != lastScrub && !ambiguousScrub.attributed,
               "two native SEEKs retain transport and command identities separately")
         let wrongLanding = doubleScrub.evidenceForLatestCommand(owner: 11, generation: lastScrub,

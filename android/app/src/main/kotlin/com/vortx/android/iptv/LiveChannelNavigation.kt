@@ -5,6 +5,8 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.hasPlaybackReceipt
 import com.vortx.android.ui.UiState
 
 /** Only a viewer's selection on the Live surface can create this session-only route. */
@@ -14,8 +16,51 @@ internal class LiveChannelVisit(
     val generation: Long,
     val item: MetaItem,
     val board: UiState.Success<List<Catalog>>,
+    val station: LiveStationSelection,
     val current: () -> Boolean,
-)
+) {
+    var recorded = false
+    fun forRoute(generation: Long) = LiveChannelVisit(vm, owner, generation, item, board, station, current)
+    fun selectionFor(route: Long, target: MetaItem): LiveStationSelection? =
+        station.takeIf { generation == route && (item.type == MediaType.TV || item.type == MediaType.CHANNEL) &&
+            target.type == item.type && target.id == item.id }
+}
+
+/** A Live tap can narrow the enabled registry. It can never add a provider or outlive its board. */
+class LiveStationSelection internal constructor(
+    private val owner: ContinueWatchingOwner,
+    internal val channel: LiveGuideChannel,
+    private val onBoard: () -> Boolean,
+) {
+    internal val exclusive = !channel.legacyAllowed
+    internal fun belongsTo(catalog: Catalog) = LiveGuidePolicy.listingBase(catalog) == channel.addonBase
+    internal fun current(expected: ContinueWatchingOwner, type: MediaType, id: String) =
+        expected == owner && channel.type == type.id && id == channel.id && onBoard()
+
+    internal fun <T> providers(enabled: List<T>, expected: ContinueWatchingOwner, type: MediaType,
+                               id: String, transport: (T) -> String): List<T> {
+        if (!current(expected, type, id)) return emptyList()
+        val selected = enabled.singleOrNull { transport(it) == channel.addonBase } ?: return emptyList()
+        return if (exclusive) listOf(selected) else enabled
+    }
+}
+
+/** The current station can have no neighbours. Recomposition and decoder retries share its visit. */
+class LivePlayerChannels internal constructor(
+    internal val visit: LiveChannelVisit,
+    internal val steps: List<LivePlayerChannel>,
+    private val live: LiveTVPreferences,
+    private val original: LiveTVPreferences.State,
+    private val mounted: () -> Boolean,
+) {
+    internal fun confirmPlayback(playable: Playable, state: PlayerState) {
+        if (visit.recorded || !state.hasPlaybackReceipt() || !playable.isGuideChannel(visit.item, visit.owner) ||
+            original.profileId != visit.owner.profileId || !live.isCurrent(original) || !mounted() ||
+            !visit.vm.admitsChannel(visit, visit.item) || !mounted() || !visit.current()) return
+        val channel = visit.station.channel
+        visit.recorded = live.recordOpened(original, channel.key, channel.legacyKey)
+    }
+}
 
 /** An explicit navigation action. Resolution and source selection stay on the ordinary channel page. */
 class LivePlayerChannel internal constructor(
@@ -25,9 +70,17 @@ class LivePlayerChannel internal constructor(
     internal val open: (() -> Unit) -> Unit,
 )
 
-internal fun Playable.isGuideChannel(item: MetaItem): Boolean =
-    isLive && !isTrailer && playbackContext == null && downloadedPlaybackAdmission == null &&
-        playbackLease == null && episodeTitle == null && item.isStation() && watchPartyVideoId == item.id
+internal fun Playable.isGuideChannel(item: MetaItem, owner: ContinueWatchingOwner): Boolean {
+    if (!isLive || isTrailer || isTorrent || downloadedPlaybackAdmission != null || playbackLease != null ||
+        episodeTitle != null || !item.isStation() || watchPartyVideoId != item.id ||
+        !(url.startsWith("https://", true) || url.startsWith("http://", true))) return false
+    // Native streaming, unlike a saved file, carries the resolving viewer's process revision.
+    val context = playbackContext ?: return true
+    return owner.usesEngineHistory && context.owner.usesEngineHistory &&
+        context.owner.profileId == owner.profileId && context.nativeSessionRevision == owner.revision &&
+        context.type == item.type.id && context.contentId == item.id && context.videoId == item.id &&
+        context.season == null && context.episode == null
+}
 
 private fun MetaItem.isStation() = (type == MediaType.TV || type == MediaType.CHANNEL) &&
     id.isNotBlank() && name.isNotBlank() && preferredEpisode == null && continueWatchingAdmission == null &&

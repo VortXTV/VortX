@@ -35,7 +35,7 @@ class CommunityJsBrokerInstrumentationTest {
             enabled = true,
         )
 
-        val result = runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null))
+        val result = runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null, admitted = { true }))
 
         assertTrue(result is CommunityJsRuntime.Result.Success)
         val stream = (result as CommunityJsRuntime.Result.Success).streams.single()
@@ -55,7 +55,7 @@ class CommunityJsBrokerInstrumentationTest {
         )
 
         val started = android.os.SystemClock.elapsedRealtime()
-        val result = runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null))
+        val result = runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null, admitted = { true }))
         val elapsed = android.os.SystemClock.elapsedRealtime() - started
 
         assertTrue(result is CommunityJsRuntime.Result.Failure)
@@ -70,7 +70,7 @@ class CommunityJsBrokerInstrumentationTest {
             code = "module.exports.getStreams = () => { while (true) {} };",
             enabled = true,
         )
-        val invocation = async { runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null)) }
+        val invocation = async { runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null, admitted = { true })) }
 
         delay(100)
         invocation.cancel()

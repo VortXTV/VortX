@@ -24,6 +24,7 @@ internal object CommunityJsPublicHttp {
         body: String? = null,
         timeoutMs: Long,
         maxBytes: Int,
+        allowed: () -> Boolean = { true },
     ): ResponseData? {
         val root = CommunityJsHttpPolicy.admit(rawUrl)?.takeIf { !requireHttps || it.isHttps } ?: return null
         var current = root
@@ -31,6 +32,7 @@ internal object CommunityJsPublicHttp {
         var currentBody = body?.toByteArray(Charsets.UTF_8)
         val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1))
         repeat(MAX_REDIRECTS + 1) {
+            if (!allowed()) return null
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(1)
             val client = baseClient(remainingMs)
             val request = Request.Builder().url(current).apply {
@@ -46,7 +48,7 @@ internal object CommunityJsPublicHttp {
                     val transition = CommunityJsHttpPolicy.redirect(
                         root, current, location, currentResponse.code, currentMethod, currentBody,
                     ) ?: return null
-                    if (requireHttps && !transition.url.isHttps) return null
+                    if (requireHttps) return null // Executable downloads stay at the reviewed URL.
                     current = transition.url
                     currentMethod = transition.method
                     currentBody = transition.body
@@ -56,7 +58,7 @@ internal object CommunityJsPublicHttp {
                     status = currentResponse.code,
                     statusText = currentResponse.message,
                     headers = currentResponse.headers.names().associateWith { currentResponse.header(it).orEmpty() },
-                    body = currentResponse.readLimitedUtf8(maxBytes) ?: return null,
+                    body = currentResponse.readLimitedUtf8(maxBytes, strict = requireHttps) ?: return null,
                 )
             }
         }
@@ -73,7 +75,7 @@ internal object CommunityJsPublicHttp {
         .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .build()
 
-    private fun Response.readLimitedUtf8(limit: Int): String? {
+    private fun Response.readLimitedUtf8(limit: Int, strict: Boolean): String? {
         val input = body?.byteStream() ?: return ""
         return input.use {
             val output = ByteArrayOutputStream()
@@ -86,7 +88,7 @@ internal object CommunityJsPublicHttp {
                 if (total > limit) return null
                 output.write(buffer, 0, read)
             }
-            output.toString(Charsets.UTF_8.name())
+            runCatching { output.toByteArray().decodeToString(throwOnInvalidSequence = strict) }.getOrNull()
         }
     }
 

@@ -31,6 +31,7 @@ enum LastStreamStore {
         /// (torrent / plain-direct) resume path is unchanged. Same privacy class as `url`: a device-local,
         /// per-profile playback hint. NEVER written into `libraryItem` or any account-parsed doc.
         var debridService: String? = nil
+        var debridOrigin: String? = nil
         var infoHash: String? = nil
         var debridFileId: Int? = nil
         var debridTorrentId: Int? = nil

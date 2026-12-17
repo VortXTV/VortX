@@ -81,6 +81,15 @@ enum UsenetNodeClient {
 
     struct Endpoint: Sendable, Equatable {
         let base: String
+        let publication = Endpoint.currentPublication
+
+        static var currentPublication: UUID? {
+            #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+            return NativeTransportPolicy.MacAdmission.shared.publication
+            #else
+            return nil
+            #endif
+        }
     }
 
     /// A native binding has no HTTP control address, even while its media port is live.
@@ -164,6 +173,7 @@ enum UsenetNodeClient {
     struct CreatedStream: Sendable {
         let url: URL
         let lease: OperationLease?
+        let postHash: String?
     }
 
     /// An optional warning about the selected media. Missing evidence says nothing about
@@ -172,26 +182,24 @@ enum UsenetNodeClient {
         let enabled: @Sendable () -> Bool
         let warn: @Sendable (Int) -> Void
         var warnBytes: (@Sendable (Int, Int64) -> Void)?
-
-        private static func integer(_ field: Any?) -> Int? {
-            guard let value = field as? NSNumber, CFGetTypeID(value) == CFNumberGetTypeID(),
-                  !CFNumberIsFloatType(value) else { return nil }
-            return value as? Int
-        }
+        var displayCurrent: (@MainActor @Sendable () -> Bool)?
 
         func supported(by data: Data) -> Bool {
-            guard enabled(), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard enabled(), data.count <= 2 * 1024 * 1024, let object = try? OwnerHistoryExactJSON.Object(data)
                 else { return false }
-            return Self.integer(object["segmentHealth"]) == 1
+            return object["segmentHealth"] == Data("1".utf8)
         }
 
-        static func warning(in object: [String: Any], key: String) -> Int? {
+        static func warning(in data: Data, key: String) -> Int? {
             // The versioned response uses a 16-byte hex key. Older opaque keys still play.
             guard key.utf8.count == 32, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  object["error"] == nil, let report = object["segmentHealth"] as? [String: Any],
-                  report.count == 1, let count = integer(report["missingParts"]), (1...Int(Int32.max)).contains(count)
+                  data.count <= 2 * 1024 * 1024, let object = try? OwnerHistoryExactJSON.Object(data),
+                  object["error"] == nil, let field = object["segmentHealth"],
+                  let report = try? OwnerHistoryExactJSON.Object(field), report.fields.count == 1,
+                  let raw = report["missingParts"], raw.count <= 10, raw.allSatisfy({ (48...57).contains($0) }),
+                  let count = Int32(String(decoding: raw, as: UTF8.self)), count > 0
                 else { return nil }
-            return count
+            return Int(count)
         }
     }
 
@@ -303,7 +311,7 @@ enum UsenetNodeClient {
 
     /// Reject malformed names and prohibited literals before building a partial
     /// route. The transport must still enforce its own DNS and connection policy.
-    private static func eligibleHost(_ raw: String) -> Bool {
+    static func eligibleHost(_ raw: String) -> Bool {
         var host = raw.lowercased()
         if host.hasSuffix(".") { host.removeLast() }
         guard !host.isEmpty, host.utf8.count <= 253,
@@ -380,6 +388,35 @@ enum UsenetNodeClient {
         default: return .known(postHash: hash)
         }
     }
+
+    #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+    /// Protected answers are all-or-nothing. Only direct, unambiguous entries
+    /// with bounded Unix seconds may supply a ranking verdict.
+    static func ownerOutcomes(_ reply: ProtectedNzbControl.Reply, for request: OutcomeLookup) -> ReleaseOutcomes? {
+        guard request.postHashes.isEmpty, !request.servers.isEmpty,
+              let result = releaseOutcomes(statusCode: reply.status, body: reply.body, for: request),
+              let body = try? OwnerHistoryExactJSON.Object(reply.body),
+              Set(body.fields.keys) == ["links", "posts"],
+              let entries = try? OwnerHistoryExactJSON.array(body.required("links")) else { return nil }
+        for (raw, answer) in zip(entries, result.links) {
+            if raw == Data("null".utf8) { continue }
+            guard let answer, let entry = try? OwnerHistoryExactJSON.Object(raw) else { return nil }
+            let keys = Set(entry.fields.keys)
+            switch answer {
+            case .known: guard keys == ["postHash"] else { return nil }
+            case .deadHint: guard keys == ["postHash", "deadHint"] else { return nil }
+            case .dead(_, let at, let expires), .played(_, let at, let expires):
+                let limit: TimeInterval
+                if case .dead = answer { limit = UsenetReleaseMemory.deadLifetime }
+                else { limit = UsenetReleaseMemory.playedLifetime }
+                guard keys == ["postHash", "outcome", "at", "expires"],
+                      at > 0, at <= Date().timeIntervalSince1970, expires > at, expires - at <= limit,
+                      at.rounded() == at, expires.rounded() == expires else { return nil }
+            }
+        }
+        return result
+    }
+    #endif
 
     /// The engine's answer to `lookup`, or nil for a refusal or an answer that does not match the request.
     static func releaseOutcomes(statusCode: Int, body: Data, for lookup: OutcomeLookup) -> ReleaseOutcomes? {
@@ -520,20 +557,45 @@ enum UsenetNodeClient {
         private let lock = NSLock()
         private var closed = false
         private var mediaURL: URL?
+        private var selectedGap: (url: URL, count: Int, current: @MainActor @Sendable () -> Bool)?
+
+        /// This hint belongs to the exact open, never to a source row, post or later selection.
+        fileprivate func rememberGap(_ count: Int, for url: URL, health: SegmentHealth) {
+            guard let displayCurrent = health.displayCurrent else { return }
+            let enabled = health.enabled
+            lock.withLock {
+                if !closed { selectedGap = (url, count, { enabled() && displayCurrent() }) }
+            }
+        }
+
+        @MainActor func selectedMissingParts(for url: URL) -> Int? {
+            guard let gap = lock.withLock({ selectedGap }), gap.url == url, gap.current(), !isClosed else { return nil }
+            return gap.count
+        }
 
         /// A matching loopback address alone says nothing about who launched a
         /// stream. Keep only the issued media URL in its original in-memory lease.
         static func nativeAdmission(for url: URL, lease: OperationLease?) -> (@Sendable () -> Bool)? {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+            guard url.path == "/nzb/stream",
+                  ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? "") else { return nil }
             #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
-            if VortxNativeServer.protectedSession != nil, url.path == "/nzb/stream",
-               ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? "") {
-                return { [weak lease] in
-                    guard let lease else { return false }
-                    return lease.lock.withLock { lease.mediaURL == url && !lease.closed } && lease.transportIsCurrent()
-                }
-            }
+            let protected = VortxNativeServer.protectedSession != nil
+            #else
+            let protected = false
             #endif
+            #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+            guard protected || NativeTransportPolicy.MacAdmission.shared.protectsMedia else { return nil }
+            #else
+            guard protected else { return nil }
+            #endif
+            return { [weak lease] in
+                guard let lease else { return false }
+                return lease.lock.withLock { lease.mediaURL == url && !lease.closed } && lease.transportIsCurrent()
+            }
+            #else
             return nil
+            #endif
         }
 
         static func admitsMedia(_ url: URL, lease: OperationLease?) -> Bool {
@@ -559,7 +621,10 @@ enum UsenetNodeClient {
         }
 
         fileprivate convenience init(origin: URL, session: URLSession,
-                                     ownerIsCurrent: @escaping @Sendable () async -> Bool) {
+                                     ownerIsCurrent: @escaping @Sendable () async -> Bool,
+                                     transportIsCurrent: @escaping @Sendable () -> Bool = { true },
+                                     waitForDrain: Bool = false,
+                                     retired: @escaping @Sendable (Bool) -> Void = { _ in }) {
             let operation = UUID()
             let id = operation.uuidString.lowercased()
             let cancelURL = origin.appendingPathComponent("nzb/operations/\(id)/cancel")
@@ -568,17 +633,26 @@ enum UsenetNodeClient {
             configuration.timeoutIntervalForRequest = 3
             configuration.timeoutIntervalForResource = 3
             let session = URLSession(configuration: configuration)
-            self.init(operation: operation, ownerIsCurrent: ownerIsCurrent, transportIsCurrent: { true }) {
-                defer { session.invalidateAndCancel() }
+            self.init(operation: operation, ownerIsCurrent: ownerIsCurrent, transportIsCurrent: transportIsCurrent) {
+                var drained = false
+                defer { session.invalidateAndCancel(); retired(drained) }
                 var request = URLRequest(url: cancelURL)
                 request.httpMethod = "POST"
+                if waitForDrain { request.setValue("1", forHTTPHeaderField: "VortX-Wait-For-Drain") }
                 request.timeoutInterval = 3
                 request.cachePolicy = .reloadIgnoringLocalCacheData
                 // Idempotent UUID cancellation also tombstones an unknown key. Retry only the same
                 // operation, boundedly, if a transient loopback failure loses the acknowledgement.
                 for attempt in 0..<3 {
-                    if let (_, response) = try? await session.data(for: request, delegate: NoRedirects()),
-                       (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                    guard transportIsCurrent() else { return }
+                    if let (_, reply) = try? await session.data(for: request, delegate: NoRedirects()),
+                       let response = reply as? HTTPURLResponse, response.statusCode == 204 {
+                        guard waitForDrain else { return }
+                        if response.value(forHTTPHeaderField: "VortX-Operation-Drained")?.lowercased() == id {
+                            drained = true
+                            return
+                        }
+                    }
                     if attempt < 2 { try? await Task.sleep(for: .milliseconds(250)) }
                 }
             }
@@ -638,6 +712,7 @@ enum UsenetNodeClient {
                 guard !closed else { return nil }
                 Self.registry.beginCancel(id)
                 closed = true
+                selectedGap = nil
                 monitor?.cancel()
                 monitor = nil
                 let observers = closeObservers
@@ -748,6 +823,11 @@ enum UsenetNodeClient {
                     onRelease: onRelease, segmentHealth: segmentHealth, ownerIsCurrent: ownerIsCurrent)
             } catch {
                 guard !Task.isCancelled, await ownerIsCurrent() else { throw CancellationError() }
+                #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+                guard NativeTransportPolicy.MacAdmission.shared.isCurrent(endpoint.publication) else {
+                    throw CancellationError()
+                }
+                #endif
                 throw error
             }
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
@@ -805,7 +885,7 @@ enum UsenetNodeClient {
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         try await createStream(base: endpoint.base, nzbURLs: nzbURLs, servers: servers, session: session,
                                timeout: timeout, routeDeadline: routeDeadline, selection: selection, onRelease: onRelease,
-                               segmentHealth: segmentHealth,
+                               segmentHealth: segmentHealth, publication: endpoint.publication,
                                ownerIsCurrent: ownerIsCurrent)
     }
 
@@ -815,8 +895,13 @@ enum UsenetNodeClient {
                              timeout: TimeInterval, routeDeadline: ContinuousClock.Instant? = nil, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              segmentHealth: SegmentHealth? = nil,
+                             publication: UUID? = Endpoint.currentPublication,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         guard let origin = legacyControlBase(base) else { throw ClientError.unsafeEndpoint }
+        #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+        let admission = NativeTransportPolicy.MacAdmission.shared
+        let transportIsCurrent: @Sendable () -> Bool = { admission.isCurrent(publication) }
+        #endif
         let deadline = try createDeadline(timeout: timeout, route: routeDeadline)
         try Task.checkCancellation()
         guard await ownerIsCurrent() else { throw CancellationError() }
@@ -826,6 +911,9 @@ enum UsenetNodeClient {
         probe.cachePolicy = .reloadIgnoringLocalCacheData
         let admit: @Sendable () async throws -> Void = {
             guard await ownerIsCurrent() else { throw CancellationError() }
+            #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+            guard transportIsCurrent() else { throw CancellationError() }
+            #endif
         }
         let (capabilities, response) = try await createData(probe, session: session, deadline: deadline, admit: admit)
         guard acceptsNativeCapabilities(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
@@ -839,16 +927,31 @@ enum UsenetNodeClient {
             try Task.checkCancellation()
         }
         guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+        #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+        guard let ticket = admission.begin(.child, servers: servers, publication: publication) else {
+            throw CancellationError()
+        }
+        defer { admission.createFinished(ticket) }
+        let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent,
+                                   transportIsCurrent: transportIsCurrent, waitForDrain: publication != nil) { drained in
+            admission.end(ticket, drained: drained)
+        }
+        #else
         let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent)
+        #endif
         lease.startMonitoring()
         do {
             return try await withTaskCancellationHandler {
                 try await lease.validateOwner()
                 try Task.checkCancellation()
-                return try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
+                let stream = try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
                     session: session, timeout: timeout, deadline: deadline, selection: selection, onRelease: releaseSink,
                     segmentHealth: segmentHealth?.supported(by: capabilities) == true ? segmentHealth : nil,
                     lease: lease)
+                #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+                guard admission.bindStream(ticket) else { throw CancellationError() }
+                #endif
+                return stream
             } onCancel: { lease.close() }
         } catch {
             lease.close()
@@ -944,9 +1047,10 @@ enum UsenetNodeClient {
         guard let streamURL = URL(string: "\(origin.appendingPathComponent("nzb/stream").absoluteString)?key=\(encodedKey)") else {
             throw ClientError.badResponse
         }
-        if let segmentHealth, let count = SegmentHealth.warning(in: object, key: key) {
+        if let segmentHealth, let count = SegmentHealth.warning(in: data, key: key) {
             try await lease.validateOwner()
             if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed, ContinuousClock.now < deadline {
+                lease.rememberGap(count, for: streamURL, health: segmentHealth)
                 if let selectedGapBytes, let warnBytes = segmentHealth.warnBytes {
                     warnBytes(count, selectedGapBytes)
                 } else {
@@ -955,7 +1059,11 @@ enum UsenetNodeClient {
             }
         }
         guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
-        return CreatedStream(url: streamURL, lease: lease)
+        #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+        guard !lease.isClosed else { throw CancellationError() }
+        lease.bindMedia(streamURL)
+        #endif
+        return CreatedStream(url: streamURL, lease: lease, postHash: postHash(object["postHash"]))
     }
 }
 

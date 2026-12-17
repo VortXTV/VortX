@@ -15,17 +15,17 @@ class TopPicksModelTest {
         val calls = mutableListOf<String>()
         val model = TopPicksModel { seed ->
             calls += seed.id
-            listOf(item("tt-owned"), item("tt-${seed.id}-a"), item("tt-shared"), item("tt-${seed.id}-b"))
+            listOf(item("tt0000100"), item("tt-${seed.id}-a"), item("tt-shared"), item("tt-${seed.id}-b"))
         }
-        val cw = listOf(item("tt1"), item("tt2"))
-        val library = listOf(item("tt-owned"), item("tt3"), item("tt4"), item("tt5"), item("tt6"))
+        val cw = listOf(item("tt0000001"), item("tt0000002"))
+        val library = listOf(item("tt0000100"), item("tt0000003"), item("tt0000004"), item("tt0000005"), item("tt0000006"))
 
         val result = model.refresh(cw, library)
 
-        assertEquals(listOf("tt1", "tt2", "tt-owned", "tt3", "tt4"), calls)
+        assertEquals(listOf("tt0000001", "tt0000002", "tt0000100", "tt0000003", "tt0000004"), calls)
         assertEquals(
-            listOf("tt-tt1-a", "tt-tt2-a", "tt-tt-owned-a", "tt-tt3-a", "tt-tt4-a", "tt-shared",
-                "tt-tt1-b", "tt-tt2-b", "tt-tt-owned-b", "tt-tt3-b", "tt-tt4-b"),
+            listOf("tt-tt0000001-a", "tt-tt0000002-a", "tt-tt0000100-a", "tt-tt0000003-a", "tt-tt0000004-a", "tt-shared",
+                "tt-tt0000001-b", "tt-tt0000002-b", "tt-tt0000100-b", "tt-tt0000003-b", "tt-tt0000004-b"),
             result.items.map { it.id },
         )
         assertTrue(result.changed)
@@ -34,31 +34,31 @@ class TopPicksModelTest {
     @Test
     fun `unchanged history performs no second fetch`() = runBlocking {
         var calls = 0
-        val model = TopPicksModel { calls += 1; listOf(item("tt9")) }
+        val model = TopPicksModel { calls += 1; listOf(item("tt0000009")) }
 
-        assertTrue(model.refresh(listOf(item("tt1")), emptyList()).changed)
-        assertFalse(model.refresh(listOf(item("tt1")), emptyList()).changed)
+        assertTrue(model.refresh(listOf(item("tt0000001")), emptyList()).changed)
+        assertFalse(model.refresh(listOf(item("tt0000001")), emptyList()).changed)
         assertEquals(1, calls)
     }
 
     @Test
     fun `rail is inserted after Continue Watching and never duplicated`() {
         val rows = listOf(
-            Catalog("continue", "Continue Watching", listOf(item("tt1"))),
-            Catalog("popular", "Popular", listOf(item("tt2"))),
+            Catalog("continue", "Continue Watching", listOf(item("tt0000001"))),
+            Catalog("popular", "Popular", listOf(item("tt0000002"))),
         )
-        val first = withTopPicksRail(rows, listOf(item("tt3")))
-        val second = withTopPicksRail(first, listOf(item("tt4")))
+        val first = withTopPicksRail(rows, listOf(item("tt0000003")))
+        val second = withTopPicksRail(first, listOf(item("tt0000004")))
 
         assertEquals(listOf("continue", TOP_PICKS_CATALOG_ID, "popular"), second.map { it.id })
-        assertEquals(listOf("tt4"), second[1].items.map { it.id })
+        assertEquals(listOf("tt0000004"), second[1].items.map { it.id })
         assertEquals("Top Picks for you", second[1].title)
     }
 
     @Test
     fun `no eligible history clears existing picks`() = runBlocking {
-        val model = TopPicksModel { listOf(item("tt9")) }
-        model.refresh(listOf(item("tt1")), emptyList())
+        val model = TopPicksModel { listOf(item("tt0000009")) }
+        model.refresh(listOf(item("tt0000001")), emptyList())
 
         val cleared = model.refresh(listOf(item("tmdb:1")), emptyList())
 
@@ -73,15 +73,15 @@ class TopPicksModelTest {
             events += "fetch-${seed.id}"
             listOf(item("tt-${seed.id}-pick"))
         }
-        model.refresh(listOf(item("tt1")), emptyList())
+        model.refresh(listOf(item("tt0000001")), emptyList())
         events.clear()
 
-        val result = model.refresh(listOf(item("tt2")), emptyList()) {
+        val result = model.refresh(listOf(item("tt0000002")), emptyList()) {
             events += "cleared"
         }
 
-        assertEquals(listOf("cleared", "fetch-tt2"), events)
-        assertEquals(listOf("tt-tt2-pick"), result.items.map { it.id })
+        assertEquals(listOf("cleared", "fetch-tt0000002"), events)
+        assertEquals(listOf("tt-tt0000002-pick"), result.items.map { it.id })
     }
 
     private fun item(id: String) = MetaItem(id, MediaType.MOVIE, id)

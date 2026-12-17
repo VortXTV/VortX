@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<!-- Build-time edge-signing blob for OPTIONAL abuse-friction/attribution telemetry on our edge
 	     workers (SEC-05: a shipped secret is recoverable, so it is NOT an authorization boundary and
 	     grants no privilege; privileged endpoints use server-issued short-lived tokens instead).

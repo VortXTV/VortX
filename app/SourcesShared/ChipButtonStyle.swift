@@ -61,7 +61,7 @@ private struct VortXButtonBody<S: InsettableShape>: View {
 
     var body: some View {
         let styled = configuration.label
-            .overlay(shape.strokeBorder(accent, lineWidth: focused && ringWidth > 0 ? ringWidth : 0))
+            .overlay(shape.strokeBorder(accent, lineWidth: focused && ringWidth > 0 ? ringWidth : 0).allowsHitTesting(false))
             .scaleEffect(configuration.isPressed ? 0.97 : (focused && !reduceMotion ? focusScale : 1))
             .contentShape(shape)
         // `.focusEffectDisabled()` is tvOS / macOS 14+ / iOS 17+ and the iOS target deploys to 16, so gate
@@ -105,24 +105,29 @@ extension View {
 /// Now built on the shared glass primitive (`vortxGlassChip`), so every chip flips to VortX's glass
 /// elevation from one place. Three states, all warm-neutral with the ember accent reserved for meaning:
 /// - **idle**     → neutral glass pill, primary text
-/// - **selected** → glass pill + ember overlay, ember text (pass `accent`/`accentText` to override, e.g. destructive)
+/// - **selected** → filled profile colour and contrasting ink, preserving semantic tints
 /// - **focused**  → ember ring + lift + brightened text ON TOP of the glass, unmistakable at ten feet
 struct ChipButtonStyle: ButtonStyle {
     var selected: Bool = false
     var profileTinted: Bool = false
+    var overArtwork: Bool = false
+    var menu: Bool = false
     var accent: Color = Theme.Palette.accent
     var accentText: Color = Theme.Palette.accent
     var font: Font? = nil
     private let focusMargin: CGFloat = 5
 
     func makeBody(configuration: Configuration) -> some View {
-        Chip(selected: selected, profileTinted: profileTinted, accent: accent, accentText: accentText,
+        Chip(selected: selected, profileTinted: profileTinted, overArtwork: overArtwork, menu: menu,
+             accent: accent, accentText: accentText,
              font: font, focusMargin: focusMargin, configuration: configuration)
     }
 
     private struct Chip: View {
         let selected: Bool
         let profileTinted: Bool
+        let overArtwork: Bool
+        let menu: Bool
         let accent: Color
         let accentText: Color
         let font: Font?
@@ -138,12 +143,12 @@ struct ChipButtonStyle: ButtonStyle {
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.vertical, Theme.Space.xs + 2)
                 .foregroundStyle(textColor)
-                .vortxGlassInk()
-                // The one glass chip path: neutral glass base, plus the parameterized ember overlay when
-                // selected (the style's `accent`, so a destructive / warn chip keeps its own tint). The
-                // ember focus ring + scale below still ride ON TOP of the glass.
+                .vortxGlassInk(!selected)
                 .background { chipSurface }
-                .overlay(Capsule(style: .continuous).strokeBorder(accent, lineWidth: focused ? 3 : 0))
+                .overlay {
+                    Capsule(style: .continuous).strokeBorder(selected ? textColor : accent, lineWidth: focused ? 3 : 0)
+                        .allowsHitTesting(false)
+                }
                 .scaleEffect(configuration.isPressed ? 0.97 : (focused && !reduceMotion ? 1.06 : 1))
                 .padding(focusMargin)
                 .contentShape(Capsule(style: .continuous))
@@ -161,12 +166,33 @@ struct ChipButtonStyle: ButtonStyle {
         }
 
         private var textColor: Color {
-            if selected && !profileTinted { return accentText }
-            return Theme.Palette.textPrimary
+            if selected {
+                if !profileTinted && accent != Theme.Palette.accent { return accentText == accent ? .black : accentText }
+                return Theme.Palette.onAccent
+            }
+            return overArtwork ? .white : Theme.Palette.textPrimary
         }
 
-        private var chipSurface: some View {
+        @ViewBuilder private var chipSurface: some View {
+            #if os(tvOS)
             Color.clear.vortxGlassChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+            #elseif os(iOS)
+            if menu {
+                Color.clear.vortxMenuChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+            } else {
+                standardSurface
+            }
+            #else
+            standardSurface
+            #endif
+        }
+
+        @ViewBuilder private var standardSurface: some View {
+            if overArtwork && !selected {
+                Color.clear.vortxNavigationGlass(in: Capsule(style: .continuous), shadow: .disc)
+            } else {
+                Color.clear.vortxGlassChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
+            }
         }
     }
 }

@@ -16,7 +16,13 @@ require('SourcesShared/ReleaseCalendarModel', 'ReleaseAgenda.month(', 'ReleaseAg
 require('SourcesShared/ReleaseCalendarModel', 'selected.isSubset(of: Set(events))', 'ReleaseAgenda.Stamp.parse(video.released)',
         'ReleaseAgenda.isSaved(removed: item.removed, temp: item.temp, previouslyWatched: item.previouslyWatched)',
         'ReleaseAgenda.merged(built.rows, cached: self.upcoming,', 'ReleaseAgenda.merged(built.rows, cached: self.upcomingMovies,')
-require('SourcesTV/HomeView', 'UpcomingCalendarLink(', 'Text(m.releaseDateLabel)', 'UpcomingEpisodesRow(items: releaseCalendar.upcoming, calendar: releaseCalendar', 'releaseCalendar.isCurrent')
+require('SourcesShared/ReleaseCalendarModel', 'libraryFilter.visible(upcoming, type: "series"',
+        'libraryFilter.visible(upcomingMovies, type: "movie"', 'publisher(for: Self.filterChanged)',
+        'model.visibleEpisodes.map(', 'model.visibleMovies.map(', 'ReleaseAgenda.libraryKey(', 'model.setLibraryOnly(value, for: owner)', 'owner == model.owner')
+require('SourcesShared/AmbientScreen', 'calendar.$upcoming')
+require('SourcesiOS/iOSRootView', 'releaseCalendar.visibleEpisodes.map', 'releaseCalendar.visibleMovies.map')
+require('SourcesTV/HomeView', 'ForEach(releaseCalendar.visibleMovies)')
+require('SourcesTV/HomeView', 'UpcomingCalendarLink(', 'Text(m.releaseDateLabel)', 'UpcomingEpisodesRow(items: releaseCalendar.visibleEpisodes, calendar: releaseCalendar', 'releaseCalendar.isCurrent')
 require('SourcesiOS/iOSRootView', 'UpcomingCalendarLink(', 'if !isUpcoming && shouldPresentQuickView(', 'if rail.upcomingCalendar == nil', 'onTap: handleTap, upcomingCalendar: releaseCalendar')
 for file in ['SourcesTV/SettingsView','SourcesiOS/iOSSettingsView']:
     require(file, 'UpcomingView(model:')

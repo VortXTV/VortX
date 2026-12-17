@@ -50,7 +50,7 @@ struct MPVDemuxerCacheSnapshot {
                    let integer = Int(exactly: value.u.int64) { integers[key] = integer }
             case "debug-seeking":
                 if value.format == MPV_FORMAT_DOUBLE, value.u.double_.isFinite { doubles[key] = value.u.double_ }
-            case "underrun", "idle", "eof":
+            case "underrun", "idle", "eof", "eof-cached":
                 if value.format == MPV_FORMAT_FLAG, value.u.flag == 0 || value.u.flag == 1 {
                     flags[key] = value.u.flag == 1
                 }
@@ -80,6 +80,13 @@ struct MPVDemuxerCacheSnapshot {
             }
         }
         return earliest
+    }
+
+    /// On a failed range request, mpv can echo the requested time before its player EOF flag
+    /// changes. Reject only explicit terminal evidence. An ordinary cache underrun, a real
+    /// cached end and an unavailable field cannot establish this failure.
+    var contradictsSeekRestart: Bool {
+        flag("eof") == true && flag("idle") == true && integer("fw-bytes") == 0 && flag("eof-cached") == false
     }
 
     func integer(_ key: String) -> Int? { integers[key] }

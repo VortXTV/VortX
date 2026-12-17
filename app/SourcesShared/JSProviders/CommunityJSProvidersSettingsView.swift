@@ -5,31 +5,40 @@ import SwiftUI
 /// authoritative even when the user has explicitly enabled this device.
 struct CommunityJSProvidersSettingsView: View {
     @ObservedObject private var store = JSProviderStore.shared
+    @State private var editingOwner: JSProviderStore.Owner?
     @State private var manifestText = ""
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var confirmRemoval = false
+    @State private var removalTarget: JSProviderStore.SettingsTarget?
+    @State private var updateTask: Task<Void, Never>?
 
     var body: some View {
+        let target = store.settingsTarget
+        let input = trimmedManifest
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Community JavaScript add-ons").screenTitleStyle()
-                Text("Paste your own manifest URL to add compatible community JavaScript providers. Provider code runs on this device only, and it remains off until both this device and the service rollout are enabled.")
+                Text("Only install providers from a publisher you trust. SHA-256 checks the downloaded files. It cannot verify who published them.")
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
                 card {
-                    Toggle("Enable community JavaScript add-ons on this device", isOn: $store.userEnabled)
+                    Toggle("Allow providers for this profile", isOn: Binding(
+                        get: { store.userEnabled },
+                        set: { allowed in store.editIfCurrent(target) { store.userEnabled = allowed } }
+                    ))
                         .tint(Theme.Palette.accent)
-                    Text(featureStatus)
+                        .disabled(!store.userEnabled && (store.providers.isEmpty || store.isInstalling))
+                    Text(store.managementStatus)
                         .font(Theme.Typography.label)
-                        .foregroundStyle(store.isFeatureEnabled ? Theme.Palette.textSecondary : Theme.Palette.warn)
+                        .foregroundStyle(Theme.Palette.textSecondary)
                 }
 
                 card {
                     Text("Paste a manifest URL").font(Theme.Typography.cardTitle)
                         .foregroundStyle(Theme.Palette.textPrimary)
-                    Text("The manifest and provider files must use a public HTTP or HTTPS URL. Private-network addresses and oversized files are refused.")
+                    Text("Use a public HTTPS manifest with a SHA-256 digest for each provider. Scripts must come from the same site.")
                         .font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.textTertiary)
                     TextField("https://example.com/manifest.json", text: $manifestText, axis: .vertical)
@@ -42,15 +51,27 @@ struct CommunityJSProvidersSettingsView: View {
                         #endif
                         .padding(Theme.Space.sm)
                         .vortxGlassField(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                    Button { install() } label: {
-                        Label(store.isInstalling ? "Adding…" : "Add manifest", systemImage: "square.and.arrow.down")
+                        .disabled(store.isInstalling)
+                    if store.isInstalling {
+                        Button("Cancel download") { cancelUpdate() }
+                            .buttonStyle(ChipButtonStyle())
+                            .disabled(updateTask == nil)
+                    } else {
+                        if replacingManifest {
+                            Text("Replacing the manifest turns off providers for this profile.")
+                                .font(Theme.Typography.label)
+                                .foregroundStyle(Theme.Palette.textSecondary)
+                        }
+                        Button { update(from: input, target: target) } label: {
+                            Label(installLabel, systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(PrimaryActionStyle())
+                        .disabled(trimmedManifest.isEmpty)
                     }
-                    .buttonStyle(PrimaryActionStyle())
-                    .disabled(store.isInstalling || trimmedManifest.isEmpty)
                     statusRow
                 }
 
-                if !store.providers.isEmpty {
+                if store.hasSavedManifest {
                     card {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
@@ -62,11 +83,6 @@ struct CommunityJSProvidersSettingsView: View {
                                     .foregroundStyle(Theme.Palette.textTertiary)
                             }
                             Spacer()
-                            Button { refresh() } label: {
-                                Label("Refresh", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(ChipButtonStyle())
-                            .disabled(store.isInstalling)
                         }
 
                         ForEach(store.providers) { provider in
@@ -86,7 +102,12 @@ struct CommunityJSProvidersSettingsView: View {
                             .padding(.vertical, Theme.Space.xs)
                         }
 
-                        Button(role: .destructive) { confirmRemoval = true } label: {
+                        Button(role: .destructive) {
+                            store.editIfCurrent(target) {
+                                removalTarget = target
+                                confirmRemoval = true
+                            }
+                        } label: {
                             Label("Remove manifest and providers", systemImage: "trash")
                         }
                         .buttonStyle(ChipButtonStyle())
@@ -98,17 +119,31 @@ struct CommunityJSProvidersSettingsView: View {
             .frame(maxWidth: 720, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { manifestText = store.manifestURLString }
+        .disabled(store.admissionOwner == nil || editingOwner != store.admissionOwner)
+        .opacity(editingOwner == store.admissionOwner ? 1 : 0)
+        .onDisappear { cancelUpdate() }
+        .task(id: store.admissionOwner) {
+            guard !Task.isCancelled else { return }
+            cancelUpdate()
+            editingOwner = store.admissionOwner
+            manifestText = store.manifestURLString
+            statusMessage = nil
+            confirmRemoval = false
+            removalTarget = nil
+        }
         .confirmationDialog("Remove community JavaScript add-ons?", isPresented: $confirmRemoval,
-                            titleVisibility: .visible) {
+                            titleVisibility: .visible, presenting: removalTarget) { shown in
             Button("Remove", role: .destructive) {
-                store.removeAll()
-                manifestText = ""
-                statusMessage = "Removed the manifest and its cached providers."
-                statusIsError = false
+                store.editIfCurrent(shown) {
+                    cancelUpdate()
+                    store.removeAll()
+                    manifestText = ""
+                    statusMessage = "Removed the manifest and turned off providers for this profile."
+                    statusIsError = false
+                }
             }
-        } message: {
-            Text("This removes the saved manifest URL and downloaded provider code from this device.")
+        } message: { _ in
+            Text("This turns off providers and removes their downloaded files and settings for this profile.")
         }
     }
 
@@ -124,12 +159,6 @@ struct CommunityJSProvidersSettingsView: View {
         manifestText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var featureStatus: String {
-        if store.isFeatureEnabled { return "Enabled. Installed providers can contribute sources." }
-        if store.userEnabled { return "Enabled locally. Waiting for the service rollout to enable execution." }
-        return "Disabled. Installing a manifest does not run provider code."
-    }
-
     @ViewBuilder private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) { content() }
             .padding(Theme.Space.md)
@@ -137,26 +166,32 @@ struct CommunityJSProvidersSettingsView: View {
             .vortxSettingsCard()
     }
 
-    private func install() {
-        let raw = trimmedManifest
-        guard !raw.isEmpty else { return }
-        Task { @MainActor in
+    private var replacingManifest: Bool {
+        !trimmedManifest.isEmpty && store.replacesSavedManifest(trimmedManifest)
+    }
+
+    private var installLabel: String {
+        if !store.hasSavedManifest { return "Add manifest" }
+        return replacingManifest ? "Replace manifest" : "Refresh"
+    }
+
+    private func cancelUpdate() {
+        updateTask?.cancel()
+        updateTask = nil
+    }
+
+    private func update(from raw: String, target: JSProviderStore.SettingsTarget?) {
+        guard !raw.isEmpty, trimmedManifest == raw, let target, target == store.settingsTarget else { return }
+        cancelUpdate()
+        statusMessage = nil
+        updateTask = Task { @MainActor in
+            guard !Task.isCancelled, target == store.settingsTarget else { return }
             let result = await store.install(from: raw)
+            guard !Task.isCancelled, target.owner == store.admissionOwner else { return }
+            updateTask = nil
             statusMessage = result.message
             statusIsError = result.failed
             if !result.failed { manifestText = store.manifestURLString }
-        }
-    }
-
-    private func refresh() {
-        Task { @MainActor in
-            guard let result = await store.refreshFromStoredManifest() else {
-                statusMessage = "No manifest is installed."
-                statusIsError = true
-                return
-            }
-            statusMessage = result.message
-            statusIsError = result.failed
         }
     }
 }

@@ -3209,13 +3209,15 @@ actor DebridProviderTaskRegistry {
     /// Begin one serialized transfer. Concurrent reloads wait for the earlier transfer's explicit finish,
     /// rather than starting a second transition that could publish an owner while old work is still draining.
     /// The first caller receives a token after all cancelled provider tasks have actually retired.
-    func beginTransition() async -> Transition {
-        if transfer != nil {
+    func beginTransition(to revision: UInt64) async -> Transition? {
+        while transfer != nil {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 transferWaiters.append(continuation)
             }
-            return await beginTransition()
         }
+        // A settings reload and the first read can both arrive for the same key change.
+        // Recheck after waiting, before cancelling work admitted under the newer snapshot.
+        if let publishedAuthority, revision <= publishedAuthority.revision { return nil }
 
         let transition = Transition(id: UUID())
         transfer = transition
@@ -3232,7 +3234,7 @@ actor DebridProviderTaskRegistry {
         return transition
     }
 
-    /// Publish the new authority only after `beginTransition()` has drained the old provider tasks. The
+    /// Publish the new authority only after `beginTransition(to:)` has drained the old provider tasks. The
     /// optional authority is omitted for a rejected/stale reload, which still releases blocked admissions
     /// without allowing that stale snapshot to become current.
     func finishTransition(

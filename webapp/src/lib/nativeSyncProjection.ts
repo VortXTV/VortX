@@ -5,13 +5,17 @@
 
 
 
+// Keep this standalone carrier adapter byte-compatible when badge writes are disabled.
+// Only an enabled client needs the original revision and clocks for its edit precondition.
+const projectBadgeMetadata = import.meta.env?.VITE_PROFILE_BADGE_SYNC === "1";
+
 type ObjectValue = Record<string, any>;
 export interface NativeMediaItem { id: string; type?: string; name: string; poster?: string; t?: number; d?: number; resumeId?: string; updatedAt?: number; source: string; }
 export interface NativeAddonMember { identity: string; addon: ObjectValue | null; live: boolean; addedAt: number; removedAt: number; }
 export interface NativeSyncProjection {
   scope: string;
   globals: ObjectValue;
-  profiles: { id: string; name: string; main: boolean; avatar?: string; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean }[];
+  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean }[];
   addonsByProfile: Record<string, NativeAddonMember[]>;
   addonOrderByProfile: Record<string, string[]>;
   watchlistByProfile: Record<string, NativeMediaItem[]>;
@@ -21,6 +25,7 @@ export interface NativeSyncProjection {
   ownerProfileId: string;
   libraryByProfile: Record<string, NativeMediaItem[]>;
   continueByProfile: Record<string, NativeMediaItem[]>;
+  episodeAlternatesByProfile?: Record<string, Record<string, NativeMediaItem[]>>;
   ownerAddons: NativeAddonMember[];
   ownerAddonOrder: string[];
   ownerAddonMembership: ObjectValue;
@@ -31,6 +36,14 @@ const object = (value: unknown): ObjectValue | null => value !== null && typeof 
 const id = (value: string): string => canonicalProfileID(value) ?? value;
 const error = (): never => { throw new Error("Could not read this account's native sync data. Update VortX or retry after syncing a device."); };
 function map(value: unknown): ObjectValue { if (value === undefined) return {}; return object(value) ?? error(); }
+// Projection-only timing evidence follows one viewer object. Never serialize it
+// into a profile, a peer document or a pending edit.
+type NativeViewer = NativeSyncProjection["profiles"][number];
+const latestWatchClock = new WeakMap<NativeViewer, number>();
+export function watchOrderUnresolved(viewer: NativeViewer, now = Math.floor(Date.now() / 1000)): boolean {
+  return now > 0 && (latestWatchClock.get(viewer) ?? 0) - now >= 86_400;
+}
+
 function clock(value: unknown): number { if (value === undefined) return 0; return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : error(); }
 function keyed(values: ObjectValue, profileId: string): any {
   const keys = Object.keys(values).filter((key) => id(key) === profileId);
@@ -175,7 +188,7 @@ function identityParts(raw: string): [string, string] {
   const aliases: Record<string, string> = { themoviedb: "tmdb", thetvdb: "tvdb", myanimelist: "mal" };
   return [aliases[namespace] ?? namespace, token.slice(separator + 1)];
 }
-function playback(raw: unknown, saved: NativeMediaItem[]): NativeMediaItem[] {
+function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<string, NativeMediaItem[]>): NativeMediaItem[] {
   const watch = map(raw), log = map(watch.log), contexts = map(watch.contexts);
   const aliases = new Map<string, string>();
   if (watch.identityLinks !== undefined && !Array.isArray(watch.identityLinks)) error();
@@ -266,20 +279,38 @@ function playback(raw: unknown, saved: NativeMediaItem[]): NativeMediaItem[] {
   }
   const rows: (NativeMediaItem & { updatedAt: number })[] = [];
   const watched = (state: ObjectValue) => state.watched_at > 0 && state.watched_at >= state.reset_at;
+  const resumable = (state: ObjectValue) => !watched(state) && state.resume_at > 0 &&
+    state.removed_at <= Math.max(state.resume_at, state.watched_at) && state.reset_at < state.resume_at;
+  const rowFor = ({ state, context, key }: WatchUnit) => ({
+    id: context.metaId, type: context.type, name: context.name || context.metaId, poster: context.poster,
+    t: state.resume_ms, d: clock(context.durationMs), source: "vortx", resumeId: context.videoId || key, updatedAt: state.resume_at,
+  });
   for (const [title, values] of titles) {
     values.sort((a, b) => Math.max(b.state.resume_at, b.state.watched_at, b.state.reset_at) - Math.max(a.state.resume_at, a.state.watched_at, a.state.reset_at) || nativeStringCompare(b.key, a.key));
-    const latest = values[0], state = latest.state, context = latest.context;
+    const latest = values[0];
     let activity = 0;
     for (const unit of values) activity = Math.max(activity, unit.state.resume_at, unit.state.watched_at);
     const whole = values.find((unit) => unit.key === title);
     if (whole && (watched(whole.state) || whole.state.removed_at > activity)) continue;
-    if (watched(state) || state.removed_at > Math.max(state.resume_at, state.watched_at) || (state.reset_at > 0 && state.reset_at >= state.resume_at) || state.resume_at <= 0) continue;
+    if (!resumable(latest.state)) continue;
     // Finished/reset/removal evidence decides visibility. Unknown duration is still a real resume;
     // percentage heuristics must not overrule the kernel's accepted watch state.
-    rows.push({ id: context.metaId, type: context.type, name: context.name || context.metaId, poster: context.poster, t: state.resume_ms, d: clock(context.durationMs), source: "vortx", resumeId: context.videoId || latest.key, updatedAt: state.resume_at });
+    rows.push(rowFor(latest));
   }
   rows.sort((a, b) => b.updatedAt - a.updatedAt || nativeStringCompare(a.id, b.id));
-  return rows.slice(0, 30);
+  const visible = rows.slice(0, 30);
+  if (!alternates) return visible;
+  // Keep native winners unchanged. A later browser finish may hide a visible episode while
+  // its unfinished siblings still exist only in this watch log. Never reopen a hidden title.
+  for (const row of visible) {
+    const title = canonical(row.id), group = titles.get(title)!;
+    if (group.length < 2 || group[0].key === title) continue;
+    const whole = group.find(unit => unit.key === title)?.state;
+    const siblings = group.slice(1).filter(unit => unit.key !== title && resumable(unit.state) &&
+      (!whole || (whole.removed_at <= unit.state.resume_at && whole.reset_at < unit.state.resume_at)));
+    if (siblings.length) alternates[row.id] = siblings.map(rowFor);
+  }
+  return visible;
 }
 
 interface CatalogLayout { order: string[]; hidden: string[] }
@@ -322,6 +353,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
   const addonsByProfile: NativeSyncProjection["addonsByProfile"] = {}, addonOrderByProfile: Record<string, string[]> = {};
   const watchlistByProfile: Record<string, NativeMediaItem[]> = {}, watchBasisByProfile: Record<string, string> = {};
   const watchRemovalsByProfile: NativeSyncProjection["watchRemovalsByProfile"] = {};
+  const episodeAlternatesByProfile: NonNullable<NativeSyncProjection["episodeAlternatesByProfile"]> = {};
   let unsupported = false;
   const host = hostCarrier(doc.nativeHostPreferences, native.scope, ownerProfileId);
   const globals: ObjectValue = {};
@@ -363,6 +395,8 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     for (const key of ["kids", "familyEdit"]) if (parental[key] !== undefined && typeof parental[key] !== "boolean") error();
     const bound = nativeProfileAccountBindingState(doc, profileId).current;
     projectedProfiles.push({ id: profileId, name: profile.name, main: profileId === ownerProfileId,
+      ...(projectBadgeMetadata && Number.isSafeInteger(profile.rev) && profile.rev >= 0 ? {revision: profile.rev} : {}),
+      ...(projectBadgeMetadata && record.badgeClocks !== undefined ? {badgeClocks: record.badgeClocks} : {}),
       avatar: avatarValue === null ? "🍿" : avatarValue, settings, ...(catalogLayout ? { catalogLayout } : {}),
       binding: canonicalJSON(bound), pending: buckets.pending, locked: typeof profile.pin === "string" && !!profile.pin,
       kids: parental.kids === true });
@@ -370,14 +404,18 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     watchlistByProfile[profileId] = hostWatchlist(hostFields);
     watchBasisByProfile[profileId] = canonicalJSONHashSync(buckets.watch ?? {});
     const watch = map(buckets.watch), contexts = map(watch.contexts);
+    let latest = 0;
     watchRemovalsByProfile[profileId] = Object.entries(map(watch.log)).flatMap(([key, raw]) => {
       const state = object(raw) ?? error(), context = object(contexts[key]);
-      const removed = Math.max(clock(state.removed_at),
-        clock(state.watched_at) > 0 && clock(state.watched_at) >= clock(state.reset_at) ? Math.max(clock(state.watched_at), clock(state.resume_at)) : 0,
-        clock(state.reset_at) >= clock(state.resume_at) ? clock(state.reset_at) : 0);
+      const resume = clock(state.resume_at), watched = clock(state.watched_at);
+      const reset = clock(state.reset_at), removal = clock(state.removed_at);
+      latest = Math.max(latest, resume, watched, reset, removal);
+      const removed = Math.max(removal, watched > 0 && watched >= reset ? Math.max(watched, resume) : 0,
+        reset >= resume ? reset : 0);
       return removed > 0 ? [{ id: context?.metaId ?? key, type: context?.type ?? "", resumeId: key,
         removedAt: removed * 1000, aliases: (watch.identityLinks ?? []).filter((group: string[]) => group.includes(key) || group.includes(context?.metaId)).flat() }] : [];
     });
+    if (latest > 0) latestWatchClock.set(projectedProfiles[projectedProfiles.length - 1], latest);
     const addonBucket = members(buckets.addons, "addon");
     addonsByProfile[profileId] = addonBucket.entries;
     addonOrderByProfile[profileId] = addonBucket.order;
@@ -389,8 +427,9 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
         name: entry.addon!.name ?? entry.addon!.id, poster: entry.addon!.poster, source: "vortx" }));
     if (saved.some((item) => item.type === "native_magnet" || item.type === "torrent_playlist")) unsupported = true;
     libraryByProfile[profileId] = saved;
-    const watching = playback(buckets.watch, saved);
-    continueByProfile[profileId] = watching;
+    const alternates: Record<string, NativeMediaItem[]> = Object.create(null);
+    continueByProfile[profileId] = playback(buckets.watch, saved, alternates);
+    if (Object.keys(alternates).length) episodeAlternatesByProfile[profileId] = alternates;
     if (profileId === ownerProfileId) {
       const addons = members(buckets.addons, "addon"); ownerAddons = addons.entries; ownerAddonOrder = addons.order;
       ownerAddonMembership = buckets.addons === undefined ? ownerAddonMembership : object(buckets.addons) ?? error();
@@ -407,6 +446,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
   }
   return { scope: native.scope, globals, profiles: projectedProfiles, addonsByProfile, addonOrderByProfile, watchlistByProfile, watchBasisByProfile, watchRemovalsByProfile, unsupported,
     ownerProfileId, libraryByProfile, continueByProfile, ownerAddons, ownerAddonOrder,
+    ...(Object.keys(episodeAlternatesByProfile).length ? { episodeAlternatesByProfile } : {}),
     ownerAddonMembership, ownerAccountBinding: nativeProfileAccountBindingState(doc, ownerProfileId).current };
 }
 

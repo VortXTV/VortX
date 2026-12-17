@@ -24,16 +24,18 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlassChip
 
 /// The single secondary control for the whole app (DESIGN-SYSTEM.md §3 "Chip"): Quality, Sources,
 /// Trailer, Save, Share, season, filters, type switch, nav links all render through this ONE
 /// component, so "selected" never means two different things on two different screens.
-/// The idle and selected controls share a tint. [selected] adds an accent ring and bright label.
-/// [accent]/[accentText] let a destructive chip (e.g. "Remove") override the ring/text color while
-/// keeping the same shape and fill logic — still never a second visual language.
+/// The chosen tint fills the selected chip. [accentText] marks the edge so a colour picker or
+/// destructive action keeps its override, while its label and icon retain legible contrast.
 ///
 /// [onLongClick] (opt-in/additive: null preserves every existing call site unchanged) is
 /// the discoverable-by-long-press bulk menu on a season chip (mark season/series watched/unwatched),
@@ -50,6 +52,7 @@ fun Chip(
     accentText: Color = VortXTheme.colors.accentBright,
     onLongClick: (() -> Unit)? = null,
     stateDescription: String? = null,
+    idleAlpha: Float = VortXGlass.pillFillAlpha,
 ) {
     val colors = VortXTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -61,16 +64,16 @@ fun Chip(
         label = "chipScale",
     )
     val textColor = when {
-        selected -> accentText
-        !enabled -> colors.textTertiary
-        else -> colors.textSecondary
+        !enabled -> colors.artworkDetail
+        selected -> colors.glassAction(VortXGlass.chipSelectedAlpha, accent).ink
+        else -> colors.textPrimary
     }
     val accessibilityStateDescription = stateDescription
 
     Row(
         modifier = modifier
             .scale(scale)
-            .vortxGlassChip(selected = selected, tint = accent)
+            .vortxGlassChip(selected = selected && enabled, tint = accent, edge = accentText, idleAlpha = idleAlpha)
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(

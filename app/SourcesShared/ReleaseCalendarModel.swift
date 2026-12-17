@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 #if !os(tvOS)
 import UniformTypeIdentifiers
 import os
@@ -68,7 +69,7 @@ enum MovieMetaFetcher {
 /// nothing). Movie and episode rails stay separate from Continue Watching.
 @MainActor
 final class ReleaseCalendarModel: ObservableObject {
-    /// The upcoming episodes to render, sorted by air date ascending. Empty hides the rail.
+    /// Ambient observes the raw episode publisher and intentionally includes earlier releases today.
     @Published private(set) var upcoming: [UpcomingEpisode] = []
 
     /// One soonest-not-yet-aired episode of one library series, ready for a `PosterCard`. Carries the
@@ -128,6 +129,31 @@ final class ReleaseCalendarModel: ObservableObject {
         current?() == true && (simklSeeds.isEmpty || simklSeedSessionID == SIMKLAuth.storedSessionID)
     }
 
+    // Home and Settings may own different model instances. Share only the preference change,
+    // never a title pool or a library snapshot, and leave authorised lookups and caches alone.
+    private static let filterChanged = Notification.Name("vortx.releaseLibrary.changed")
+    private var filterObserver: AnyCancellable?
+    @Published private var libraryFilter = ReleaseAgenda.LibraryFilter()
+    var libraryOnly: Bool { libraryFilter.enabled }
+
+    var visibleEpisodes: [UpcomingEpisode] {
+        libraryFilter.visible(upcoming, type: "series", by: \.airDate)
+    }
+    var visibleMovies: [UpcomingMovie] {
+        libraryFilter.visible(upcomingMovies, type: "movie", by: \.releaseDate)
+    }
+
+    private func restoreFilter(for scope: Scope) {
+        let enabled = UserDefaults.standard.bool(forKey: ReleaseAgenda.libraryKey(scope.profileKey))
+        libraryFilter = ReleaseAgenda.LibraryFilter(library: scope.library, enabled: enabled)
+    }
+
+    func setLibraryOnly(_ enabled: Bool, for scope: Scope) {
+        guard scope == owner, isCurrent, enabled != libraryOnly else { return }
+        UserDefaults.standard.set(enabled, forKey: ReleaseAgenda.libraryKey(scope.profileKey))
+        NotificationCenter.default.post(name: Self.filterChanged, object: scope.profileKey)
+    }
+
     // Only hashed membership and dates survive an offline launch. Rehydrate titles and
     // artwork from the current library, never from a previous account or a removed entry.
     private struct Cached: Codable {
@@ -184,6 +210,7 @@ final class ReleaseCalendarModel: ObservableObject {
         if owner != scope {
             clear()
             owner = scope
+            restoreFilter(for: scope)
             current = { [weak core, weak account, weak profiles] in
                 guard let core, let account, let profiles else { return false }
                 return Self.scope(core, account, profiles) == scope
@@ -226,6 +253,10 @@ final class ReleaseCalendarModel: ObservableObject {
     private let simklBoundaryObserverKey = "release-calendar-model-\(UUID().uuidString)"
 
     init() {
+        filterObserver = NotificationCenter.default.publisher(for: Self.filterChanged).sink { [weak self] note in
+            guard let self, let owner = self.owner, note.object as? String == owner.profileKey else { return }
+            self.restoreFilter(for: owner)
+        }
         simklSeedSessionID = SIMKLAuth.storedSessionID
         SIMKLAuthBoundary.observe(key: simklBoundaryObserverKey) { [weak self] sessionID in
             Task { @MainActor [weak self] in
@@ -277,6 +308,7 @@ final class ReleaseCalendarModel: ObservableObject {
     func clear() {
         expiryTask?.cancel()
         current = nil; owner = nil
+        libraryFilter = ReleaseAgenda.LibraryFilter()
         loadTask?.cancel(); movieLoadTask?.cancel(); simklSeedTask?.cancel()
         simklSeedTask = nil
         upcoming = []; upcomingMovies = []
@@ -626,7 +658,6 @@ struct UpcomingView: View {
     @Environment(\.calendar) private var calendar
     @Environment(\.scenePhase) private var phase
     @State private var showsMonth = false
-    @State private var libraryOnly = false
     @State private var day = Date()
     @State private var detail: UpcomingCalendarRow?
     #if !os(tvOS)
@@ -639,13 +670,10 @@ struct UpcomingView: View {
     private var scope: ReleaseCalendarModel.Scope? { ReleaseCalendarModel.scope(core, account, profiles) }
 
     private var rows: [UpcomingCalendarRow] {
-        guard model.isCurrent, let owner = model.owner else { return [] }
-        let members = Set(owner.library)
-        let all = model.upcoming.map(UpcomingCalendarRow.init(episode:))
-            + model.upcomingMovies.map(UpcomingCalendarRow.init(movie:))
-        let now = Date()
-        return all.filter { $0.date > now && (!libraryOnly || members.contains([$0.type, $0.metaId])) }
-            .sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+        guard model.isCurrent, model.owner == scope else { return [] }
+        let all = model.visibleEpisodes.map(UpcomingCalendarRow.init(episode:))
+            + model.visibleMovies.map(UpcomingCalendarRow.init(movie:))
+        return all.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
     }
 
     var body: some View {
@@ -733,7 +761,6 @@ struct UpcomingView: View {
         guard let owner = model.owner else { return }
         let defaults = UserDefaults.standard
         showsMonth = opensMonth || defaults.bool(forKey: "vortx.releaseMonth." + owner.profileKey)
-        libraryOnly = defaults.bool(forKey: "vortx.releaseLibrary." + owner.profileKey)
         day = rows.first?.date ?? Date()
     }
 
@@ -762,12 +789,13 @@ struct UpcomingView: View {
                 } label: { Label("Agenda", systemImage: "list.bullet") }
                 .buttonStyle(ChipButtonStyle(selected: !showsMonth))
             }
-            Toggle("Library only", isOn: Binding(get: { libraryOnly }, set: { value in
-                guard model.isCurrent, let owner = model.owner else { return }
-                retireSelection()
-                libraryOnly = value
-                UserDefaults.standard.set(value, forKey: "vortx.releaseLibrary." + owner.profileKey)
-            }))
+            if let owner = model.owner {
+                Toggle("Library only", isOn: Binding(get: { model.libraryOnly }, set: { value in
+                    guard model.isCurrent, owner == model.owner else { return }
+                    retireSelection()
+                    model.setLibraryOnly(value, for: owner)
+                }))
+            }
         }
     }
 
@@ -804,7 +832,8 @@ struct UpcomingView: View {
                         Button { day = date } label: {
                             VStack(spacing: 2) {
                                 Text(date, format: .dateTime.day()).lineLimit(1)
-                                Circle().fill(Theme.Palette.accent).frame(width: 6, height: 6)
+                                    .foregroundStyle(chosen ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+                                Circle().fill(chosen ? Theme.Palette.onAccent : Theme.Palette.accent).frame(width: 6, height: 6)
                                     .opacity(days.contains(date) ? 1 : 0)
                             }
                             .frame(maxWidth: .infinity, minHeight: 44)
@@ -869,8 +898,11 @@ struct UpcomingView: View {
               let first = events.filter({ selected.contains($0) }).map({ $0.stamp.date(in: calendar) }).min()
         else { retireSelection(); return }
         let session = SIMKLAuth.storedSessionID
+        let libraryOnly = model.libraryOnly
+        let filterKey = ReleaseAgenda.libraryKey(owner.profileKey)
         document = UpcomingFile(data: data) {
-            capability.isCurrent() && !ProfileStore.activeIsKids() && SIMKLAuth.storedSessionID == session
+            UserDefaults.standard.bool(forKey: filterKey) == libraryOnly
+                && capability.isCurrent() && !ProfileStore.activeIsKids() && SIMKLAuth.storedSessionID == session
                 && Date() < first && TimeZone.current.identifier == owner.zone
         }
         exporting = true

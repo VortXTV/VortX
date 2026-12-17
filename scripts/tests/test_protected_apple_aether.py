@@ -1,7 +1,7 @@
 """Protected Apple Aether pins: per-ref package maps, exact graph pins, fail-closed release refs.
 
 0.5.8 Beta 1 and Beta 2 candidate.1 retain the AetherEngine 7.53.0 graph.
-Beta 2 candidates .2 and .3 use the 7.82.0 graph in app/project.yml.
+Beta 2 candidates .2 to .6 and the exact Beta 3 tag use the 7.82.0 graph in app/project.yml.
 
 Synthetic SwiftPM locks and checkouts only; no xcodebuild, network or GitHub context.
 """
@@ -39,16 +39,20 @@ BETA2 = "refs/tags/v0.5.8-beta.2-candidate.6"
 BETA2_782 = ("refs/tags/v0.5.8-beta.2-candidate.2",
                "refs/tags/v0.5.8-beta.2-candidate.3", "refs/tags/v0.5.8-beta.2-candidate.4",
                "refs/tags/v0.5.8-beta.2-candidate.5", BETA2)
+BETA3 = "refs/tags/v0.5.8-beta.3"
+REFS_782 = (*BETA2_782, BETA3)
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 BETA1_PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
 BETA2_PRIOR = "refs/tags/v0.5.8-beta.2-candidate.1"
 PRIOR = (*BETA1_PRIOR, BETA2_PRIOR)
 # Unreviewed refs that must fail closed in every gate.
 UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.7",
-              "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.1")
+              "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.1",
+              "refs/tags/v0.5.8-beta.03", "refs/tags/v0.5.8-beta.30", "refs/tags/v0.5.8-beta.4")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
               "refs/tags/v0.5.7")
+PROTECTED_REFS = (*HISTORICAL, *PRIOR, CANDIDATE, *REFS_782)
 UPSTREAM = "https://github.com/superuser404notfound/"
 # The two pins the published refs, 0.5.6 Beta 12 through 0.5.7, check in the release build.
 REVIEWED_PINS = {
@@ -330,7 +334,21 @@ class ProtectedResolution(ResolutionCase):
 
 
 class CurrentGraphResolution(ResolutionCase):
-    """Exercise the 7.82.0 graph through the exact primary build ref."""
+    """Exercise the 7.82.0 graph through its protected build refs."""
+
+    def test_beta_3_keeps_each_reviewed_pin_and_its_own_receipt(self):
+        for pins, policy in ((MANDATORY_PINS, "absent"), (CURRENT_PINS, "pinned")):
+            with self.subTest(libtruehd=policy):
+                receipt = self.resolve(BETA3, list(pins.values()))
+                self.assertEqual(receipt["ref"], BETA3)
+                self.assertEqual(receipt["packages"], receipt_packages(pins))
+                self.assertEqual(receipt["traitGatedPackages"], {"libtruehd": policy})
+        for key, (name, location, version, _) in CURRENT_PINS.items():
+            others = [row for other, row in CURRENT_PINS.items() if other != key]
+            with self.subTest(package=name), self.assertRaisesRegex(ValueError, name):
+                self.resolve(BETA3, [*others, (name, location, version, "0" * 40)])
+        with self.assertRaisesRegex(ValueError, "AetherEngine"):
+            self.resolve(BETA3, list(GRAPH_PINS.values()))
 
     def test_every_resolved_package_is_pinned_exactly_and_libtruehd_is_recorded_pinned(self):
         receipt = self.resolve(BETA2, list(CURRENT_PINS.values()))
@@ -437,7 +455,7 @@ class TraitGatedPackages(ResolutionCase):
             for key, (name, location, version, revision) in packages.items():
                 with self.subTest(ref=ref, package=name):
                     if key in VERIFIER.TRAIT_GATED:
-                        if ref in BETA2_782:
+                        if ref in REFS_782:
                             self.assertEqual((name, location, version, revision), CURRENT_PINS[key])
                         else:
                             self.assertEqual((version, revision), (None, None))
@@ -524,9 +542,37 @@ class FailClosedReleaseRefs(unittest.TestCase):
             return VERIFIER.release_build_mode()
 
     def test_every_listed_ref_is_protected(self):
-        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, *BETA2_782):
+        for ref in PROTECTED_REFS:
             with self.subTest(ref=ref):
                 self.assertEqual(self.mode(ref, "v0.5.7" if ref == "refs/tags/v0.5.7" else ""), "protected")
+
+    def test_beta_3_input_must_match_the_dispatch_ref_when_supplied(self):
+        tag = "v0.5.8-beta.3"
+        self.assertEqual(self.mode(BETA3, tag), "protected")
+        for ref, supplied in ((BETA3, tag + "-candidate.1"), (BETA3, "v0.5.8-beta.2"),
+                              (BETA2, tag), ("refs/heads/" + tag, tag), (BETA3 + "-rc", tag)):
+            with self.subTest(ref=ref, supplied=supplied), \
+                    mock.patch.dict(os.environ, environment(ref, supplied), clear=True), \
+                    mock.patch.object(VERIFIER, "run", return_value=SOURCE):
+                with self.assertRaises(ValueError):
+                    VERIFIER.release_build_mode()
+                with self.assertRaises(ValueError):
+                    VERIFIER.identity()
+
+    def test_beta_3_evidence_still_requires_exact_workflow_and_checkout(self):
+        env = environment(BETA3, "v0.5.8-beta.3")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(VERIFIER, "run", return_value=SOURCE):
+            self.assertEqual(VERIFIER.identity()["ref"], BETA3)
+        for key, value in (("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "other/VortX"),
+                           ("GITHUB_SHA", "b" * 40), ("BUILD_SOURCE_SHA", "b" * 40),
+                           ("GITHUB_RUN_ID", "0"), ("GITHUB_RUN_ATTEMPT", "1.0")):
+            with self.subTest(key=key), mock.patch.dict(os.environ, {**env, key: value}, clear=True), \
+                    mock.patch.object(VERIFIER, "run", return_value=SOURCE), \
+                    self.assertRaisesRegex(ValueError, "exact candidate"):
+                VERIFIER.identity()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(VERIFIER, "run", return_value="b" * 40), \
+                self.assertRaisesRegex(ValueError, "exact candidate"):
+            VERIFIER.identity()
 
     def test_unlisted_release_or_beta_tag_fails_closed(self):
         for ref, release_tag in (*((ref, "") for ref in UNREVIEWED), ("refs/tags/v0.5.8-beta.1-candidate.20", ""),
@@ -681,7 +727,7 @@ class MacSigningFailsClosed(unittest.TestCase):
                 self.assertIn(f"\n          {line}\n", self.environment_block)
 
     def test_a_protected_ref_without_the_protected_resolve_mode_never_signs(self):
-        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, *BETA2_782):
+        for ref in PROTECTED_REFS:
             for mode in ("", "unprotected"):
                 with self.subTest(ref=ref, mode=mode):
                     result, signed = self.sign(ref, mode)
@@ -841,8 +887,20 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_82)
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             with self.subTest(ref=ref):
-                self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in BETA2_782)
-                self.assertEqual(packages == VERIFIER.AETHER_7_82, ref in BETA2_782)
+                self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in REFS_782)
+                self.assertEqual(packages == VERIFIER.AETHER_7_82, ref in REFS_782)
+
+    def test_clean_resolution_constrains_required_packages_without_linking_them(self):
+        project = (ROOT / "app/project.yml").read_text()
+        for key in ("ffmpegbuild", "libdovi", "smbclient"):
+            name, location, version, _ = VERIFIER.CURRENT_PACKAGES[key]
+            with self.subTest(package=name):
+                requirements = re.findall(
+                    rf'^  {name}:\n    url: (\S+)\n    exactVersion: "([^"]+)"$', project, re.M
+                )
+                self.assertEqual(requirements, [(location, version)])
+                self.assertNotRegex(project, rf"(?m)^\s*(?:- )?package:\s*{name}\b")
+        self.assertNotRegex(project, r"(?m)^  LibTrueHD:")
 
     def test_bundled_licence_notes_follow_the_current_map(self):
         notes = (ROOT / "app/Resources/licenses/aether-engine/README.txt").read_text()
@@ -859,7 +917,7 @@ class SourceTreeContracts(unittest.TestCase):
                          FFMPEGBUILD_LICENCE_README[CURRENT_PINS["ffmpegbuild"][2]])
 
     def test_every_protected_ref_keeps_its_reviewed_map(self):
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, *BETA2_782})
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), set(PROTECTED_REFS))
         for ref in HISTORICAL:
             with self.subTest(ref=ref):
                 self.assertIs(VERIFIER.PACKAGES_BY_REF[ref], VERIFIER.AETHER_7_53)
@@ -924,7 +982,7 @@ class SourceTreeContracts(unittest.TestCase):
         # Same refs as the lists these steps used to carry: recovery dispatches run only from main, so every
         # PACKAGES_BY_REF tag reaches the resolve step, and the map holds exactly the reviewed refs.
         self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', step_block(workflow, "Validate immutable Beta 1 source recovery"))
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, *BETA2_782})
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), set(PROTECTED_REFS))
 
     def test_every_ref_a_protected_step_lists_is_a_reviewed_package_map_ref(self):
         # The non-Aether protected steps keep their own ref lists. A ref added to one of them and forgotten in

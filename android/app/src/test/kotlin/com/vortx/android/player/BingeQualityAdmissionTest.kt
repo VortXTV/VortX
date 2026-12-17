@@ -26,6 +26,24 @@ import org.junit.Test
  * switch. Manual picks, live and trailers do not acquire an automatic floor.
  */
 class BingeQualityAdmissionTest {
+    @Test fun aSlowOpenCannotSpendTheAudioGracePeriodBeforeTheFirstFrame() {
+        val entry = Playable("https://example.invalid/movie", "Film")
+        val admission = PlayerMountAdmission(entry, false, androidx.compose.runtime.mutableStateOf(null))
+        val first = Any()
+        val phase = DefaultTrackPhase.DEFAULT_APPLIED
+        val none = emptyList<PlayerTrack>()
+        val languages = listOf(PlayerTrack(1, "Audio", "fr", selected = true))
+        repeat(3) { assertFalse(admission.mayCheckAudio(none, started = false)) }
+        assertFalse(admission.canRemember(first, none, phase))
+        assertTrue(admission.mayCheckAudio(none, started = true))
+        assertFalse(admission.canRemember(first, languages, phase))
+        admission.checkedAudio(first, none)
+        assertTrue(admission.canRemember(first, none, phase))
+        assertFalse(admission.canRemember(first, languages, phase))
+        assertFalse(admission.canRemember(Any(), none, phase))
+        assertTrue(admission.canRemember(first, languages, DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION))
+    }
+
     private fun rejects(width: Int, height: Int, floor: Int?, automatic: Boolean = true,
                         isLive: Boolean = false, isTrailer: Boolean = false) =
         BingeQualityAdmission.rejects(width, height, floor, automatic, isLive, isTrailer)
@@ -196,7 +214,7 @@ class BingeQualityAdmissionTest {
         val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
             .substringAfter("commitAccepted = {")
         assertTrue(switchCommit.contains("val automaticPick = automatic || resolution.automaticSelection"))
-        assertTrue(switchCommit.contains("rememberWatchedClass(stickyWrite, resolved, explicit = !automaticPick,"))
+        assertTrue(switchCommit.contains("stageSourcePresentation(source, resolution.playable, stickyWrite, explicit = !automaticPick,"))
 
         val player = source("player/PlayerScreen.kt")
         val wiring = player.substringAfter("// Decoded-size admission of an automatic binge pick")
@@ -244,7 +262,7 @@ class BingeQualityAdmissionTest {
             assertTrue(path, app.contains("detailVm.acceptPlayerMount("))
             val mount = app.substringAfter("is Playback.Ready -> {").substringBefore("is Playback.Failed ->")
             val manual = mount.substringAfter("playing = if (manualSourcePick) {", "").substringBefore("}")
-            assertTrue(path, manual.contains(".playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)"))
+            assertTrue(path, manual.contains(".playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)"))
             assertFalse(path, mount.contains("startPositionMs = retryResumePositionMs"))
             assertTrue(path, mount.indexOf(".isAdmitted()") in 0 until mount.indexOf(".acceptPlayerMount("))
             assertTrue(path, mount.indexOf(".acceptPlayerMount(") < mount.indexOf("playing = "))

@@ -25,6 +25,9 @@ final class CatalogPreferences {
 final class CoreBridge {
     var searchResults: [CoreMeta] = []
     var searchIsLoading = false
+    struct Page { let retry: Bool }
+    var failedQuery: String?
+    func searchPages(for query: String) -> [Page] { [Page(retry: query == failedQuery)] }
 }
 
 @main
@@ -76,6 +79,10 @@ enum TVSearchCollectionsTests {
         expect(search.matchingCollections.isEmpty && search.sectionSnapshot().isEmpty,
                "an unknown name never invents a collection entity")
         expect(search.emptyText.hasPrefix("No matches"), "settled empty search retains its no-match state")
+        search.core.failedQuery = "previous"
+        expect(search.emptyText.hasPrefix("No matches"), "other failures do not leak into this query")
+        search.core.failedQuery = search.query
+        expect(search.emptyText.contains("Retry"), "a failed page keeps its retry hint")
         search.searchDebouncePending = true
         expect(search.emptyText == "Searching...", "pending debounce retains its loading state")
         search.searchDebouncePending = false

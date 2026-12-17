@@ -58,10 +58,7 @@ internal data class PreparedEpisodeAccess(
     val directOnly: Boolean,
     val sticky: SeriesSourceSticky.Preference?,
 ) {
-    /** Only a watched-class write made by this very resolver may change its own Ready admission. */
-    fun accepts(current: PreparedEpisodeAccess?, publishedClass: SeriesSourceSticky.WatchedClass? = null): Boolean =
-        if (publishedClass == null) this == current
-        else copy(sticky = sticky?.copy(watchedClass = publishedClass)) == current
+    fun accepts(current: PreparedEpisodeAccess?): Boolean = this == current
 
     companion object {
         fun capture(context: Context, choice: () -> SeriesSourceSticky.Preference?): PreparedEpisodeAccess? {

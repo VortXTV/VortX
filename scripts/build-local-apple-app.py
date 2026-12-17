@@ -319,10 +319,16 @@ def prepare_packages(args, work, pins):
     return dest
 
 
-def make_spec(spec, work, kit, mpvkit, revision):
+def make_spec(spec, work, kit, mpvkit, revision, pins):
+    # These constraints guide the online resolver. Locally the staged AetherEngine
+    # manifest already refers to these dependencies by path, with no extra products.
+    constraints = {"FFmpegBuild", "LibDovi", "SMBClient"}
+    require(spec["packages"].keys() == PACKAGES.keys() | constraints)
+    for name in constraints:
+        pin = pins[name.lower()]
+        require(spec["packages"][name] == {"url": pin["location"], "exactVersion": pin["state"]["version"]})
     spec["name"] = PROJECT
     spec["options"]["createIntermediateGroups"] = False
-    require(spec["packages"].keys() == PACKAGES.keys())
     spec["packages"] = {
         key: {"path": os.path.relpath(mpvkit.parent / folder, work)}
         for key, (folder, _) in PACKAGES.items()
@@ -407,11 +413,11 @@ def write_project(work, name, spec, read=()):
     return project
 
 
-def generate(args, work, dependencies):
+def generate(args, work, dependencies, pins):
     ruby = 'require "yaml"; require "json"; print JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0))))'
     source = APP / "project.yml"
     data = run(work, "/usr/bin/ruby", "--disable-gems", "-e", ruby, source, read=(source,))
-    spec = make_spec(json.loads(data), work, args.kit, dependencies / "MPVKit-DVFEL", args.revision)
+    spec = make_spec(json.loads(data), work, args.kit, dependencies / "MPVKit-DVFEL", args.revision, pins)
     project = write_project(work, "local", spec, read=build_inputs(args))
     policy = SCRIPTS / "native-apple-swift6-policy.rb"
     run(work, "/usr/bin/ruby", "--disable-gems", policy, project, "native", read=(policy,))
@@ -535,7 +541,7 @@ def build(args):
     print("Generating private development project", flush=True)
     for name in ("ENGINE-BINARY-LICENSE.md", "ENGINE-THIRD-PARTY-NOTICES.txt"):
         shutil.copyfile(args.kit / name, work / name)
-    project = generate(args, work, dependencies)
+    project = generate(args, work, dependencies, pins)
     results = {}
     for target in TARGETS:
         print("Building local Debug", target, flush=True)

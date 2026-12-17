@@ -132,13 +132,18 @@ data class SourcePrefsSnapshot(
     /// score. The Android analogue of Apple's `rankingSignature` (which Apple uses to invalidate its
     /// detail memo). Includes [audioLanguages] + [isKids], both of which move rank order.
     val cacheTag: String by lazy {
-        listOf(
+        // Commas and pipes are valid in keywords and regular expressions. Preserve
+        // each term boundary and the boundaries between preference fields.
+        fun frame(values: List<String>) = values.joinToString("") { it.length.toString() + ":" + it }
+        fun regexTag(value: Regex?) = value?.let {
+            frame(listOf(it.pattern) + it.options.map { option -> option.name }.sorted())
+        }.orEmpty()
+        frame(listOf(
             typeOrder.joinToString(",") { it.storageValue },
             if (useAddonOrder) "1" else "0",
-            excludeTerms.joinToString(","), includeTerms.joinToString(","),
-            preferTerms.joinToString(","),
+            frame(excludeTerms), frame(includeTerms), frame(preferTerms),
             if (keywordsAreRegex) "1" else "0",
-            excludeRegex?.pattern.orEmpty(), includeRegex?.pattern.orEmpty(),
+            regexTag(excludeRegex), regexTag(includeRegex),
             avoidBehavior, if (autoPickBest) "1" else "0",
             safetyMode,
             if (hideDeadTorrents) "1" else "0",
@@ -149,9 +154,11 @@ data class SourcePrefsSnapshot(
             if (hideUnknownResolution) "1" else "0",
             if (preferredAudioOnly) "1" else "0",
             maxFileSizeGB.toString(),
-            audioLanguages.joinToString(","),
+            frame(audioLanguages),
             if (isKids) "1" else "0",
-        ).joinToString("|") + (if (limits.active) "|limits=${limits.encoded}" else "") + patterns.cacheSuffix
+            if (limits.active) limits.encoded else "",
+            patterns.cacheSuffix,
+        ))
     }
 
     companion object {
@@ -420,7 +427,7 @@ class SourcePreferencesStore(context: Context) {
             audioLanguages = audioLanguages,
             isKids = isKids,
             limits = limits(),
-            patterns = patterns.read() ?: SourcePatternList.EMPTY,
+            patterns = patterns.rankingPatterns(isKids),
         )
     }
 

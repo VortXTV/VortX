@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SwiftUI
 import Combine
 import os
@@ -16,6 +17,12 @@ struct NetworkShareViewer: Equatable, Sendable {
             PreparedEpisodePickPolicy.ProfileLock(profileID: $0.id, pin: $0.pin, isKids: $0.isKids)
         }
         return Self(target: .capture(core: .shared), profile: lock, picker: profiles.needsPicker)
+    }
+
+    @MainActor func scope(for share: NetworkShare) -> NetworkShareMatchScope? {
+        guard permitsCaptions, case .native(let binding?) = target,
+              binding.accountGeneration != nil, binding.profileID == profile?.profileID else { return nil }
+        return NetworkShareMatchScope(share: share, account: binding.credential.namespace, profile: binding.profileID)
     }
 
     @MainActor var permitsCaptions: Bool {
@@ -53,6 +60,71 @@ struct NetworkShareListing {
     var rows: [NetworkShareEntry]
 }
 
+/// One local key per mount. Never sync series names, exclusions, paths or their key.
+private enum NetworkShareMatchFiles {
+    private static func keyAccount(_ id: UUID) -> String { "vortx.networkshare.\(id.uuidString.lowercased()).series-key" }
+
+    private static func directory(_ id: UUID, create: Bool) throws -> URL {
+        #if os(tvOS)
+        let base = FileManager.SearchPathDirectory.cachesDirectory
+        #else
+        let base = FileManager.SearchPathDirectory.applicationSupportDirectory
+        #endif
+        var url = try FileManager.default.url(for: base, in: .userDomainMask, appropriateFor: nil, create: create)
+            .appendingPathComponent("VortXShareMatches", isDirectory: true)
+            .appendingPathComponent(id.uuidString, isDirectory: true)
+        if create {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            #if !os(tvOS)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+            #endif
+        }
+        return url
+    }
+
+    static func key(_ id: UUID, create: Bool) throws -> SymmetricKey {
+        let slot = keyAccount(id)
+        switch Keychain.confirmedString(slot) {
+        case .value(let text):
+            guard let data = Data(base64Encoded: text), data.count == 32 else { throw NetworkShareError.credentialStorage }
+            return SymmetricKey(data: data)
+        case .missing where create:
+            let key = SymmetricKey(size: .bits256)
+            let text = key.withUnsafeBytes { Data($0).base64EncodedString() }
+            guard Keychain.set(text, for: slot) == .success else { throw NetworkShareError.credentialStorage }
+            return key
+        default:
+            throw NetworkShareError.credentialStorage
+        }
+    }
+
+    static func read(_ scope: NetworkShareMatchScope) throws -> Data? {
+        do {
+            let url = try directory(scope.share, create: false).appendingPathComponent(scope.filename)
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard let bytes = try file.read(upToCount: NetworkShareMatchScope.maximumSize + 1),
+                  bytes.count <= NetworkShareMatchScope.maximumSize else { throw CocoaError(.fileReadCorruptFile) }
+            return bytes
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return nil
+        }
+    }
+
+    static func write(_ bytes: Data, to scope: NetworkShareMatchScope) throws {
+        let url = try directory(scope.share, create: true).appendingPathComponent(scope.filename)
+        try bytes.write(to: url, options: .atomic)
+    }
+
+    static func remove(_ id: UUID) {
+        Keychain.set(nil, for: keyAccount(id))
+        if let folder = try? directory(id, create: false) { try? FileManager.default.removeItem(at: folder) }
+    }
+}
+
 /// The network shares saved on this device (WebDAV, web folders and SMB). The non-secret list (name, kind, address, username) lives in
 /// UserDefaults under `vortx.networkShares.list`; each password lives only in the Keychain under
 /// `vortx.networkshare.<uuid>.password`. Device-local by design: a share is an address on this network,
@@ -65,6 +137,8 @@ final class NetworkShareStore: ObservableObject {
     @Published private(set) var shares: [NetworkShare] = []
     private var captionGrants: [NetworkShareScan: OSAllocatedUnfairLock<Bool>] = [:]
     @Published private var matching = NetworkShareMatching<NetworkShareViewer>()
+    private var loaded: [UUID: NetworkShareMatchScope] = [:]
+    private var saved = Set<UUID>()
     private var subscriptions = Set<AnyCancellable>()
 
     private init() {
@@ -120,6 +194,9 @@ final class NetworkShareStore: ObservableObject {
 
     func remove(_ share: NetworkShare) {
         matching.remove(share: share.id)
+        loaded[share.id] = nil
+        saved.remove(share.id)
+        NetworkShareMatchFiles.remove(share.id)
         retireDeniedGrants()
         Keychain.set(nil, for: Self.passwordAccount(share.id))
         shares.removeAll { $0.id == share.id }
@@ -129,6 +206,8 @@ final class NetworkShareStore: ObservableObject {
     private func retireMatching() {
         for grant in captionGrants.values { grant.withLock { $0 = false } }
         captionGrants.removeAll()
+        loaded.removeAll()
+        saved.removeAll()
         matching = .init()
     }
 
@@ -159,7 +238,31 @@ final class NetworkShareStore: ObservableObject {
             directory = try await NetworkShareClient.directory(path, kind: share.kind, root: root, login: login)
         }
         guard !Task.isCancelled, shares.contains(share), viewer == .current() else { throw CancellationError() }
-        if let scan { matching.finish(scan, viewer: viewer, allowed: directory.allowsMatching) }
+        if let scan {
+            guard matching.isCurrent(scan, viewer: viewer) else { throw CancellationError() }
+            if let scope = viewer.scope(for: share), scan.isRoot, loaded[share.id] == nil {
+                do {
+                    if let bytes = try NetworkShareMatchFiles.read(scope) {
+                        let key = try NetworkShareMatchFiles.key(share.id, create: false)
+                        try matching.restore(bytes, scope: scope, scan: scan, viewer: viewer, key: key)
+                        saved.insert(share.id)
+                    }
+                    loaded[share.id] = scope
+                } catch {
+                    // Never overwrite inaccessible choices. Browsing the videos remains available.
+                    matching.finish(scan, viewer: viewer, allowed: false)
+                    return NetworkShareListing(directory: directory, scan: scan, viewer: viewer,
+                                               rows: directory.rows(matching: nil))
+                }
+            }
+            matching.finish(scan, viewer: viewer, allowed: directory.allowsMatching)
+            if !directory.allowsMatching, saved.contains(share.id),
+               !persist(matching, scan: scan, viewer: viewer) {
+                loaded[share.id] = nil
+                matching.remove(share: share.id)
+                retireDeniedGrants()
+            }
+        }
         let active = scan.flatMap { mode($0, viewer: viewer) == .enabled ? $0 : nil }
         return NetworkShareListing(directory: directory, scan: scan, viewer: viewer, rows: directory.rows(matching: active))
     }
@@ -167,12 +270,33 @@ final class NetworkShareStore: ObservableObject {
     typealias Mode = NetworkShareMatching<NetworkShareViewer>.Mode
 
     func mode(_ scan: NetworkShareScan, viewer: NetworkShareViewer) -> Mode {
-        viewer.permitsCaptions ? matching.mode(scan, viewer: viewer) : .blocked
+        viewer.permitsCaptions && loaded[scan.shareID] != nil ? matching.mode(scan, viewer: viewer) : .blocked
+    }
+
+    // Writes are synchronous on the same actor as the viewer checks. A failed save
+    // leaves the previously committed preferences and the editor's draft intact.
+    private func persist(_ staged: NetworkShareMatching<NetworkShareViewer>, scan: NetworkShareScan,
+                         viewer: NetworkShareViewer) -> Bool {
+        guard let share = shares.first(where: { $0.id == scan.shareID }),
+              let scope = viewer.scope(for: share), loaded[share.id] == scope,
+              matching.isCurrent(scan, viewer: viewer) else { return false }
+        do {
+            let key = try NetworkShareMatchFiles.key(share.id, create: !saved.contains(share.id))
+            let bytes = try staged.archive(scope: scope, viewer: viewer, key: key)
+            guard viewer.permitsCaptions, matching.isCurrent(scan, viewer: viewer) else { return false }
+            try NetworkShareMatchFiles.write(bytes, to: scope)
+            saved.insert(share.id)
+            return true
+        } catch { return false }
     }
 
     func set(_ value: Mode, listing: NetworkShareListing) -> [NetworkShareEntry]? {
         guard let scan = listing.scan, mode(scan, viewer: listing.viewer) != .blocked else { return nil }
-        matching.set(value, for: scan, viewer: listing.viewer)
+        var staged = matching
+        staged.set(value, for: scan, viewer: listing.viewer)
+        guard staged.mode(scan, viewer: listing.viewer) == value,
+              persist(staged, scan: scan, viewer: listing.viewer) else { return nil }
+        matching = staged
         retireDeniedGrants()
         return listing.directory.rows(matching: mode(scan, viewer: listing.viewer) == .enabled ? scan : nil)
     }
@@ -182,10 +306,15 @@ final class NetworkShareStore: ObservableObject {
         return matching.name(episode, in: scan, viewer: viewer)
     }
 
-    func change(_ episode: NetworkShareEpisode, in scan: NetworkShareScan, viewer: NetworkShareViewer, title: String?) {
-        guard mode(scan, viewer: viewer) == .enabled else { return }
-        if let title { matching.rename(episode, to: title, in: scan, viewer: viewer) }
-        else { matching.undo(episode, in: scan, viewer: viewer) }
+    func change(_ episode: NetworkShareEpisode, in scan: NetworkShareScan, viewer: NetworkShareViewer, title: String?) -> Bool {
+        guard mode(scan, viewer: viewer) == .enabled else { return false }
+        var staged = matching
+        if let title { staged.rename(episode, to: title, in: scan, viewer: viewer) }
+        else { staged.undo(episode, in: scan, viewer: viewer) }
+        guard staged.name(episode, in: scan, viewer: viewer) != matching.name(episode, in: scan, viewer: viewer),
+              persist(staged, scan: scan, viewer: viewer) else { return false }
+        matching = staged
+        return true
     }
 
     func playbackTarget(_ share: NetworkShare, for entry: NetworkShareEntry, viewer: NetworkShareViewer)
@@ -264,6 +393,7 @@ final class NetworkShareStore: ObservableObject {
 struct NetworkShareMatchingControls: View {
     @Binding var listing: NetworkShareListing?
     let onChange: () -> Void
+    @State private var saveFailed = false
     @ObservedObject private var store = NetworkShareStore.shared
 
     var body: some View {
@@ -274,15 +404,19 @@ struct NetworkShareMatchingControls: View {
                 case .blocked:
                     Text("Matching is off. This folder or a parent is private or could not be verified.")
                 case .excluded:
-                    Text("This folder and its subfolders are excluded for this session.")
+                    Text("This folder and its subfolders are excluded for this profile on this device.")
                     Button("Remove exclusion") { update(.off, scan) }
                 case .off, .enabled:
-                    Text("Match series and subtitle files in this folder on this device. Names, exclusions and corrections last until you change viewer or restart the app. Files stay unchanged.")
+                    Text("Match series and subtitles in this folder. Corrections and exclusions are saved for this profile on this device. Your files stay unchanged.")
+                    if mode == .enabled && scan.isSeasonFolder {
+                        Text("Stopping also clears series corrections shared with other seasons.")
+                    }
                     Button(mode == .enabled ? "Stop matching and clear corrections" : "Match this folder") {
                         update(mode == .enabled ? .off : .enabled, scan)
                     }
                     Button("Exclude this folder and subfolders") { update(.excluded, scan) }
                 }
+                if saveFailed { Text("Couldn’t save this choice. Try again.") }
             }
             .font(Theme.Typography.label)
             .foregroundStyle(Theme.Palette.textSecondary)
@@ -292,7 +426,8 @@ struct NetworkShareMatchingControls: View {
 
     private func update(_ value: NetworkShareStore.Mode, _ scan: NetworkShareScan) {
         guard let original = listing, original.scan == scan,
-              let rows = store.set(value, listing: original) else { return }
+              let rows = store.set(value, listing: original) else { saveFailed = true; return }
+        saveFailed = false
         onChange()
         listing?.rows = rows
     }
@@ -304,6 +439,7 @@ struct NetworkShareSeriesEditor: View {
     @ObservedObject private var store = NetworkShareStore.shared
     @State private var editing = false
     @State private var draft = ""
+    @State private var saveFailed = false
 
     var body: some View {
         if let episode = entry.episode, let scan = entry.matching, store.mode(scan, viewer: viewer) == .enabled {
@@ -321,24 +457,34 @@ struct NetworkShareSeriesEditor: View {
                     } else {
                         Text("This changes \(episode.count) episodes in this folder.")
                     }
+                    if episode.includesSeasonFolders {
+                        Text("Other matched seasons in this series folder will use the same name.")
+                    }
                     HStack {
                         Button("Apply") {
-                            store.change(episode, in: scan, viewer: viewer, title: draft)
+                            guard store.change(episode, in: scan, viewer: viewer, title: draft) else {
+                                saveFailed = true
+                                return
+                            }
+                            saveFailed = false
                             editing = false
                             draft = ""
                         }
                         .disabled(NetworkSharePolicy.seriesTitle(draft).map { $0 == name } ?? true)
-                        Button("Cancel") { editing = false; draft = "" }
+                        Button("Cancel") { editing = false; saveFailed = false; draft = "" }
                     }
                 } else {
-                    Button { draft = name; editing = true } label: {
+                    Button { draft = name; editing = true; saveFailed = false } label: {
                         Label("Correct series", systemImage: "pencil")
                     }
-                    .accessibilityHint(Text("Change the series name for \(name) in this folder."))
+                    .accessibilityHint(Text("Change the series name for \(name) on this device."))
                     if correction != nil {
-                        Button("Undo correction") { store.change(episode, in: scan, viewer: viewer, title: nil) }
+                        Button("Undo correction") {
+                            saveFailed = !store.change(episode, in: scan, viewer: viewer, title: nil)
+                        }
                     }
                 }
+                if saveFailed { Text("Couldn’t save this correction. Try again.") }
             }
             .font(Theme.Typography.label)
             .foregroundStyle(Theme.Palette.textSecondary)

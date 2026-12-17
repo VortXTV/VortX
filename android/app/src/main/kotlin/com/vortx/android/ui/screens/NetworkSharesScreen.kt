@@ -50,7 +50,7 @@ import com.vortx.android.ui.network.addReportingError
 import com.vortx.android.ui.network.rememberNetworkShareBrowser
 import com.vortx.android.ui.network.sizeLabel
 import com.vortx.android.ui.theme.VortXGlass
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlass
@@ -74,7 +74,7 @@ fun NetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit, modifier
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text(level?.title ?: "Network shares", style = VortXTheme.type.screenTitle) },
-            navigationIcon = { IconButton(onClick = leave) { Icon(VortXIcons.back, "Back") } },
+            navigationIcon = { IconButton(onClick = leave) { NavigationBackIcon("Back") } },
         )
         if (browser.viewer == null) {
             Note("Network shares are unavailable for this profile.")

@@ -2,7 +2,7 @@ import { Storage } from "./auth-adoption.fixtures.mjs";
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Exercise the real Detail, torrent lane, link parser and native player. All shell effects are local fakes.
 const fixture = globalThis.__nativeWeb = {};
@@ -16,8 +16,10 @@ const mocks = {
     export const play=async(url,title,options)=>{f.token++;f.web.push({url,options});f.player.classList.remove("hidden");
       f.player.innerHTML="<div>Web playback</div>";};`,
   "../lib/profiles": `export const activeProfile=()=>f.profile;`,
-  "../lib/store": `export const installedUrls=()=>[];
-    export const captureProgressAdmission=()=>()=>true;
+  "../lib/streamBackups": `import {streamLookup as real} from "${new URL("./streamBackups.ts",import.meta.url).href}";
+    export const streamLookup=(...args)=>{const lookup=real(...args); if(f.backup)lookup.more=f.backup;return lookup;};`,
+  "../lib/store": `export const installedUrls=()=>f.providers.map(addon=>addon.transportUrl);
+    export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
     export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
@@ -55,7 +57,7 @@ globalThis.document=document;
 // Give the real provider-order check an empty guest tab, distinct from blocked storage.
 globalThis.localStorage = new Storage();
 globalThis.sessionStorage = new Storage();
-globalThis.location={hash:"#/",href:"https://example.invalid/"};
+globalThis.location={hash:"#/",href:"https://web.vortx.tv/",origin:"https://web.vortx.tv"};
 globalThis.history={replaceState(_s,_t,url){fixture.addresses.push(url);location.hash=url;}};
 const {openDetail,closeDetail,handleDetailClick}=await import("../views/detail.ts");
 const native=await import("./nativePlayer.ts");
@@ -75,14 +77,14 @@ function element() {
 async function open(hash="#/watch/series/tt9?s=1&e=1") {
   location.hash=hash;
   const series=hash.includes("series/");
-  await openDetail(fixture.detail,[],series?"series":"movie",series?"tt9":"tt5");
+  await openDetail(fixture.detail,fixture.providers,series?"series":"movie",series?"tt9":"tt5");
   await flush();
 }
-async function setup(hash) {
+async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    metadata:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
-    progress:null,status:"playing",delayed:null,failed:false,stopped:false,pause:null});
+    metadata:null,providers:[],backup:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
   f.closePlayer = () => {
@@ -96,14 +98,25 @@ async function setup(hash) {
   globalThis.fetch=async (url,init)=>{
     f.creates.push(url);
     assert.match(String(url),/^http:\/\/127\.0\.0\.1:49152\/a{40}\/create$/);
-    assert.equal(init.method,"POST");return {ok:true};
+    assert.equal(init.method,"POST");
+    assert.equal(init.redirect,"error");
+    assert.equal(init.credentials,"omit");
+    const number = Number(f.requests.at(-1)?.split(":").at(-1)) || 1;
+    const name = f.requests.at(-1) === "tt5" ? "Film.mkv" : "Title.S01E" + String(number).padStart(2,"0") + ".mkv";
+    const file = {name,path:"Season 1/"+name,length:1000,offset:0};
+    const expected = {infoHash:torrent.infoHash,files:[{...file,path:"First/"+name},{...file,offset:1000}]};
+    const response = f.manifest ? await f.manifest(expected, init.signal) : new Response(JSON.stringify(expected));
+    if (!response.url) Object.defineProperty(response,"url",{value:String(url)});
+    return response;
   };
   globalThis.__TAURI__={core:{invoke:async(command,args)=>{
     f.commands.push(command);
+    if(command==="mpv_seek_relative")f.seek=args.seconds;
     if(command==="mpv_play")f.urls.push(args.url);
-    if(command==="server_base_url")return "http://127.0.0.1:49152";
-    if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");}
-    if(command==="mpv_status")return {state:f.status};
+    if(command==="server_base_url")return legacy ? "http://127.0.0.1:49152" :
+      {base:"http://127.0.0.1:49152",contract:1,methods:["mpv_play","mpv_stop","mpv_seek_relative","mpv_set_paused","mpv_status"]};
+    if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");return legacy ? undefined : String(f.starts.length);}
+    if(command==="mpv_status")return f.readStatus ? f.readStatus() : {state:f.status};
     if(command==="mpv_set_paused" && f.pause)await f.pause.promise;
     if(command==="mpv_stop"&&f.delayed){f.stopped=true;await f.delayed.promise;}
   }},event:{listen:async(_name,fn)=>{f.progress=fn;return()=>{if(f.progress===fn)f.progress=null;};}}};
@@ -117,18 +130,24 @@ async function press(selector='[data-action="play-best"]') {
   await handleDetailClick(button);
   await flush();
 }
-async function finish() {
-  const f=fixture;
-  f.progress({payload:{positionMs:98000,durationMs:100000}});
-  f.delayed=later();
-  f.status="idle";
+async function pollStatus() {
   const poll=[...timers.entries()].find(([,delay])=>delay===2000);
   assert.ok(poll);
   poll[0]();
   await flush();
+}
+function eof(sessionId = String(fixture.starts.length)) {
+  return { state: "idle", reason: "eof", sessionId };
+}
+async function finish() {
+  const f=fixture;
+  f.progress({payload:{sessionId:String(f.starts.length),positionMs:98000,durationMs:100000}});
+  f.delayed=later();
+  f.readStatus = () => eof();
+  await pollStatus();
   assert.ok(f.stopped);
   assert.equal(desktop.nativePlaybackOwned(),false);
-  f.status="playing";
+  f.readStatus = null;
 }
 async function complete() {
   fixture.delayed.release();
@@ -147,6 +166,215 @@ afterEach(async()=>{
 
 const unindexed = { infoHash: torrent.infoHash, name: torrent.name };
 const episodeLink = "#/watch/series/tt9?s=1&e=1&t=94";
+
+test("a pending listener cannot hold the status monitor or survive its own idle transition", async () => {
+  const f = await setup();
+  const registration = later();
+  let off = 0, done = false, report;
+  globalThis.__TAURI__.event.listen = async (_, callback) => {
+    report = callback;
+    await registration.promise;
+    return () => { off++; };
+  };
+  const opening = press().then(() => { done = true; });
+  try {
+    await flush();
+    await flush();
+    assert.ok(report);
+    assert.ok(done, "starting a file must not await the event subscription");
+    f.readStatus = () => eof();
+    await pollStatus();
+    assert.equal(desktop.nativePlaybackOwned(), false);
+    assert.equal(f.player.classList.contains("hidden"), true);
+  } finally {
+    registration.release();
+    await opening;
+    await flush();
+  }
+  assert.equal(off, 1);
+  report({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("a hung status call stays single flight and its late idle cannot finish a playing episode", async () => {
+  const f = await setup();
+  await press();
+  const delayed = later();
+  const notice = f.player.querySelector("[data-native-status]");
+  f.progress({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+  f.readStatus = () => delayed.promise;
+  await pollStatus();
+  await pollStatus();
+  await pollStatus();
+  assert.equal(f.commands.filter(command => command === "mpv_status").length, 1);
+  assert.match(notice.textContent, /status/i);
+  assert.equal(f.player.classList.contains("hidden"), false);
+  delayed.release(eof());
+  await flush();
+  assert.ok(desktop.nativePlaybackActive());
+  f.readStatus = null;
+  await pollStatus();
+  assert.equal(notice.textContent, "");
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("repeated rejected or malformed status replies show a recoverable warning without claiming completion", async () => {
+  const f = await setup();
+  await press();
+  const notice = f.player.querySelector("[data-native-status]");
+  f.progress({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+  f.readStatus = async () => { throw new Error("fixture"); };
+  await pollStatus();
+  assert.equal(notice.textContent, "");
+  await pollStatus();
+  assert.match(notice.textContent, /status/i);
+  f.readStatus = () => ({ state: "unknown" });
+  await pollStatus();
+  assert.match(notice.textContent, /status/i);
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  assert.equal(f.commands.at(-1), "mpv_set_paused");
+  f.readStatus = null;
+  await pollStatus();
+  assert.equal(notice.textContent, "");
+  f.status = "failed";
+  await pollStatus();
+  assert.match(notice.textContent, /stopped unexpectedly/);
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("the shell must confirm this file before a near-end report can finish it", async () => {
+  const f = await setup();
+  await press();
+  f.progress({ payload: { sessionId: "1", positionMs: 96000, durationMs: 100000 } });
+  assert.deepEqual(f.recorded, []);
+  for (const invalid of [eof("2"), eof(1), { state: "idle", reason: "eof" }]) {
+    f.readStatus = () => invalid;
+    await pollStatus();
+    assert.ok(desktop.nativePlaybackActive(), "an unverified end cannot close this file");
+    assert.deepEqual(f.recorded, []);
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  }
+  // Invalid status retires the old near-end evidence. A fresh report can confirm this file again.
+  f.progress({ payload: { sessionId: "1", positionMs: 99500, durationMs: 100000 } });
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, ["tt9:1:1"]);
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+});
+
+test("a pre-seek end response cannot close the new playback position", async () => {
+  const f = await setup();
+  await press();
+  const delayed = later();
+  f.progress({ payload: { sessionId: "1", positionMs: 98000, durationMs: 100000 } });
+  f.readStatus = () => delayed.promise;
+  await pollStatus();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="back10"]') });
+  await flush();
+  assert.ok(f.commands.includes("mpv_seek_relative"));
+  f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  delayed.release(eof());
+  await flush();
+  assert.ok(desktop.nativePlaybackActive());
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+});
+
+for (const reason of ["stopped", "not started", "unknown", undefined]) {
+  test("explicit shell idle " + reason + " cannot convert near-end progress to a completed episode", async () => {
+    const f = await setup();
+    await press();
+    f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+    f.readStatus = () => ({ state: "idle", reason });
+    await pollStatus();
+    assert.deepEqual(f.recorded, []);
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+    assert.equal(f.player.classList.contains("hidden"), true);
+  });
+}
+
+test("a denied event API leaves status and Back operational", async () => {
+  const f = await setup();
+  Object.defineProperty(globalThis.__TAURI__, "event", { get() { throw new Error("denied"); } });
+  await press();
+  await pollStatus();
+  assert.equal(f.commands.at(-1), "mpv_status");
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="close"]') });
+  await flush();
+  assert.equal(desktop.nativePlaybackOwned(), false);
+  assert.equal(f.player.classList.contains("hidden"), true);
+});
+
+test("a corrected position replaces near-end evidence before the stop", async () => {
+  const f = await setup();
+  await press();
+  f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  f.progress({ payload: { sessionId: "1", positionMs: 31000, durationMs: 100000 } });
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, ["tt9:1:1"]);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("an old position is insufficient when shell progress stalls but a fresh end arrives", async t => {
+  const f = await setup();
+  await press();
+  let now = 500;
+  t.mock.method(performance, "now", () => now);
+  f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  now += 30000;
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  assert.equal(f.player.classList.contains("hidden"), true);
+});
+
+test("legacy controls and time remain available without inferring completion from unbound progress", async () => {
+  const f = await setup(undefined, true);
+  await press();
+  f.progress({ payload: { positionMs: 99000, durationMs: 100000 } });
+  assert.equal(f.player.querySelector("[data-native-position]").textContent, "1:39");
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  assert.equal(f.commands.at(-1), "mpv_set_paused");
+  f.status = "idle";
+  await pollStatus();
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  assert.equal(f.player.classList.contains("hidden"), true);
+});
+
+for (const retired of ["account", "profile", "overlay", "hidden", "other file"]) {
+  test("an outstanding idle and progress cannot change a replacement " + retired, async () => {
+    const f = await setup();
+    await press();
+    const report = f.progress, delayed = later();
+    f.readStatus = () => delayed.promise;
+    await pollStatus();
+    if (retired === "account") f.account++;
+    if (retired === "profile") f.profile = { ...f.profile, nativeBinding: "changed" };
+    if (retired === "overlay") f.player.innerHTML = "<b>Replacement content</b>";
+    if (retired === "hidden") f.player.classList.add("hidden");
+    if (retired === "other file") await native.playNative(torrent, "Other file");
+    const before = f.player.innerHTML;
+    report({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+    delayed.release(eof("1"));
+    await flush();
+    assert.deepEqual(f.recorded, []);
+    assert.equal(f.player.innerHTML, before);
+    assert.ok(desktop.nativePlaybackActive());
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  });
+}
+
 for (const action of ["play-best", "play-stream", "play-variant"]) {
   test(action + " refuses a missing episode index without spending the link or touching playback", async () => {
     const f = await setup();
@@ -174,6 +402,233 @@ for (const action of ["play-best", "play-stream", "play-variant"]) {
   });
 }
 
+test("desktop verifies the selected file, rejects contradictions and never borrows a sibling or spends a link", async () => {
+  const f = await setup(episodeLink);
+  for (const change of [
+    m => { m.infoHash = "b".repeat(40); },
+    m => { m.files.pop(); },
+    m => { m.files[1].length = 0; },
+    m => { m.files[1].name = "other.mkv"; },
+    m => { m.files[1].path = "Season 2/" + m.files[1].name; },
+    ...["Title.S01E02.mkv","Title.S01E01E02.mkv","Title.S01E01-02.mkv","Title.S01E01.1x02.mkv",
+      "Title.S00E01.mkv","Title.S01E01.sample.mp4","Title.S01E01.srt","Title.S01E01.zip",
+      "Title.S01E01\u202emkv.mkv","../Title.S01E01.mkv"].map(name => m => {
+        Object.assign(m.files[1], {name, path:"Season 1/"+name});
+      }),
+  ]) {
+    f.manifest = m => { change(m); return new Response(JSON.stringify(m)); };
+    await press();
+    assert.deepEqual(f.starts, []);
+    assert.deepEqual(f.addresses, []);
+    assert.equal(f.player.classList.contains("hidden"), true);
+    assert.match(f.detail.textContent, /choose another source/i);
+    assert.equal(f.detail.querySelector('[data-action="confirm-torrent-file"]'), null);
+  }
+  f.manifest = null;
+  await press();
+  assert.deepEqual(f.starts, [94]);
+  assert.ok(f.urls[0].endsWith("/1"));
+  assert.equal(f.creates.length, 16, "one create per choice, none duplicated at launch");
+});
+
+test("an invalid episode request never reaches discovery, and an explicit cancel retires a pending check", async () => {
+  const f = await setup(episodeLink);
+  for (const file of [{...torrent,fileIdx:-1},{...torrent,infoHash:"discard/this"},{...torrent,url:direct.url}]) {
+    assert.equal(await desktop.checkEpisodeFile(file,{id:"show:1:1",season:1,episode:1}, new AbortController().signal),null);
+  }
+  assert.deepEqual(f.creates,[]);
+  const gate = later();
+  let signal;
+  f.manifest = async (m, abort) => { signal=abort; await gate.promise; return new Response(JSON.stringify(m)); };
+  const pending=press();
+  await flush();
+  await press('[data-action="cancel-torrent-file"]');
+  assert.equal(signal.aborted,true);
+  gate.release(); await pending;
+  assert.deepEqual(f.starts,[]);
+  assert.deepEqual(f.addresses,[]);
+});
+
+test("an unreadable or oversized desktop manifest is inconclusive and a newer source keeps its player", async () => {
+  const f = await setup(episodeLink);
+  for (const bad of [
+    () => new Response("{}", {status:503}),
+    () => new Response("broken"),
+    m => new Response(JSON.stringify(m)+" ".repeat(1024*1024)),
+    m => Object.defineProperty(new Response(JSON.stringify(m)),"url",{value:"https://media.invalid/"}),
+    m => new Response(JSON.stringify(m),{headers:{"Content-Length":"1048577"}}),
+  ]) {
+    f.manifest = bad;
+    await press();
+    assert.deepEqual(f.starts, []);
+    assert.deepEqual(f.addresses, []);
+  }
+  const gate = later();
+  let signal;
+  f.manifest = async (m, abort) => { signal = abort; await gate.promise; return new Response(JSON.stringify(m)); };
+  const old = press();
+  await flush();
+  assert.ok(signal);
+  f.rows = async () => rows(direct);
+  await open(episodeLink);
+  await press();
+  gate.release(); await old;
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(f.starts, []);
+  assert.equal(f.web.at(-1).options.startSeconds,94);
+  assert.equal(f.commands.includes("mpv_play"), false);
+});
+
+test("an unnumbered desktop video needs explicit confirmation of its displayed path, once, by the same viewer", async () => {
+  const f = await setup(episodeLink);
+  f.manifest = m => {
+    Object.assign(m.files[1],{name:"Bonus & Action.mkv",path:"Volume 1/Bonus & Action.mkv"});
+    return new Response(JSON.stringify(m));
+  };
+  const selector='[data-action="confirm-torrent-file"]';
+  await press();
+  assert.deepEqual(f.starts, []);
+  assert.deepEqual(f.addresses, []);
+  const old = f.detail.querySelector(selector);
+  assert.ok(old);
+  assert.match(f.detail.textContent,/Volume 1\/Bonus/);
+  assert.match(f.detail.innerHTML,/Bonus &amp; Action/);
+  f.profile.nativeBinding = "different";
+  await handleDetailClick(old);
+  assert.deepEqual(f.starts, []);
+  f.profile.nativeBinding = "a";
+  await open(episodeLink);
+  await press();
+  await handleDetailClick(old);
+  assert.deepEqual(f.starts, []);
+  const confirmed = f.detail.querySelector(selector);
+  await press(selector);
+  await handleDetailClick(confirmed);
+  assert.deepEqual(f.starts,[94]);
+  assert.equal(f.creates.length,2);
+  assert.ok(f.urls[0].endsWith("/1"));
+});
+
+for (const action of ["retry-provider", "all-backups"]) {
+  test(`a late ${action} cannot invalidate a healthy episode file confirmation`, async () => {
+    const f = await setup(episodeLink);
+    const held = later(), fault = {addonName:"B", transportUrl:"b", streams:[], issue:"HTTP 503"};
+    f.providers = ["a","b"].map(transportUrl => ({transportUrl, manifest:{name:transportUrl}}));
+    f.rows = async () => [...rows(), fault];
+    let pending = false;
+    const load = async () => { pending = true; await held.promise; return [...rows(), fault]; };
+    if (action === "all-backups") f.backup = {current:()=>true, sufficient:()=>true, load};
+    await open(episodeLink);
+    f.rows = async () => (await load()).slice(1);
+    const retry = press(`[data-action="${action}"]`);
+    await flush();
+    assert.equal(pending, true);
+    f.manifest = m => {
+      Object.assign(m.files[1], {name:"Bonus.mkv", path:"Season 1/Bonus.mkv"});
+      return new Response(JSON.stringify(m));
+    };
+    await press();
+    const confirm = '[data-action="confirm-torrent-file"]';
+    assert.ok(f.detail.querySelector(confirm));
+    held.release();
+    await retry;
+    await press(confirm);
+    assert.deepEqual(f.starts, [94]);
+    assert.equal(f.creates.length, 1);
+  });
+}
+
+test("a slow file check cannot authorize a changed file index or account", async () => {
+  const f = await setup(episodeLink);
+  const source = {...torrent};
+  f.rows = async () => rows(source);
+  await open(episodeLink);
+  for (const change of [() => {source.fileIdx = 0;}, () => {f.account++;}, () => {f.profile.nativeBinding="b";}]) {
+    f.manifest = m => { change(); return new Response(JSON.stringify(m)); };
+    await press();
+    assert.deepEqual(f.starts, []);
+    assert.deepEqual(f.addresses, []);
+  }
+});
+
+test("explicit file hints, identity and range contradictions never admit a local episode", async () => {
+  const f = await setup(episodeLink);
+  const source = {...torrent, behaviorHints:{filename:"Show.S01E02.mkv"}};
+  f.rows=async()=>rows(source);
+  await open(episodeLink);
+  await press();
+  assert.deepEqual(f.starts, []);
+  delete source.behaviorHints.filename;
+  for (const change of [
+    m => {m.files[1].fileIdx=0;},
+    m => {m.files[1].offset=-1;},
+    m => {m.files[1].offset=Number.MAX_SAFE_INTEGER;},
+    m => {m.files[1].path=null;},
+    m => {m.files[1].name="Title.S01E01junk.mkv";m.files[1].path=m.files[1].name;},
+  ]) {
+    f.manifest = m => { change(m); return new Response(JSON.stringify(m)); };
+    await press();
+    assert.deepEqual(f.starts, []);
+  }
+  f.manifest = m => new Response(JSON.stringify(m),{status:206});
+  await press();
+  assert.deepEqual(f.starts, []);
+  f.manifest = m => {
+    const name = "Title.1x01v2.1080p.10bit.mkv";
+    Object.assign(m.files[1], {name,path:"Season 1/"+name});
+    return new Response(JSON.stringify(m));
+  };
+  await press();
+  assert.deepEqual(f.starts, [94]);
+});
+
+test("a listing cannot switch transports during a manifest check or contradict the selected episode", async () => {
+  const f = await setup(episodeLink);
+  const source = {...torrent};
+  f.rows = async () => rows(source);
+  await open(episodeLink);
+  for (const field of ["url", "ytId", "externalUrl"]) {
+    f.manifest = m => { source[field] = direct.url; return new Response(JSON.stringify(m)); };
+    await press();
+    delete source[field];
+    assert.deepEqual(f.web,[]);
+    assert.deepEqual(f.starts,[]);
+  }
+  f.manifest = null;
+  source.title = "Title.S04E16.mkv";
+  await press();
+  assert.deepEqual(f.starts,[]);
+  delete source.title;
+  for (const change of [
+    m => {m.files[0].index = 1;},
+    m => {m.files[1].path = "C:/Season 1/" + m.files[1].name;},
+    ...[",02", "–02", "+E０２", "~02", "+E٠٢"].map(extra => m => {
+      m.files[1].path = m.files[1].name = "Title.S01E01"+extra+".mkv";
+    }),
+  ]) {
+    f.manifest = m => {change(m); return new Response(JSON.stringify(m));};
+    await press();
+    assert.deepEqual(f.starts,[]);
+    assert.equal(f.detail.querySelector('[data-action="confirm-torrent-file"]'), null);
+  }
+  assert.deepEqual(f.addresses,[]);
+});
+
+test("a superseded edition cannot start after waiting for a queued native stop", async () => {
+  const f = await setup(episodeLink);
+  const source = {...torrent};
+  f.rows = async () => rows(source);
+  await open(episodeLink);
+  f.delayed = later();
+  const pending = press();
+  await flush();
+  assert.equal(f.stopped,true);
+  source.fileIdx = 0;
+  f.delayed.release();
+  await pending;
+  assert.deepEqual(f.starts,[]);
+});
+
 test("the native overlay rejects ambiguous files without changing current progress or Next", async () => {
   const f = await setup();
   await press();
@@ -190,7 +645,7 @@ test("the native overlay rejects ambiguous files without changing current progre
   assert.equal(f.player.onclick, next);
   assert.deepEqual(f.commands, commands);
   assert.equal(f.creates.length, 1);
-  progress({ payload: { positionMs: 10000, durationMs: 100000 } });
+  progress({ payload: { sessionId: "1", positionMs: 10000, durationMs: 100000 } });
   assert.deepEqual(f.recorded, ["tt9:1:1"]);
   next({ target: f.player.querySelector('[data-native-action="next"]') });
   await flush();
@@ -215,7 +670,7 @@ for (const active of ["native", "web"]) {
     assert.equal(f.player.innerHTML, old);
     if (active === "web") f.web[0].options.onNextEpisode();
     else {
-      progress({ payload: { positionMs: 10000, durationMs: 100000 } });
+      progress({ payload: { sessionId: "1", positionMs: 10000, durationMs: 100000 } });
       assert.deepEqual(f.recorded, ["tt9:1:1"]);
       f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
     }
@@ -236,6 +691,11 @@ test("an unresolved next listing preserves the episode link for a later explicit
   assert.deepEqual(f.starts, [75]);
   assert.deepEqual(f.addresses, []);
   assert.match(f.detail.textContent, /choose another source/i);
+  f.manifest = m => {
+    const file = m.files[1];
+    m.files = Array.from({length:8}, (_, i) => ({...file,path:"Part "+i+"/"+file.name,offset:1000*i}));
+    return new Response(JSON.stringify(m));
+  };
   source.fileIdx = 7;
   await press('[data-action="play-stream"]');
   assert.deepEqual(f.starts, [75, 99]);
@@ -284,7 +744,7 @@ for (const ended of [false, true]) {
   });
 }
 
-test("only an identified standalone movie may default to zero and a direct URL stays in the webview", async () => {
+test("only an identified standalone movie can resolve a sole video and a direct URL stays in the webview", async () => {
   const f = await setup();
   f.rows = async () => rows(unindexed);
   for (const [route, type, id] of [["series", "series", "tt9"], ["movie", "series", "tt5"],
@@ -299,6 +759,7 @@ test("only an identified standalone movie may default to zero and a direct URL s
     assert.deepEqual(f.starts, []);
   }
   f.metadata = null;
+  f.manifest = () => Response.json(filmFiles("Film.mkv"));
   await open("#/watch/movie/tt5?t=6");
   await press();
   assert.deepEqual(f.starts, [6]);
@@ -435,6 +896,50 @@ test("a raw torrent cannot follow a direct source automatically",async()=>{
   assert.equal(f.web.length,1);
 });
 
+test("the native controller targets only the started, admitted session and its supported actions", async () => {
+  const f = await setup();
+  assert.equal(native.nativeGamepadTarget(), null);
+  await press();
+  const handle = native.nativeGamepadTarget();
+  assert.equal(typeof handle, "function");
+  assert.equal(handle({action:"select"}), true);
+  assert.equal(document.activeElement.dataset.nativeAction, "pause");
+  assert.equal(handle({action:"moveRight"}), true);
+  assert.equal(document.activeElement.dataset.nativeAction, "fwd10");
+  assert.equal(handle({action:"playPause"}), true);
+  assert.equal(f.commands.at(-1), "mpv_set_paused");
+  assert.equal(handle({action:"seekBack", multiplier:3, repeat:true}), true);
+  assert.equal(f.seek, -30);
+  const commands = f.commands.slice();
+  for (const action of ["tracks","previous","sources","info"]) assert.equal(handle({action}), false);
+  assert.equal(handle({action:"playPause",repeat:true}), false);
+  assert.equal(handle({action:"seekForward",multiplier:Infinity}), false);
+  f.profile.nativeBinding = "another";
+  assert.equal(handle({action:"playPause"}), false);
+  f.profile.nativeBinding = "a";
+  f.account++;
+  assert.equal(handle({action:"playPause"}), false);
+  assert.deepEqual(f.commands, commands);
+  await native.closeNative();
+  assert.equal(native.nativeGamepadTarget(), null);
+  assert.equal(handle({action:"playPause"}), false);
+});
+
+test("native controller Next consumes one episode request and a failed start exposes no target", async () => {
+  const f = await setup();
+  f.failed = true;
+  await press();
+  assert.equal(native.nativeGamepadTarget(), null);
+  f.failed = false;
+  await press();
+  const handle = native.nativeGamepadTarget();
+  assert.equal(handle({action:"next"}), true);
+  assert.equal(handle({action:"next"}), false);
+  await flush(); await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1","tt9:1:2"]);
+  assert.deepEqual(f.starts, [75,75], "Next opens source choices without launching an unverified torrent");
+});
+
 test("the current manual Next still advances exactly one episode",async()=>{
   const f=await setup();await press();
   f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
@@ -443,6 +948,136 @@ test("the current manual Next still advances exactly one episode",async()=>{
   assert.deepEqual(f.starts, [75], "no unverified torrent opens automatically");
   await press('[data-action="play-stream"]');
   assert.deepEqual(f.starts,[75,75]);
+});
+
+for (const [loss, action] of [
+  ["markup", "keyboard"], ["markup", "escape"], ["markup", "next"], ["markup", "pause"],
+  ["markup", "close"], ["markup", "seek"], ["markup", "gamepad"], ["hidden", "next"],
+  ["bridge", "keyboard"], ["bridge", "next"], ["profile", "next"], ["profile", "pause"],
+]) {
+  test("retired native input stays inert after losing " + loss + " for " + action, async () => {
+    const f = await setup();
+    await press();
+    const click = f.player.onclick;
+    const handle = native.nativeGamepadTarget();
+    const target = f.player.querySelector('[data-native-action="' + action + '"]');
+    if (action === "seek") document.body.dispatchEvent(keydown("l", { code: "KeyL" }));
+    if (loss === "markup") f.player.innerHTML = f.player.innerHTML;
+    if (loss === "hidden") f.player.classList.add("hidden");
+    if (loss === "bridge") globalThis.__TAURI__.core.invoke = async () => {};
+    if (loss === "profile") f.profile.nativeBinding = "changed";
+    await pollStatus();
+    const html = f.player.innerHTML, commands = f.commands.slice();
+    let event;
+    if (action === "keyboard") event = keydown("n", { code: "KeyN" });
+    if (action === "escape") event = keydown("Escape");
+    if (action === "seek") event = new FakeEvent("keyup", { key: "l", code: "KeyL", bubbles: true });
+    if (event) document.body.dispatchEvent(event);
+    else if (action === "gamepad") assert.equal(handle({ action: "next" }), false);
+    else click({ target });
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+    assert.deepEqual(f.commands, commands);
+    assert.equal(f.player.innerHTML, html);
+    assert.ok(!event?.defaultPrevented);
+  });
+}
+
+for (const loss of ["bridge", "markup", "stopped"]) {
+  test("a pending native Next cannot publish after losing " + loss, async () => {
+    const f = await setup();
+    await press();
+    const lookup = later();
+    f.rows = () => lookup.promise;
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+    if (loss === "bridge") globalThis.__TAURI__.core.invoke = async () => {};
+    if (loss === "markup") f.player.innerHTML = "<b>Replacement</b>";
+    if (loss === "stopped") {
+      f.readStatus = () => ({ state: "idle", reason: "stopped" });
+      await pollStatus();
+    }
+    // A browser-playable row remains visible even if the torrent bridge disappears.
+    lookup.release(rows(direct));
+    await flush();
+    await flush();
+    assert.equal(f.detail.querySelector('[data-action="play-stream"]'), null);
+  });
+}
+
+for (const loss of ["bridge", "markup"]) {
+  test("a natural native stop cannot pass Next to a replacement " + loss, async () => {
+    const f = await setup();
+    await press();
+    await finish();
+    if (loss === "bridge") globalThis.__TAURI__.core.invoke = async () => {};
+    if (loss === "markup") f.player.innerHTML = "<b>Replacement</b>";
+    await complete();
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  });
+}
+
+test("a pending pause cannot relabel new controls under the same native host", async () => {
+  const f = await setup();
+  await press();
+  f.pause = later();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  f.player.innerHTML = '<button data-native-action="pause">Replacement</button><p data-native-status></p>';
+  f.pause.release();
+  await flush();
+  assert.equal(f.player.querySelector("button").textContent, "Replacement");
+});
+
+for (const loss of ["playing", "failed"]) {
+  test("an old Back cannot stop a second native file after " + loss, async () => {
+    const f = await setup();
+    await press();
+    if (loss === "failed") {
+      f.status = "failed";
+      await pollStatus();
+    }
+    const click = f.player.onclick, target = f.player.querySelector('[data-native-action="close"]');
+    assert.equal(await desktop.playTorrent(torrent), true);
+    const commands = f.commands.slice();
+    document.body.dispatchEvent(keydown("Escape"));
+    click({ target });
+    await flush();
+    assert.deepEqual(f.commands, commands);
+    assert.ok(desktop.nativePlaybackActive());
+  });
+}
+
+test("Back still dismisses an overlay when its native bridge disappears", async () => {
+  const f = await setup();
+  await press();
+  delete globalThis.__TAURI__;
+  await pollStatus();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="close"]') });
+  await flush();
+  assert.ok(f.player.classList.contains("hidden"));
+});
+
+test("desktop EOF and late Next during stop and lookup request one episode", async () => {
+  const f = await setup();
+  await press();
+  const next = f.player.onclick, target = f.player.querySelector('[data-native-action="next"]');
+  const lookup = later();
+  f.rows = () => lookup.promise;
+  await finish();
+  next({ target });
+  await complete();
+  next({ target });
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  lookup.release(rows());
+  await flush();
+  await flush();
+  await press('[data-action="play-stream"]');
+  next({ target });
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  assert.deepEqual(f.starts, [75, 75]);
 });
 
 for (const action of ["finish", "close", "replace"]) {
@@ -496,6 +1131,9 @@ test("a failed native start cannot claim Next",async()=>{
   f.player.onclick?.({target:f.player.querySelector('[data-native-action="next"]')});
   await flush();
   assert.deepEqual(f.requests,["tt9:1:1"]);
+  f.player.onclick({target:f.player.querySelector('[data-native-action="close"]')});
+  await flush();
+  assert.ok(f.player.classList.contains("hidden"), "Back still closes the failed start");
 });
 
 test("an HTTP play with no first frame cannot roll into a raw torrent", async () => {
@@ -638,3 +1276,461 @@ for (const input of ["desktop", "TV"]) {
     assert.deepEqual(f.starts, [75, 75], "a fresh press can choose that source");
   });
 }
+
+const filmLink = "#/watch/movie/tt5?t=6";
+const filmChoice = '[data-action="choose-movie-file"]';
+const filmFiles = (...names) => ({infoHash:torrent.infoHash,files:names.map((name,i)=>({
+  path:"Title/"+name,name,length:1000,offset:i*1000,
+}))});
+async function filmSource(...names) {
+  const f = await setup();
+  const row = {...unindexed};
+  f.rows = async () => rows(row);
+  const files = filmFiles(...names);
+  f.manifest = () => Response.json(files);
+  await open(filmLink);
+  assert.deepEqual(f.creates, [], "browsing never prepares a torrent");
+  return {f, files, row};
+}
+
+test("episode packs keep the selected edition through 100 file orders, even under sample-labelled folders", async () => {
+  const f = await setup(episodeLink);
+  const video = {id:"tt9:1:2", season:1, episode:2};
+  const signal = new AbortController().signal;
+  const target = "The.Sampler.S01E02.resampled.mkv", alternate = "Show.S01E02.720p.mkv";
+  const permutations = new Set();
+  for (let i = 0; i < 100; i++) {
+    const choices = [target, alternate, "Show.S01E02.SampleClip.mkv", "Show.S01E03.mkv", "Cover.png"];
+    const order = [];
+    let rank = i * 53 % 120;
+    while (choices.length) {
+      const n = choices.length;
+      order.push(...choices.splice(rank % n, 1));
+      rank = Math.floor(rank / n);
+    }
+    permutations.add(order.join("/"));
+    const pack = filmFiles(...order);
+    for (const [index, row] of pack.files.entries()) {
+      row.index = index;
+      row.path = (i % 2 ? "Sample Pack" : "sample") + "/Season 1/" + row.name;
+    }
+    f.manifest = () => Response.json(pack);
+    const selected = {...torrent, fileIdx:order.indexOf(target)};
+    const proof = await desktop.checkEpisodeFile(selected, video, signal, "Sample Pack/" + target);
+    assert.equal(proof?.index, selected.fileIdx);
+    assert.equal(proof.path, pack.files[selected.fileIdx].path);
+    assert.equal(proof.needsChoice, false);
+    assert.equal(proof.permits(selected, video.id), true);
+    assert.equal(proof.permits({...selected,fileIdx:order.indexOf(alternate)}, video.id), false);
+    assert.equal(await desktop.checkEpisodeFile(selected, video, signal, alternate), null);
+  }
+  assert.equal(permutations.size,100);
+  assert.deepEqual(f.starts, []);
+});
+
+test("movie and episode manifests enforce independent byte and file limits before selection", async () => {
+  const f = await setup(episodeLink);
+  const signal = new AbortController().signal;
+  const video = {id:"tt9:1:1",season:1,episode:1}, movie = {type:"movie",id:"tt5"};
+  for (const delta of [-1, 0, 1]) {
+    for (const kind of ["episode", "confirm", "movie", "indexed movie"]) {
+      const episode = kind === "episode" || kind === "confirm";
+      const name = kind === "episode" ? "S01E01.mkv" : "Feature.mkv";
+      const source = kind === "movie" ? unindexed : torrent;
+      const check = async () => episode
+        ? desktop.checkEpisodeFile(source, video, signal)
+        : (await desktop.checkMovieFiles(source, movie, signal))[0];
+      const files = filmFiles("cover.jpg",name);
+      files.files.length = 4096 + delta;
+      files.files.fill({name:"readme.txt",length:1},2);
+      f.manifest = () => Response.json(files);
+      const count = await check();
+      assert.equal(count?.index, delta > 0 ? undefined : 1, kind+" file count "+delta);
+      if (count) assert.equal(count.needsChoice, kind === "confirm");
+      const head = JSON.stringify({...filmFiles("cover.jpg",name),note:"é"});
+      const padded = head + " ".repeat(1024 * 1024 + delta - Buffer.byteLength(head));
+      f.manifest = () => new Response(padded);
+      assert.equal((await check())?.index, delta > 0 ? undefined : 1, kind+" UTF-8 bytes "+delta);
+    }
+  }
+  assert.deepEqual(f.urls, []);
+});
+
+test("an impossible file index is refused before either manifest request", async () => {
+  const f = await setup();
+  const signal = new AbortController().signal;
+  for (const fileIdx of [4096, 0xffff_ffff]) {
+    const file = {...torrent,fileIdx};
+    assert.equal(await desktop.checkEpisodeFile(file,{id:"tt9:1:1",season:1,episode:1},signal),null);
+    assert.deepEqual(await desktop.checkMovieFiles(file,{type:"movie",id:"tt5"},signal),[]);
+  }
+  assert.deepEqual(f.creates,[]);
+});
+
+for (const kind of ["episode", "movie", "indexed movie"]) {
+  test(kind+" excludes sample basenames before confirmation, launch or link consumption", async () => {
+    const f = await setup();
+    const source = kind === "movie" ? {...unindexed} : {...torrent};
+    f.rows = async () => rows(source);
+    const episode = kind === "episode";
+    await open(episode ? episodeLink : filmLink);
+    const stem = episode ? "Show.S01E01" : "Movie";
+    const samples = ["sample12", "01sample", "Samples", "SampleClip", "sample720p", "Ｓａｍｐｌｅ０１", "sampleNN",
+      "SampleClip01", "4KSample", "Sample4K"];
+    for (const token of samples) {
+      const pack = filmFiles(kind === "movie" ? "Cover.jpg" : stem+".mkv", stem+"."+token+".mkv");
+      f.manifest = () => Response.json(pack);
+      await press();
+      assert.deepEqual(f.starts, [],token);
+      assert.deepEqual(f.addresses, [],token);
+      assert.equal(f.detail.querySelector(filmChoice), null);
+      assert.equal(f.detail.querySelector('[data-action="confirm-torrent-file"]'),null);
+    }
+    const clean = filmFiles("Cover.jpg",stem+".The.Sampler.resampled.mkv");
+    clean.files[1].path = "Sample Pack/"+clean.files[1].name;
+    f.manifest = () => Response.json(clean);
+    await press();
+    assert.deepEqual(f.starts, [episode ? 94 : 6]);
+    assert.equal(f.creates.length, samples.length + 1);
+    assert.ok(f.urls[0].endsWith("/1"));
+  });
+}
+
+test("a sample joined to episode digits or resolution never becomes a playable edition", async () => {
+  const f = await setup();
+  const signal = new AbortController().signal;
+  const video = {id:"tt9:1:2",season:1,episode:2}, movie = {type:"movie",id:"tt5"};
+  const file = name => { f.manifest = () => Response.json(filmFiles("Cover.jpg", name)); };
+  const admitted = [];
+  for (const name of ["Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv",
+    "Show.WEB.1080pSample.S01E02.mkv", "Show.S01E02.Cut2Sample.mkv",
+    "Show.4KSample.S01E02.mkv", "Show.Sample4K.S01E02.mkv", "Show.SampleClip01.S01E02.mkv"]) {
+    file(name);
+    if (await desktop.checkEpisodeFile(torrent,video,signal)) admitted.push(name);
+  }
+  for (const name of ["Movie.Cut2Sample.mkv", "Movie.1080pSample.mkv", "Film.4KSample.mkv",
+    "Film.Sample4K.mkv", "Film.SampleClip01.mkv"]) {
+    file(name);
+    for (const source of [torrent,unindexed]) {
+      if ((await desktop.checkMovieFiles(source,movie,signal)).length) admitted.push(name);
+    }
+  }
+  assert.deepEqual(admitted,[]);
+  file("Show.1080pSampler.4KSampler.resampled.S01E02.mkv");
+  assert.equal((await desktop.checkEpisodeFile(torrent,video,signal))?.needsChoice,false);
+  file("Movie.Cut2Sampler.resampled.mkv");
+  assert.equal((await desktop.checkMovieFiles(torrent,movie,signal))[0]?.needsChoice,false);
+});
+
+test("episode selection validates each positional entry, keeping artwork, zero bytes and Unicode filenames", async () => {
+  const f = await setup();
+  const signal = new AbortController().signal;
+  const video = {id:"tt9:1:2",season:1,episode:2};
+  const check = async (files,fileIdx = 1) => {
+    f.manifest = () => Response.json({infoHash:torrent.infoHash,files});
+    return desktop.checkEpisodeFile({...torrent,fileIdx},video,signal);
+  };
+  const film = {name:"Show.S01E02.mkv",length:1};
+  const artwork = {name:"Cover.jpg",path:"📀/Cover.jpg",offset:0,length:1024};
+  const empty = {name:"README",path:"📀/README",offset:1024,length:0};
+  const episode = {name:"Show.🎥.S01E02.mkv",path:"📀/Show.🎥.S01E02.mkv",offset:1024,length:1024};
+  const selected = await check([artwork,empty,episode],2);
+  assert.equal(selected?.index,2);
+  assert.equal(selected.path,episode.path);
+  assert.equal(selected.needsChoice,false);
+  assert.equal((await check([{name:"Cover.jpg",length:0},film]))?.index,1);
+  const admitted = [];
+  for (const [reason,files] of [
+    ["null sibling",[null,film]], ["array sibling",[[],film]], ["missing name",[{length:1},film]],
+    ["invalid offset",[{...artwork,offset:-1},film]], ["invalid length",[{...artwork,length:1.5},film]],
+    ["overlarge range",[{...artwork,offset:Number.MAX_SAFE_INTEGER},film]],
+    ["mismatched sibling",[{...artwork,path:"Other.jpg"},film]], ["malformed path",[artwork,film,{...empty,path:"../README"}]],
+    ["broken sibling",[{name:"\ud800.jpg",length:1},film]], ["broken filename",[artwork,{...film,name:"\udc00.S01E02.mkv"}]],
+    ["broken folder",[artwork,{...film,path:"\ud800/"+film.name}]],
+  ]) {
+    if (await check(files)) admitted.push(reason);
+  }
+  assert.deepEqual(admitted,[]);
+});
+
+test("an indexed film checks the precise slot before changing playback, never substituting a sibling", async () => {
+  const {f,row,files} = await filmSource("Other.mkv","Feature.mkv");
+  row.fileIdx = 1;
+  for (const invalid of [
+    () => Response.json({...files,infoHash:"b".repeat(40)}),
+    () => Response.json(filmFiles("Feature.mkv")),
+    () => Response.json(filmFiles("Feature.mkv", "notes.txt")),
+    () => Response.json({...files,files:[{...files.files[0],fileIdx:1},files.files[1]]}),
+    () => Response.json(files,{status:206}),
+  ]) {
+    f.manifest = invalid;
+    await press();
+    assert.deepEqual(f.urls,[]);
+    assert.deepEqual(f.addresses,[]);
+    assert.equal(f.detail.querySelector(filmChoice),null);
+  }
+  f.manifest = () => Response.json(files);
+  row.behaviorHints = {filename:"Other.mkv"};
+  await press();
+  assert.equal(f.detail.querySelector(filmChoice),null);
+  assert.deepEqual(f.addresses,[]);
+  delete row.behaviorHints;
+  row.title = "Other.mkv\n1080p";
+  await press();
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+  delete row.title;
+  const gate = later();
+  f.manifest = async () => { await gate.promise; return Response.json(files); };
+  const pending = press();
+  await flush();
+  row.fileIdx = 0;
+  gate.release();
+  await pending;
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+  const before = f.creates.length;
+  await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,before+1);
+  assert.ok(f.urls[0].endsWith("/0"));
+});
+
+test("a local movie uses its sole full video at the original index with one create and one resume", async () => {
+  const {f} = await filmSource("sample.mkv", "movie.srt", "Film.1080p.mkv", "Title.Trailer.mp4");
+  await press();
+  assert.deepEqual(f.urls.map(url=>url.split("/").pop()),["2"]);
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,1);
+  assert.equal(f.detail.querySelector(filmChoice),null);
+});
+
+test("movie editions keep their original indices and require a deliberate current choice", async () => {
+  const {f,row} = await filmSource("Movie.720p.mp4", "Preview.MKV", "Other & <cut>.mkv");
+  await press();
+  const choices=f.detail.querySelectorAll(filmChoice);
+  assert.equal(choices.length,2);
+  assert.match(f.detail.innerHTML,/Other &amp; &lt;cut&gt;/);
+  assert.doesNotMatch(f.detail.textContent,/Preview\.MKV|Title\//);
+  assert.deepEqual(f.addresses,[]);
+  assert.deepEqual(f.starts,[]);
+  await handleDetailClick(choices[1]);
+  await handleDetailClick(choices[0]);
+  assert.deepEqual(f.urls.map(url=>url.split("/").pop()),["2"]);
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,1);
+  assert.equal("fileIdx" in row,false);
+});
+
+test("an unverified film never guesses zero or spends the viewer's time, and can be retried",async()=>{
+  const {f}=await filmSource("sample.mov");
+  for (const bad of [
+    () => new Response("no", {status:503}), () => new Response("broken"),
+    () => Response.json(filmFiles("Sample.MKV","Extras/bonus.mp4","movie.srt")),
+    () => Response.json(filmFiles("movie.srt")), () => Response.json(filmFiles("trailer-2.mp4")),
+    () => Response.json({...filmFiles("Film.mkv"),infoHash:"b".repeat(40)}),
+    ...[ {index:2},{fileIdx:"0"},{length:0},{length:0.1},{offset:-1},{path:"../Film.mkv"},
+         {path:"other.mkv"},{path:"\u202e/Film.mkv"} ].map(change=>()=>{
+      const m=filmFiles("Film.mkv"); Object.assign(m.files[0], change); return Response.json(m);
+    }),
+  ]) {
+    f.manifest=bad;
+    await press();
+    assert.deepEqual(f.urls,[]);
+    assert.deepEqual(f.addresses,[]);
+    assert.equal(f.detail.querySelector(filmChoice),null);
+  }
+  f.manifest=()=>Response.json(filmFiles("Film.mkv"));
+  await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.ok(f.urls[0].endsWith("/0"));
+});
+
+test("a dedicated sample directory alone cannot launch an unindexed movie", async()=>{
+  const {f,files}=await filmSource("Film.mkv");
+  files.files[0].path="sample/Film.mkv";
+  await press();
+  assert.deepEqual(f.starts,[]);
+  assert.deepEqual(f.addresses,[]);
+  await press(filmChoice);
+  assert.deepEqual(f.starts,[6]);
+  assert.ok(f.urls[0].endsWith("/0"));
+});
+
+test("display counts do not make an indexed film change resolution", async()=>{
+  const {f,row}=await filmSource("Cover.jpg","Film.1080p.mp4");
+  row.fileIdx=1;
+  const check = async fields => {
+    const source = {...row,...fields};
+    const [choice] = await desktop.checkMovieFiles(source,{type:"movie",id:"tt5"},new AbortController().signal);
+    assert.equal(choice?.index,1);
+    return choice.needsChoice;
+  };
+  for (const name of ["Film 1080p 👤 2160", "Film 1080p Seeds: 2160", "Seeders 2160",
+    "Film 1080p Peers: 1440", "Film 1080p Leechers 720", "Film 1080p Seeds\n2160",
+    "Film 1080p 👤️:\r\n2160", "Film 1080p 2160 peers", "Film 1080p 1440 leechers",
+    "Film 1080p 2160 seeders 7 peers", "Film 1080p 2160 MiB", "Film 1080p 720.5 GiB",
+    "Film 1080p 720 KB", "Film 1080p 2160 KiB", "Film 1080p 1440 TB", "Film 1080p 720 TiB",
+    "Film 1080p 1440 × 1080", "Film 1080p 2160 x 1080p"]) {
+    assert.equal(await check({name}),false,name);
+  }
+  for (const fields of [
+    {name:"Film 720p Seeders 1080"}, {name:"Film 2160p 👤 1080"},
+    {name:"Film 1080p Seeds: 2160p"}, {name:"Film 1080p 👤 2160x720"},
+    {name:"Film 1080p 👤️ 2160p"}, {name:"Film 1080p 720p 2160 MiB"},
+    {name:"Film 1080p 👤️ 2160 x 720"}, {name:"Film 1080p 720 Seeds: 120"},
+    {name:"Film 1080p 2160",title:"MiB"}, {name:"Film 1080p Seeds:",title:"2160"}, {title:"Film 1080p Seeds 123",description:"720p"},
+    {name:"Film 1080p Seeds: 2160",behaviorHints:{filename:"720p/Film.1080p.mp4"}},
+  ]) {
+    assert.equal(await check(fields),true,JSON.stringify(fields));
+  }
+  row.name="Film 1080p 👤️ 2160 | 1440 MiB";
+  const before=f.creates.length;
+  await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,before+1);
+  assert.equal(f.detail.querySelector(filmChoice),null);
+});
+
+test("movie files keep height conflicts even when their paths resemble display fields", async () => {
+  const {files, row} = await filmSource("Film.1080p.mkv");
+  const source = {...row, name:"Film 1080p",fileIdx:0};
+  const signal = new AbortController().signal;
+  const check = async folder => {
+    files.files[0].path = folder + "/" + files.files[0].name;
+    const [choice] = await desktop.checkMovieFiles(source,{type:"movie",id:"tt5"},signal);
+    return [choice?.quality,choice?.needsChoice];
+  };
+  assert.deepEqual(await check("Seeds 2160"), ["2160p / 1080p",true]);
+  assert.deepEqual(await check("Film 2160p 720 MB"), ["2160p / 1080p",true]);
+  assert.deepEqual(await check("Film 2160 MB"), ["1080p",false]);
+  assert.deepEqual(await check("Film 720 MiB"), ["1080p",false]);
+  assert.deepEqual(await check("Film 2160 × 1080"), ["1080p",false]);
+  assert.deepEqual(await check("Film 720 x 404"), ["404p / 1080p",true]);
+  assert.deepEqual(await check("Film 1080 x264"), ["1080p",false]);
+  assert.deepEqual(await check("Film 1080 x265"), ["1080p",false]);
+});
+
+test("an indexed film with a different non-standard height still needs confirmation", async () => {
+  const {f, row} = await filmSource("Film.720 × 404.mkv");
+  row.name = "Film 1080p";
+  row.fileIdx = 0;
+  await press();
+  assert.deepEqual(f.starts, []);
+  assert.deepEqual(f.addresses, []);
+  assert.ok(f.detail.querySelector(filmChoice));
+  await press(filmChoice);
+  assert.deepEqual(f.starts, [6]);
+});
+
+test("an apparent quality change needs a choice even for a single movie file", async()=>{
+  const {f}=await filmSource("Title.720p.mkv");
+  await press();
+  assert.deepEqual(f.starts,[]);
+  await press(filmChoice);
+  assert.deepEqual(f.starts,[6]);
+});
+
+test("movie file grants do not cross viewer, selected row, listing or cancel boundaries",async()=>{
+  const {f,row}=await filmSource("Film.mkv","Film.mp4");
+  await press();
+  const dismissed=f.detail.querySelector(filmChoice);
+  assert.ok(dismissed);
+  await press('[data-action="cancel-torrent-file"]');
+  await handleDetailClick(dismissed);
+  await press();
+  const first=f.detail.querySelector(filmChoice);
+  await open(filmLink);
+  await handleDetailClick(first);
+  await press();
+  row.fileIdx=0;
+  await press(filmChoice);
+  delete row.fileIdx;
+  await press();
+  f.profile.nativeBinding="B";
+  await press(filmChoice);
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+});
+
+test("a late movie manifest cannot replace the player, a changed source or an explicit zero",async()=>{
+  const {f,row,files}=await filmSource("trailer.mp4","Feature.mkv");
+  const gate=later();
+  f.manifest=async()=>{await gate.promise;return Response.json(files);};
+  const pending=press();
+  await flush();
+  row.fileIdx=0;
+  gate.release();
+  await pending;
+  assert.deepEqual(f.urls,[]);
+  await press();
+  assert.equal(f.creates.length,2);
+  assert.ok(f.urls[0].endsWith("/0"));
+  const count=f.commands.length;
+  await native.playNative(unindexed,"Missing",{item:{id:"film",type:"movie"}});
+  assert.equal(f.commands.length,count);
+});
+
+test("a movie file grant expires while waiting for the native queue and never defaults on a partial response",async()=>{
+  const {f,files,row}=await filmSource("Sample.avi","Film.1080p.mkv");
+  f.manifest=()=>Response.json(files,{headers:{"Content-Range":"bytes 0-256/1000"}});
+  await press();
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+  f.manifest=()=>Response.json(files);
+  f.delayed=later();
+  const pending=press();
+  await flush();
+  assert.equal(f.stopped,true);
+  row.infoHash="b".repeat(40);
+  f.delayed.release();
+  await pending;
+  assert.deepEqual(f.urls,[]);
+});
+
+for (const [directory, declared] of [
+  ["Archive/720p", undefined], ["Archive/1280×720", "1920x1080/Film.mkv"], ["Archive", "720p/Film.mkv"],
+]) {
+  test("a movie file cannot conceal contrary quality in a folder or filename " + directory, async()=>{
+    const {f,files,row}=await filmSource("Film.mkv");
+    files.files[0].path=directory+"/Film.mkv";
+    if(declared) row.behaviorHints={filename:declared};
+    await press();
+    assert.deepEqual(f.starts,[]);
+    assert.deepEqual(f.addresses,[]);
+    assert.doesNotMatch(f.detail.textContent,/Archive/);
+    if(directory !== "Archive") assert.match(f.detail.querySelector(filmChoice).textContent,/720p/);
+    await press(filmChoice);
+    assert.deepEqual(f.starts,[6]);
+    assert.equal(f.creates.length,1);
+  });
+}
+
+test("movie presentation counts preserve 3D releases while excluding episodes", async () => {
+  const {f}=await filmSource("Series.2x04E05.mkv", "Film.2x3D.mkv", "Series.Season.2.Episode.3.mkv");
+  await press();
+  assert.deepEqual(f.urls.map(url=>url.split("/").pop()), ["1"]);
+  assert.equal(f.creates.length,1);
+});
+
+for (const [tag, quality] of [["2x4K.WEB", "2160p"], ["2x720p", "720p"]]) {
+  test("a competing movie presentation " + tag + " requires a choice", async () => {
+    const {f}=await filmSource("Feature."+tag+".mkv");
+    await press();
+    assert.deepEqual(f.starts, []);
+    assert.ok(f.detail.querySelector(filmChoice)?.textContent.includes(quality));
+    await press(filmChoice);
+    assert.deepEqual(f.starts, [6]);
+    assert.equal(f.creates.length, 1);
+  });
+}
+
+test("even null archive keys preclude a native file and any torrent command", async () => {
+  const f=await setup(), before=f.commands.slice();
+  for(const key of ["rarUrls","zipUrls","7zipUrls","tgzUrls","tarUrls"]) {
+    const row={...torrent,[key]:null};
+    assert.equal(desktop.torrentFile(row),null);
+    assert.equal(await desktop.playTorrent(row),false);
+  }
+  assert.deepEqual(f.commands,before);
+});

@@ -32,3 +32,8 @@ object VortXElevation {
 /// elevation (DESIGN-SYSTEM.md §7 anti-pattern) — this is the one sanctioned path to "lifted."
 fun Modifier.vortxShadow(spec: VortXElevationSpec, shape: Shape = RoundedCornerShape(VortXRadius.card)): Modifier =
     this.shadow(elevation = spec.elevation, shape = shape, ambientColor = spec.color, spotColor = spec.color)
+
+/** TV Material scales the focused control outside its layout bounds. Keep the shadow layer unclipped. */
+internal fun Modifier.vortxControlLift(shape: Shape): Modifier =
+    shadow(VortXGlass.Shadow.disc.elevation, shape, clip = false,
+        ambientColor = Color.Transparent, spotColor = VortXGlass.Shadow.disc.color)

@@ -1,6 +1,7 @@
 package com.vortx.android.mediaserver
 
 import com.vortx.android.engine.OHJson
+import com.vortx.android.integrations.ProviderSubmissionReceipt
 import com.vortx.android.model.PlaybackContext
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -28,12 +29,14 @@ internal fun JSONObject.hasProgressProvider(title: String): Boolean {
 
 /** A preview, never a watch-history mutation or a timestamp-based precedence decision. */
 internal class JellyfinProgress(val watched: Boolean, val positionMs: Long, val lastPlayed: Instant?,
-                               val exactTitle: Boolean = false) {
+                               val exactTitle: Boolean = false, val positionTicks: Long? = null) {
     override fun toString() = "JellyfinProgress(<private>)"
 }
 
-/** Only issued alongside one confirmed single-file playback. No writer, session report or outbox. */
+/** Only issued alongside one confirmed single-file playback. */
 internal class JellyfinProgressTarget private constructor(
+    private val base: String,
+    private val deviceId: String?,
     private val endpoint: String,
     private val userId: String,
     private val item: MediaServerHit,
@@ -54,7 +57,7 @@ internal class JellyfinProgressTarget private constructor(
             val url = base + "/Items?UserId=" + config.userId + "&Ids=" + hit.itemId +
                 "&EnableUserData=true&EnableImages=false&Limit=2&EnableTotalRecordCount=true&Fields=MediaSources,Etag,PlayAccess" +
                 if (hit.progressTitle != null && hit.type == "movie") ",ProviderIds" else ""
-            return JellyfinProgressTarget(url, config.userId, hit)
+            return JellyfinProgressTarget(base, config.deviceId, url, config.userId, hit)
         }
     }
 
@@ -72,7 +75,59 @@ internal class JellyfinProgressTarget private constructor(
     fun matchesDuration(durationMs: Long): Boolean =
         durationMs > 0 && kotlin.math.abs(durationMs - requireNotNull(item.durationMs)) <= 1000L
 
-    suspend fun read(authorization: String, calls: Call.Factory, current: () -> Boolean): JellyfinProgress? = withContext(Dispatchers.IO) {
+    @Volatile private var automaticAllowed = base.startsWith("https://", ignoreCase = true) && item.progressTitle != null
+    val serverId get() = item.serverId.takeIf { automaticAllowed }
+
+    // The item query proves the exact edition. The separate user query proves that the
+    // credential still belongs to this user and that this device may play their media.
+    private suspend fun permitted(authorization: String, calls: Call.Factory, current: () -> Boolean): Boolean =
+        request("GET", "$base/Users/Me", authorization, calls, current, automatic = true) { body ->
+            OHJson.Obj(body.toByteArray(Charsets.UTF_8))
+            val user = JSONObject(body)
+            val policy = user.getJSONObject("Policy")
+            val device = when (policy.opt("EnableAllDevices")) {
+                true -> true
+                false -> deviceId != null && validServerField(deviceId) &&
+                    policy.getJSONArray("EnabledDevices").let { ids -> (0 until ids.length()).any { ids.opt(it) == deviceId } }
+                else -> false
+            }
+            user.opt("Id") == userId && policy.opt("IsDisabled") == false &&
+                policy.opt("EnableMediaPlayback") == true && device
+        }.also { if (it == false) automaticAllowed = false } == true
+
+    /** Reconfirm the connected user and the exact, unchanged pause before recording a choice. */
+    suspend fun resumeIdentity(authorization: String, calls: Call.Factory, expected: JellyfinProgress,
+                               edition: String, current: () -> Boolean): String? {
+        if (!automaticAllowed || expected.watched || !expected.exactTitle || expected.lastPlayed == null ||
+            expected.positionMs <= 0 || !current() || !permitted(authorization, calls, current)) return null
+        val fresh = request("GET", endpoint, authorization, calls, current, automatic = true, decode = ::decode)
+            ?: return null
+        if (!fresh.exactTitle || fresh.watched || fresh.positionMs != expected.positionMs ||
+            fresh.positionTicks != expected.positionTicks || fresh.lastPlayed != expected.lastPlayed || !current()) return null
+        return ProviderSubmissionReceipt.digest(base, userId, item.serverId.toString(), item.itemId,
+            item.progressSeries, item.progressSeason, item.progressEpisode, item.durationTicks, edition)
+    }
+
+    suspend fun sync(authorization: String, calls: Call.Factory, previous: Boolean?, current: () -> Boolean,
+                     local: suspend () -> JellyfinWatchMark?,
+                     apply: suspend (JellyfinWatchMark, Boolean) -> Boolean): Boolean? {
+        if (!automaticAllowed || !current() || !permitted(authorization, calls, current)) return null
+        return JellyfinWatchSync.reconcile(previous, current, local, remote = {
+            request("GET", endpoint, authorization, calls, current, automatic = true, decode = ::decode)
+                ?.takeIf { it.exactTitle }?.let {
+                JellyfinWatchMark(it.watched, it.positionMs, it.lastPlayed?.toEpochMilli() ?: 0)
+            }
+        }, apply = apply, send = { watched ->
+            request(if (watched) "POST" else "DELETE", "$base/UserPlayedItems/${item.itemId}?UserId=$userId",
+                authorization, calls, current, automatic = true) { true } == true
+        })
+    }
+
+    suspend fun read(authorization: String, calls: Call.Factory, current: () -> Boolean): JellyfinProgress? =
+        request("GET", endpoint, authorization, calls, current, decode = ::decode)
+
+    private suspend fun <T> request(method: String, url: String, authorization: String, calls: Call.Factory,
+                                    current: () -> Boolean, automatic: Boolean = false, decode: (String) -> T?): T? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         if (!current()) return@withContext null
         val active = java.util.concurrent.atomic.AtomicReference<Call?>()
@@ -87,12 +142,13 @@ internal class JellyfinProgressTarget private constructor(
                     if (!cancellation.isActive || !current()) it.cancel()
                 }
             }
-            val reply = MediaServerHttp(bounded).request("GET", endpoint,
+            val reply = MediaServerHttp(bounded).request(method, url,
                 mapOf("Authorization" to authorization, "Accept" to "application/json"), libraryCurrent = current)
             currentCoroutineContext().ensureActive()
             if (!current()) return@withContext null
             // A denied optional metadata read cannot revoke the separately authorised playing file.
-            if (reply.status != 200) return@withContext null
+            if (automatic && (reply.status == 401 || reply.status == 403)) automaticAllowed = false
+            if (reply.status != 200 && !(method != "GET" && reply.status == 204)) return@withContext null
             val preview = decode(reply.body)
             currentCoroutineContext().ensureActive()
             preview?.takeIf { current() }
@@ -116,11 +172,12 @@ internal class JellyfinProgressTarget private constructor(
             !row.singleServerPart() || row.has("UserId") && row.opt("UserId") != userId ||
             row.has("SupportsDirectPlay") && row.opt("SupportsDirectPlay") != true ||
             row.has("MediaSourceCount") && row.integer("MediaSourceCount") != 1L ||
-            row.has("RunTimeTicks") && row.integer("RunTimeTicks")?.div(10000L) != item.durationMs ||
             row.opt("PlayAccess") != "Full") return null
         val source = row.getJSONArray("MediaSources").takeIf { it.length() == 1 }?.getJSONObject(0) ?: return null
         if (source.opt("Id") != item.mediaSourceId || !source.singleServerPart() ||
             source.integer("Size") != item.sizeBytes || source.integer("RunTimeTicks")?.div(10000L) != item.durationMs ||
+            item.durationTicks != null && source.integer("RunTimeTicks") != item.durationTicks ||
+            row.has("RunTimeTicks") && row.integer("RunTimeTicks") != source.integer("RunTimeTicks") ||
             source.has("SupportsDirectPlay") && source.opt("SupportsDirectPlay") != true ||
             source.has("RequiresOpening") && source.opt("RequiresOpening") != false ||
             item.container != null && source.opt("Container") != item.container ||
@@ -132,7 +189,7 @@ internal class JellyfinProgressTarget private constructor(
         val offset = ticks / 10000L
         if (offset >= requireNotNull(item.durationMs)) return null
         val date = (data.opt("LastPlayedDate") as? String)?.takeIf { it.length <= 40 }?.let {
-            runCatching { Instant.ofEpochMilli(Instant.parse(it).toEpochMilli()) }.getOrNull()
+            runCatching { Instant.parse(it).also { value -> value.toEpochMilli() } }.getOrNull()
         }
         val exact = item.progressTitle != null && if (type == "Movie") {
             row.optJSONObject("ProviderIds")?.hasProgressProvider(item.progressTitle) == true
@@ -141,7 +198,7 @@ internal class JellyfinProgressTarget private constructor(
                 row.integer("ParentIndexNumber") == item.progressSeason?.toLong() &&
                 row.integer("IndexNumber") == item.progressEpisode?.toLong()
         }
-        return JellyfinProgress(played, offset, date, exact)
+        return JellyfinProgress(played, offset, date, exact, ticks)
     }
 
     private fun JSONObject.integer(key: String): Long? = when (val value = opt(key)) {

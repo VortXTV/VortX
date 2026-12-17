@@ -83,6 +83,19 @@ enum VortxMetaLoadingProjectionTests {
             expect(carry(next) == next, "terminal/replacement/malformed metadata is authoritative")
         }
         expect(carry(initial, current: false) == initial, "changed owner cannot retain metadata")
+        let stationOwner = MetaProjectionOwnerFixture()
+        let provider = VortxJSON.string(String(repeating: "a", count: 64))
+        let otherProvider = VortxJSON.string(String(repeating: "b", count: 64))
+        func selected(_ value: VortxJSON, _ provider: VortxJSON) -> VortxJSON {
+            replacing(value, "selected", replacing(value["selected"]!, "liveProvider", provider))
+        }
+        let station = selected(old, provider)
+        let same = stationOwner.capture(previous: station, profile: "profile-a", liveProvider: provider)
+        expect(same(initial) == selected(carried, provider), "same station retains ready metadata")
+        let changed = stationOwner.capture(previous: station, profile: "profile-a", liveProvider: otherProvider)
+        expect(changed(initial) == selected(initial, otherProvider), "new provider cannot borrow the old station")
+        let ordinary = stationOwner.capture(previous: station, profile: "profile-a")
+        expect(ordinary(initial) == initial, "a normal request does not inherit a station")
         for boundary in ["account", "profile-generation", "registry", "profile-id", "closed", "registry-invalid"] {
             let owner = MetaProjectionOwnerFixture()
             let project = owner.capture(previous: old, profile: "profile-a")

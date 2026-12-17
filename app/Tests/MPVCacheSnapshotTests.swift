@@ -49,6 +49,41 @@ private enum MPVCacheSnapshotTests {
         try check("duplicate counters cannot certify a seek", duplicate.integer("debug-low-level-seeks") == nil)
         try check("malformed is not zero or available", MPVDemuxerCacheSnapshot(node: integer(0)).status == .malformed)
         let unavailable = MPVDemuxerCacheSnapshot(status: .readError(-11))
+        // A malformed range response can briefly restart at the exact requested time
+        // with seeking=false and eof-reached=false while the demuxer has already failed.
+        let empty: [(String, mpv_node)] = [("eof", flag(1)), ("idle", flag(1)),
+                                           ("fw-bytes", integer(0)), ("eof-cached", flag(0))]
+        let exhausted = snapshot(empty)
+        try check("an empty terminal range cannot prove a seek", exhausted.contradictsSeekRestart)
+        for i in empty.indices {
+            var incomplete = empty
+            incomplete.remove(at: i)
+            try check("missing cache fact stays unknown", !snapshot(incomplete).contradictsSeekRestart)
+        }
+        try check("missing native cache is not an explicit failure", !unavailable.contradictsSeekRestart)
+        try check("a real cached end is not a failed restart",
+                  !snapshot(Array(empty.dropLast()) + [("eof-cached", flag(1))]).contradictsSeekRestart)
+        try check("a repeated cache flag is ambiguous",
+                  !snapshot(empty + [("eof-cached", flag(0))]).contradictsSeekRestart)
+        try check("a paused buffering landing with packets remains valid",
+                  !snapshot([("eof", flag(0)), ("idle", flag(0)), ("fw-bytes", integer(10864)),
+                             ("eof-cached", flag(0)), ("underrun", flag(1))]).contradictsSeekRestart)
+        var guarded = MPVSeekSettlementPolicy<Int>()
+        guarded.reset(owner: 15)
+        let issued = guarded.beginIssue(owner: 15, seeking: false)!
+        guarded.completeIssue(issued, accepted: true)
+        guarded.observeSeek(owner: 15)
+        if !exhausted.contradictsSeekRestart {
+            guarded.observeRestart(owner: 15, seeking: false, eofReached: false)
+        }
+        try check("an unbuffered end cannot turn a predicted property tick into progress",
+                  !guarded.evidence(owner: 15, seeking: false, eofReached: false).settled)
+        try check("a failed restart cannot be confirmed by draining the event queue",
+                  guarded.confirmDrainedRestart(owner: 15, commandGeneration: issued,
+                      target: 104.146, position: 104.146, seeking: false, eofReached: false) == nil)
+        guarded.observeRestart(owner: 15, seeking: false, eofReached: false)
+        try check("a subsequent genuine restart can settle the paused seek",
+                  guarded.evidence(owner: 15, seeking: false, eofReached: false).settled)
         try check("native read failure retains its error and unknown fields", unavailable.status == .readError(-11)
             && unavailable.integer("debug-low-level-seeks") == nil)
         let sample = P.Sample(position: 104.125, seeking: false, eof: false, paused: true, lowLevelSeeks: 0)

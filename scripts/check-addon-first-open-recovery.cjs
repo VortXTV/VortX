@@ -87,8 +87,15 @@ check(ordered(reissue, '== .notDispatched', 'nativeMetaRequestAction', 'loadMeta
 
 const list = read('app/SourcesShared/SourceListModel.swift');
 const rebuild = body(list, 'private func rebuild()');
+check(ordered(list, 'resetSettlementDeadline(for: pageIdentity(for: next))',
+  'resetSettlementDeadline(for: pageIdentity(for: context))', 'resetSettlementDeadline(for identity: PageIdentity)',
+  'self.pageIdentity(for: self.context) == identity', 'self.settlementDeadlineExpired = true')
+  && rebuild.includes('resetSettlementDeadline(for: pageIdentity(for: ctx))')
+  && !body(list, 'private func pageIdentity(').includes('torbox')
+  && body(list, 'private func outputIdentity(').includes('searchOwner: torbox?.currentOwnerToken'),
+  'an initial or rotated search owner invalidates rows without cancelling the page deadline');
 check(ordered(rebuild, 'core.streamContributorSettlement(', 'rawSettlement == .notDispatched',
-  'undispatchedReissueIdentity != outputIdentity(for: ctx)', 'undispatchedReissueIdentity = outputIdentity(for: ctx)',
+  'undispatchedReissueIdentity != pageIdentity(for: ctx)', 'undispatchedReissueIdentity = pageIdentity(for: ctx)',
   'reissueUndispatchedMetaLoad(metaId: metaId, streamId: streamId)'),
   'the source list re-issues an undispatched Load once per page target');
 check(rebuild.includes('.contains(where: \\.isUnsettled)') && !rebuild.includes('.contains(.pending)'),

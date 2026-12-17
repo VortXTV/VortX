@@ -26,6 +26,37 @@ import Foundation
 private typealias Remote = SubtitleLinePickerRemote
 private typealias C = SubtitleTimingContract
 
+@MainActor private func comparingOneLine() {
+    var silent = SubtitleLinePicker(tool: SubtitleLineTool(opened: .paused, positionMs: 250))
+    silent.listArrived(SubtitleLineList(subtitleKey: "a", handSeconds: 0, words: [" \t "]))
+    _ = silent.compare(0)
+    check(silent.comparison == nil, "an empty line cannot offer a timing comparison")
+    var picker = Fixture.listed()
+    _ = picker.compare(3)
+    guard let preview = picker.comparison else { check(false, "comparison opened"); return }
+    check(!Remote.canSearch(picker) && Remote.searchHint(picker) == nil,
+          "a comparison does not open the search keyboard")
+    let buttons = Remote.elements(picker).filter { $0.role == .button }
+    check(buttons.count == 2 && buttons.first?.selected == true,
+          "VoiceOver offers Cancel first, then Apply")
+    check(Remote.elements(picker).contains { $0.label == preview.text } &&
+          Remote.elements(picker).contains { $0.label == preview.currentText } &&
+          Remote.elements(picker).contains { $0.label == preview.adjustedText },
+          "VoiceOver reads the same line and both timestamps")
+    guard let first = buttons.first, let last = buttons.last else { return }
+    check(Remote.focusedElement(picker) == first.id && Remote.action(for: .select, in: picker) ==
+          .finishComparison(preview.id, false), "a repeated select cannot silently change timing")
+    check(Remote.action(for: .right, in: picker) == .focusComparison(preview.id, true) &&
+          Remote.focus(last.id, in: picker) == .focusComparison(preview.id, true), "right and VoiceOver reach Apply")
+    picker.focusComparison(preview.id, apply: true)
+    check(Remote.action(for: .select, in: picker) == .finishComparison(preview.id, true) &&
+          Remote.activate(last.id, in: picker) == .finishComparison(preview.id, true), "both controls apply the same choice")
+    check(Remote.action(for: .back, in: picker) == .finishComparison(preview.id, false), "Back always keeps current timing")
+    picker.cancelComparison(preview.id)
+    _ = picker.compare(3)
+    check(Remote.activate(last.id, in: picker) == .none, "a stale VoiceOver action is inert after reopening")
+}
+
 private enum Fixture {
     static let words = ["Where are you going?", "Don\u{2019}t go to the caf\u{E9}.", "Fine.", "Go on then.", "Stay here.",
                         "I said go!", "Quiet now."]
@@ -322,6 +353,7 @@ private func tvContract(_ tv: String) -> Bool {
 enum SubtitleLinePickerRemoteTests {
     @MainActor static func main() {
         group("the remote moves, picks, searches and goes back", theRemoteMovesPicksSearchesAndGoesBack)
+        group("comparison controls", comparingOneLine)
         group("the search speaks the contract's words", theSearchSpeaksTheContractsWords)
         group("VoiceOver reads the picker and its search", voiceOverReadsThePickerAndItsSearch)
         group("VoiceOver acts through the same actions", voiceOverActsThroughTheSameActions)

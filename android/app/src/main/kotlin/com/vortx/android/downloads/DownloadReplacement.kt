@@ -33,9 +33,11 @@ internal object DownloadReplacement {
     private fun catalogId(value: String) = value.length in 1..512 && value != "." && value != ".." &&
         value.all { it.isLetterOrDigit() || it in "._-:" }
 
-    fun supports(row: DownloadRecord): Boolean {
-        if (ServerDownloads.scoped(row) || row.state != DownloadState.FAILED || row.transferGeneration != null ||
-            !catalogId(row.contentId) || !catalogId(row.videoId) || row.name.isBlank()) return false
+    fun supports(row: DownloadRecord): Boolean = !ServerDownloads.scoped(row) &&
+        row.state == DownloadState.FAILED && row.transferGeneration == null && hasCatalogTarget(row)
+
+    fun hasCatalogTarget(row: DownloadRecord): Boolean {
+        if (!catalogId(row.contentId) || !catalogId(row.videoId) || row.name.isBlank()) return false
         return when (row.type) {
             "movie" -> row.contentId == row.videoId && row.season == null && row.episode == null
             "series" -> row.videoId != row.contentId && (row.season ?: -1) >= 0 && (row.episode ?: 0) > 0 &&

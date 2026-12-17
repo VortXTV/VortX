@@ -20,6 +20,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import com.vortx.android.diagnostics.DiagnosticRedaction
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.player.warm.NextVideoSlot
 import com.vortx.android.player.warm.PreparedTransport
 import com.vortx.android.player.warm.PreparedTransportPolicy
 import com.vortx.android.player.warm.PreparedTransportProbe
@@ -70,9 +71,11 @@ internal class PreparedEpisode(
     val preparation: SourcePreparation,
 ) : AutoCloseable {
     val playable = playable.copy(playbackLease = playable.playbackLease?.let(::PreparedPlaybackLease))
+    val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize)
     private var closed = false
     override fun close() {
         synchronized(this) { if (closed) return; closed = true }
+        nextVideo.close()
         try { playable.playbackLease?.close() } finally { preparation.close() }
     }
 }
@@ -152,6 +155,19 @@ internal class PreparedEpisodeSlot<C : Any>(
     @Synchronized fun accepts(ticket: Ticket<C>): Boolean =
         active === ticket && isAuthorityCurrent(ticket.capture) &&
             (readyAt?.let { nowMs() - it < freshnessMs } != false)
+
+    @Synchronized fun stopVideo() {
+        ready?.nextVideo?.close()
+    }
+
+    /** Re-select once before spending bytes on a pick that cannot survive the advance and countdown. */
+    @Synchronized fun retireExpiringSelection(episodeId: String, positionMs: Long, durationMs: Long) {
+        val at = readyAt ?: return
+        if (ready?.episodeId != episodeId ||
+            !NextEpisodePreloadPolicy.isTransportRewarmEligible(positionMs, durationMs)) return
+        val age = nowMs() - at
+        if (age < 0 || age >= freshnessMs - (durationMs - positionMs) - 15_000L) invalidate()
+    }
 
     @Synchronized fun hasReady(episodeId: String): Boolean {
         val value = ready ?: return false

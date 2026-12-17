@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 /** Container signalling only. No frame payload, enhancement type or display behaviour is inferred. */
 data class DolbyVisionInput(
     val profile: Int, val level: Int, val base: Boolean? = null, val enhancement: Boolean? = null, val rpu: Boolean? = null,
+    val baseCompatibilityId: Int? = null, val metadataCompression: Int? = null,
 )
 
 internal fun declaredDolbyVision(profile: Int, level: Int): DolbyVisionInput? =
@@ -195,8 +196,15 @@ internal class Mp4DolbyVision {
                         10 -> coding in listOf("av01", "dav1")
                         else -> coding in listOf("hvc1", "hev1", "dvh1", "dvhe")
                     })
-                    require((data.get(at + 12).toInt() and 3) == 0 && (13..31).all { data.get(at + it).toInt() == 0 })
-                    result = declaration.copy(base = (flags and 1) != 0, enhancement = (flags and 2) != 0, rpu = (flags and 4) != 0)
+                    // dvcC/dvvC carries a four-bit base signal ID and a two-bit metadata compression
+                    // field. Neither of these identifies an enhancement type or a mapping version.
+                    val signalling = data.get(at + 12).toInt() and 255
+                    require((signalling and 3) == 0 && (13..31).all { data.get(at + it).toInt() == 0 })
+                    val base = (flags and 1) != 0
+                    val rpu = (flags and 4) != 0
+                    result = declaration.copy(base = base, enhancement = (flags and 2) != 0, rpu = rpu,
+                        baseCompatibilityId = (signalling ushr 4).takeIf { base && it != 0 },
+                        metadataCompression = ((signalling ushr 2) and 3).takeIf { rpu && (it == 1 || it == 3) })
                 }
             }
             at += size

@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.LibraryLandingViewModel
 
@@ -38,7 +39,8 @@ internal fun TvLibraryRouteHeader(title: String, onBack: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
     ) {
-        TvFilterChip("Back to Library", selected = false, onClick = onBack, modifier = Modifier.focusRequester(backFocus))
+        TvFilterChip("Back to Library", selected = false, onClick = onBack,
+            idleAlpha = VortXGlass.navigationFillAlpha, modifier = Modifier.focusRequester(backFocus))
         Text(title, style = VortXTheme.type.sectionTitle)
     }
 }

@@ -51,6 +51,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.usenet.NativeNzbInputs
+import com.vortx.android.usenet.RecoveryInput
 import com.vortx.android.usenet.RepairOptIn
 import com.vortx.android.usenet.UsenetAutomaticUse
 import com.vortx.android.usenet.UsenetLoginResult
@@ -61,7 +62,9 @@ import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.usenet.editedForTls
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -97,8 +100,10 @@ internal fun UsenetServersSettingsScreen(
     val renderedRead = read
     val renderedOwner = renderedRead.owner.takeUnless { renderedRead is UsenetProviderRead.UnavailableOrCorrupt }
     val renderedServers = (renderedRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
-    val canRequestLimits = VortxServer.protectedTrial && VortxServer.protectedRuntime != null &&
-        RemoteConfig.isFeatureOn("protectedUsenetControl", false)
+    val protectedEnabled = RemoteConfig.isFeatureOn("protectedUsenetControl", true)
+    val limits = remember(renderedServers, protectedEnabled) {
+        if (protectedEnabled) NativeNzbInputs.RestrictedSaved.from(renderedServers) else null
+    }
     var message by remember { mutableStateOf<String?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
     var name by remember { mutableStateOf("") }
@@ -119,10 +124,13 @@ internal fun UsenetServersSettingsScreen(
     val shownEpoch = viewerEpoch
     val shownViewer = ProfileStore.sharedOrNull()?.takeUnless { it.needsPicker }?.active?.takeUnless { it.isKids }?.id
     var checking by remember { mutableStateOf<String?>(null) }
+    var repairCheck by remember { mutableStateOf<Job?>(null) }
     var loginJob by remember { mutableStateOf<Job?>(null) }
     var result by remember { mutableStateOf<Pair<String, UsenetLoginResult>?>(null) }
 
     fun cancelLogin() {
+        repairCheck?.cancel()
+        repairCheck = null
         loginJob?.cancel()
         loginJob = null
         checking = null
@@ -256,8 +264,61 @@ internal fun UsenetServersSettingsScreen(
             Text(stringResource(R.string.usenet_usage_intro))
             val grant = RepairOptIn.local.state.collectAsState().value
             val viewer = com.vortx.android.downloads.ServerDownloads.viewer()
-            val epoch = com.vortx.android.player.PlaybackOwnerEpoch.capture()
-            if (showDownloadRepair && renderedOwner != null && epoch != null && viewer != null &&
+            val epoch = shownEpoch
+            var features by remember { mutableStateOf(0) }
+            LaunchedEffect(limits, showDownloadRepair) {
+                if (limits != null || showDownloadRepair) {
+                    features = withContext(Dispatchers.IO) { VortxServer.protectedFeatures }
+                }
+            }
+            val canRequestLimits = VortxServer.protectedTrial && VortxServer.protectedRuntime != null &&
+                limits != null && VortxServer.permitsLimits(viewer, limits)
+            val choice = VortxServer.nextLaunch
+            if (choice != null && limits != null && viewer != null && renderedOwner != null &&
+                features and limits.requiredFlags == limits.requiredFlags &&
+                RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)) {
+                var queued by remember(renderedRead, viewer, epoch) { mutableStateOf<Boolean?>(null) }
+                var updating by remember(renderedRead, viewer, epoch) { mutableStateOf(false) }
+                LaunchedEffect(renderedRead, viewer, epoch) {
+                    queued = withContext(Dispatchers.IO) { choice.queued(viewer, limits) }
+                }
+                val label = "Use saved server limits on next launch"
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(label)
+                        Text("Restart within 12 hours. Only this profile and list can use backups for that launch. " +
+                            "Metered and blocked servers stay off. Unsupported lists stay paused.")
+                    }
+                    Switch(checked = queued == true, enabled = queued != null && !updating,
+                        modifier = Modifier.semantics { contentDescription = label }, onCheckedChange = { checked ->
+                            fun current() = screenOpen.get() && foreground.value.isAtLeast(Lifecycle.State.RESUMED) &&
+                                RemoteConfig.isFeatureOn("protectedUsenetControl", true) &&
+                                RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer) &&
+                                store.isCurrent(renderedOwner, renderedRead.revision)
+                            if (!updating && isRenderedCurrent() && current()) {
+                                updating = true
+                                scope.launch {
+                                    try {
+                                        val saved = withContext(Dispatchers.IO) {
+                                            if (checked) choice.request(viewer, limits, ::current)
+                                            else current() && choice.cancel(viewer, limits)
+                                        }
+                                        if (isRenderedCurrent() && current()) {
+                                            if (saved) queued = checked
+                                            else message = "Could not change the next launch. Check the servers and try again."
+                                        }
+                                    } finally { updating = false }
+                                }
+                            }
+                        })
+                }
+            }
+            if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
+                VortxServer.protectedTrial && RepairOptIn.enabled(RemoteConfig.current()) &&
+                RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)) {
+                Text(RepairOptIn.PROTECTED_NOTE)
+            }
+            if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
                 RepairOptIn.eligible(renderedOwner, epoch, viewer)) {
                 val ready = remember(renderedServers) { NativeNzbInputs.lookupServers(renderedServers).isNotEmpty() }
                 val enabled = RepairOptIn.local.current(grant)
@@ -265,14 +326,38 @@ internal fun UsenetServersSettingsScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(label)
-                        Text("Off on restart or when you change viewer. Choose Repair from a source menu, " +
-                            "then confirm the local video, PAR2 file and original checksum. Leave the app to cancel.")
+                        Text("Choose Repair from a source menu. Leaving the app cancels an active repair. " +
+                            "Permission ends on restart or when you change viewer.")
+                        Text(RecoveryInput.requirements)
+                        Text(RecoveryInput.limits(if (enabled) grant?.recoveryVersion else null))
+                        if (enabled && grant?.allowsVolumes == true) Text(RepairOptIn.VOLUME_NOTE)
                         if (!ready) Text("Use only unmetered, encrypted servers to enable repair.")
                     }
-                    Switch(checked = enabled, enabled = enabled || ready,
+                    Switch(checked = enabled, enabled = enabled || (ready && repairCheck == null),
                         modifier = Modifier.semantics { contentDescription = label }, onCheckedChange = { checked ->
-                        if (isRenderedCurrent() && store.isCurrent(renderedOwner, renderedRead.revision)) {
-                            RepairOptIn.local.change(grant, if (checked && ready) RepairOptIn.Grant(renderedOwner, epoch, viewer) else null)
+                        fun current() = screenOpen.get() && foreground.value.isAtLeast(Lifecycle.State.RESUMED) &&
+                            RepairOptIn.eligible(renderedOwner, epoch, viewer) &&
+                            store.isCurrent(renderedOwner, renderedRead.revision)
+                        if (isRenderedCurrent() && current()) {
+                            if (!checked) RepairOptIn.local.change(grant, null)
+                            else if (ready && repairCheck == null) {
+                                val revision = RepairOptIn.local.revision()
+                                repairCheck = scope.launch {
+                                    try {
+                                        val supported = withContext(Dispatchers.IO) {
+                                            com.vortx.android.usenet.DownloadRecoveryRuntime.local.support(::current)
+                                        }
+                                        if (isActive && current() && isRenderedCurrent()) {
+                                            if (supported != null) RepairOptIn.local.change(grant,
+                                                RepairOptIn.Grant(renderedOwner, epoch, viewer,
+                                                    supported.version, supported.volumeLimit), revision)
+                                            else message = "Download repair is unavailable on this device."
+                                        }
+                                    } finally {
+                                        if (isActive) repairCheck = null
+                                    }
+                                }
+                            }
                         }
                     })
                 }

@@ -42,9 +42,6 @@ class DownloadCaptionsTest {
         val slot = requireNotNull(DownloadCaptions.slot(base, row, owner, "media"))
         val initial = slot.revision.value
         assertFalse(slot.exists())
-        val vtt = ViewerSubtitleFile.load("WEBVTT\n\n00:00.100 --> 00:01.000\nHello\n".toByteArray(),
-            "file.vtt") as ViewerSubtitleFile.Result.Loaded
-        assertFalse(slot.keep(vtt, initial) { true })
         assertFalse(slot.keep(file, initial) { false })
         assertFalse(slot.exists())
         assertTrue(slot.keep(file, initial) { true })
@@ -75,6 +72,27 @@ class DownloadCaptionsTest {
         assertNotEquals(replaced, slot.revision.value)
         assertFalse(slot.exists())
         assertFalse(slot.keep(file, saved) { true })
+    }
+
+    @Test fun savedTextIsAlwaysPlainEvenWhenPickedFromWebVttOrStyledDialogue() = inDirectory { base ->
+        val slot = requireNotNull(DownloadCaptions.slot(base, row, owner, "media"))
+        val dialogue = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+            "Dialogue: 0,0:00:00.10,0:00:01.00,Default,Private,0,0,0,,{\\i1}Hello\n"
+        for ((suffix, text) in listOf(
+            "vtt" to "WEBVTT\n\nNOTE Private\n\n00:00.100 --> 00:01.000\n<i>Hello</i>\n",
+            "ass" to dialogue, "ssa" to dialogue,
+        )) {
+            val picked = ViewerSubtitleFile.load(text.toByteArray(), "Private.$suffix") as ViewerSubtitleFile.Result.Loaded
+            val prior = slot.revision.value
+            assertFalse(slot.keep(picked, prior) { false })
+            assertTrue(suffix, slot.keep(picked, prior) { true })
+            val saved = requireNotNull(slot.read(slot.revision.value) { true })
+            assertEquals(ViewerSubtitleFile.Format.SRT, saved.format)
+            assertArrayEquals(picked.srtBytes(), saved.srtBytes())
+            assertEquals("Hello", saved.cues.single().text)
+            assertFalse(base.walkTopDown().single { it.isFile }.readText().contains("Private"))
+            assertFalse(slot.keep(picked, prior) { true })
+        }
     }
 
     @Test fun profileAndRecordCleanupRevokeOnlyTheirOwnFile() = inDirectory { base ->

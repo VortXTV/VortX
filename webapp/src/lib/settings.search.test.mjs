@@ -5,7 +5,7 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Use the real settings, profile switch, storage and rendered controls. No account or device calls.
 const stubs = {
-  "../lib/account": `export const currentSession=()=>globalThis.session, accountSyncStatus=()=>({}),
+  "../lib/account": `export const currentSession=()=>globalThis.session, accountSyncStatus=()=>globalThis.syncStatus ?? {},
     signOut=()=>{throw Error("unexpected sign out")}, retryAccountSync=()=>{throw Error("unexpected sync")};`,
   "../lib/vault": "export const sessionOwner=()=>({revision:globalThis.revision});",
   "../lib/controllerInput": "export const connectedControllerFamily=()=>null;",
@@ -340,6 +340,59 @@ test("account and browser labels distinguish mixed presets, language scope and a
   assert.equal(document.activeElement, row('[data-action="toggle-keyword-patterns"]'));
 });
 
+test("account management goes to the profile list without sending a viewer or a playback route", () => {
+  const link = () => get(".profile-row").closest(".settings-section").querySelector("a");
+  assert.equal(link(), null);
+  globalThis.session = account;
+  renderSettings(host);
+  for (const native of [false, true]) {
+    if (native) {
+      profiles.setNativeProfiles("fixture", [
+        { id: "open", name: "PrivateViewer", look: {}, binding: "one", restricted: false },
+      ]);
+      renderSettings(host);
+    }
+    const manage = link();
+    assert.ok(manage, "signed-in adults can find the profile manager");
+    assert.equal(manage.getAttribute("href"), "https://vortx.tv/dashboard#profiles-list");
+    assert.equal(manage.getAttribute("rel"), "noopener noreferrer");
+    assert.equal(manage.getAttribute("target"), "_blank");
+    apply("manage account profiles");
+    assert.deepEqual(visible(), ["Profiles"]);
+    get("[data-settings-go]").click();
+    assert.equal(document.activeElement, manage.closest(".settings-row"));
+    assert.match(document.activeElement.textContent, /same account/i);
+    assert.match(document.activeElement.textContent, /sign in.*scroll to Profiles/i);
+  }
+  for (const blocked of [{ kids: true, restricted: true }, { restricted: true }, { binding: "" }]) {
+    profiles.setNativeProfiles("fixture", [
+      { id: "open", name: "PrivateViewer", look: {}, binding: "one", restricted: false, ...blocked },
+    ]);
+    renderSettings(host);
+    assert.equal(link(), null, "no management route from a protected or pending profile");
+  }
+  profiles.blockNativeProfiles("fixture");
+  renderSettings(host);
+  assert.equal(link(), null);
+});
+
+test("local profile changes name the affected viewer scope, including the secondary delete action", () => {
+  const owner = profiles.activeProfileId();
+  const local = "This profile on this browser";
+  for (const session of [null, account]) {
+    globalThis.session = session;
+    renderSettings(host);
+    assert.equal(scope("#profile-name"), local);
+    assert.equal(scope('[data-action="set-avatar"]'), local);
+    action("add-profile").click();
+    for (const control of [get("#profile-name"), action("set-avatar"), action("delete-profile")]) {
+      assert.equal(document.getElementById(control.getAttribute("aria-describedby"))?.textContent, local);
+    }
+    action("delete-profile").click();
+    assert.equal(profiles.activeProfileId(), owner);
+  }
+});
+
 test("synced profiles explain management without enabling protected or unavailable actions", () => {
   globalThis.session = account;
   profiles.setNativeProfiles("fixture", [
@@ -532,6 +585,64 @@ test("native source checks require the account scope and a unique permitted bind
     assert.equal(sourcePreferenceEditor().values.guardAutoQuality, false);
   } finally {
     store.setNativeAccountProjection(null);
+    profiles.setNativeProfiles("", null);
+  }
+});
+
+test("Offline downloads explains playback and backup limits without a save control", () => {
+  apply("offline downloads");
+  assert.deepEqual(visible(), ["Offline downloads"]);
+  const panel = get("[data-offline-status]").closest(".settings-section");
+  assert.equal(panel.querySelector(".settings-card").querySelector("button,input,a,select"), null);
+  assert.match(panel.textContent, /Streaming only/);
+  assert.match(panel.textContent, /background/i);
+  assert.match(panel.textContent, /backups/i);
+  document.documentElement.classList.add("tv");
+  renderSettings(host);
+  assert.match(get("[data-offline-status]").textContent, /TV/);
+  document.documentElement.classList.remove("tv");
+});
+
+test("a protected sibling does not mask the selected adult's watch clock warning", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts");
+  const { setNativeAccountProjection } = await import("./store.ts");
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const { ownerProfileId, scope, watches, profiles: rows } = doc.nativeSync;
+  const child = Object.keys(rows).find(id => id !== ownerProfileId);
+  rows[child].profile.parental = { kids: true };
+  Object.values(watches[ownerProfileId].log)[0].resume_at = Math.floor(Date.now() / 1000) + 90_000;
+  const view = projectNativeSync(doc, scope);
+  assert.equal(view.unsupported, true);
+  const notice = () => get("[data-account-sync-status]").textContent;
+  try {
+    globalThis.session = account;
+    globalThis.syncStatus = { projectionPending: view.unsupported };
+    profiles.setNativeProfiles(scope, view.profiles.map(p => ({ ...p, look: {}, restricted: p.kids })));
+    setNativeAccountProjection(view);
+    profiles.setActiveProfile(ownerProfileId);
+    renderSettings(host);
+    assert.match(notice(), /Account update received/);
+    assert.match(notice(), /watch history is dated in the future/);
+    // Remove the restriction and switch before the next full Settings render.
+    rows[child].profile.parental = { kids: false };
+    const opened = projectNativeSync(doc, scope);
+    profiles.setNativeProfiles(scope, opened.profiles.map(p => ({ ...p, look: {}, restricted: false })));
+    setNativeAccountProjection(opened);
+    profiles.setActiveProfile(child);
+    assert.doesNotMatch(notice(), /watch history/);
+    profiles.setActiveProfile(ownerProfileId);
+    assert.match(notice(), /watch history is dated in the future/);
+    globalThis.syncStatus = { unavailable: true };
+    renderSettings(host);
+    assert.doesNotMatch(notice(), /watch history/);
+    globalThis.syncStatus = { projectionPending: true };
+    setNativeAccountProjection(null);
+    renderSettings(host);
+    assert.doesNotMatch(notice(), /watch history/);
+  } finally {
+    delete globalThis.syncStatus;
+    setNativeAccountProjection(null);
     profiles.setNativeProfiles("", null);
   }
 });

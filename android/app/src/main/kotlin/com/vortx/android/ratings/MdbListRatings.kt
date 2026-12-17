@@ -36,3 +36,33 @@ data class EpisodeScores(val imdb: Double? = null, val tmdb: Int? = null, val tr
     /// The score a season's "Top rated" pick ranks by, on a 0-10 scale: IMDb, else TMDB, else Trakt.
     val headline: Double? get() = imdb ?: tmdb?.let { it / 10.0 } ?: trakt?.let { it / 10.0 }
 }
+
+/** Keep the original provider and scale. Only a missing field can be filled by another response. */
+internal object RatingPresentation {
+    private fun Int?.percent() = this?.takeIf { it in 0..100 }
+    private fun Double?.score(max: Double = 10.0) = this?.takeIf { it in 0.0..max }
+
+    fun needsFill(primary: MdbListRatings?): Boolean =
+        primary?.rottenTomatoes.percent() == null || primary?.metacritic.percent() == null
+
+    fun merged(
+        primary: MdbListRatings?,
+        secondary: MdbListRatings? = null,
+        fallbackIMDb: String? = null,
+    ): MdbListRatings? = MdbListRatings(
+        imdb = primary?.imdb.score() ?: secondary?.imdb.score() ?: fallbackIMDb?.trim()?.toDoubleOrNull().score(),
+        rottenTomatoes = primary?.rottenTomatoes.percent() ?: secondary?.rottenTomatoes.percent(),
+        metacritic = primary?.metacritic.percent() ?: secondary?.metacritic.percent(),
+        tmdb = primary?.tmdb.percent() ?: secondary?.tmdb.percent(),
+        rtAudience = primary?.rtAudience.percent() ?: secondary?.rtAudience.percent(),
+        letterboxd = primary?.letterboxd.score(5.0) ?: secondary?.letterboxd.score(5.0),
+        trakt = primary?.trakt.percent() ?: secondary?.trakt.percent(),
+        mal = primary?.mal.score() ?: secondary?.mal.score(),
+        simkl = primary?.simkl.score() ?: secondary?.simkl.score(),
+        kitsu = primary?.kitsu.percent() ?: secondary?.kitsu.percent(),
+    ).takeIf { it.hasAny }
+
+    /** The hero already renders IMDb, including when the service supplies the only IMDb score. */
+    fun belowHero(ratings: MdbListRatings?): MdbListRatings? =
+        ratings?.copy(imdb = null)?.takeIf { it.hasAny }
+}

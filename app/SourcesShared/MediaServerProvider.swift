@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Combine
 
 /// Native in-client MEDIA-SERVER resolution: turn an IMDb id (or title+year) into a DIRECT, streamable
@@ -54,6 +55,13 @@ struct MediaServerConfig: Sendable, Equatable {
     }
 }
 
+struct ServerDownloadPermission: Decodable, Sendable {
+    let allowed: Bool
+    init(from decoder: Decoder) {
+        allowed = (try? decoder.singleValueContainer().decode(Bool.self)) == true
+    }
+}
+
 /// A matched media-server item with its resolved direct-play URL. The `streamURL` is the static
 /// direct-play endpoint (`?static=true`), i.e. the original file streamed without transcoding.
 struct MediaServerHit: Sendable, Equatable {
@@ -79,10 +87,60 @@ struct MediaServerHit: Sendable, Equatable {
     /// The source file name, when the server reports it (feeds the quality parser: remux / HDR / codec tags).
     let fileName: String?
     let editionID: String
-    let editionName: String?
+    var editionName: String?
     let durationMS: Int64?
     let externalSubtitleCount: Int
     let formatDetails: [String]
+    var editionDigest: String?
+    var originalPart: String?
+    var originalRevision: String?
+    var originalCount: Int?
+    var originalTicks: Int64?
+    var originalDownloadAllowed: Bool?
+    var multipart: PlexMultipart?
+
+    /// A spanning file is playable as a whole. It cannot be treated as an
+    /// independent original or a separate server watched mark for each episode.
+    func withSpan(_ first: Int?, _ last: Int?) -> Self {
+        guard type == "episode", let first, let last, first < last else { return self }
+        var result = self
+        result.editionName = [String(localized: "Episodes \(first)–\(last)"), editionName]
+            .compactMap { $0 }.joined(separator: " · ")
+        result.originalDownloadAllowed = false
+        return result
+    }
+
+    /// Only a verified single file can use this binding. The credential binds the
+    /// remaining file to this particular grant, including servers without a separate user id.
+    func boundEdition(token: String, user: String, part: String, version: String?,
+                      count: Int? = nil, ticks: Int64? = nil, canDownload: Bool? = nil) -> Self {
+        guard multipart == nil, !token.isEmpty, !part.isEmpty, !itemId.isEmpty, !editionID.isEmpty,
+              kind == .plex || !user.isEmpty, let sizeBytes, sizeBytes > 0,
+              let durationMS, durationMS > 0,
+              var location = URLComponents(url: streamURL, resolvingAgainstBaseURL: false) else { return self }
+        location.query = nil
+        location.fragment = nil
+        guard let path = location.string else { return self }
+        let fields: [String?] = ["server-file-v1", serverId.uuidString, kind.rawValue, user, path,
+            type, itemId, editionID, part, String(sizeBytes), String(durationMS), fileName, container, version]
+        guard let bytes = try? JSONEncoder().encode(fields) else { return self }
+        var copy = self
+        copy.originalPart = part
+        copy.originalRevision = version
+        copy.originalCount = count
+        copy.originalTicks = ticks
+        copy.originalDownloadAllowed = canDownload
+        copy.editionDigest = HMAC<SHA256>.authenticationCode(for: bytes, using: SymmetricKey(data: Data(token.utf8)))
+            .map { String(format: "%02x", $0) }.joined()
+        return copy
+    }
+
+    // Only an exact, unique provider-id match can link a history item. A title search may still play.
+    var watchTitle: String?
+    var watchSeries: String?
+    var watchSeason: Int?
+    var watchEpisode: Int?
+    var watchVersion: String?
     var editionKey: String { "\(kind.rawValue)|\(itemId)|\(editionID)" }
 }
 
@@ -92,7 +150,9 @@ struct MediaServerMatches: Sendable {
     var hits: [MediaServerHit] = []
     var omitted = false
     var matchedSeries = false
-    var matched: Bool { matchedSeries || omitted || !hits.isEmpty }
+    var partial = false
+    var ambiguous = false
+    var matched: Bool { matchedSeries || omitted || partial || ambiguous || !hits.isEmpty }
     var declarations: [String: [String: Int]] = [:]
 
     /// Count declarations before filtering. A broken body or denied copy
@@ -160,6 +220,59 @@ protocol MediaServerProviding: Sendable {
     /// resolve the episode within the matched series.
     func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
                      expectedID: String?) async throws -> MediaServerMatches
+}
+
+/// A provider can cap any page below the requested limit. Only advance by the
+/// returned count, and never combine conflicting offsets, totals or item identities.
+struct MediaServerPages<Row> {
+    var rows: [Row] = []
+    private var seen = Set<String>()
+    private var expected: Int?
+    private var previous: Data?
+    private(set) var complete = false
+
+    mutating func append(_ page: [Row], offset: Int?, total: Int?, limit: Int, payload: Data,
+                         id: (Row) -> String?) -> Bool {
+        let start = rows.count
+        // Stop on a replay, but withdraw a changed ID before filtering on title, type or season.
+        if payload == previous { return false }
+        var conflicts = Set<String>()
+        for key in page.compactMap(id) where !seen.insert(key).inserted { conflicts.insert(key) }
+        if !conflicts.isEmpty { rows.removeAll { id($0).map(conflicts.contains) == true } }
+        if start > 0, (offset ?? start) != start || total != expected { return false }
+        for row in page.prefix(limit) where id(row).map(conflicts.contains) != true { rows.append(row) }
+        guard conflicts.isEmpty else { return false }
+        guard page.count <= limit, (offset ?? start) == start else { return false }
+        // A short legacy reply without a declared total may be used for
+        // playback, but is not sufficient to grant history access.
+        guard let total else { complete = page.count < limit; return false }
+        expected = total
+        complete = rows.count == total
+        guard !page.isEmpty, rows.count < total else { return false }
+        previous = payload
+        return true
+    }
+
+    func checkInterruption(_ error: Error) throws {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+        if let failure = error as? MediaServerError, failure == .authFailed || failure == .accessDenied { throw error }
+        if rows.isEmpty && !(error is MediaServerPageLimit) { throw error }
+    }
+}
+
+struct MediaServerPageLimit: Error {}
+
+/// Missing ends describe one episode. A declared but invalid end rules out
+/// only that file, without hiding independent episodes in the same response.
+struct MediaServerEpisodeEnd: Decodable {
+    let value: Int
+    init(from decoder: Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        if let number = try? field.decode(Int32.self) { value = Int(number) }
+        else if let text = try? field.decode(String.self), let number = Int32(text), String(number) == text {
+            value = Int(number)
+        } else { value = -1 }
+    }
 }
 
 // MARK: - Shared helpers
@@ -277,27 +390,51 @@ actor JellyfinProvider: MediaServerProviding {
     // MARK: Decodable shapes (only the fields we read)
 
     /// `GET /Items` envelope.
-    private struct ItemsResponse: Decodable { let items: [Item]?; enum CodingKeys: String, CodingKey { case items = "Items" } }
+    private struct ItemsResponse: Decodable {
+        let items: [Item]?
+        let start, total: Int?
+        enum CodingKeys: String, CodingKey {
+            case items = "Items", start = "StartIndex", total = "TotalRecordCount"
+        }
+    }
+
+    private var fileFields: String {
+        kind == .jellyfin ? "ProviderIds,Path,MediaSources,Etag,CanDownload,PlayAccess" : "ProviderIds,Path,MediaSources"
+    }
 
     private struct Item: Decodable {
+        var completePage = false
+
+        func confirms(_ title: String) -> Bool {
+            let provider = title.hasPrefix("tt") ? "imdb" : "tmdb"
+            return completePage && providerIds?.keys.filter { $0.lowercased() == provider }.count == 1
+        }
+
         let id: String
         let name: String?
         let type: String?               // "Movie", "Episode", "Series", ...
         let parentIndexNumber: Int?     // season number for an Episode
         let indexNumber: Int?           // episode number for an Episode
+        let indexNumberEnd: MediaServerEpisodeEnd?
         let seriesID: String?
         let providerIds: [String: String]?
         let mediaSources: [MediaServerEntry<MediaSource>]?
         let year: Int?
-        let partCount: Int?
+        let partCount, additionalPartCount, hasAdditionalParts, additionalParts: PartField?
         let videoType: String?
         let isPlaceHolder: Bool?
         let playAccess: String?
+        let etag: String?
+        let sourceCount: Int?
+        let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
+            case sourceCount = "MediaSourceCount"
             case id = "Id", name = "Name", type = "Type"
+            case additionalPartCount = "AdditionalPartCount", hasAdditionalParts = "HasAdditionalParts", additionalParts = "AdditionalParts"
             case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber", seriesID = "SeriesId"
+            case indexNumberEnd = "IndexNumberEnd", canDownload = "CanDownload"
             case providerIds = "ProviderIds", mediaSources = "MediaSources", year = "ProductionYear"
-            case partCount = "PartCount", videoType = "VideoType", isPlaceHolder = "IsPlaceHolder", playAccess = "PlayAccess"
+            case partCount = "PartCount", videoType = "VideoType", isPlaceHolder = "IsPlaceHolder", playAccess = "PlayAccess", etag = "Etag"
         }
 
         /// A provider id by key, case-insensitively ("Imdb"/"Tmdb" are canonical; be lenient).
@@ -306,7 +443,12 @@ actor JellyfinProvider: MediaServerProviding {
             let values = Set(ids.filter { $0.key.lowercased() == key.lowercased() }.values)
             return values.count == 1 ? values.first : nil
         }
-        var imdbId: String? { providerId("imdb") }
+        var consistentIDs: Bool {
+            guard let providerIds else { return true }
+            return ["imdb", "tmdb"].allSatisfy { key in
+                Set(providerIds.filter { $0.key.lowercased() == key }.values).count <= 1
+            }
+        }
     }
 
     /// Parse a VortX detail id into a Jellyfin `AnyProviderIdEquals` value + a client-side verifier. Supports
@@ -323,17 +465,39 @@ actor JellyfinProvider: MediaServerProviding {
         return nil
     }
 
+    /// A malformed part declaration disqualifies only its own item or source.
+    /// Never decode the contents of a non-empty list just to reject a split file.
+    private enum PartField: Decodable, Equatable {
+        case count(Int), flag(Bool), emptyList, invalid
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let count = try? value.decode(Int.self) { self = .count(count) }
+            else if let flag = try? value.decode(Bool.self) { self = .flag(flag) }
+            else if let parts = try? decoder.unkeyedContainer(), parts.isAtEnd { self = .emptyList }
+            else { self = .invalid }
+        }
+
+        static func single(_ count: Self?, _ additionalCount: Self?, _ hasAdditional: Self?, _ additional: Self?) -> Bool {
+            (count ?? .count(1)) == .count(1) && (additionalCount ?? .count(0)) == .count(0) &&
+            (hasAdditional ?? .flag(false)) == .flag(false) && (additional ?? .emptyList) == .emptyList
+        }
+    }
+
     private struct MediaSource: Decodable {
         let id, name, container, path, videoType, isoType: String?
         let size, bitrate, ticks: Int64?
-        let partCount: Int?
+        let partCount, additionalPartCount, hasAdditionalParts, additionalParts: PartField?
         let direct, opening, closing: Bool?
+        let canDownload: ServerDownloadPermission?
         let requiredHeaders: [String: String]?
         let mediaStreams: [MediaStream]?
         enum CodingKeys: String, CodingKey {
             case id = "Id", name = "Name", container = "Container", path = "Path", size = "Size"
+            case additionalPartCount = "AdditionalPartCount", hasAdditionalParts = "HasAdditionalParts", additionalParts = "AdditionalParts"
             case mediaStreams = "MediaStreams", bitrate = "Bitrate", ticks = "RunTimeTicks"
             case videoType = "VideoType", partCount = "PartCount", isoType = "IsoType"
+            case canDownload = "CanDownload"
             case direct = "SupportsDirectPlay", opening = "RequiresOpening", closing = "RequiresClosing"
             case requiredHeaders = "RequiredHttpHeaders"
         }
@@ -354,107 +518,107 @@ actor JellyfinProvider: MediaServerProviding {
     /// schemes are supported so a tmdb-only detail page still resolves against a tmdb-tagged library.
     func findByImdb(_ ttId: String, season: Int?, episode: Int?) async throws -> MediaServerMatches {
         guard let q = Self.providerQuery(for: ttId) else { return .init() }
-
-        // Movie / standalone: query Movie+Episode by the provider id and keep only the real match.
-        if season == nil || episode == nil {
-            let items = try await queryItems([
-                URLQueryItem(name: "Recursive", value: "true"),
-                URLQueryItem(name: "IncludeItemTypes", value: "Movie,Episode"),
-                URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
-                URLQueryItem(name: "AnyProviderIdEquals", value: q.equals),
-                URLQueryItem(name: "Limit", value: "50"),
-            ])
-            return hits(for: items.filter { $0.type == "Movie" && q.verify($0) })
-        }
-
-        // Series: resolve the SERIES by its provider id, then its SxEy episode child.
-        let seriesItems = try await queryItems([
+        let series = season != nil && episode != nil
+        let page = try await queryItems([
             URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "IncludeItemTypes", value: "Series"),
-            URLQueryItem(name: "Fields", value: "ProviderIds"),
+            URLQueryItem(name: "IncludeItemTypes", value: series ? "Series" : "Movie,Episode"),
+            URLQueryItem(name: "Fields", value: series ? "ProviderIds" : fileFields),
             URLQueryItem(name: "AnyProviderIdEquals", value: q.equals),
-            URLQueryItem(name: "Limit", value: "50"),
-        ])
-        let matches = seriesItems.filter { $0.type == "Series" && q.verify($0) }
-        guard matches.count == 1, let series = matches.first else { return .init(omitted: !matches.isEmpty) }
-        // `self.` disambiguates the episode(inSeries:season:episode:) method from the `episode` Int? param.
-        return try await self.episode(inSeries: series.id, season: season!, episode: episode!)
+        ], limit: 50)
+        let matches = page.rows.filter { $0.type == (series ? "Series" : "Movie") && $0.consistentIDs && q.verify($0) }
+        var result: MediaServerMatches
+        if let season, let episode {
+            guard matches.count == 1, let show = matches.first else {
+                return .init(partial: !page.complete, ambiguous: matches.count > 1)
+            }
+            result = try await self.episode(inSeries: show.id, season: season, episode: episode,
+                                            watchTitle: show.confirms(ttId) ? ttId : nil)
+        } else {
+            result = hits(for: matches, watchTitle: ttId)
+        }
+        if !page.complete { result.partial = true }
+        return result
     }
 
     func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
                      expectedID: String?) async throws -> MediaServerMatches {
         let term = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return .init() }
-        func sameTitle(_ item: Item) -> Bool {
-            guard item.name?.caseInsensitiveCompare(term) == .orderedSame,
+        let series = season != nil && episode != nil
+        let type = series ? "Series" : "Movie"
+        var query = [
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "IncludeItemTypes", value: type),
+            URLQueryItem(name: "Fields", value: series ? "ProviderIds" : fileFields),
+            URLQueryItem(name: "SearchTerm", value: term),
+        ]
+        if let year { query.append(URLQueryItem(name: "Years", value: String(year))) }
+        let page = try await queryItems(query, limit: 20)
+        guard page.complete else { return .init(partial: true) }
+        let matches = page.rows.filter { item in
+            guard item.type == type, item.consistentIDs, item.name?.caseInsensitiveCompare(term) == .orderedSame,
                   year == nil || item.year == year else { return false }
             guard let expectedID, let expected = Self.providerQuery(for: expectedID),
                   let namespace = expected.equals.split(separator: ".").first else { return true }
             let hasID = item.providerIds?.keys.contains { $0.lowercased() == namespace } == true
             return !hasID || expected.verify(item)
         }
-
-        if season == nil || episode == nil {
-            var q = [
-                URLQueryItem(name: "Recursive", value: "true"),
-                URLQueryItem(name: "IncludeItemTypes", value: "Movie"),
-                URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
-                URLQueryItem(name: "SearchTerm", value: term),
-                URLQueryItem(name: "Limit", value: "20"),
-            ]
-            if let year { q.append(URLQueryItem(name: "Years", value: String(year))) }
-            let items = try await queryItems(q)
-            let matches = items.filter { $0.type == "Movie" && sameTitle($0) }
-            guard matches.count <= 1 else { return .init(omitted: true) }
-            return hits(for: matches)
+        guard matches.count <= 1 else { return .init(ambiguous: true) }
+        if let season, let episode, let show = matches.first {
+            let result = try await self.episode(inSeries: show.id, season: season, episode: episode)
+            return result.partial ? .init(partial: true) : result
         }
-
-        // Series by title -> SxEy episode.
-        var q = [
-            URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "IncludeItemTypes", value: "Series"),
-            URLQueryItem(name: "Fields", value: "ProviderIds"),
-            URLQueryItem(name: "SearchTerm", value: term),
-            URLQueryItem(name: "Limit", value: "20"),
-        ]
-        if let year { q.append(URLQueryItem(name: "Years", value: String(year))) }
-        let seriesItems = try await queryItems(q)
-        let matches = seriesItems.filter { $0.type == "Series" && sameTitle($0) }
-        guard matches.count == 1, let series = matches.first else { return .init(omitted: !matches.isEmpty) }
-        return try await self.episode(inSeries: series.id, season: season!, episode: episode!)
+        return hits(for: matches)
     }
 
-    /// Find the SxEy episode inside a resolved series and build its hit.
-    private func episode(inSeries seriesId: String, season: Int, episode: Int) async throws -> MediaServerMatches {
+    /// Only the selected show's scoped episode list can supply an omitted
+    /// SeriesId. An explicit conflicting parent is never a match.
+    private func episode(inSeries seriesId: String, season: Int, episode: Int,
+                         watchTitle: String? = nil) async throws -> MediaServerMatches {
         guard MediaServerResolve.validID(seriesId), !seriesId.contains(apiKey) else { return .init(omitted: true) }
-        let items = try await queryItems([
+        let page = try await queryItems([
             URLQueryItem(name: "ParentId", value: seriesId),
             URLQueryItem(name: "Recursive", value: "true"),
             URLQueryItem(name: "IncludeItemTypes", value: "Episode"),
-            URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
-            URLQueryItem(name: "Limit", value: "1000"),
-        ])
-        var result = hits(for: items.filter {
-            $0.type == "Episode" && $0.parentIndexNumber == season && $0.indexNumber == episode
-                && ($0.seriesID == nil || $0.seriesID == seriesId)
-        })
+            URLQueryItem(name: "Fields", value: fileFields),
+        ], limit: 200)
+        let matches = page.rows.filter { item in
+            guard item.type == "Episode", item.parentIndexNumber == season,
+                  item.seriesID == nil || item.seriesID == seriesId, let first = item.indexNumber, first > 0 else { return false }
+            return first <= episode && episode <= (item.indexNumberEnd?.value ?? first)
+        }
+        var result = hits(for: matches, watchTitle: watchTitle, series: seriesId)
         result.matchedSeries = true
+        result.partial = !page.complete
         return result
     }
 
-    private func hits(for items: [Item]) -> MediaServerMatches {
+    private func hits(for items: [Item], watchTitle: String? = nil, series: String? = nil) -> MediaServerMatches {
         var matches = MediaServerMatches()
         for item in items {
             matches.record(item.mediaSources, itemID: item.id)
             guard item.isPlaceHolder != true, item.playAccess == nil || item.playAccess == "Full",
-                  item.videoType == nil || item.videoType == "VideoFile", (item.partCount ?? 1) == 1,
+                  item.videoType == nil || item.videoType == "VideoFile",
+                  PartField.single(item.partCount, item.additionalPartCount, item.hasAdditionalParts, item.additionalParts),
                   let sources = item.mediaSources, !sources.isEmpty else { matches.omitted = true; continue }
             for candidate in sources {
                 guard let source = candidate.value else { matches.omitted = true; continue }
-                matches.include(hit(item, source))
+                matches.include(hit(item, source)?.withSpan(item.indexNumber, item.indexNumberEnd?.value))
             }
         }
         matches.rejectAmbiguous()
+        if kind == .jellyfin, let watchTitle, !matches.omitted, matches.hits.count == 1,
+           items.count == 1, let item = items.first, item.completePage,
+           series != nil || item.confirms(watchTitle), let version = item.etag, !version.isEmpty,
+           item.mediaSources?.count == 1, item.sourceCount ?? 1 == 1,
+           item.id == matches.hits[0].editionID, item.playAccess == "Full",
+           series == nil || (item.seriesID == series && (item.indexNumberEnd == nil || item.indexNumberEnd?.value == item.indexNumber)) {
+            matches.hits[0].watchTitle = watchTitle
+            matches.hits[0].watchVersion = version
+            matches.hits[0].watchSeries = series
+            matches.hits[0].watchSeason = series == nil ? nil : item.parentIndexNumber
+            matches.hits[0].watchEpisode = series == nil ? nil : item.indexNumber
+        }
         return matches
     }
 
@@ -463,7 +627,8 @@ actor JellyfinProvider: MediaServerProviding {
               source.direct != false, source.opening != true, source.closing != true,
               source.requiredHeaders?.isEmpty != false,
               source.isoType == nil, source.videoType == nil || source.videoType == "VideoFile",
-              (source.partCount ?? 1) == 1, (source.size ?? 1) > 0, (source.bitrate ?? 0) >= 0,
+              PartField.single(source.partCount, source.additionalPartCount, source.hasAdditionalParts, source.additionalParts),
+              (source.size ?? 1) > 0, (source.bitrate ?? 0) >= 0,
               (source.ticks ?? 0) >= 0, MediaServerResolve.usableContainer(source.container),
               MediaServerResolve.usableContainer(source.path.map { ($0 as NSString).pathExtension })
         else { return nil }
@@ -481,6 +646,9 @@ actor JellyfinProvider: MediaServerProviding {
             formatDetails: MediaServerResolve.format(width: video?.width, height: video?.height,
                 range: video?.rangeType ?? video?.range, profile: video?.profile, bitrate: source.bitrate,
                 subtitles: subtitles, token: apiKey))
+            .boundEdition(token: apiKey, user: userId, part: id, version: item.etag,
+                          count: item.mediaSources?.count, ticks: source.ticks,
+                          canDownload: item.canDownload?.allowed == true && source.canDownload?.allowed != false)
     }
 
     /// The Jellyfin locator carries no credential, including before route registration.
@@ -499,21 +667,39 @@ actor JellyfinProvider: MediaServerProviding {
     // MARK: HTTP
 
     /// Run a `GET /Items` query and return the decoded items (empty on a clean empty result).
-    private func queryItems(_ extra: [URLQueryItem]) async throws -> [Item] {
-        guard var comps = URLComponents(string: "\(base)/Items") else { throw MediaServerError.invalidConfig }
-        var q = extra
-        // Scope to the user's library when a user id is configured (required by Jellyfin unless the API key
-        // grants server-wide access; harmless when present).
-        if !userId.isEmpty { q.append(URLQueryItem(name: "UserId", value: userId)) }
-        q.append(URLQueryItem(name: "EnableTotalRecordCount", value: "false"))
-        comps.queryItems = q
-        guard let url = comps.url else { throw MediaServerError.invalidConfig }
-        let resp: ItemsResponse = try await get(url)
-        guard let items = resp.items else { throw MediaServerError.providerError("missing items") }
-        return items
+    private func queryItems(_ extra: [URLQueryItem], limit: Int) async throws -> MediaServerPages<Item> {
+        guard var components = URLComponents(string: "\(base)/Items") else { throw MediaServerError.invalidConfig }
+        var query = extra
+        if !userId.isEmpty { query.append(URLQueryItem(name: "UserId", value: userId)) }
+        query.append(URLQueryItem(name: "EnableTotalRecordCount", value: "true"))
+        query.append(URLQueryItem(name: "Limit", value: String(limit)))
+        let parent = extra.first { $0.name == "ParentId" }?.value
+        let types = extra.first { $0.name == "IncludeItemTypes" }?.value?.components(separatedBy: ",") ?? []
+        var proof = kind == .jellyfin
+        var pages = MediaServerPages<Item>()
+        do {
+            while true {
+                components.queryItems = query + [URLQueryItem(name: "StartIndex", value: String(pages.rows.count))]
+                guard let url = components.url else { throw MediaServerError.invalidConfig }
+                let data = try await get(url)
+                guard let page = try? JSONDecoder().decode(ItemsResponse.self, from: data), let rows = page.items
+                else { throw MediaServerError.providerError("invalid response") }
+                // Only a counted, strictly decoded listing can grant a watched-state proof.
+                proof = proof && page.total != nil && (try? VortxProfileOverlayWitness.decodeObject(json: data)) != nil
+                    && rows.allSatisfy { item in
+                        guard let type = item.type, types.contains(type), MediaServerResolve.validID(item.id) else { return false }
+                        return parent == nil || (item.parentIndexNumber != nil && item.indexNumber != nil && item.seriesID == parent)
+                    }
+                if !pages.append(rows, offset: page.start, total: page.total, limit: limit, payload: data, id: { $0.id }) { break }
+            }
+        } catch { try pages.checkInterruption(error) }
+        if proof && pages.complete {
+            for index in pages.rows.indices { pages.rows[index].completePage = true }
+        }
+        return pages
     }
 
-    private func get<T: Decodable>(_ url: URL) async throws -> T {
+    private func get(_ url: URL) async throws -> Data {
         var req = URLRequest(url: url)
         if kind == .jellyfin {
             guard let header = MediaServerAuth.jellyfinHeader(token: apiKey) else { throw MediaServerError.invalidConfig }
@@ -523,14 +709,11 @@ actor JellyfinProvider: MediaServerProviding {
                          forHTTPHeaderField: "Authorization")
             req.setValue(apiKey, forHTTPHeaderField: "X-Emby-Token")
         }
-        guard !Task.isCancelled, await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
-        let (data, response) = try await session.data(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, code) = try await MediaServerCoordinator.discoveryPage(req, session: session)
         if code == 401 { throw MediaServerError.authFailed }
         if code == 403 { throw MediaServerError.accessDenied }
         guard (200...299).contains(code) else { throw MediaServerError.providerError("HTTP \(code)") }
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw MediaServerError.providerError("decode: \(error.localizedDescription)") }
+        return data
     }
 }
 
@@ -551,6 +734,12 @@ struct MediaServerOwner: Hashable, Sendable {
         let store = MediaServerStore.shared
         guard store.isCurrent else { return nil }
         return Self(target: target, revision: store.grantRevision)
+    }
+
+    /// A shared adult profile can play linked media without exporting private watch history.
+    @MainActor static var watchOwner: Self? {
+        guard ProfileStore.shared.active?.isOwner == true else { return nil }
+        return current
     }
 
     @MainActor func allows(_ id: UUID) -> Bool {
@@ -576,15 +765,95 @@ struct MediaServerOwner: Hashable, Sendable {
 final class MediaServerCoordinator {
     static let shared = MediaServerCoordinator()
 
-    @TaskLocal private static var admission: (@MainActor @Sendable () -> Bool)?
-    static func requestAllowed() -> Bool { admission?() ?? false }
+    /// One caller-scoped budget per participating server. Actor reentrancy
+    /// cannot spend another title’s allowance or inherit a previous cursor.
+    @MainActor private final class Search {
+        let current: @MainActor @Sendable () -> Bool
+        let deadline = MediaServerCoordinator.discoveryClock() + 15
+        var remaining = 12
+        var bytes = 8_388_608
+        var plexBase: String?
+        nonisolated init(_ current: @escaping @MainActor @Sendable () -> Bool) { self.current = current }
+    }
+    @TaskLocal private static var admission: Search?
+    static func requestAllowed() -> Bool { !Task.isCancelled && admission?.current() == true }
+
+    @TaskLocal nonisolated static var discoveryClock: @Sendable () -> TimeInterval = {
+        ProcessInfo.processInfo.systemUptime
+    }
+
+    private static func reservePage() throws -> (time: TimeInterval, bytes: Int) {
+        guard requestAllowed(), let admission else { throw CancellationError() }
+        let time = admission.deadline - discoveryClock()
+        guard time > 0, admission.remaining > 0, admission.bytes > 0 else { throw MediaServerPageLimit() }
+        admission.remaining -= 1
+        return (time, min(admission.bytes, 2_097_152))
+    }
+
+    private static func received(_ count: Int) throws {
+        guard requestAllowed(), let admission else { throw CancellationError() }
+        guard discoveryClock() < admission.deadline, count <= admission.bytes else { throw MediaServerPageLimit() }
+        admission.bytes -= count
+    }
+
+    /// The request timeout is an idle timeout. Also cancel a slow stream
+    /// at the absolute lookup deadline, even while bytes continue arriving.
+    nonisolated static func discoveryPage(_ input: URLRequest, session: URLSession) async throws -> (Data, Int) {
+        let budget = try await reservePage()
+        var candidate = input
+        candidate.timeoutInterval = min(input.timeoutInterval, budget.time)
+        let request = candidate
+        let (data, status) = try await withThrowingTaskGroup(of: (Data, Int).self) { group in
+            group.addTask {
+                try Task.checkCancellation()
+                let (stream, response) = try await session.bytes(for: request)
+                let task = stream.task
+                return try await withTaskCancellationHandler {
+                    defer { task.cancel() }
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200...299).contains(code) else { return (Data(), code) }
+                    var bytes = Data()
+                    for try await byte in stream {
+                        if bytes.count == budget.bytes { throw MediaServerPageLimit() }
+                        if bytes.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+                        bytes.append(byte)
+                    }
+                    return (bytes, code)
+                } onCancel: { task.cancel() }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(budget.time * 1_000_000_000))
+                throw MediaServerPageLimit()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            return first
+        }
+        if (200...299).contains(status) { try await received(data.count) }
+        return (data, status)
+    }
+
+    static var plexBase: String? { admission?.plexBase }
+    static func acceptPlexBase(_ base: String) throws {
+        guard requestAllowed(), let admission, admission.plexBase == nil || admission.plexBase == base
+        else { throw CancellationError() }
+        admission.plexBase = base
+    }
 
     private var providers: [(UUID, any MediaServerProviding)] = []
     private var installedConfiguration: [MediaServerConfig] = []
+    private var watchSelections: [URL: (MediaServerOwner, MediaServerHit)] = [:]
+
+    func watchSelection(route: URL, owner: MediaServerOwner) -> MediaServerHit? {
+        guard let (captured, hit) = watchSelections[route], captured == owner,
+              owner.allows(hit.serverId), CommunityStreamGateway.shared.isCurrentJellyfinRoute(route) else { return nil }
+        return hit
+    }
 
     /// (Re)build providers from the given configs. Call after a config changes (the future Settings surface
     /// will own the config list, like `DebridKeys` owns debrid keys). Unusable configs are skipped.
     func reload(configs: [MediaServerConfig]) {
+        watchSelections.removeAll()
         installedConfiguration = configs
         providers = configs.compactMap { config in
             switch config.kind {
@@ -602,56 +871,167 @@ final class MediaServerCoordinator {
 
     var hasAnyProvider: Bool { !providers.isEmpty }
 
-    /// Query every configured server concurrently for a title and collect the hits. Tries the IMDb id first
-    /// per provider, then falls back to title+year on a clean no-match. Returns `[]` with no providers. Each
-    /// provider fails soft: a thrown error from one server is dropped, not propagated, so one bad server can't
-    /// sink the others.
+    /// One result belongs to one configured server. Messages never include a URL,
+    /// response body, HTTP error text or other private diagnostics.
+    enum Stage: Sendable {
+        case pending, ready, empty, reconnect, denied, unsupported, incomplete, partial, ambiguous, malformed, unavailable, cancelled
+
+        var message: String? {
+            switch self {
+            case .pending: return String(localized: "Checking for files…")
+            case .ready: return nil
+            case .empty: return String(localized: "No matching file.")
+            case .reconnect: return String(localized: "Sign in again in Media Servers.")
+            case .denied: return String(localized: "This account can’t access these files.")
+            case .unsupported: return String(localized: "This server can’t look up these files.")
+            case .incomplete: return String(localized: "Some versions are incomplete or unavailable.")
+            case .partial: return String(localized: "Couldn’t check all matches.")
+            case .ambiguous: return String(localized: "Several titles match. Check the year or title ID.")
+            case .malformed: return String(localized: "Couldn’t read the server’s reply.")
+            case .unavailable: return String(localized: "Couldn’t reach this server.")
+            case .cancelled: return String(localized: "Lookup stopped.")
+            }
+        }
+    }
+
+    struct Notice: Identifiable, Sendable {
+        let id = UUID()
+        let server: UUID
+        let name: String
+        private(set) var stage: Stage
+        func renewed() -> Notice { Notice(server: server, name: name, stage: stage) }
+        @MainActor func current(for owner: MediaServerOwner) -> Notice {
+            var result = self
+            if !owner.allows(server) { result.stage = .reconnect }
+            return result
+        }
+        var canRetry: Bool { stage == .partial || stage == .malformed || stage == .unavailable || stage == .cancelled }
+    }
+
+    private struct Reply: Sendable {
+        let id: UUID
+        let stage: Stage
+        var hits: [MediaServerHit] = []
+    }
+
+    /// Keep the complete-result interface for existing callers. A partial is
+    /// display-only and includes every previously admitted group in settings order.
     func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?,
+              only: UUID? = nil, onProgress: (([MediaServerHit], [Notice]) -> Void)? = nil,
               onOmission: (() -> Void)? = nil) async -> [MediaServerHit] {
-        guard let owner = MediaServerOwner.current, (season == nil) == (episode == nil),
-              (season ?? 0) >= 0, (episode ?? 0) >= 0 else { return [] }
+        guard let owner = MediaServerOwner.current, !Task.isCancelled,
+              (season == nil) == (episode == nil), (season ?? 0) >= 0, (episode ?? 1) > 0 else { return [] }
         let configs = MediaServerStore.shared.configs()
         if installedConfiguration != configs { reload(configs: configs) }
-        guard !providers.isEmpty else { return [] }
-        let snapshot = providers
-        let found = await withTaskGroup(of: (UUID, MediaServerMatches).self) { group in
-            for (serverID, provider) in snapshot {
+        let snapshot = providers.filter { only == nil || only == $0.0 }
+        let records = MediaServerStore.shared.servers
+        let labels = records.map { record in
+            configs.first { $0.id == record.id }.flatMap {
+                MediaServerResolve.label($0.displayName, token: $0.apiKey)
+            } ?? record.kind.rawValue.capitalized
+        }
+        var notices = records.enumerated().compactMap { index, record -> Notice? in
+            guard only == nil || only == record.id else { return nil }
+            let label = labels[index]
+            let siblings = labels.indices.filter { labels[$0] == label }.map { records[$0].id }.sorted { $0.uuidString < $1.uuidString }
+            let name = siblings.count > 1 ? "\(label) \((siblings.firstIndex(of: record.id) ?? 0) + 1)" : label
+            let stage: Stage = record.needsReauth ? .reconnect :
+                (snapshot.contains { $0.0 == record.id } ? .pending : .unsupported)
+            return Notice(server: record.id, name: name, stage: stage)
+        }
+        onProgress?([], notices)
+        guard !snapshot.isEmpty else { return [] }
+        let lookup = PlexMultipartGrant.beginLookup()
+        defer { PlexMultipartGrant.finishLookup(lookup) }
+        var received: [UUID: [MediaServerHit]] = [:]
+        func currentHits() -> [MediaServerHit] {
+            snapshot.flatMap { received[$0.0] ?? [] }.filter {
+                owner.allows($0.serverId) && PlexMultipartGrant.accepts($0, owner: owner, serial: lookup)
+            }
+        }
+        await withTaskGroup(of: Reply.self) { group in
+            for (server, provider) in snapshot {
                 group.addTask {
-                    let result: MediaServerMatches = await Self.$admission.withValue({ owner.allows(serverID) }) {
-                        do {
+                    do {
+                        let match = try await Self.$admission.withValue(Search { owner.allows(server) }) {
+                            guard !Task.isCancelled, await owner.allows(server) else { throw CancellationError() }
                             if let imdb, !imdb.isEmpty {
-                                let match = try await provider.findByImdb(imdb, season: season, episode: episode)
-                                // A TMDB-only page uses its single request for the
-                                // exact provider id instead of an unverified title.
-                                if match.matched || imdb.hasPrefix("tmdb:") { return match }
+                                let found = try await provider.findByImdb(imdb, season: season, episode: episode)
+                                if found.matched || imdb.hasPrefix("tmdb:") { return found }
                             }
-                            guard !Task.isCancelled, await owner.allows(serverID), let title, !title.isEmpty else { return .init() }
-                            return try await provider.findByTitle(title, year: year, season: season, episode: episode, expectedID: imdb)
-                        } catch MediaServerError.authFailed {
-                            await owner.expired(serverID)
-                            return .init()
-                        } catch { return .init() }
+                            guard !Task.isCancelled, await owner.allows(server) else { throw CancellationError() }
+                            guard let title, !title.isEmpty else { return MediaServerMatches() }
+                            return try await provider.findByTitle(title, year: year, season: season,
+                                                                  episode: episode, expectedID: imdb)
+                        }
+                        return await self.prepare(match, server: server, owner: owner, lookup: lookup)
+                    } catch {
+                        let stage: Stage
+                        switch error {
+                        case MediaServerError.authFailed: stage = .reconnect
+                        case MediaServerError.accessDenied: stage = .denied
+                        case MediaServerError.notFound: stage = .empty
+                        case MediaServerError.invalidConfig, MediaServerError.noServer: stage = .unsupported
+                        case MediaServerError.providerError(let reason) where reason == "invalid response": stage = .malformed
+                        case MediaServerError.providerError(let reason) where ["HTTP 405", "HTTP 501"].contains(reason):
+                            stage = .unsupported
+                        case is CancellationError: stage = .cancelled
+                        case let error as URLError where error.code == .cancelled: stage = .cancelled
+                        default: stage = .unavailable
+                        }
+                        return Reply(id: server, stage: stage)
                     }
-                    return (serverID, result)
                 }
             }
-            var results: [UUID: MediaServerMatches] = [:]
-            for await (id, result) in group { results[id] = result }
-            return results
+            for await reply in group {
+                guard !Task.isCancelled, owner == MediaServerOwner.current,
+                      let index = notices.firstIndex(where: { $0.server == reply.id }) else { group.cancelAll(); break }
+                if reply.stage == .reconnect { owner.expired(reply.id) }
+                let stage: Stage = owner.allows(reply.id) ? reply.stage : .reconnect
+                notices[index] = Notice(server: reply.id, name: notices[index].name, stage: stage)
+                received[reply.id] = reply.hits
+                if stage == .incomplete || stage == .partial || stage == .ambiguous { onOmission?() }
+                onProgress?(currentHits(), notices)
+            }
         }
-        guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
-        let matches = snapshot.compactMap { owner.allows($0.0) ? found[$0.0] : nil }
-        if matches.contains(where: { $0.omitted }) { onOmission?() }
+        guard !Task.isCancelled, owner == MediaServerOwner.current else { return [] }
+        let ready = currentHits()
+        // A fast first file is not proof of uniqueness. A targeted retry
+        // cannot establish it for siblings that did not participate either.
+        if ready.count == 1, let hit = ready.first, hit.kind == .jellyfin,
+           hit.watchTitle != nil, let route = hit.playbackRoute,
+           notices.count == records.count, notices.allSatisfy({ $0.stage == .ready || $0.stage == .empty }) {
+            if watchSelections.count >= 256 {
+                watchSelections = watchSelections.filter { CommunityStreamGateway.shared.isCurrentJellyfinRoute($0.key) }
+            }
+            if watchSelections.count < 256 { watchSelections[route] = (owner, hit) }
+        }
+        return ready
+    }
+
+    /// Route registration may itself suspend. A slow server must not block a
+    /// different provider's already complete and independently authorised file.
+    private func prepare(_ result: MediaServerMatches, server: UUID, owner: MediaServerOwner,
+                         lookup: UInt64) async -> Reply {
+        guard !Task.isCancelled, owner.allows(server),
+              let config = installedConfiguration.first(where: { $0.id == server }) else {
+            return Reply(id: server, stage: .cancelled)
+        }
+        if config.kind == .plex { PlexMultipartGrant.observe(result, server: server, owner: owner, serial: lookup) }
         var ready: [MediaServerHit] = []
-        for var hit in matches.flatMap(\.hits) {
-            guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
-            guard owner.allows(hit.serverId) else { continue }
-            if hit.kind == .jellyfin {
+        for var hit in result.hits {
+            guard !Task.isCancelled, owner.allows(server) else { return Reply(id: server, stage: .cancelled) }
+            guard hit.serverId == server, hit.kind == config.kind,
+                  PlexMultipartGrant.accepts(hit, owner: owner, serial: lookup) else { continue }
+            if hit.multipart != nil {
+                guard let route = await PlexMultipartGrant.register(hit, config: config, owner: owner, serial: lookup),
+                      owner.allows(server), !Task.isCancelled else { continue }
+                hit.playbackRoute = route
+            } else if hit.kind == .jellyfin {
                 let id = hit.serverId
-                guard let config = installedConfiguration.first(where: { $0.id == id && $0.kind == .jellyfin }),
-                      let root = MediaServerResolve.normalizedBase(config.baseURL),
+                guard let root = MediaServerResolve.normalizedBase(config.baseURL),
                       let file = try? await PinnedHTTPClient.jellyfinFile(base: root, itemID: hit.itemId, url: hit.streamURL),
-                      owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
+                      owner.allows(id), !Task.isCancelled else { continue }
                 let linked = CommunityStreamGateway.LinkedFile(file: file, current: { owner.allows(id) },
                     credential: {
                         guard owner.allows(id), let token = MediaServerStore.shared.token(for: id) else { return nil }
@@ -660,11 +1040,14 @@ final class MediaServerCoordinator {
                         if status == 401 { owner.expired(id) }
                     })
                 guard let route = try? await CommunityStreamGateway.shared.registerJellyfin(linked),
-                      owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
+                      owner.allows(id), !Task.isCancelled else { continue }
                 hit.playbackRoute = route
             }
             ready.append(hit)
         }
-        return owner == MediaServerOwner.current && !Task.isCancelled ? ready.filter { owner.allows($0.serverId) } : []
+        if result.partial { return Reply(id: server, stage: .partial, hits: ready) }
+        if result.ambiguous { return Reply(id: server, stage: .ambiguous) }
+        let incomplete = result.omitted || ready.count != result.hits.count
+        return Reply(id: server, stage: incomplete ? .incomplete : (ready.isEmpty ? .empty : .ready), hits: ready)
     }
 }

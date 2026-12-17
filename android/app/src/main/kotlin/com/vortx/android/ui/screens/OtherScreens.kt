@@ -129,6 +129,7 @@ fun DiscoverScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
+    val pageFailed by viewModel.pageFailed.collectAsStateWithLifecycle()
     val advancedFilters by viewModel.advancedFilters.collectAsStateWithLifecycle()
     val filters = (state as? UiState.Success<DiscoverResult>)?.data?.filters
     var showAdvancedFilters by remember { mutableStateOf(false) }
@@ -220,7 +221,7 @@ fun DiscoverScreen(
                             onRetryProviders = { hubScope.launch { collectionsHub.load() } }) }
                     } else null,
                     footer = if (s.data.filters.hasNextPage) {
-                        { LoadMoreFooter(loading = loadingMore, onClick = viewModel::loadMore) }
+                        { LoadMoreFooter(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
                     } else {
                         null
                     },
@@ -520,14 +521,14 @@ fun SearchScreen(
     reselectSignal: Int = 0,
     leadingSlot: (@Composable () -> Unit)? = null,
 ) {
-    val searchState by viewModel.screenState.collectAsStateWithLifecycle()
+    val searchState = viewModel.screenState.collectAsStateWithLifecycle().value
+    val controls = viewModel.controls(searchState)
     val history by viewModel.history.collectAsStateWithLifecycle()
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val query = searchState.query
     val state = searchState.content
     val openItem: (MetaItem) -> Unit = {
-        viewModel.recordHistory()
-        onItem(it)
+        if (controls.open()) onItem(it)
     }
     val listState = rememberLazyListState()
     // Re-tap of the active Search tab scrolls the results back to top (Apple `TabScrollToTop`).
@@ -550,25 +551,27 @@ fun SearchScreen(
         leadingSlot?.invoke()
         SearchField(
             query = query,
-            onQueryChange = viewModel::onQueryChange,
-            onSubmit = viewModel::submitQuery,
-            onClear = { viewModel.onQueryChange("") },
+            onQueryChange = controls::type,
+            onSubmit = controls::submit,
+            onClear = { controls.type("") },
         )
         if (query.isBlank() && history.isNotEmpty()) {
             RecentSearchesRow(
                 history = history,
-                onPick = viewModel::onQueryChange,
-                onClear = viewModel::clearHistory,
+                onPick = controls::pick,
+                onClear = controls::clear,
                 modifier = Modifier.padding(top = VortXTheme.spacing.xs),
             )
         }
         // SD-4: as-you-type suggestions under the field. Surfaced from one character (client-side); the
         // engine's own local-search index feeds in from two characters. Cleared when the query is empty.
-        SearchSuggestionsRow(suggestions, viewModel::onQueryChange)
+        SearchSuggestionsRow(suggestions, controls::pick)
         SearchResultRails(
             query = query,
             items = (state as? UiState.Success)?.data.orEmpty(),
             isLoading = searchState.isLoading,
+            pageActions = searchState.pageActions,
+            onPage = viewModel::loadSearchPage,
             onItem = openItem,
             modifier = Modifier.weight(1f),
             listState = listState,
@@ -897,7 +900,7 @@ internal fun PosterGrid(
     /** Search keeps wide artwork, facts and synopsis together instead of reusing a catalog tile. */
     cinemaSearch: Boolean = false,
 ) {
-    if (items.isEmpty() && header == null) {
+    if (items.isEmpty() && header == null && footer == null) {
         EmptyState(emptyHint, modifier)
         return
     }
@@ -947,8 +950,9 @@ internal fun PosterGrid(
                         showLabels = true.takeIf { cinemaSearch },
                         description = item.description.takeIf { cinemaSearch },
                         art = {
-                            if (cinemaSearch) CinemaLandscapeArt(item)
-                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id)
+                            if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
+                            else if (cinemaSearch) CinemaLandscapeArt(item)
+                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                         },
                     )
                     if (onRemove != null) {
@@ -991,7 +995,7 @@ private fun RemoveBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
 /// The "Load more" control at the bottom of a Discover grid with another page available
 /// (DESIGN-SYSTEM.md §4 "Discover / Search": "'Load more' (per-catalog skip)").
 @Composable
-private fun LoadMoreFooter(loading: Boolean, onClick: () -> Unit) {
+private fun LoadMoreFooter(loading: Boolean, failed: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = VortXTheme.spacing.md),
         horizontalArrangement = Arrangement.Center,
@@ -999,7 +1003,7 @@ private fun LoadMoreFooter(loading: Boolean, onClick: () -> Unit) {
         if (loading) {
             CircularProgressIndicator(color = VortXTheme.colors.accent, modifier = Modifier.size(28.dp))
         } else {
-            Chip(label = "Load more", selected = false, onClick = onClick)
+            Chip(label = stringResource(if (failed) R.string.action_retry else R.string.discover_load_more), selected = false, onClick = onClick)
         }
     }
 }

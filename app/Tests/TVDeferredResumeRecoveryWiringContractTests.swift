@@ -58,13 +58,34 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
                      "phone/Mac same-source retries cannot re-arm the saved floor after owned abandonment")
         precondition(apple.contains("abandonedResumeRecovery = nil")
                      && apple.contains("guard let armedToken = coordinator.player?.activeLoadToken else { return }")
-                     && apple.contains("reconcileUnavailableResume(target: t, actualPosition: d, owner: event.loadToken)"),
+                     && apple.contains("seekAfterFirstFrame(to: t, actualPosition: d, owner: event.loadToken)")
+                     && apple.contains("seekAfterFirstFrame(to: initialResume, actualPosition: actualPosition, owner: loadToken)")
+                     && apple.contains("guard coordinator.player?.activeLoadToken == owner else { return }")
+                     && apple.contains("reconcileUnavailableResume(target: target, actualPosition: actualPosition, owner: owner)"),
                      "phone/Mac retirement and first-frame checks share the exact load ownership")
         var additionalChecks = 0
         func check(_ condition: @autoclosure () -> Bool, _ message: String) {
             precondition(condition(), message)
             additionalChecks += 1
         }
+        let retryStart = apple.range(of: "private func loadRetryIntoPlayer(")!.lowerBound
+        let retryEnd = apple.range(of: "return issuedToken", range: retryStart..<apple.endIndex)!.lowerBound
+        let retryBody = apple[retryStart..<retryEnd]
+        let admission = retryBody.range(of: ") else { return nil }")!
+        let discard = retryBody.range(of: "pendingLibmpvResumeSeek = nil")!
+        let newTicket = retryBody.range(of: "allowShortResume: resumeTarget <= 5, retryOwner: issuedToken")!
+        check(admission.upperBound <= discard.lowerBound && discard.upperBound <= newTicket.lowerBound
+              && retryBody[discard.upperBound..<newTicket.lowerBound].contains("appliedInitialResume = true")
+              && retryBody[discard.upperBound..<newTicket.lowerBound].contains("deferredResumeAttempt.invalidate()"),
+              "only accepted retries retire both launch paths before scheduling a replacement")
+        check(apple.contains("if let retryOwner, coordinator.player?.activeLoadToken != retryOwner")
+              && apple.contains("seekAfterFirstFrame(to: target, actualPosition: actualPosition, owner: retryOwner)"),
+              "a warm replacement never masquerades as a viewer seek or retargets a later load")
+        check(apple.contains("completionEvidence.observedDuration(owner: retryOwner)")
+              && apple.contains("mpv.durationForPausedRecovery(owner: retryOwner) != nil")
+              && apple.contains("resumeDuration = mpv.editionDurationSeconds()")
+              && apple.contains("engineDurationSeconds: retryOwner == nil ? coordinator.player?.editionDurationSeconds() ?? 0 : 0"),
+              "a retired duration cannot reject or admit the replacement retry")
         let retryTarget = body("private func recoveryResumeTarget(", "/// The shared mid-play same-engine reload")
         check(retryTarget.contains("confirmedRawPosition(owner: owner)")
               && retryTarget.contains("abandonmentOwnerIsCurrent: abandonedResumeRecovery?.owner == owner"),

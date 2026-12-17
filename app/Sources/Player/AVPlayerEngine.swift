@@ -12,6 +12,17 @@ import os
 import UIKit
 #endif
 
+@MainActor private enum DirectMovieOutput {
+    static var airPlayActive: Bool {
+        #if os(iOS) || os(tvOS)
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+        #else
+        // macOS mirrors the display at system level without handing a receiver the asset URL.
+        false
+        #endif
+    }
+}
+
 private enum AVSubtitleRequestRetirementCause: Equatable {
     case successor, ownerRevoked, uncertainNativeCommit, cancelledNativeCommit, engineTeardown
 }
@@ -82,18 +93,19 @@ enum AVPlayerPictureInPictureCommand: Equatable, Sendable {
 }
 
 /// PiP is bound to the AVPlayerLayer, not to one AVPlayerItem. Replacing an episode or source on the same
-/// layer therefore keeps the controller generation alive. Only an engine stop or an actual layer-identity
-/// change retires it. Active/transitioning PiP also keeps the old item mounted until the prepared replacement
+/// layer normally keeps the controller generation alive. The TV presentation can also retire when the
+/// viewer or supported route changes. Active/transitioning PiP keeps the old item until the prepared replacement
 /// is attached, avoiding a transient nil currentItem that can make AVKit tear down the floating session.
 enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
     case itemReplacement(isActive: Bool, isTransitioning: Bool)
     case engineStop
     case layerReplacement
+    case presentationRetired
 
     var invalidatesController: Bool {
         switch self {
         case .itemReplacement: false
-        case .engineStop, .layerReplacement: true
+        case .engineStop, .layerReplacement, .presentationRetired: true
         }
     }
 
@@ -101,7 +113,7 @@ enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
         switch self {
         case let .itemReplacement(isActive, isTransitioning):
             !isActive && !isTransitioning
-        case .engineStop, .layerReplacement:
+        case .engineStop, .layerReplacement, .presentationRetired:
             true
         }
     }
@@ -282,7 +294,7 @@ struct AVPlayerStallEpisodeState: Equatable {
 // Objective-C does not promise a callback executor for this protocol. Only
 // immutable event values cross to the owner; the SDK controller and its restore
 // completion remain in the original callback's synchronous stack.
-private final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate, Sendable {
+final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate, Sendable {
     enum Kind: Sendable {
         case willStart
         case didStart(possible: Bool, active: Bool)
@@ -431,6 +443,31 @@ private final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureContr
     }
 }
 
+#if os(tvOS)
+/// The app streaming server stops on background. Check the original source
+/// and the actual player input, since a remote title can use a local proxy.
+enum TVPictureInPictureInput {
+    static func supports(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        if url.isFileURL { return (url.host ?? "").isEmpty && !url.path.isEmpty }
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[].")),
+              !host.isEmpty else { return false }
+        return host != "localhost" && !host.hasSuffix(".localhost") && !host.hasPrefix("127.")
+            && host != "::1" && !host.hasPrefix("::ffff:127.") && host != "0.0.0.0" && host != "::"
+    }
+}
+
+extension AVPictureInPictureController {
+    /// On tvOS a stop request can also stop another app's PiP. Release our
+    /// own layer even if a pending start has not yet made it into AVKit.
+    @MainActor func retireTVPictureInPicture(stopping: Bool) {
+        if !stopping, isPictureInPictureActive { stopPictureInPicture() }
+        contentSource = nil
+    }
+}
+#endif
+
 // A main-actor owner for the existing non-Sendable PlayerEngine completion API.
 // The worker receives this owner, never the raw caller closure or UI controller.
 @MainActor private final class AVPlayerFrameCaptureCompletion {
@@ -475,6 +512,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// The chrome's Coordinator. Property changes are pushed here with the same string keys the libmpv
     /// controller emits, so `handleProperty()` runs unchanged against either engine.
     weak var playDelegate: MPVPlayerDelegate?
+    var multipartPlayback: PlexMultipartPlayback?
+    private var nextEditionOrigin = 0.0
 
     private var item: AVPlayerItem?
     /// Monotonic exact-item ownership. Logical retries may intentionally reuse a load token, so queued
@@ -503,6 +542,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
 
     private func advanceContributionItemGeneration() {
         retireSubtitleContributionLoad()
+        #if os(iOS)
+        setPictureZoom(1)
+        zoomLegibleGeneration = nil
+        #endif
         itemGeneration &+= 1
     }
 
@@ -814,6 +857,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private static let remuxSubtitleInventoryRefreshInterval: Duration = .milliseconds(500)
     private var remuxSubtitleInventoryRefreshTask: Task<Void, Never>?
     private var observations: [NSKeyValueObservation] = []
+    private var movieRouteObservation: AnyCancellable?
     private var pipController: AVPictureInPictureController?
     private var pipDelegate: AVPlayerPiPDelegateBridge?
     private var pipObservations: [NSKeyValueObservation] = []
@@ -963,6 +1007,40 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let handle: VortXPreparedRemuxHandle
         let ownerIdentity: VortXPreparedRemuxOwnerIdentity
     }
+    // Configured immediately before loadFile and consumed even on rejection.
+    var nextVideoRemuxInput: NextVideoInput?
+    private var mountedNextVideo: NextVideoInput?
+
+    var canMountBufferedVideo: Bool {
+        guard !player.isExternalPlaybackActive, case .onDevice = VortXExternalEngine.shared.mountPlan else {
+            return false
+        }
+        return VortXRemuxHLSServer.deliveryEnabled
+    }
+
+    func acceptsBufferedVideo(_ source: URL, stream: CoreStream) -> Bool {
+        guard !StreamRanking.isDolbyVision(StreamRanking.signature(stream)) else { return false }
+        return PlayerEngineRouter.shouldPlainRemux(url: source) ? canMountBufferedVideo : canMountDirectMovie(source)
+    }
+
+    private func canMountDirectMovie(_ source: URL) -> Bool {
+        source.scheme?.lowercased() == "https" && source.pathExtension.lowercased() == "mp4"
+            && !pipState.isActive && !pipState.isTransitioning && pipController?.isPictureInPictureActive != true
+            && canMountBufferedVideo && !DirectMovieOutput.airPlayActive
+    }
+
+    // A receiver cannot fetch a loopback URL. Switch only on a real route
+    // change, never just because the picker opened. The same-token recovery
+    // path carries position, pending seek, pause, rate and track selections.
+    private func reconcileMovieOutput(_ observedItem: AVPlayerItem, loadToken: PlayerLoadToken) {
+        guard let mountedNextVideo, !isRemuxMounted, didStart, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              owns(observedItem, loadToken: loadToken), nativeMediaAdmission?() != false,
+              let original = lastLoadURL, let asset = observedItem.asset as? AVURLAsset,
+              mountedNextVideo.ownsDirectMovie(source: original, transport: asset.url),
+              DirectMovieOutput.airPlayActive else { return }
+        _ = loadFile(original, headers: lastLoadHeaders, live: lastLoadLive, audioSidecar: nil, reusing: loadToken)
+    }
+
     /// One transport-only next load candidate. The caller must configure the exact owner immediately before
     /// issuing that load. `loadFile` consumes this slot even on rejection, so it cannot leak into a later title.
     private var configuredPreparedRemux: ConfiguredPreparedRemux?
@@ -1227,6 +1305,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     func invalidateLoadToken() {
         retireSubtitleContributionLoad()
         retireSubtitleAlignment(cause: .successor)
+        #if os(iOS)
+        setPictureZoom(1)
+        #endif
+        nextVideoRemuxInput = nil
+        if coldLocalRemuxPreparation != nil, remuxHLSServer == nil {
+            mountedNextVideo?.retire()
+            mountedNextVideo = nil
+        }
         replacementReadyDeadlineTask?.cancel()
         replacementReadyDeadlineTask = nil
         cancelColdLocalRemuxPreparation()
@@ -1360,6 +1446,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// initial AVPlayer attachment happens synchronously in `AVPlayerEngineView.makeHostView`, before any
     /// SwiftUI `onAppear` callback can safely retrofit the mount.
     func configureResumeOrigin(seconds: Double) {
+        nextEditionOrigin = seconds
         resumeConfiguration.configure(seconds: seconds)
     }
 
@@ -1430,10 +1517,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
-        // Optional donation is retired on intent, including a refused or same-token remount.
+        // Even a declined multipart request retires work for the previous load.
         retireSubtitleContributionLoad()
-        // A same-logical-token remount still retires preparation made against the previous mount.
         retireSubtitleAlignment(cause: .successor)
+        let editionOrigin = nextEditionOrigin
+        nextEditionOrigin = 0
+        if url.scheme == "vortx-plex" {
+            resumeConfiguration.reset()
+            return PlexMultipartPlayback.load(url, on: self, origin: editionOrigin, live: live, headers: headers, sidecar: audioSidecar)
+        }
+        let buffered = nextVideoRemuxInput
+        nextVideoRemuxInput = nil
         guard admitNativeLoad(url) else {
             discardPreparedRemuxForNextLoad()
             return PlayerLoadToken()
@@ -1528,6 +1622,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // The new logical request becomes active before any mount failure or observer can emit.
         invalidateLoadToken()
         activeLoadToken = issuedToken
+        multipartPlayback?.didLoad(url, token: issuedToken, on: self)
         nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
         externalMountTask?.cancel()
         externalMountTask = nil
@@ -1704,8 +1799,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 "dv",
                 "\(lane) adopted (prepared local HLS) host=\(url.host ?? "?") -> 127.0.0.1:\(adopted.server.port)")
         } else if wantsRemux, VortXRemuxHLSServer.deliveryEnabled {
+            // Only this local container reader may use the opening. Keep the original
+            // URL for playback identity, retries, seek recovery and audio changes.
+            let bufferedInput = buffered?.take(
+                source: url, headers: headers, live: live, audioSidecar: audioSidecar,
+                plainRemux: wantsPlainRemux, localMount: canMountBufferedVideo)
+            if bufferedInput != nil { mountedNextVideo = buffered }
             beginColdLocalRemuxMount(
-                url: url, headers: headers,
+                url: url, headers: headers, bufferedInput: bufferedInput,
                 wantsPlainRemux: wantsPlainRemux, wantsDVRemux: wantsDVRemux,
                 startAtSeconds: requestedRemuxOrigin,
                 selectedAudioStreamIndex: selectedRemuxAudioSourceIndex,
@@ -1732,6 +1833,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             failRemuxMount(url: url, wantsPlainRemux: wantsPlainRemux,
                            loadToken: issuedToken, generation: issuedGeneration)
             return issuedToken
+        } else if !contentIsDolbyVision, !sameLogicalRequest, preparedCandidate == nil,
+                  let local = buffered?.takeForDirectMovie(
+                    source: url, headers: headers, live: live, audioSidecar: audioSidecar,
+                    localMount: canMountDirectMovie(url) && RemoteConfig.snapshot.isFeatureOn(
+                        PreparedTransportPolicy.remoteConfigKey, default: PreparedTransportPolicy.bakedDefault)) {
+            // Only the asset reads the local ranges. Keep the source URL for metadata,
+            // resume and the existing one-shot fallback on a failed opening.
+            mountedNextVideo = buffered
+            newAsset = AVURLAsset(url: local, options: [
+                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+            ])
         } else {
             let safeHeaders = StreamRequestHeaderPolicy.sanitized(headers)
             let options = safeHeaders.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": safeHeaders]
@@ -1751,7 +1863,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func beginColdLocalRemuxMount(
-        url: URL, headers: [String: String]?,
+        url: URL, headers: [String: String]?, bufferedInput: URL? = nil,
         wantsPlainRemux: Bool, wantsDVRemux: Bool,
         startAtSeconds: Double,
         selectedAudioStreamIndex: Int?,
@@ -1768,7 +1880,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let work = Task.detached(priority: .utility) {
             guard !preparation.isCancelled, admission?() != false else { return }
             let mounted = VortXRemuxHLSServer.make(
-                input: url, headers: headers,
+                input: bufferedInput ?? url, headers: bufferedInput == nil ? headers : nil,
                 mode: wantsPlainRemux ? .plain : .dolbyVision,
                 startAtSeconds: startAtSeconds,
                 selectedAudioStreamIndex: selectedAudioStreamIndex,
@@ -1898,7 +2010,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         player.automaticallyWaitsToMinimizeStalling =
             VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
                 mount: forwardBufferMount)
-        player.allowsExternalPlayback = true   // AirPlay
         DiagnosticsLog.log("avplayer", "load host=\(url.host ?? "?") scheme=\(url.scheme ?? "?") ext=\(url.pathExtension) headers=\(headers?.count ?? 0) live=\(live)")
         #if os(tvOS)
         if contentIsDolbyVision && !isRemuxMounted {
@@ -1933,9 +2044,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
         videoOutput = output
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
+        // During PiP the prior item can stay attached until replacement.
+        // Keep external delivery off until no local movie URL is mounted.
+        let localMovie = mountedNextVideo != nil && !isRemuxMounted
+        if localMovie { player.allowsExternalPlayback = false }
         replaceContributionPlayerItem(with: newItem)
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation),
               player.currentItem === newItem else { return }
+        if !localMovie { player.allowsExternalPlayback = true }
         publishSubtitleContributionLoad(for: loadToken)
         nativePreflightState.didAttach(
             generation: generation, uptime: ProcessInfo.processInfo.systemUptime)
@@ -2178,7 +2294,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         player.automaticallyWaitsToMinimizeStalling =
             VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
                 mount: .remoteRemux)
-        player.allowsExternalPlayback = true
         DiagnosticsLog.log(
             "avplayer",
             "external-remux mount host=\(mount.playlistURL.host ?? "?") retainsTimeline=\(mount.retainsFullTimeline) generation=\(generation)")
@@ -3029,6 +3144,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func seek(to seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self) == true { return }
         seek(to: seconds, recoveryTicket: nil)
     }
 
@@ -3273,6 +3389,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private func seekBeforeStart(playerSeconds: Double, item: AVPlayerItem, loadToken: PlayerLoadToken) {
         let generation = itemGeneration
         let requestID = seekRequestGeneration
+        // An AirPlay change can replace this movie before the native clock
+        // reaches its resume point. Remux preroll uses a different timeline.
+        let directMovie = mountedNextVideo != nil && !isRemuxMounted
+        if directMovie {
+            seekDestination.record(sourceSeconds: playerSeconds, ownership: seekDestinationOwnership)
+        }
         nativeStartupClock.beginSeek(generation: generation, requestID: requestID)
         player.seek(to: CMTime(seconds: max(playerSeconds, 0), preferredTimescale: 600)) { [weak self] finished in
             Task { @MainActor in
@@ -3280,6 +3402,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                       self.itemGeneration == generation,
                       self.seekRequestGeneration == requestID,
                       self.owns(item, loadToken: loadToken) else { return }
+                if directMovie { self.seekDestination.finish(ownership: self.seekDestinationOwnership) }
                 self.nativeStartupClock.finishSeek(generation: generation, requestID: requestID)
             }
         }
@@ -3300,7 +3423,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
         updateSubtitleOverlay(atClock: reported)   // re-check the cue now; the observer is only ~4 Hz
     }
-    func seek(by seconds: Double) { seek(to: playbackPositionSeconds + seconds) }
+    func seek(by seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self, relative: true) == true { return }
+        seek(to: playbackPositionSeconds + seconds)
+    }
 
     func setSpeed(_ speed: Double) {
         requestedRate = Float(speed)
@@ -3364,17 +3490,57 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
+    #if os(tvOS)
+    private var supportsTVPictureInPicture: Bool {
+        // A local file or an AVFoundation URL can stand alone. App remux
+        // output (including rewritten Profile 7) is a different producer.
+        guard !isRemuxMounted, TVPictureInPictureInput.supports(lastLoadURL),
+              let asset = item?.asset as? AVURLAsset else { return false }
+        // A verified movie uses its own byte gateway, independent of the
+        // background-suspended streaming server. Never trust a local URL alone.
+        return TVPictureInPictureInput.supports(asset.url)
+            || mountedNextVideo?.ownsDirectMovie(source: lastLoadURL, transport: asset.url) == true
+    }
+
+    var tvPictureInPictureState: AVPlayerPictureInPictureState? {
+        guard let item, player.currentItem === item, let playerLayer, playerLayer.player === player,
+              let pipController, pipController.playerLayer === playerLayer,
+              activeLoadToken != nil, nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              supportsTVPictureInPicture,
+              pipState.isActive || (isReady && playerLayer.isReadyForDisplay) else { return nil }
+        return pipState
+    }
+
+    /// An AVPlayerLayer can move between direct and server-backed items.
+    /// A new presentation may rebind but never starts automatically.
+    func reconcileTVPictureInPicture() {
+        if !supportsTVPictureInPicture {
+            retireTVPictureInPicture()
+        } else if pipController == nil, let playerLayer, playerLayer.player === player {
+            installPictureInPictureController(on: playerLayer)
+        }
+    }
+
+    func retireTVPictureInPicture() {
+        if pipController != nil { resetPictureInPictureController(for: .presentationRetired) }
+    }
+    #endif
+
     /// Start PiP only when the current controller says it is possible. The state latch suppresses a second
     /// request while AVKit is still deciding, so repeated taps cannot queue duplicate starts.
     @discardableResult
     func startPictureInPicture() -> Bool {
+        #if os(tvOS)
+        guard tvPictureInPictureState != nil else { return false }
+        #endif
         guard let pictureInPictureController = pipController,
               let generation = pictureInPictureGeneration(for: pictureInPictureController) else { return false }
         refreshPictureInPictureState(for: pictureInPictureController, generation: generation)
-        guard case .start(let requestGeneration) = pipState.requestStart(),
-              requestGeneration == generation,
+        guard pictureInPictureGeneration(for: pictureInPictureController) == generation,
               pictureInPictureController.isPictureInPicturePossible,
-              !pictureInPictureController.isPictureInPictureActive else { return false }
+              !pictureInPictureController.isPictureInPictureActive,
+              case .start(let requestGeneration) = pipState.requestStart(),
+              requestGeneration == generation else { return false }
         pictureInPictureController.startPictureInPicture()
         return true
     }
@@ -3386,14 +3552,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let pictureInPictureController = pipController,
               let generation = pictureInPictureGeneration(for: pictureInPictureController) else { return false }
         refreshPictureInPictureState(for: pictureInPictureController, generation: generation)
-        guard case .stop(let requestGeneration) = pipState.requestStop(),
-              requestGeneration == generation,
-              pictureInPictureController.isPictureInPictureActive else { return false }
+        guard pictureInPictureGeneration(for: pictureInPictureController) == generation,
+              pictureInPictureController.isPictureInPictureActive,
+              case .stop(let requestGeneration) = pipState.requestStop(),
+              requestGeneration == generation else { return false }
         pictureInPictureController.stopPictureInPicture()
         return true
     }
 
     func stop() {
+        multipartPlayback?.close()
+        multipartPlayback = nil
         invalidateSeekRequests()
         invalidateLoadToken()
         eventOwnedRecoveryTask?.cancel()
@@ -3470,6 +3639,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         remuxLoader = nil
         remuxHLSServer?.invalidate()
         remuxHLSServer = nil
+        mountedNextVideo?.retire()
+        mountedNextVideo = nil
         remuxRemoteMount?.invalidate()
         remuxRemoteMount = nil
         remuxRemoteOpeningGeneration = nil
@@ -3485,6 +3656,36 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         syncSubtitleVideoInset()   // gravity change moves the picture: re-seat the external-cue overlay over it
     }
 
+    #if os(iOS)
+    private var zoomLegibleGeneration: UInt64?
+    private(set) var zoomCaptionRevision: UInt64 = 0
+
+    /// AVPlayerLayer scales any native legible output with the picture. The separate external
+    /// subtitle overlay can stay visible at any zoom once native deselection has settled.
+    var pictureZoomAllowed: Bool {
+        guard let item = player.currentItem, zoomLegibleGeneration == itemGeneration,
+              selectionTopologyGeneration == itemGeneration else { return false }
+        guard let group = subGroup else { return true }
+        return item.currentMediaSelection.selectedMediaOption(in: group) == nil
+    }
+
+    private func retireZoomForCaptionSelection() {
+        zoomCaptionRevision &+= 1
+        setPictureZoom(1)
+    }
+
+    func setPictureZoom(_ scale: CGFloat) {
+        guard scale == 1 || pictureZoomAllowed,
+              let layer = playerLayer, scale.isFinite, (1...3).contains(scale),
+              layer.affineTransform().a != scale else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+        CATransaction.commit()
+        syncSubtitleVideoInset()
+    }
+    #endif
+
     /// Re-seat the external-subtitle overlay above the bottom of the actual picture. `videoRect` reflects the
     /// current gravity synchronously, so the letterbox bar height (host-bottom to picture-bottom) is exact here.
     /// The host view also calls this on layout; this call catches a gravity change that does not trigger a layout.
@@ -3492,7 +3693,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let layer = playerLayer, let overlay = subtitleOverlay else { return }
         let video = layer.videoRect
         guard video.height > 0, layer.bounds.height > 0 else { return }
-        overlay.setVideoBottomInset(max(0, layer.bounds.maxY - video.maxY))
+        let crop = video.height * (layer.affineTransform().d - 1) / 2
+        overlay.setVideoBottomInset(max(0, layer.bounds.maxY - video.maxY - crop))
     }
     private static func gravity(for mode: String) -> AVLayerVideoGravity {
         switch mode {
@@ -3862,6 +4064,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard automaticSubtitleRequestIsCurrent(original) else { return }
         } else { retireSubtitleAlignment(cause: .successor) }
         if activatingExternalAfterSettlement, externalSubtitlePermit?() == false { return }
+        #if os(iOS)
+        if requested != nil { retireZoomForCaptionSelection() }
+        #endif
         invalidateNativeSubtitleOverlay()
         subtitleSelectionRevision &+= 1
         let revision = subtitleSelectionRevision
@@ -4065,7 +4270,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard let self, let item, self.player.currentItem === item,
                   self.itemGeneration == generation, !self.externalSubActive,
                   self.alignedSubtitlePublication?.isRevoked != true else { return }
-            self.subtitleOverlay?.setText(text)
+            self.subtitleOverlay?.setText(text, followsControls: self.nativeSubtitleOverlayBridge?.followsControls == true)
         }
         DiagnosticsLog.log("avplayer", "WebVTT overlay attached: app-local subtitle appearance; native suppression waits for text")
     }
@@ -4219,7 +4424,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // A manual timing/visibility decision reveals the SAME retained ordinary requested file.
         // Retirement never mounts a file, selects a native row, changes Off, or adopts a new owner.
         if externalSubActive {
-            subtitleOverlay?.setText(subtitleRenderer.activeText(atClock: RemuxResumePolicy.presented(
+            subtitleOverlay?.setCue(subtitleRenderer.activeCue(atClock: RemuxResumePolicy.presented(
                 playerSeconds: player.currentTime().seconds, origin: remuxTimelineOrigin)))
         }
         originalPublication?.close()
@@ -4796,7 +5001,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             if update.changed { subtitleOverlay?.setPreparedPresentation(update.presentation) }
             return
         }
-        subtitleOverlay?.setText(subtitleRenderer.activeText(atClock: clock))
+        subtitleOverlay?.setCue(subtitleRenderer.activeCue(atClock: clock))
     }
 
     // MARK: Chapters / media info
@@ -5255,7 +5460,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let retiredController = pipController
         let retiredDelegate = pipDelegate
         retiredDelegate?.retire()
+        #if os(tvOS)
+        let stopping = pipState.transition == .stopping
+        #else
         let shouldStop = retiredController?.isPictureInPictureActive == true || pipState.isTransitioning
+        #endif
         pipObservations.forEach { $0.invalidate() }
         pipObservations.removeAll()
         retiredController?.delegate = nil
@@ -5263,7 +5472,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         pipController = nil
         pipState.invalidate()
         publishPictureInPictureState()
+        #if os(tvOS)
+        retiredController?.retireTVPictureInPicture(stopping: stopping)
+        #else
         if shouldStop { retiredController?.stopPictureInPicture() }
+        #endif
     }
 
     private func publishPictureInPictureState() {
@@ -5323,6 +5536,20 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func observe(_ item: AVPlayerItem, loadToken: PlayerLoadToken) {
+        #if os(iOS) || os(tvOS)
+        if mountedNextVideo != nil, !isRemuxMounted {
+            movieRouteObservation = NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+                .sink { [weak self, weak item] _ in
+                    Task { @MainActor [weak self, weak item] in
+                        guard let item else { return }
+                        self?.reconcileMovieOutput(item, loadToken: loadToken)
+                    }
+                }
+        }
+        #endif
+        #if os(tvOS)
+        if owns(item, loadToken: loadToken) { reconcileTVPictureInPicture() }
+        #endif
         let observedGeneration = itemGeneration
         nativeStartupClock.reset(generation: observedGeneration)
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
@@ -5781,6 +6008,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // video track's format description once per DV-flagged load so the next diagnostics export
                 // names WHAT VideoToolbox refused (fourcc / coded dimensions / dvcC-dvvC presence / enabled).
                 if isRemuxMounted || contentIsDolbyVision { logDVVideoTrackDiagnostics(item) }
+                // An output change during initial loading predates the ready item.
+                reconcileMovieOutput(item, loadToken: loadToken)
             }
         case .failed:
             // Identity guard (#76 rework): a status Task enqueued for the OLD item can deliver after the
@@ -6376,13 +6605,29 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                   self.item === item,
                   itemGeneration == selectionGeneration,
                   playbackMountIdentity == selectionMountIdentity else { return }
+            #if os(iOS)
+            let sg: AVMediaSelectionGroup?
+            let legibleResolved: Bool
+            do {
+                sg = try await asset.loadMediaSelectionGroup(for: .legible)
+                legibleResolved = true
+            } catch {
+                sg = nil
+                legibleResolved = false
+            }
+            #else
             let sg = try? await asset.loadMediaSelectionGroup(for: .legible)
+            #endif
             guard player.currentItem === item,
                   self.item === item,
                   itemGeneration == selectionGeneration,
                   playbackMountIdentity == selectionMountIdentity else { return }
             audioGroup = ag
             subGroup = sg
+            #if os(iOS)
+            zoomLegibleGeneration = legibleResolved ? selectionGeneration : nil
+            if !pictureZoomAllowed { retireZoomForCaptionSelection() }
+            #endif
             // VortX owns track selection from here on (TrackSelector runs on the first track-list publication
             // and the picker drives every later change), so stop AVFoundation re-applying its OWN automatic
             // criteria on top. Apple's contract for `select(_:in:)` is exactly this: an app that selects
@@ -6623,6 +6868,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
               selectionTopologyGeneration == itemGeneration,
               let loadToken = activeLoadToken,
               owns(changedItem, loadToken: loadToken) else { return }
+        #if os(iOS)
+        if !pictureZoomAllowed { retireZoomForCaptionSelection() }
+        #endif
         // A notification from our exact ordinary raw-mount deselection is expected. It must not
         // manufacture a new automatic request, nor cancel its own captured original reference.
         // Different legible selection, item, revision or user/manual intent still retires immediately.
@@ -6696,6 +6944,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func teardownObservers() {
+        movieRouteObservation = nil
         replacementReadyDeadlineTask?.cancel()
         replacementReadyDeadlineTask = nil
         retireBadgeMetadata()
@@ -6745,6 +6994,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         NotificationCenter.default.removeObserver(self)   // matches teardownObservers(): drop AVPlayerItem note observers before dealloc
         remuxLoader?.invalidate()
         remuxHLSServer?.invalidate()
+        mountedNextVideo?.retire()
         configuredPreparedRemux?.handle.abandon(reason: "engine-deinit")
     }
 }
@@ -6794,6 +7044,13 @@ private final class NativeSubtitleSelectionWitness {
     var isUnchanged: Bool { item.currentMediaSelection.selectedMediaOption(in: group) == option }
     /// The item's native subtitle is off.
     var isCleared: Bool { item.currentMediaSelection.selectedMediaOption(in: group) == nil }
+}
+
+extension AVPlayerEngineController: PlexMultipartDecoder {
+    func loadPlexPart(_ url: URL, origin: Double) -> PlayerLoadToken {
+        configureResumeOrigin(seconds: origin)
+        return loadFile(url, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+    }
 }
 
 #endif

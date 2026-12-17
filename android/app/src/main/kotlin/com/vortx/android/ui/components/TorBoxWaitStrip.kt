@@ -43,6 +43,10 @@ import com.vortx.android.debrid.TorBoxWaitRow
 import com.vortx.android.debrid.TorBoxWaitTone
 import com.vortx.android.model.StreamSource
 import com.vortx.android.ui.theme.VortXColors
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.artworkFill
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXTheme
 
 /** The words a TorBox wait row uses, by the shared copy id, from strings_torbox_wait.xml. */
@@ -179,7 +183,8 @@ fun TorBoxWaitStrip(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.control, shape)
+            .vortxControlLift(shape)
+            .background(colors.artworkFill(VortXGlass.sourceFillAlpha), shape)
             .border(1.dp, tint.copy(alpha = 0.5f), shape)
             .padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -196,7 +201,7 @@ fun TorBoxWaitStrip(
                     style = VortXTheme.type.label.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
                 )
                 row.detail?.let {
-                    Text(text = it, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+                    Text(text = it, style = VortXTheme.type.label.copy(color = colors.artworkDetail))
                 }
             }
         }

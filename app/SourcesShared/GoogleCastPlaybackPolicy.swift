@@ -1,8 +1,30 @@
 import Foundation
 
+/// Keep only explicit catalogue numbers for the receiver.
+struct GoogleCastEpisode {
+    let season: Int?
+    let episode: Int?
+
+    init?(isSeries: Bool, season: Int?, episode: Int?) {
+        guard isSeries else { return nil }
+        self.season = season.flatMap { (0...Int(Int32.max)).contains($0) ? $0 : nil }
+        self.episode = episode.flatMap { (1...Int(Int32.max)).contains($0) ? $0 : nil }
+    }
+}
+
 /// State from a receiver is useful only after the receiver echoes this explicit load's opaque ID.
 /// URL equality cannot establish ownership across account/source/episode changes or resumed sessions.
 struct GoogleCastPlaybackPolicy {
+    static func catalogueTitle(_ title: String?, libraryID: String?, videoID: String?) -> String {
+        guard let title, title.utf16.count <= 120,
+              !title.unicodeScalars.contains(where: { $0.properties.generalCategory == .control ||
+                  $0.properties.generalCategory == .format }) else { return "VortX" }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != libraryID, name != videoID,
+              !name.contains("://"), !name.lowercased().contains("magnet:") else { return "VortX" }
+        return name
+    }
+
     private(set) var owner: UUID?
     private(set) var confirmedPosition: Double = 0
     private(set) var duration: Double = 0
@@ -12,6 +34,8 @@ struct GoogleCastPlaybackPolicy {
     private var acknowledgedPauseGeneration: UInt64?
     private(set) var suspended = false
     private(set) var reconnectDeadline: TimeInterval?
+    private(set) var initialCaptionDeadline: TimeInterval?
+    private(set) var initialCaptionPaused: Bool?
     private var resumedSession: AnyObject?
     private var resumedClient: AnyObject?
 
@@ -24,7 +48,8 @@ struct GoogleCastPlaybackPolicy {
         return !suspended && onCurrentSession && onBoundClient && echoedOwner == owner.uuidString
     }
 
-    mutating func begin(owner: UUID, position: Double, duration: Double) {
+    mutating func begin(owner: UUID, position: Double, duration: Double, sharingCaption: Bool = false,
+                        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         self.owner = owner
         confirmedPosition = position.isFinite ? min(604800, max(0, position)) : 0
         self.duration = duration.isFinite ? min(604800, max(0, duration)) : 0
@@ -32,7 +57,37 @@ struct GoogleCastPlaybackPolicy {
         pendingPaused = nil
         pauseGeneration = 0
         acknowledgedPauseGeneration = nil
+        initialCaptionDeadline = sharingCaption ? uptime + GoogleCastStartPolicy.loadTimeout : nil
+        initialCaptionPaused = nil
         resume()
+    }
+    enum InitialCaptionStep: Equatable {
+        case wait, align(position: Double, paused: Bool), transfer, reject
+    }
+    /// The receiver loads shared text paused. Once it confirms the track, align once with the
+    /// moving local playhead. A request ACK alone cannot retire local playback.
+    mutating func initialCaptionStep(_ action: GoogleCastCaptionPolicy.Action, localPosition: Double,
+                                     localPaused: Bool, receiverPosition: Double, receiverPaused: Bool,
+                                     at uptime: TimeInterval) -> InitialCaptionStep {
+        guard owner != nil, !suspended else { return .reject }
+        guard let deadline = initialCaptionDeadline else { return .transfer }
+        guard uptime < deadline, (0...604800).contains(localPosition) else { return .reject }
+        initialCaptionDeadline = min(deadline, uptime + 10)
+        let aligned = (0...604800).contains(receiverPosition) && abs(localPosition - receiverPosition) <= 1
+        if let initialCaptionPaused {
+            guard initialCaptionPaused == localPaused, action == .active else { return .reject }
+            guard receiverPaused == localPaused, aligned else { return receiverPaused ? .wait : .reject }
+        } else {
+            guard receiverPaused else { return .reject }
+            guard action == .active else { return .wait }
+            if !localPaused || !aligned {
+                initialCaptionPaused = localPaused
+                return .align(position: localPosition, paused: localPaused)
+            }
+        }
+        initialCaptionDeadline = nil
+        initialCaptionPaused = nil
+        return .transfer
     }
     @discardableResult mutating func requestPaused(_ paused: Bool) -> UInt64 {
         pauseGeneration &+= 1
@@ -47,6 +102,12 @@ struct GoogleCastPlaybackPolicy {
     mutating func observePaused(_ paused: Bool, freshAfterAcknowledgement: Bool = false) {
         guard freshAfterAcknowledgement, acknowledgedPauseGeneration == pauseGeneration else { return }
         if pendingPaused == paused { pendingPaused = nil }
+    }
+    /// Repeated presses follow the last requested jump. Only a receiver sample may advance history.
+    func relativeTarget(by seconds: Double) -> Double? {
+        guard owner != nil, seconds.isFinite else { return nil }
+        let limit = duration > 0 ? duration : 604800
+        return min(limit, max(0, resumePosition + seconds))
     }
     mutating func seek(_ target: Double) -> Bool {
         guard owner != nil, target.isFinite, target >= 0, target <= 604800 else { return false }
@@ -97,6 +158,8 @@ struct GoogleCastPlaybackPolicy {
     }
     mutating func retire() {
         owner = nil; pendingSeek = nil; pendingPaused = nil; acknowledgedPauseGeneration = nil
+        initialCaptionDeadline = nil
+        initialCaptionPaused = nil
         resume()
     }
 }
@@ -104,6 +167,8 @@ struct GoogleCastPlaybackPolicy {
 /// A device picker can close without ever choosing a receiver. During a real load the local player
 /// keeps running until the selected receiver reports playable media for this exact command.
 enum GoogleCastStartPolicy {
+    static let loadTimeout: TimeInterval = 60
+
     static func canTransfer(playing: Bool, paused: Bool, currentReceipt: Bool) -> Bool {
         currentReceipt && (playing || paused)
     }
@@ -116,15 +181,30 @@ enum GoogleCastStartPolicy {
     }
 }
 
-/// Match only a track already on the receiver. No subtitle URL, title, language or file leaves
-/// this device. Local decoder IDs and receiver IDs are separate namespaces.
+/// A displayed choice belongs to one physical receiver binding. A newly connected device or
+/// an intervening local selection must never inherit permission from the old button.
+struct GoogleCastLoadApproval: Equatable {
+    let owner: UUID
+    let binding: UUID
+    let preview: UUID?
+
+    func permits(owner: UUID, binding: UUID, currentSession: Bool, currentClient: Bool,
+                 selected: UUID?, sharing: Bool) -> Bool {
+        self.owner == owner && self.binding == binding && currentSession && currentClient
+            && (!sharing || (preview != nil && preview == selected))
+    }
+}
+
+/// Local decoder IDs and receiver IDs are separate namespaces. A shared track is
+/// identified by the adapter from the exact address and ID in this load.
 enum GoogleCastCaptionPolicy {
     enum Selection: Equatable {
         case off, localOnly
+        case shared(UUID)
         case primary(id: Int, revision: UInt64, language: String, title: String)
     }
     struct Track {
-        enum Kind { case caption, text, other }
+        enum Kind { case caption, shared, text, other }
         let id: Int
         let kind: Kind
         var language = ""
@@ -137,18 +217,24 @@ enum GoogleCastCaptionPolicy {
 
     static func action(for selected: Selection, current: Selection, owner: UUID, tracks: [Track], active: [Int]?) -> Action {
         if current == .off { return .off }
-        guard selected == current, case let .primary(_, _, language, title) = selected, !language.isEmpty,
-              language.lowercased() != "und", tracks.count <= 128,
+        guard selected == current, tracks.count <= 128,
               let active, active.count <= tracks.count, Set(active).count == active.count,
               tracks.allSatisfy({ $0.id >= 0 }), Set(tracks.map(\.id)).count == tracks.count,
               Set(active).isSubset(of: tracks.map(\.id)) else { return .unavailable }
+        let activeText = tracks.filter { $0.kind != .other && active.contains($0.id) }
+        guard activeText.count <= 1 else { return .unavailable }
+        if case .shared = selected {
+            return activeText.first?.kind == .shared ? .active : .unavailable
+        }
+        guard case let .primary(_, _, language, title) = selected, !language.isEmpty,
+              language.lowercased() != "und" else { return .unavailable }
         let matches = tracks.filter {
             $0.kind == .caption && $0.language.lowercased() == language.lowercased() && $0.title == title
         }
         guard matches.count == 1, let id = matches.first?.id else { return .unavailable }
         if active.contains(id) { return .active }
         // Leave the receiver's own active caption choice alone. Retain every other active ID.
-        guard !tracks.contains(where: { $0.kind != .other && active.contains($0.id) }) else { return .unavailable }
+        guard activeText.isEmpty else { return .unavailable }
         return .offer(owner: owner, ids: active + [id])
     }
 
@@ -159,6 +245,9 @@ enum GoogleCastCaptionPolicy {
 }
 
 enum GoogleCastFormatPolicy {
+    // A receiver with no flags still has to acknowledge our load. A speaker cannot show the video.
+    static func canSendVideo(audioOut: Bool, videoOut: Bool) -> Bool { videoOut || !audioOut }
+
     static func contentType(responseType: String?, url: URL) -> String? {
         let type = responseType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         if let type, ["video/mp4", "video/webm", "application/x-mpegurl", "application/vnd.apple.mpegurl", "application/dash+xml"].contains(type) { return type }

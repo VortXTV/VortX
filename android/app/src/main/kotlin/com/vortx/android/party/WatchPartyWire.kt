@@ -60,10 +60,20 @@ internal object WatchPartyWire {
         }
     }
 
+    data class PlaybackAdjustment(val seekToMs: Long?)
+
     data class Control(val action: String, val mediaId: String, val positionMs: Long, val selection: Selection? = null) {
         val playback get() = action == "play" || action == "pause" || action == "seek"
         fun needsSeek(current: Long, target: Long) =
             action == "seek" || kotlin.math.abs(current - target) > (if (action == "pause") 250L else 1500L)
+        fun adjustment(current: Long, duration: Long): PlaybackAdjustment? {
+            if (!playback || duration <= 0L || positionMs !in 0L..86_400_000L || positionMs >= duration) return null
+            // Another cut can end earlier. Keep a five-second margin on long titles,
+            // without rewinding a guest already aligned to the host or that margin.
+            val target = if (duration > 30_000L) minOf(positionMs, duration - 5_000L) else positionMs
+            val local = current.coerceAtLeast(0L)
+            return PlaybackAdjustment(target.takeIf { needsSeek(local, positionMs) && needsSeek(local, it) })
+        }
         override fun toString() = "WatchPartyControl(action=$action, positionMs=$positionMs)"
     }
     fun opaque(value: String, minimum: Int = 22, maximum: Int = 128) =

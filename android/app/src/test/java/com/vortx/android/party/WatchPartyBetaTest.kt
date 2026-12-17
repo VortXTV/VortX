@@ -1,5 +1,6 @@
 package com.vortx.android.party
 
+import com.vortx.android.BuildConfig
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -8,15 +9,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WatchPartyBetaTest {
-    @Test fun onlyBetaTwoCanUseTheNewOptOutFlag() {
-        for ((name, code) in listOf("0.5.8" to 304, "0.5.8" to 305, "0.5.8" to 307, "0.5.7" to 306, "0.5.8-dev" to 306)) {
+    @Test fun packagedBuildCanRequestReadinessUnlessDisabled() {
+        val version = BuildConfig.VERSION_NAME
+        val build = BuildConfig.VERSION_CODE
+        assertTrue(WatchPartyBeta.allowed(version, build) { _, _ -> true })
+        assertFalse(WatchPartyBeta.allowed(version, build) { _, _ -> false })
+        assertEquals(build.toString(), WatchPartyBeta.request().header("X-VortX-Party-Build"))
+    }
+
+    @Test fun onlyTheReviewedBuildCanUseTheOptOutFlag() {
+        for ((name, code) in listOf("0.5.8" to 304, "0.5.8" to 305, "0.5.8" to 306, "0.5.8" to 308, "0.5.7" to 307, "0.5.8-dev" to 307)) {
             assertFalse(WatchPartyBeta.allowed(name, code) { _, _ -> true })
         }
-        assertTrue(WatchPartyBeta.allowed("0.5.8", 306) { key, fallback ->
+        assertTrue(WatchPartyBeta.allowed("0.5.8", 307) { key, fallback ->
             assertEquals("watchPartyBeta2", key)
             fallback
         })
-        assertFalse(WatchPartyBeta.allowed("0.5.8", 306) { _, _ -> false })
+        assertFalse(WatchPartyBeta.allowed("0.5.8", 307) { _, _ -> false })
     }
 
     @Test fun anonymousReadinessIsBoundToTheBetaRouteAndCannotSendCredentials() {
@@ -26,12 +35,12 @@ class WatchPartyBetaTest {
         assertNull(request.body)
         assertNull(request.header("Authorization"))
         assertNull(request.header("Cookie"))
-        assertEquals("306", request.header("X-VortX-Party-Build"))
+        assertEquals("307", request.header("X-VortX-Party-Build"))
         assertTrue(request.cacheControl.noStore)
         assertTrue(request.cacheControl.noCache)
     }
 
-    private val valid = """{"enabled":true,"build":306,"protocol":1}"""
+    private val valid = """{"enabled":true,"build":307,"protocol":1}"""
 
     private fun accept(text: String = valid, status: Int = 200, type: String = "application/json",
         cache: String = "no-store", age: String = "0", redirect: Boolean = false): Boolean {
@@ -45,7 +54,7 @@ class WatchPartyBetaTest {
 
     @Test fun requireFreshStrictlyTypedProtocolAndBuildWithNoRedirectOrCache() {
         assertTrue(accept())
-        assertTrue(accept(""" { "build": 306, "protocol": 1, "enabled": true } """, type = "application/json; charset=utf-8"))
+        assertTrue(accept(""" { "build": 307, "protocol": 1, "enabled": true } """, type = "application/json; charset=utf-8"))
         assertFalse(accept(status = 201))
         assertFalse(accept(type = "text/plain"))
         assertFalse(accept(cache = "public, max-age=30"))
@@ -53,8 +62,9 @@ class WatchPartyBetaTest {
         assertFalse(accept(redirect = true))
         for (invalid in listOf("", "null", valid + "x", valid + valid, valid + " ".repeat(2048),
             valid.replace("true", "false"), valid.replace("true", "\"true\""),
-            valid.replace("306", "304"), valid.replace("306", "305"), valid.replace("306", "\"306\""),
-            valid.replace("306", "306.0"), valid.replace("1}", "2}"),
+            valid.replace("307", "304"), valid.replace("307", "305"), valid.replace("307", "\"307\""),
+            valid.replace("307", "306"), valid.replace("307", "308"),
+            valid.replace("307", "307.0"), valid.replace("1}", "2}"),
             valid.replace("true", "true,\"enabled\":false"), valid.replace("build", "b uild"),
             valid.replace(",\"protocol\":1", ""))) {
             assertFalse(accept(invalid))

@@ -286,18 +286,20 @@ private enum ExternalPlayerHandoffContractTests {
               ordered(["struct InfusePreviewTracks", "files[choice.track]", "let file = files[track]",
                        "lifetime.token == player.activeLoadToken", "av.externalLocalSubtitleID == file.marker",
                        "engine.isDownloadSubtitle(track: track, file: file.marker)"], in: picker))
-        check("Cast rejects only the selected preview, and a new Cast attempt retires a pending send",
+        check("Cast separates preview identities from native tracks and retires pending sends",
               playerScreen.contains("!infusePreviewTracks.selected(in: player)")
                 && !playerScreen.contains("infuseCaption?.scope.load != player.activeLoadToken")
                 && playerScreen.contains("guard !googleCast.state.connecting, !googleCast.state.owned")
-                && playerScreen.contains("externalRouteGeneration = UUID()\n        googleCast.cast(")
+                && playerScreen.contains("externalRouteGeneration = route\n        googleCast.cast(")
+                && playerScreen.contains("caption.scope == publicCaptionScope")
+                && playerScreen.contains("caption.matchesSelection(in: player)")
                 && explicitChooser.contains("externalRouteGeneration == route")
                 && tvChooser.contains("externalRouteGeneration == route"))
         check("default and detail launches cannot acquire the selected public file",
               !defaultRoute.contains("selectedInfuseCaption") && !iosDetail.contains("selectedInfuseCaption")
                 && !tvDetail.contains("selectedInfuseCaption"))
         check("public preview mounts bounded anonymous bytes as a viewer file without logging or saving addresses",
-              ordered(["InfusePublicWebVTT.address(address)", "InfuseSelectedCaption.read(url)",
+              ordered(["PublicCaptionProof.address(address)", "InfuseSelectedCaption.read(url)",
                        "ViewerSubtitleFile.load(data", "request.select(proof, file)"], in: picker)
                 && picker.contains("PinnedHTTPClient.execute(.init(url: url), limits: limits)")
                 && picker.contains("timing.didMount(subtitleKey: file.subtitleKey, kind: .file")
@@ -341,11 +343,27 @@ private enum ExternalPlayerHandoffContractTests {
 
         let manager = source(at: "app/SourcesiOS/GoogleCastManager.swift", root: root)
         let controls = source(at: "app/SourcesiOS/GoogleCastControls.swift", root: root)
-        let media = section(in: manager, from: "private func loadExplicitItem()", to: "func togglePause()")
+        let media = section(in: manager, from: "private func loadExplicitItem(", to: "func togglePause()")
         let commands = section(in: manager, from: "func useSelectedCaption(", to: "private func clearCaptionRequest")
         let receiver = section(in: manager, from: "private func observeStatus(", to: "private func finish(resumeLocal:")
-        check("Cast sends no separate caption URL and selection requires an explicit action",
-              !media.isEmpty && !media.contains("mediaTracks") && !media.contains("activeTrackIDs") &&
+        let prompt = String(controls.split(separator: "private func prompt(").last ?? "")
+        check("Cast approval keeps the accessible player shield, glass targets and localized choices",
+              controls.contains("VortXModalShield()") && prompt.contains(".vortxGlass(in:") &&
+              prompt.contains(".vortxGlassControl(in:") && prompt.contains(".buttonStyle(.plain)") &&
+              prompt.contains("LocalizedStringKey") && !prompt.contains(".buttonStyle(.bordered)"))
+        check("Cast sends just one explicitly approved fresh public WebVTT and supports video only",
+              controls.contains("manager.confirmLoad(approval, sharing: true)") &&
+              controls.contains("manager.confirmLoad(approval, sharing: false)") &&
+              ordered(["guard sharing else { loadExplicitItem(approval, subtitle: nil)", "preview.release(consent: true",
+                       "self.permitsLoad(approval, sharing: true)", "forCast: true", "self.state.approval == approval",
+                       "self.loadExplicitItem(approval, subtitle: subtitle)"], in: manager) &&
+              ordered(["permitsLoad(approval", "if let subtitle", "subtitle.url == preview.proof.url", "subtitle.isFresh(",
+                       "GCKMediaTrack(", "contentType: \"text/vtt\"", "media.mediaTracks = [track]",
+                       "options.activeTrackIDs =", "options.autoplay = !transport.paused",
+                       "guard permitsLoad(approval", "client.loadMedia("], in: media) &&
+              manager.components(separatedBy: "client.loadMedia(").count == 2 &&
+              manager.contains("track.contentIdentifier == sharedAddress"))
+        check("choosing a matching native track still requires an explicit action",
               controls.contains("manager.useSelectedCaption(") &&
               manager.components(separatedBy: "setActiveTrackIDs(").count == 2 &&
               ordered(["owner == item.owner", "currentCommandClient()", "let current = item.currentCaption()",

@@ -107,6 +107,11 @@ class SourceWarmerPolicyTest {
         val rewarm = detail.substringAfter("suspend fun rewarmPreparedNextEpisode(").substringBefore("\n    }")
         assertTrue(rewarm.contains("if (!SourceWarmer.canReadMediaBeforePlay) return false"))
         val repository = sourceFile("engine/NativeCatalogRepository")
-        assertTrue(repository.contains("if (!context.prepared && target != null && authorization != null"))
+        val admission = repository.substringAfter("val authorization = context.poolAdmission()")
+            .substringBefore("context.hoardPending =")
+        assertTrue(admission.contains(
+            "if (!serverUpdate && !context.prepared && target != null && authorization != null && " +
+                "sourceIndex != null && rawGroups.isNotEmpty()) {"
+        ))
     }
 }

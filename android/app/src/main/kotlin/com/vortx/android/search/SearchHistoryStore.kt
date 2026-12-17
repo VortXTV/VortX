@@ -1,67 +1,126 @@
 package com.vortx.android.search
 
 import android.content.Context
-import android.content.SharedPreferences
+import com.vortx.android.VortXApplication
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.SessionOwnerSnapshot
+import java.security.MessageDigest
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import org.json.JSONArray
 
-/// Per-profile recent search terms (last [LIMIT]), the Android port of Apple `SearchHistoryStore.swift`.
-/// Plain `SharedPreferences` -- these are NOT secrets (the "Secrets" rule in CONTRIBUTING.md only
-/// requires Keystore-backed storage for account/debrid credentials and PIN hashes), so search recents
-/// are fine in plain prefs.
-///
-/// PER-PROFILE: Apple keys its store `stremiox.searchHistory.<profileID-or-"default">`; this port
-/// keys the SAME way, bucketing by [ProfileStore.activeID] and falling back to the [DEFAULT_BUCKET] when
-/// no profile system is up (@Previews, a single-profile install before ProfileStore binds). The bucket is
-/// resolved LAZILY on every read/write via [bucketProvider], so an active-profile switch immediately
-/// targets the new profile's list with no reconstruction -- one profile's recents can never leak into
-/// another's (the per-profile invariant). Matching Apple's `stremiox.` key prefix keeps the two form
-/// factors on the same carriage for the separate VortX-account sync lane that reads these lists.
-class SearchHistoryStore(
-    context: Context,
-    private val bucketProvider: () -> String = { ProfileStore.sharedOrNull()?.activeID ?: DEFAULT_BUCKET },
+/** Account generation and revocation fence live work. Only durable account and profile IDs key recents. */
+internal data class SearchViewer(
+    val profile: String,
+    val account: SessionOwnerSnapshot.Account? = null,
+    val epoch: PlaybackOwnerToken? = null,
+    val kids: Boolean = false,
+    val disabled: List<String>? = null,
+    val hidden: List<String>? = null,
 ) {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+    fun key(): String {
+        val fields = JSONArray(listOf(account?.id, profile)).toString()
+        val digest = MessageDigest.getInstance("SHA-256").digest(fields.toByteArray()).joinToString("") { "%02x".format(it) }
+        return (if (account == null) "local." else "viewer.") + digest
+    }
+}
 
-    private fun key(): String = KEY_PREFIX + bucketProvider()
+/** Legacy profile-only records have no proof of account ownership. Leave them untouched. */
+class SearchHistoryStore internal constructor(
+    context: Context,
+    private val profiles: StateFlow<UserProfile?>?,
+    private val rosters: StateFlow<AdmittedPickerRoster?>?,
+    private val admitted: (AdmittedPickerRoster) -> Boolean,
+    private val mountChanges: Flow<Unit> = flowOf(Unit),
+    private val localBucket: (() -> String)? = null,
+) {
+    /** Only an explicitly offline caller can choose a local bucket. A missing mount never falls back to it. */
+    constructor(context: Context, bucketProvider: (() -> String)? = null) : this(
+        context, ProfileStore.sharedOrNull()?.activeProfile, ProfileStore.sharedOrNull()?.pickerRoster,
+        admission(context.applicationContext), mountChanges(context.applicationContext), bucketProvider,
+    )
 
-    /// The recent terms for the active profile, most-recent first.
-    fun load(): List<String> {
-        val raw = prefs.getString(key(), null) ?: return emptyList()
-        return runCatching {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+
+    internal fun viewer(): SearchViewer? {
+        localBucket?.let { return SearchViewer(it().takeIf(String::isNotBlank) ?: return null) }
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        val roster = rosters?.value ?: return null
+        val profile = profiles?.value ?: return null
+        if (roster.needsSelection || roster.activeID != profile.id || roster.account.id.isBlank() ||
+            roster.profiles.none { it == profile } || !admitted(roster) ||
+            rosters.value !== roster || !PlaybackOwnerEpoch.isCurrent(epoch)) return null
+        return SearchViewer(profile.id, roster.account, epoch, profile.isKids,
+            profile.disabledAddons, profile.discovery?.hiddenCatalogs)
+    }
+
+    internal val viewers = if (profiles != null && rosters != null && localBucket == null) {
+        combine(profiles, rosters, mountChanges) { _, _, _ -> viewer() }.distinctUntilChanged()
+    } else flowOf(viewer())
+
+    /** Called after the repository has acquired the actual native session on its IO dispatcher. */
+    internal fun admits(expected: SearchViewer?, mount: Any, profile: String): Boolean =
+        expected?.account != null && expected.profile.equals(profile, ignoreCase = true) &&
+            rosters?.value?.mount === mount && viewer() == expected
+
+    fun load(): List<String> = load(viewer())
+
+    internal fun load(expected: SearchViewer?): List<String> {
+        if (expected == null || viewer() != expected) return emptyList()
+        val raw = prefs.getString(expected.key(), null) ?: return emptyList()
+        val terms = runCatching {
             val array = JSONArray(raw)
-            (0 until array.length()).map { array.getString(it) }
+            (0 until minOf(array.length(), LIMIT)).map { array.getString(it) }
         }.getOrDefault(emptyList())
+        return if (viewer() == expected) terms else emptyList()
     }
 
-    /// Record a term the user engaged with (opened a result for), mirroring Apple's `saveToHistory`
-    /// (recorded on result-open, not on every keystroke). De-duplicates case-insensitively and keeps
-    /// only the most recent [LIMIT] for the ACTIVE profile.
-    fun add(query: String) {
+    fun add(query: String) = add(query, viewer())
+
+    internal fun add(query: String, expected: SearchViewer?) {
         val trimmed = query.trim()
-        if (trimmed.length < 2) return
-        val updated = listOf(trimmed) + load().filter { !it.equals(trimmed, ignoreCase = true) }
-        val array = JSONArray()
-        updated.take(LIMIT).forEach { array.put(it) }
-        prefs.edit().putString(key(), array.toString()).apply()
+        if (trimmed.length < 2 || expected == null || viewer() != expected) return
+        val updated = listOf(trimmed) + load(expected).filter { !it.equals(trimmed, ignoreCase = true) }
+        if (viewer() == expected) prefs.edit().putString(expected.key(), JSONArray(updated.take(LIMIT)).toString()).apply()
     }
 
-    /// Clear the active profile's list only (another profile's recents are untouched).
-    fun clear() {
-        prefs.edit().remove(key()).apply()
+    fun clear() = clear(viewer())
+
+    internal fun clear(expected: SearchViewer?) {
+        if (expected != null && viewer() == expected) prefs.edit().remove(expected.key()).apply()
     }
 
     companion object {
         const val PREFS_FILE = "vortx_search_history"
-
-        /// Apple's exact key prefix (`SearchHistoryStore.storageKey`), so the terms ride the same
-        /// cross-device carriage the sync lane already speaks.
         const val KEY_PREFIX = "stremiox.searchHistory."
-
-        /// The Apple `profileID?.uuidString ?? "default"` fallback bucket.
         const val DEFAULT_BUCKET = "default"
-
         const val LIMIT = 5
+
+        // The roster can arrive before the native mount. Observe both without opening secure storage.
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private fun mountChanges(app: Context): Flow<Unit> {
+            if (app !is VortXApplication) return flowOf(Unit)
+            return app.accountSyncStartup.flatMapLatest {
+                val manager = app.syncManager ?: return@flatMapLatest flowOf(Unit)
+                combine(manager.sessionOwnerPresentation, app.nativeStreamingAccounts().changes) { _, _ -> Unit }
+            }
+        }
+
+        private fun admission(app: Context): (AdmittedPickerRoster) -> Boolean = { roster ->
+            val store = ProfileStore.sharedOrNull()
+            store != null && !store.needsPicker && store.profiles === roster.profiles &&
+                store.activeID == roster.activeID && app is VortXApplication &&
+                app.syncManager?.sessionOwnerPresentation?.value == roster.account &&
+                app.nativeStreamingAccounts().isPickerMountCurrent(roster.mount, roster.account)
+        }
     }
 }

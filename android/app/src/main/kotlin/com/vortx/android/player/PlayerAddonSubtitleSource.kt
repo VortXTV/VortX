@@ -3,6 +3,7 @@ package com.vortx.android.player
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.player.subtitles.Media3AddonSubtitleParser
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
+import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -14,6 +15,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 
+/** A timing variant inherits the original attachment's owner throughout preparation and display. */
+internal interface StreamSubtitleRenderer {
+    suspend fun mountPreparedStreamSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+        permitsUse: () -> Boolean,
+        retainsDisplay: () -> Boolean,
+    ): PlayerSubtitleMountResult
+}
+
 /** Guarded, immutable subtitle bytes and parsed presentation owned by one installed add-on row. */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 @OptIn(UnstableApi::class)
@@ -21,6 +35,7 @@ class PlayerAddonSubtitleSource private constructor(
     val identityUrl: String,
     private val permitsUse: () -> Boolean,
     private val prepared: Media3AddonSubtitleParser.Parsed,
+    internal val streamDisplay: StreamSubtitleChoices.Selection? = null,
 ) {
     @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
     @OptIn(UnstableApi::class)
@@ -46,8 +61,9 @@ class PlayerAddonSubtitleSource private constructor(
     }
 
     companion object {
-        internal fun createGuarded(url: String, permitsUse: () -> Boolean, parsed: Media3AddonSubtitleParser.Parsed) =
-            PlayerAddonSubtitleSource(url, permitsUse, parsed)
+        internal fun createGuarded(url: String, permitsUse: () -> Boolean, parsed: Media3AddonSubtitleParser.Parsed,
+            streamDisplay: StreamSubtitleChoices.Selection? = null) =
+            PlayerAddonSubtitleSource(url, permitsUse, parsed, streamDisplay)
     }
 }
 
@@ -59,6 +75,7 @@ internal object AddonSubtitleFileClient {
         subtitle: AddonSubtitle,
         permitsUse: () -> Boolean,
         isCancelled: () -> Boolean,
+        streamDisplay: StreamSubtitleChoices.Selection? = null,
     ): PlayerAddonSubtitleSource? {
         val preparationJob = currentCoroutineContext()[Job]
         fun preparationCancelled() = runCatching {
@@ -67,8 +84,10 @@ internal object AddonSubtitleFileClient {
         fun live() = runCatching { permitsUse() && !preparationCancelled() }.getOrDefault(false)
         if (!live()) return null
         val installed = subtitle.originalInstalledBase?.takeIf { it.isNotBlank() } ?: return null
-        // Require both provenance fields populated by the actual index service; index URI is not authority.
-        if (subtitle.actualFinalIndexUri?.toHttpUrlOrNull() == null) return null
+        // The selected stream or the actual index must have supplied the file, never a fabricated index URI.
+        if (subtitle.streamAttachment != null) {
+            if (!StreamSubtitleChoices.matchesFile(subtitle)) return null
+        } else if (subtitle.actualFinalIndexUri?.toHttpUrlOrNull() == null) return null
         val resource = subtitle.url.toHttpUrlOrNull() ?: return null
         val deadline = AddonSubtitleIndexTransport.deadlineAfterTimeout()
         val response = AddonSubtitleIndexTransport.getFile(
@@ -96,7 +115,8 @@ internal object AddonSubtitleFileClient {
             }
         } ?: return null
         if (!live()) return null
-        return PlayerAddonSubtitleSource.createGuarded(response.finalFileUri, permitsUse, parsed)
+        return PlayerAddonSubtitleSource.createGuarded(response.finalFileUri, permitsUse, parsed,
+            streamDisplay.takeIf { subtitle.streamAttachment != null })
     }
 
     /**

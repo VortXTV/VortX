@@ -172,12 +172,14 @@ enum GlassTierTests {
               "the solid path preserves contrast and accessibility")
         check(modifier.contains("min(materialOpacity, VortXGlass.frostOpacity)"),
               "fallback material opacity is capped")
-        check(modifier.contains("case .tint:") && modifier.contains("shape.fill(chatTint ?? VortXGlass.fill(face.alpha, tone: face.tone))"),
+        check(modifier.contains("case .tint:") && modifier.contains("shape.fill(surfaceTint ?? VortXGlass.fill(face.alpha, tone: face.tone))"),
               "constrained mode skips backdrop sampling")
         let control = bodies(of: "private struct VortXGlassControlModifier<", in: glass).first ?? ""
-        check(control.contains(".vortxGlassInk()") && control.contains("shape.strokeBorder(")
+        check(control.contains(".vortxGlassInk(!active)") && control.contains("shape.strokeBorder(")
+              && control.contains("faceTint: active ? VortXGlass.selectedFace(selection)")
+              && control.contains("selectedFace: active") && control.contains(".contentShape(shape)")
               && !control.contains("shape.fill(") && !control.contains("|| !enabled"),
-              "control selection uses the rim and does not add paint")
+              "selection uses a single profile face, a rim and a hit target matching the visible shape")
         let eligibility = bodies(of: "struct GlassEligibility: DynamicProperty", in: theme)
         check(eligibility.first?.contains("contrast != .increased") == true, "the native bars go opaque under Increase Contrast")
         let canvas = bodies(of: "struct VortXProfileGlassCanvas: View", in: glass)
@@ -217,7 +219,7 @@ enum GlassTierTests {
                   "\(style.name) draws its glow only where VortX owns the shadow")
         }
         // The presets the styles mirror: the row is content and the disc is an un-roled tight surface.
-        let row = bodies(of: "func vortxGlassRow(focused: Bool)", in: glass).first ?? ""
+        let row = bodies(of: "func vortxGlassRow(focused: Bool, source: Bool = false)", in: glass).first ?? ""
         check(row.contains("role: .content") && !row.contains("hugsTightly"), "vortxGlassRow is a content surface")
         let disc = bodies(of: "func vortxGlassDisc<", in: glass).first ?? ""
         check(disc.contains("VortXGlassControlModifier("), "discs share the control material")
@@ -367,8 +369,7 @@ enum GlassTierTests {
         }
     }
 
-    /// HeroPlayButtonStyle wraps the prominent preset in its own resting accent glow. Effects Off (Solid)
-    /// must leave no shadow under the button: the band under it stays exactly the white backdrop. On Frost
+    /// Check the compact downward lift on the solid accent and keep the wide glow off that path. On Frost
     /// and Tint the glow stays. The control proves the band does catch a glow of that size when one is
     /// drawn. ImageRenderer does not draw the system glass, so a glow around it would only be cast by the
     /// label and the band says nothing on Liquid; there `ownsShadow` and the source contract cover it.
@@ -400,7 +401,11 @@ enum GlassTierTests {
         let tier = VortXGlassGate.effective(device: device, role: .primaryAction, hugsTightly: false)
         if expectSolid {
             check(tier == .solid, "Effects Off puts the hero Play button on Solid (got \(tier))")
-            check(heroBand.allSatisfy { $0 == white }, "Effects Off: the hero Play button draws no shadow (\(heroBand.filter { $0 != white }.prefix(3)))")
+            let above = sample(hero, Int(margin + width / 2), Int(margin) - 4)
+            let below = sample(hero, Int(margin + width / 2), Int(margin + height) + 3)
+            check(below[0] < above[0] && below[0] >= 200 && below.max() == below.min(),
+                  "solid primary uses a soft downward lift over white (\(above), \(below))")
+            check(heroBand.suffix(9).allSatisfy { $0 == white }, "no wide glow on the solid face")
             return
         }
         let reference = render(Color.clear.frame(width: width, height: height)

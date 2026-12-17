@@ -40,7 +40,14 @@ class PlayerScreenAutoSkipContractTest {
         assertTrue(screen.contains("fun invalidateAutoSkipPending"))
         assertTrue(screen.contains("AutoSkipActionOwner"))
         assertTrue(screen.contains("isCurrentAutoSkipAction(owner, segment)"))
-        assertTrue(screen.contains("onSeek = { showControls(); userSeekLocalTo(it) }"))
+        val scrub = screen.substringAfter("PlayerChrome(").substringAfter("onSeek = {").substringBefore("onSeekBy = seekByFromChrome")
+        val commit = scrub.indexOf("userSeekLocalTo(position)")
+        assertTrue(commit > 0)
+        for (guard in listOf("!playerExitRequested", "!sourceSwitchState.isSwitching",
+            "sourceSwitchState.sessionKey == playbackSessionKey", "sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)",
+            "engineHolder.get() === engine", "withCurrentSubtitleOwner")) {
+            assertTrue(guard, scrub.indexOf(guard) in 0 until commit)
+        }
         assertTrue(screen.contains("val seekByFromChrome: (Long) -> Unit = { showControls(); userSeekLocalBy(it) }"))
         assertTrue(screen.contains("onSeekBy = seekByFromChrome,"))
         assertTrue("the mouse wheel seeks through the same choke point", screen.contains("onWheelSeekBy = seekByFromChrome,"))
@@ -49,7 +56,25 @@ class PlayerScreenAutoSkipContractTest {
         assertTrue(screen.substringAfter("fun userSeekLocalTo(positionMs: Long)").substringBefore("fun userSetPlaying").contains("seekLocalTo(positionMs)"))
         assertTrue(screen.substringAfter("fun seekLocalTo(positionMs: Long)").substringBefore("engine.seekTo(positionMs)").contains("invalidateAutoSkipPending("))
         assertTrue(screen.substringAfter("fun userSeekLocalBy(deltaMs: Long)").substringBefore("engine.seekBy(deltaMs)").contains("invalidateAutoSkipPending("))
-        assertTrue(screen.substringAfter("if (resumeAt != null && withCurrentSubtitleOwnerState { true })").substringBefore("playbackIntent.setBlocked(PlaybackBlocker.CAST, false)").contains("seekLocalTo(resumeAt)"))
+        val bridge = screen.substringAfter("timeline = { point, active, resume ->", "").substringBefore("})")
+        assertTrue(bridge.substringAfter("progressTimeline.remote(point, active, resume)", "")
+            .contains("handleCastTransport(active)"))
+        val handback = screen.substringAfter("fun handleCastTransport(active: Boolean)", "")
+            .substringBefore("playbackIntent.finishCast(")
+        assertTrue(handback.contains("preparePlayerExit.get() == null || currentCastOwner != castOwner"))
+        assertTrue(handback.contains("!playbackIntent.isBound(engine)"))
+        val beforeReceipt = handback.substringBefore("castManager.takeHandback(castOwner)")
+        assertTrue(beforeReceipt.contains("sourceSwitchState.sessionKey != playbackSessionKey"))
+        assertTrue(beforeReceipt.contains("castReturnPending = !active && sourceSwitchState.isSwitching"))
+        assertTrue(beforeReceipt.contains("if (castReturnPending ||"))
+        val settled = screen.substringAfter("LaunchedEffect(castReturnPending, sourceSwitchState.isSwitching,", "")
+            .substringBefore("val latestFailure")
+        assertTrue(settled.contains("if (castReturnPending && !sourceSwitchState.isSwitching)"))
+        assertTrue(settled.contains("handleCastTransport(current.isConnected && current.owner == castOwner)"))
+        assertTrue(screen.contains("if (preparePlayerExit.compareAndSet(beforeExit, null))"))
+        assertTrue(handback.contains("withCurrentSubtitleOwnerState { true }"))
+        assertTrue(handback.substringAfter("progressTimeline.beginLocalResume(engine, engine.state.value)", "")
+            .contains("seekLocalTo(handback.positionMs)"))
         assertTrue(screen.contains("SharedPreferences.OnSharedPreferenceChangeListener"))
         assertTrue(screen.contains("DisposableEffect(autoSkipPreferences, autoSkipIdentity, playbackSessionKey, engine)"))
         assertTrue(screen.contains("PlaybackBehaviorSettings.AUTO_SKIP_DELAY_SECONDS_KEY"))
@@ -78,6 +103,35 @@ class PlayerScreenAutoSkipContractTest {
         assertTrue(screen.contains("cancelFocused = skipPillFocusedCancel"))
         assertTrue(screen.contains("Key.DirectionLeft, Key.DirectionRight -> if (countdownPromptVisible)"))
         assertTrue(screen.contains("skipPillFocusedCancel = event.key == Key.DirectionRight"))
+    }
+
+    @Test fun correctionsCanUpdateAButtonButInterveningSeeksInvalidateTheHeldAction() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        val owner = screen.substringAfter("fun ownsSkipAction(").substringBefore("fun isCurrentAutoSkipAction(")
+        assertTrue(owner.contains("skipSeekRevision == owner.seekRevision"))
+        assertTrue(owner.contains("sourceSwitchState.sessionKey == owner.sessionKey"))
+        assertTrue(owner.contains("originalPlaybackOwner?.isActive == true"))
+        assertTrue(owner.contains("sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)"))
+        for ((start, seek) in listOf(
+            "fun seekLocalTo(" to "engine.seekTo(positionMs)",
+            "fun userSeekLocalBy(" to "engine.seekBy(deltaMs)",
+            "fun manualSkip(" to "engine.seekTo(target)",
+            "if (stillCurrent)" to "expectedEngine.seekTo(decision.targetPositionMs)",
+        )) {
+            val startIndex = screen.indexOf(start)
+            val revisionIndex = screen.indexOf("skipSeekRevision++", startIndex)
+            assertTrue(start, startIndex >= 0 && revisionIndex in startIndex until screen.indexOf(seek, startIndex))
+        }
+        assertTrue(screen.contains("SkipSegments.manualTarget(latestSkipSegments"))
+    }
+
+    @Test fun tvDismissalAndCountdownUseTheSameFullMarker() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        assertFalse(screen.contains("dismissedSkipStart"))
+        assertTrue(screen.contains("key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind)"))
+        assertTrue(screen.contains("remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, autoSkipDelaySeconds)"))
+        assertTrue(screen.contains("countdownState.isSuppressed(active)"))
+        assertTrue(screen.contains("!autoSkipCountdown.isSuppressed(activeSkip)"))
     }
 
     private fun source(relativePath: String): String {

@@ -1004,6 +1004,19 @@ test('removed strings are gone from their files and the audio Sync rows are stil
       assert.ok(!readPlatform(path).includes(removed.text), `${path} still contains "${removed.text}"`);
     }
   }
+  const delay = readPlatform('app/Sources/Player/PlayerAudioDelayControl.swift');
+  assert.match(delay, /if original is AetherEngineController \{ return String\(localized: "Requested audio delay"\)/);
+  assert.match(delay, /return String\(localized: "Sync"\)/);
+  for (const path of ['app/Sources/PlayerScreen.swift', 'app/SourcesTV/TVPlayerView.swift']) {
+    const source = readPlatform(path);
+    const start = source.indexOf('if let edit = PlayerAudioDelayControl(');
+    assert.ok(start >= 0, path);
+    const rows = source.slice(start, start + 1400);
+    assert.match(rows, /Row\(label: edit\.title, isHeader: true\)/, path);
+    for (const action of ['earlier', 'later', 'reset']) {
+      assert.ok(rows.includes('adjustAudioDelay(edit, .' + action + ')'), path + ' lost ' + action);
+    }
+  }
   for (const kept of contract.keptStrings) {
     for (const path of kept.presentIn) {
       const text = readPlatform(path);

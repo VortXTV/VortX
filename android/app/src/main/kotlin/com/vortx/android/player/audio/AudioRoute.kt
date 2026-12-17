@@ -108,10 +108,14 @@ data class AudioRoute(
                 val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()
                 val device = manager.getAudioDevicesForAttributes(attributes).singleOrNull() ?: return null
-                // Digital line out is grouped with HDMI for policy, but need not actually be HDMI.
-                if (!device.isSink || device.id <= 0 || device.type == AudioDeviceInfo.TYPE_LINE_DIGITAL) return null
-                device.id to (kindFor(device.type) ?: return null)
+                reportedSink(device.id, device.type, device.isSink)
             }.getOrNull()
+        }
+
+        /** Digital line out is grouped with HDMI for policy but need not actually be HDMI. */
+        internal fun reportedSink(id: Int, type: Int, sink: Boolean): Pair<Int, AudioRouteKind>? {
+            if (!sink || id <= 0 || type == AudioDeviceInfo.TYPE_LINE_DIGITAL) return null
+            return id to (kindFor(type) ?: return null)
         }
 
         /** Pure route-selection seam for policy tests. [routed] is already ordered by Android preference. */

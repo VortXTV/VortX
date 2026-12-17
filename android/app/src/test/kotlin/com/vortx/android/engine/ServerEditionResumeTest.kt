@@ -83,6 +83,25 @@ class ServerEditionResumeTest {
         })
     }
 
+    @Test fun anIdenticalRowOnAReplacementOriginOrCredentialCannotClaimAReceipt() {
+        for (config in listOf(fixture.config.copy(baseUrl = "https://other.invalid"),
+            fixture.config.copy(urls = listOf("https://other.invalid")),
+            fixture.config.copy(apiKey = "replacement"))) {
+            assertNotEquals(selected.editionDigest, fixture.selection(config).editionDigest)
+        }
+    }
+
+    @Test fun aSinglePlexPartUsesItsBoundServerGrantEvenWithoutAJellyfinUser() {
+        val server = fixture.config.copy(kind = MediaServerKind.PLEX, userId = "")
+        val hit = fixture.hit.copy(kind = server.kind, editionId = "17", partId = "18", mediaSourceId = null)
+        val file = fixture.selection(server, hit).editionDigest
+        assertNotNull(file)
+        assertNotEquals(file, fixture.selection(server.copy(apiKey = "replacement"), hit).editionDigest)
+        assertNotEquals(file, fixture.selection(server, hit.copy(partId = "19")).editionDigest)
+        assertNull(fixture.selection(server, hit.copy(partCount = 2)).editionDigest)
+        assertNull(fixture.selection(server.copy(apiKey = ""), hit).editionDigest)
+    }
+
     @Test fun noCrossEditionViewerProfileFileOrSourceReuse() {
         for (other in listOf(fixture.selection(fixture.config.copy(userId = "user-b")),
             fixture.selection(hit = fixture.hit.copy(sizeBytes = 18000000)),
@@ -123,27 +142,57 @@ class ServerEditionResumeTest {
         assertEquals(0L, gate.selected(owner, context, replacement) { fail("Picker retired the old receipt"); reply() })
         record(replacement)
         assertEquals(20001L, gate.selected(owner, context, fixture.selection()) { reply() })
-        assertEquals(0L, gate.selected(owner, context, fixture.selection()) { fixture.access = Any(); reply() })
+        assertNull(gate.selected(owner, context, fixture.selection()) { fixture.access = Any(); reply() })
     }
 
     @Test fun oldOrUnexpectedResponseNeverSuppliesATitlePosition() {
         val invalid = listOf(reply().put("kind", "resume_point"), reply().put("version", 2),
             reply().put("version", 1.0), reply().put("version", "1"), reply().put("extra", 0),
             reply().put("offsetMs", JSONObject.NULL), reply().put("offsetMs", 20000),
-            reply().put("offsetMs", 0), reply().put("offsetMs", "20001"), reply().put("offsetMs", 20001.0),
+            reply().put("offsetMs", 0.0), reply().put("offsetMs", "20001"), reply().put("offsetMs", 20001.0),
             reply().put("offsetMs", true))
         for (response in invalid) {
             record()
-            assertEquals(0L, gate.selected(owner, context, selected) { response })
+            assertNull(gate.selected(owner, context, selected) { response })
+            assertEquals(20001L, gate.selected(owner, context.copy(), fixture.selection()) { reply() })
         }
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { error("Unsupported") })
+        assertNull(gate.selected(owner, context, selected) { error("Unsupported") })
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { enabled = false; reply() })
+        assertNull(gate.selected(owner, context, selected) { enabled = false; reply() })
         assertEquals(0L, gate.selected(owner, context, selected) { fail("Disabled"); reply() })
         enabled = true
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { fixture.current = false; reply() })
+        assertNull(gate.selected(owner, context, selected) { fixture.current = false; reply() })
+    }
+
+    @Test fun uncertainCheckpointKeepsThePositionForRetryWithoutMintingAPendingLaunch() {
+        record()
+        val failed = context.copy()
+        val result = gate.selected(owner, failed, selected) { error("checkpoint unavailable") }
+        assertEquals(20001L, gate.selected(owner, context.copy(), fixture.selection()) { reply() })
+        assertNull(result)
+        gate.begin(failed)
+        assertNull(gate.beforeReport(failed) { fail("Failed lookup cannot write progress"); point })
+    }
+
+    @Test fun cancellationIsTerminalAndASeparateTapCanVerifyTheSamePosition() {
+        record()
+        val cancelled = kotlinx.coroutines.CancellationException("viewer left")
+        val error = runCatching { gate.selected(owner, context.copy(), selected) { throw cancelled } }.exceptionOrNull()
+        assertSame(cancelled, error)
+        assertEquals(20001L, gate.selected(owner, context.copy(), selected) { reply() })
+    }
+
+    @Test fun verifiedZeroRetiresTheSessionPointAndAnUnrelatedCutNeverUsesIt() {
+        record()
+        assertEquals(0L, gate.selected(owner, context, selected) { reply().put("offsetMs", 0) })
+        assertEquals(0L, gate.selected(owner, context.copy(), selected) { fail("Cleared point"); reply() })
+        record()
+        assertNull(gate.selected(owner, context, selected) { error("checkpoint unavailable") })
+        val other = fixture.selection(hit = fixture.hit.copy(itemVersion = "new-cut"))
+        assertEquals(0L, gate.selected(owner, context.copy(), other) { fail("New cut"); reply() })
+        assertEquals(0L, gate.selected(owner, context.copy(), selected) { fail("Retired point"); reply() })
     }
 
     @Test fun refusedUnchangedMalformedOrUnprovedProgressCannotMintAReceipt() {
@@ -188,6 +237,47 @@ class ServerEditionResumeTest {
         assertFalse(session.change(session.state.value) { false })
     }
 
+    @Test fun terminalReportKeepsTheMountedCheckWhenTheListingIsCollected() {
+        gate.selected(owner, context, selected) { error("No prior selection") }
+        gate.begin(context)
+        // Release the source listing deterministically, as happens after the old
+        // player closes while its final position is still queued.
+        fun releaseListing() {
+            val active = gate.javaClass.getDeclaredField("selected").apply { isAccessible = true }.get(gate)
+            val listing = active.javaClass.getDeclaredField("selection").apply { isAccessible = true }.get(active)
+            (listing as java.lang.ref.WeakReference<*>).clear()
+        }
+        releaseListing()
+        assertEquals(9L, gate.beforeReport(context) { point })
+        gate.afterReport(context, 8L, listOf("""{"ok":true}"""), 20001L, 100000L) { point }
+        gate.end(context)
+        val reselected = context.copy()
+        assertEquals(20001L, gate.selected(owner, reselected, fixture.selection()) { reply() })
+        gate.begin(reselected)
+        releaseListing()
+        fixture.current = false
+        assertNull(gate.beforeReport(reselected) { error("Revoked server cannot write") })
+        fixture.current = true
+        assertNull(gate.beforeReport(reselected) { error("An expired session cannot return") })
+    }
+
+    @Test fun onlyAStartedReplacementCanTakeProgressFromTheMountedEdition() {
+        val incoming = context.copy()
+        val different = fixture.selection(hit = fixture.hit.copy(editionId = "two", partId = "two", mediaSourceId = "two"))
+        gate.selected(owner, context, selected) { error("No prior selection") }
+        gate.begin(context)
+        gate.selected(owner, incoming, different) { error("No prior selection") }
+        assertEquals(9L, gate.beforeReport(context) { point })
+        assertNull(gate.beforeReport(incoming) { error("Pending file cannot write") })
+        gate.end(context)
+        gate.begin(incoming)
+        assertNull(gate.beforeReport(context) { error("Outgoing file is retired") })
+        assertEquals(9L, gate.beforeReport(incoming) { point })
+        gate.afterReport(incoming, 8L, listOf("""{"ok":true}"""), 20001L, 100000L) { point }
+        gate.end(incoming)
+        assertEquals(20001L, gate.selected(owner, context.copy(), different) { reply() })
+    }
+
     @Test fun ordinaryGateConsumesOnlyTheLocalSessionAndRechecksItsOriginalAccess() {
         val trial = ServerEditionTrial.local
         val original = fixture.access
@@ -213,7 +303,7 @@ class ServerEditionResumeTest {
         val session = ServerEditionTrial()
         var mounted = true
         val permission: (String?) -> Boolean = { mounted && (it == null || it == owner.profileID) }
-        gate = ServerEditionResume(session::access) { true }
+        gate = ServerEditionResume(session::access, { true })
         fun on() = assertTrue(session.change(session.state.value, permission))
         fun off() = assertTrue(session.change(session.state.value, null))
         fun noReceipt() = assertEquals(0L, gate.selected(owner, context, selected) { throw AssertionError("Retired receipt reached the engine") })
@@ -231,7 +321,7 @@ class ServerEditionResumeTest {
         on()
         noReceipt()
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { off(); on(); reply() })
+        assertNull(gate.selected(owner, context, selected) { off(); on(); reply() })
         noReceipt()
         gate.begin(context)
         val prior = gate.beforeReport(context) { JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL) }
@@ -247,6 +337,53 @@ class ServerEditionResumeTest {
         assertNull(session.access(owner.profileID))
         on()
         noReceipt()
+    }
+
+    @Test fun deviceConsentAndProofAreScopedAndNeverReusedAfterRevocation() {
+        val directory = java.nio.file.Files.createTempDirectory(File("build").toPath(), "edition-").toFile()
+        try {
+            val account = owner.scope.accountID
+            val profile = owner.profileID
+            var history = ServerEditionHistory(directory)
+            fun fresh() = ServerEditionResume({ null }, { true }) { history }
+            gate = fresh()
+            record()
+            assertTrue(directory.listFiles()!!.isEmpty())
+            assertTrue(history.change(account, profile, null, true))
+            record()
+            val bytes = directory.listFiles()!!.single().readText()
+            for (value in listOf("fixture-secret", "server.invalid", "fixture.mkv", "user-a", "account-a",
+                "owner", "tt123456", fixture.config.id.toString(), selected.editionDigest!!)) {
+                assertFalse(bytes.contains(value))
+            }
+            history = ServerEditionHistory(directory)
+            gate = fresh()
+            assertNull(history.grant("another", profile))
+            assertNull(history.grant(account, "another"))
+            val again = owner.copy(revision = 10)
+            val reopened = context.copy(nativeSessionRevision = 10)
+            assertEquals(20001L, gate.selected(again, reopened, fixture.selection()) { reply() })
+            for (other in listOf(fixture.selection(hit = fixture.hit.copy(itemVersion = "changed")),
+                fixture.selection(fixture.config.copy(apiKey = "new")),
+                fixture.selection(hit = fixture.hit.copy(durationTicks = 123)))) {
+                assertEquals(0L, gate.selected(again, reopened, other) { fail("Wrong file"); reply() })
+            }
+            assertEquals(0L, gate.selected(again, reopened.copy(videoId = "another"), fixture.selection()) {
+                fail("Wrong episode"); reply()
+            })
+            val grant = requireNotNull(history.grant(account, profile))
+            assertNull(gate.selected(again, reopened, fixture.selection()) {
+                assertTrue(history.change(account, profile, grant, false))
+                assertTrue(history.change(account, profile, null, true))
+                assertFalse(history.change(account, profile, grant, false))
+                reply()
+            })
+            assertNull(gate.beforeReport(reopened) { fail("Retired grant"); point })
+            gate = fresh()
+            assertEquals(0L, gate.selected(again, reopened, fixture.selection()) { fail("Reenabled"); reply() })
+            directory.listFiles()!!.single().writeText(bytes.dropLast(1))
+            assertNull(ServerEditionHistory(directory).grant(account, profile))
+        } finally { directory.deleteRecursively() }
     }
 
     @Test fun bothSettingsHostsReachTheOrdinaryNativeResolverWithoutChangingRemoteSettings() {
@@ -270,10 +407,10 @@ class ServerEditionResumeTest {
         assertTrue("ServerEditionTrial.local.policy(" in remote)
         val repository = source("engine/NativeCatalogRepository")
         assertTrue("ServerEditionResume = ServerEditionResume()" in repository)
-        assertTrue("editionResume.selected(read.owner, captured, binding.server)" in repository)
+        assertTrue("editionResume.selected(read.owner, captured, binding.server, automatic, requestedStartMs)" in repository)
         assertTrue("playable.copy(playbackContext = captured, startPositionMs = offset)" in repository)
         val detail = source("ui/viewmodel/DetailViewModel")
-        assertTrue("repo.mediaServerStreams(detail, episodeId)" in detail)
+        assertTrue("repo.mediaServerStreams(detail, episodeId, wantedAddon = wantedAddon)" in detail)
         assertTrue("repo.resolveExplicitPick(source, episode)" in detail)
     }
 }

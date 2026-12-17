@@ -56,18 +56,110 @@ enum ContinueWatchingPreferences {
     /// Key closures must be stable and side-effect-free for this call; each row is decorated once.
     static func bounded<T>(_ items: [T], window: ContinueWatchingWindow, now: Date,
                            activity: (T) -> String?, identity: (T) -> String) -> [T] {
-        let decorated = items.enumerated().map { entry in
-            (offset: entry.offset, element: entry.element,
-             date: Self.activity(activity(entry.element)), key: identity(entry.element))
-        }
-        let ordered = decorated.sorted { a, b in
-            let lhs = a.date, rhs = b.date
-            if lhs != rhs { return (lhs ?? .distantPast) > (rhs ?? .distantPast) }
-            let left = a.key, right = b.key
-            return left == right ? a.offset < b.offset : left < right
-        }
+        let ordered = ContinueWatchingRows.ordered(items, activity: activity, identity: identity)
         if let cap = window.cap { return ordered.prefix(cap).map(\.element) }
         let cutoff = now.addingTimeInterval(-90 * 24 * 60 * 60)
         return ordered.filter { $0.date.map { $0 >= cutoff && $0 <= now } ?? false }.map(\.element)
+    }
+}
+
+/// Shared by the two optional tracker rows. All indices live for one snapshot.
+enum ContinueWatchingRows {
+    private struct ActivityParser {
+        private let seconds = Date.ISO8601FormatStyle()
+        private let precise: ISO8601DateFormatter = {
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return parser
+        }()
+        private let fallback = ISO8601DateFormatter()
+
+        // Parse the two common UTC forms without building formatters per comparison.
+        // Preserve millisecond precision and the existing acceptance of offsets.
+        func date(_ raw: String?) -> Date? {
+            guard let raw else { return nil }
+            let length = raw.utf8.count
+            if (length == 20 || length == 24), raw.hasSuffix("Z"), raw.hasPrefix("20") || raw.hasPrefix("19") {
+                let whole = length == 20 ? raw : String(raw.prefix(19)) + "Z"
+                if let date = try? seconds.parse(whole), seconds.format(date) == whole {
+                    if length == 20 { return date }
+                    let fraction = raw.dropFirst(19).dropLast()
+                    if fraction.first == ".", fraction.dropFirst().utf8.allSatisfy({ (48...57).contains($0) }),
+                       let ms = Int(fraction.dropFirst()) {
+                        return Date(timeIntervalSince1970: date.timeIntervalSince1970 + Double(ms) / 1000)
+                    }
+                }
+            }
+            return precise.date(from: raw) ?? fallback.date(from: raw)
+        }
+    }
+
+    static func ordered<Row>(_ rows: [Row], activity: (Row) -> String?, identity: (Row) -> String)
+        -> [(offset: Int, element: Row, date: Date?, key: String)] {
+        let parser = ActivityParser()
+        let decorated = rows.enumerated().map { entry in
+            (offset: entry.offset, element: entry.element,
+             date: parser.date(activity(entry.element)), key: identity(entry.element))
+        }
+        return decorated.sorted { a, b in
+            if a.date != b.date { return (a.date ?? .distantPast) > (b.date ?? .distantPast) }
+            return a.key == b.key ? a.offset < b.offset : a.key < b.key
+        }
+    }
+
+    private struct Identity: Hashable {
+        let type: String
+        let id: String
+    }
+
+    /// The input is already in preference order. A late row may join several
+    /// groups. Link their rows after the bridge so aliases keep lookup priority
+    /// without copying the whole group each time two identities meet.
+    static func merge<Row>(_ rows: [Row], type: (Row) -> String, ids: (Row) -> [String],
+                           combine: (Row, [String]) -> Row) -> [Row] {
+        guard rows.count > 1 else { return rows }
+        var owner: [Identity: Int] = [:]
+        var parent = Array(rows.indices)
+        var last = parent
+        var next = Array(repeating: -1, count: rows.count)
+        func root(_ index: Int) -> Int {
+            var i = index
+            while i != parent[i] {
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            }
+            return i
+        }
+        for (index, row) in rows.enumerated() {
+            let media = type(row)
+            var matches = Set<Int>()
+            for id in ids(row) {
+                let key = Identity(type: media, id: id)
+                if let known = owner[key] {
+                    if known != index { matches.insert(root(known)) }
+                } else {
+                    owner[key] = index
+                }
+            }
+            guard let first = matches.min() else { continue }
+            for other in [index] + matches.sorted().dropFirst() {
+                parent[other] = first
+                next[last[first]] = other
+                last[first] = last[other]
+            }
+        }
+        var result: [Row] = []
+        for i in rows.indices where parent[i] == i {
+            guard next[i] != -1 else { result.append(rows[i]); continue }
+            var seen = Set<String>()
+            var aliases: [String] = []
+            var current = i
+            while current != -1 {
+                for id in ids(rows[current]) where seen.insert(id).inserted { aliases.append(id) }
+                current = next[current]
+            }
+            result.append(combine(rows[i], Array(aliases.dropFirst())))
+        }
+        return result
     }
 }

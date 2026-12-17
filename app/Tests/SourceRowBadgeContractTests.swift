@@ -118,8 +118,11 @@ private func runSourceRowBadgeContracts() throws {
            && glass.contains("Theme.Palette.accent.opacity(min(normalTint, max(0, alpha)))")
            && [neutral, status, quality].allSatisfy { $0.contains(face) && !$0.contains(".background(") },
            "all three pills use a single flat profile glass badge at the standard ten percent tint")
-    expect(neutral.contains("Theme.Palette.textSecondary") && !neutral.contains("strokeBorder"),
-           "add-on, TORRENT, range and audio pills keep the neutral glass pill")
+    expect(neutral.contains("Theme.Palette.textPrimary") && !neutral.contains("strokeBorder"),
+           "add-on, TORRENT, range and audio pills use light ink on the neutral glass pill")
+    expect(badges.contains(".background(SourceBadgeColours.colour(look.plate))")
+           && badges.contains("detail == (palette != nil) ? 0.88 : 1"),
+           "custom badge ink keeps its validated plate and locked details stay readable")
     expect(status.contains("Theme.Palette.textPrimary")
            && !status.contains("strokeBorder"),
            "PLAYED and CACHED read cream on the accent tint, with no edge")
@@ -133,7 +136,7 @@ private func runSourceRowBadgeContracts() throws {
     // The production rows place these views with the parsed facts.
     let detail = try source("app/SourcesTV/DetailView.swift")
     let tvRow = section(detail, from: "private func streamLabel(", to: "/// Torrents: ask the embedded server")
-    expect(tvRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached)")
+    expect(tvRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)")
            && tvRow.contains("TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent")
            && tvRow.contains("compact: compactLabels)"),
            "the Apple TV row draws its badge line from the parsed facts and the Compact labels setting")
@@ -143,7 +146,7 @@ private func runSourceRowBadgeContracts() throws {
            "the Apple TV row pills the remembered release on normal rows; a compact row's parsed line leads with it")
     let iosDetail = try source("app/SourcesiOS/iOSDetailView.swift")
     let iosRow = section(iosDetail, from: "struct iOSStreamLabel: View {", to: "private struct iOSLoadingRow")
-    expect(iosRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached)")
+    expect(iosRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)")
            && iosRow.contains("iOSSourceRowBadges(addon: addon, stream: stream, facts: facts")
            && iosRow.contains("compactLabels: compactLabels)"),
            "the iPhone, iPad and Mac row draws its badges from the parsed facts and the Compact labels setting")

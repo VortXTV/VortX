@@ -12,6 +12,7 @@ const first = source.indexOf('struct CoreStream: Decodable, Identifiable, Equata
 const last = source.indexOf('    /// A bare YouTube source', first);
 if (first < 0 || last <= first) throw Error('actual CoreStream stored fields/identity/descriptor prefix missing');
 process.stdout.write('import Foundation\n' + source.slice(first, last) + '}\n' +
+  full('extension CoreStream {') +
   full('struct CoreStreamBehaviorHints: Decodable, Equatable, Sendable {') +
   full('struct CoreProxyHeaders: Decodable, Equatable, Sendable {') +
   full('struct CoreStreamSourceGroup: Identifiable, Equatable, Sendable {'));

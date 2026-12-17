@@ -20,15 +20,22 @@ enum CinemetaPreviewResolver {
     /// The `tt` prefix is REQUIRED: Cinemeta's meta endpoint is tt-keyed, so a tmdb-only / kitsu-only /
     /// service-internal id would build a URL that 404s and then fall back to a card whose `id` the detail
     /// page cannot open. Dropping it here is better than rendering a card that dead-ends on tap.
-    static func preview(imdb: String, type: String, fallbackTitle: String) async -> MetaPreview? {
+    static func preview(imdb: String, type: String, fallbackTitle: String, requireMatch: Bool = false) async -> MetaPreview? {
         let safeType = (type == "series") ? "series" : "movie"
         guard imdb.hasPrefix("tt"), let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(safeType)/\(imdb).json"),
-              let (data, response) = try? await URLSession.shared.data(from: url),
+              let (data, response) = try? await URLSession.shared.data(for: URLRequest(
+                  url: url, timeoutInterval: requireMatch ? 5 : 60)),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let meta = obj["meta"] as? [String: Any] else {
             guard imdb.hasPrefix("tt"), !fallbackTitle.isEmpty else { return nil }
             return MetaPreview(id: imdb, type: safeType, name: fallbackTitle, poster: nil, posterShape: nil, popularity: nil)
+        }
+        if requireMatch {
+            guard meta["id"] as? String == imdb, meta["type"] as? String == safeType,
+                  let poster = meta["poster"] as? String, let address = URL(string: poster),
+                  address.scheme?.lowercased() == "https", address.host != nil,
+                  address.user == nil, address.password == nil else { return nil }
         }
         let name = (meta["name"] as? String) ?? fallbackTitle
         guard !name.isEmpty else { return nil }

@@ -48,6 +48,28 @@ internal class PlayerSourceSwitchCoordinator {
         return { liveAuthority.get() === captured }
     }
 
+    // The phone countdown and TV's automatic Next return through the shell after EOF.
+    // An intervening choice retires the offer, even if it has already finished or failed.
+    private var offeredEnd: LiveAuthority? = null
+
+    fun offerEpisodeHandoff(outerSessionId: Long): Boolean = synchronized(lock) {
+        val live = liveAuthority.get() ?: return@synchronized false
+        if (live.outerSessionId != outerSessionId || live.request != null || offeredEnd === live) return@synchronized false
+        offeredEnd = live
+        true
+    }
+
+    fun beginEpisodeRequest(
+        state: PlayerSourceSwitchState, episode: Episode, fromEnd: Boolean = false,
+    ): PlayerSourceSwitchAuthority? = synchronized(lock) {
+        val live = liveAuthority.get() ?: return@synchronized null
+        if (live.outerSessionId != state.outerSessionId || fromEnd && offeredEnd !== live) return@synchronized null
+        // Keep the first resolver and its original gesture, warm claim and admission checks.
+        val pending = state.pendingEpisodeSwitch
+        if (pending != null && pending.authority == live.request && pending.episode.id == episode.id) return@synchronized null
+        beginRequest(state.outerSessionId)
+    }
+
     fun beginRequest(outerSessionId: Long): PlayerSourceSwitchAuthority? = synchronized(lock) {
         val live = liveAuthority.get()?.takeIf { it.outerSessionId == outerSessionId } ?: return@synchronized null
         PlayerSourceSwitchAuthority(
@@ -102,7 +124,13 @@ internal data class PendingPlayerEpisodeSwitch(
     val automatic: Boolean = false,
     val retry: Boolean = false,
     val providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
-)
+    val advance: Boolean = false,
+) {
+    /** A denied Next offers sources for its target. Browsing other episodes stays in the player. */
+    fun deniedAdvance(previous: PlayerSourceSwitchState, result: PlayerSourceSwitchState): Boolean =
+        (automatic || retry || advance) && previous.pendingEpisodeSwitch == this &&
+            result.pendingEpisodeSwitch == null && result.failedEpisode == episode
+}
 
 /** A shell's Up Next request enters the same pending/accepted host state as an episode-menu pick. */
 data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false) {
@@ -249,7 +277,7 @@ internal data class PlayerSourceChoice(
     private val reading: SourcePrefsSnapshot,
 ) {
     // Only the visible style needs a reading. The row survives sheet dismissal on this player.
-    val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading) }
+    val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading, showSwarm = false) }
     val detail: String by lazy {
         val (tags, size) = StreamRanking.sourceDetail(source)
         listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · ")
@@ -444,9 +472,10 @@ internal fun beginPlayerEpisodeSwitch(
     automatic: Boolean = false,
     retry: Boolean = false,
     providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
+    advance: Boolean = false,
 ): PlayerSourceSwitchState = state.copy(
     pendingSwitch = null,
-    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture),
+    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture, advance),
     errorMessage = null,
 )
 

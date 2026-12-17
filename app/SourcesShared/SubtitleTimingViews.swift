@@ -147,6 +147,7 @@ struct SubtitleLinePickerView: View {
     let onPause: @MainActor () -> Void
     let onPick: @MainActor (Int) -> Void
     let onReveal: @MainActor (_ earlier: Bool) -> Void
+    let onResolve: @MainActor (UUID, Bool) -> Void
 
     #if !os(tvOS)
     /// The touch and pointer search. It lives here, so the player hands the picker nothing new, and it stays
@@ -156,11 +157,14 @@ struct SubtitleLinePickerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(SubtitleTimingContract.T_LINE_TITLE.text)
+            Text(picker.comparison == nil ? SubtitleTimingContract.T_LINE_TITLE.text : SubtitleLineComparison.title)
                 .font(Theme.Typography.sectionTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .lineLimit(2)
-            if picker.waitsForPause {
+                .accessibilityAddTraits(.isHeader)
+            if let preview = picker.comparison {
+                comparison(preview)
+            } else if picker.waitsForPause {
                 Text(SubtitleTimingContract.T_LINE_PROMPT.text)
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
@@ -173,6 +177,39 @@ struct SubtitleLinePickerView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func comparison(_ preview: SubtitleLineComparison) -> some View {
+        Text(verbatim: preview.text)
+            .lineLimit(3)
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Palette.textPrimary)
+        Group {
+            Text(preview.currentText)
+            Text(preview.adjustedText)
+        }
+        .font(Theme.Typography.body.monospacedDigit())
+        .foregroundStyle(Theme.Palette.textPrimary)
+        HStack(spacing: Theme.Space.md) {
+            choice(preview, apply: false)
+            choice(preview, apply: true)
+        }
+    }
+
+    @ViewBuilder private func choice(_ preview: SubtitleLineComparison, apply: Bool) -> some View {
+        let title = apply ? SubtitleLineComparison.applyTitle : SubtitleLineComparison.cancelTitle
+        #if os(tvOS)
+        SubtitleToolChip(title: title, lit: preview.applyFocused == apply)
+        #else
+        Button {
+            onResolve(preview.id, apply)
+        } label: {
+            SubtitleToolChip(title: title, lit: apply)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #endif
     }
 
     @ViewBuilder private var pauseControl: some View {
@@ -313,7 +350,7 @@ struct SubtitleLinePickerView: View {
     private func lineLabel(_ text: String, focused: Bool) -> some View {
         Text(text)
             .font(Theme.Typography.body)
-            .foregroundStyle(Theme.Palette.textPrimary)
+            .foregroundStyle(focused ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Theme.Space.md)
@@ -455,7 +492,7 @@ private struct SubtitleToolChip: View {
     var body: some View {
         Text(title)
             .font(Theme.Typography.label.weight(.semibold))
-            .foregroundStyle(Theme.Palette.textPrimary)
+            .foregroundStyle(lit ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
             .lineLimit(1)
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)

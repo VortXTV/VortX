@@ -48,6 +48,12 @@ enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
         preconditionFailure("held production store did not start")
     }
     static func main() async {
+        guard RatingsFormat.scaled(0, max: 5) == 0, RatingsFormat.scaled(100.1, max: 10) == nil else {
+            print("FAIL: a real zero is distinct from an out-of-range score")
+            exit(1)
+        }
+        expect(RatingsFormat.scaled(84, max: 5) == 4.2 && RatingsFormat.scaled(4.2, max: 5) == 4.2,
+               "native and percentage scales agree")
         let rt = MDBListRatings(imdb: nil, rottenTomatoes: 91, metacritic: nil, tmdb: nil)
         let merged = RatingPresentationPolicy.merged(rt, fallbackIMDb: " 8.4 ")
         expect(merged?.imdb == 8.4 && merged?.rottenTomatoes == 91, "RT-only enrichment keeps metadata IMDb")

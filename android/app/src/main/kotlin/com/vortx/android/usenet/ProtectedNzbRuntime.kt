@@ -3,6 +3,7 @@ package com.vortx.android.usenet
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.engine.LocalTorrentObservation
 import com.vortx.android.engine.VortxServerStartup
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
@@ -29,9 +30,10 @@ internal class ProtectedNzbRuntime(
     private val enabled: () -> Boolean,
     private val capture: () -> Authority?,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val healthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
+    private val healthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", true) },
     private val logHealth: (String) -> Unit = { com.vortx.android.diagnostics.DiagnosticsLog.log("usenet", it) },
     private val factory: () -> ProtectedNzbCommands = { ProtectedNzbCommands() },
+    private val permitsLimits: (Authority, NativeNzbInputs.RestrictedSaved) -> Boolean = { _, _ -> false },
 ) {
     class Authority(
         val epoch: PlaybackOwnerToken,
@@ -175,6 +177,15 @@ internal class ProtectedNzbRuntime(
         fun mediaCurrent() = published === this && valid()
         fun readable() = !quarantined && forgetting == null && mediaCurrent()
 
+        // Never hold the protected listener's drain lock while the viewer picks a file.
+        fun movieServer() = com.vortx.android.engine.LocalMovieServer(origin, serial,
+            retained = ::readable, admitted = { readable() && admitted() && readable() })
+
+        // Share the listener's drain lock. Only a published session can lend a stats read.
+        fun transferObservation(hash: String, index: Int, sourceIndex: Int?, current: () -> Boolean) =
+            LocalTorrentObservation.bind(origin, hash, index, authority.epoch, serial, sourceIndex,
+                protectedRead = { readable() && admitted() && readable() }) { current() && mediaCurrent() }
+
         fun observe() {
             scope.launch {
                 while (isActive && published === this@Session) {
@@ -189,7 +200,7 @@ internal class ProtectedNzbRuntime(
         }
 
         /** Register before submit and retain until native removal or exact owner retirement. */
-        private inner class Operation(val live: () -> Boolean) : AutoCloseable {
+        private inner class Operation(val live: () -> Boolean) : NzbMediaLease() {
             private var lease: ProtectedNzbCommands.Lease? = null
             private var closed = false
             private var removing = false
@@ -244,10 +255,13 @@ internal class ProtectedNzbRuntime(
             completeSet: Boolean = true,
             budget: NativeNzbRouting.LocalBudget = NativeNzbRouting.LocalBudget(timeoutMs),
         ): NativeNzbPlayback {
+            fun permitted() = restricted == null || runCatching { permitsLimits(authority, restricted) }.getOrDefault(false)
             if (restricted != null && (!owner.launch.permits(restricted) || route != ProtectedNzbCommands.Route.SAVED ||
-                    restricted.servers != providers)) throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
-            val allowed = { admitted() && current() && lifetime() && budget.remainingMs() > 0 }
-            val operation = Operation(lifetime)
+                    restricted.servers != providers || !permitted())) {
+                throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
+            }
+            val allowed = { admitted() && current() && lifetime() && permitted() && budget.remainingMs() > 0 }
+            val operation = Operation { lifetime() && permitted() }
             var missingParts: Int? = null
             var gapBytes: Long? = null
             var received = false
@@ -279,11 +293,14 @@ internal class ProtectedNzbRuntime(
                     if (missingParts != null && completeSet && covered) gapBytes = response.selectedGapBytes
                     checkNotNull(response.lease)
                     NativeNzbPlayback("$origin/nzb/stream?key=${result.getString("key")}", operation,
-                        localAdmission = { mediaCurrent() && operation.open() })
+                        selectedFileIdx = selection.fileIdx, localAdmission = { mediaCurrent() && operation.open() })
                 }
                 if (!allowed() || !operation.open()) throw NativeNzbRouting.ControlUnavailable()
                 currentCoroutineContext().ensureActive()
                 if (missingParts != null && healthEnabled() && allowed() && operation.open()) {
+                    operation.rememberGap(playback.url, missingParts, lifetime) {
+                        operation.open() && healthEnabled() && mediaCurrent() && permitted() && admitted()
+                    }
                     val bytes = gapBytes?.takeIf { readable() }?.let { " selectedGapBytes=$it" }.orEmpty()
                     logHealth("selected_media missingParts=$missingParts$bytes")
                 }
@@ -298,7 +315,8 @@ internal class ProtectedNzbRuntime(
             }
         }
 
-        suspend fun lookup(memory: UsenetReleaseMemory, generation: Long, urls: List<String>): UsenetOutcomeEngine.Answer {
+        suspend fun lookup(memory: UsenetReleaseMemory, generation: Long, urls: List<String>,
+            lookup: java.util.UUID? = null): UsenetOutcomeEngine.Answer {
             val denied = UsenetOutcomeEngine.Answer.Unreachable
             val allowed = { readable() && admitted() && memory.accepts(this, generation) }
             if (!allowed()) return denied
@@ -307,7 +325,8 @@ internal class ProtectedNzbRuntime(
             val answers = mutableListOf<UsenetReleaseMemory.EngineAnswer>()
             val batches = ArrayDeque(urls.chunked(NativeNzbTransport.OUTCOME_LOOKUP_LIMIT))
             while (batches.isNotEmpty()) {
-                val batch = batches.removeFirst()
+                val batch = batches.removeFirst().filter { lookup == null || memory.isPending(it, lookup) }
+                if (batch.isEmpty()) continue
                 val known = memory.knownPostHashes(batch).filterNotNull().distinct()
                 val request = NativeNzbTransport.outcomeLookup(batch, known, saved)
                 if (request.servers.isEmpty()) return denied
@@ -325,9 +344,9 @@ internal class ProtectedNzbRuntime(
                 val outcomes = NativeNzbTransport.releaseOutcomes(reply.status, reply.body.toString(Charsets.UTF_8), request)
                     ?: return denied
                 answers += UsenetReleaseOutcomes.engineAnswers(request.nzbUrls, memory.knownPostHashes(request.nzbUrls),
-                    outcomes, request.postHashes)
+                    outcomes, request.postHashes, memory.releaseOutcomes)
             }
-            if (!allowed() || answers.isEmpty() || !memory.applyProtected(this, generation, answers)) return denied
+            if (!allowed() || answers.isEmpty() || !memory.applyProtected(this, generation, answers, lookup)) return denied
             return UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(emptyList(), emptyList()))
         }
 

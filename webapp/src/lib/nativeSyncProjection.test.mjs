@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { projectNativeSync, nativeAddonIdentity } from "./nativeSyncProjection.ts";
+import { projectNativeSync, nativeAddonIdentity, watchOrderUnresolved } from "./nativeSyncProjection.ts";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8"));
 
@@ -101,4 +101,26 @@ test("authenticated discovery supplies only bounded opaque catalogue layout keys
   assert.deepEqual(doc, before);
   value.catalogOrder.push(23);
   assert.equal(layout(), undefined);
+});
+
+test("future watch clocks stay local to one projected viewer without changing the carrier", () => {
+  const now = 2_000_000_000;
+  for (const field of ["resume_at", "watched_at", "reset_at", "removed_at"]) {
+    const doc = structuredClone(fixture.cases[0].document);
+    const { ownerProfileId, scope, watches } = doc.nativeSync;
+    Object.values(watches[ownerProfileId].log)[0][field] = now + 86_400;
+    const saved = structuredClone(doc);
+    const view = projectNativeSync(doc, scope);
+    const owner = view.profiles.find(p => p.id === ownerProfileId);
+    const second = view.profiles.find(p => p.id !== ownerProfileId);
+    assert.ok(owner && second);
+    const projected = structuredClone(view);
+    assert.equal(watchOrderUnresolved(owner, now), true, field);
+    assert.equal(watchOrderUnresolved(owner, now + 1), false);
+    assert.equal(watchOrderUnresolved(owner, 0), false);
+    assert.equal(watchOrderUnresolved(second, now), false);
+    assert.equal(watchOrderUnresolved(projected.profiles.find(p => p.main), now), false);
+    assert.deepEqual(view, projected);
+    assert.deepEqual(doc, saved);
+  }
 });

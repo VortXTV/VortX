@@ -142,6 +142,14 @@ object TraktAuth {
         }?.value
     }
 
+    /** A previously displayed pause cannot be used after its admitted token expires. */
+    internal fun resumePermission(expected: SessionOwnerSnapshot.Account, epoch: Long): Boolean =
+        isConfigured && runCatching {
+            tokenMutations.snapshotForOwner(expected) {
+                currentSessionEpoch() == epoch && currentStoredToken()?.token?.isExpired == false
+            }?.value == true
+        }.getOrDefault(false)
+
     internal fun captureDurableWatchlistCredential(
         expected: SessionOwnerSnapshot.Account,
         persistedOwnerEpoch: Long,
@@ -184,6 +192,41 @@ object TraktAuth {
         return MirrorPreparation.Ready(ProviderMirrorCredential(stored.token.accessToken, snapshot.operation) {
             currentSessionEpoch() == epoch && currentStoredToken()?.lineage == stored.lineage && !stored.token.isExpired
         })
+    }
+
+    internal fun playbackPost(
+        account: SessionOwnerSnapshot.Account, checkInEpoch: Long? = null,
+        onConflict: ((TraktCheckIn.Conflict) -> Unit)? = null,
+    ): PlaybackPost? {
+        if (!isConfigured) return null
+        val persistence = tokenStore ?: return null
+        val snapshot = tokenMutations.snapshotForOwner(account) {
+            if (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) persistence.loadStored() else null
+        } ?: return null
+        val original = snapshot.value ?: return null
+        return post@ { action, body, current ->
+            val manual = action == TrackerCall.CHECK_IN || action == TrackerCall.DELETE
+            if (action == TrackerCall.HISTORY || manual != (checkInEpoch != null) || !current()) return@post null
+            if (original.token.isExpired) {
+                // A rotation can help the next playback, but never authorises a pending title or delete.
+                refreshAfterSerialization(snapshot.operation, persistence) { spent ->
+                    if (!current() || spent.lineage != original.lineage) throw TraktAuthException.SessionChanged
+                    performRefresh(snapshot.operation, spent, mirror = null, playback = current)
+                }
+                return@post null
+            }
+            val response = ProviderMirrorTransport.postPlayback(snapshot.operation, {
+                current() && (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) &&
+                    !original.token.isExpired && currentStoredToken()?.lineage == original.lineage
+            }, API_BASE + action.path, TraktSyncSupport.headers(original.token.accessToken),
+                if (action == TrackerCall.DELETE) null else body,
+                ready = if (manual) null else ({ !original.token.isExpired && current.approve() }),
+            ) ?: return@post null
+            if (action == TrackerCall.CHECK_IN && response.status == 409) {
+                onConflict?.invoke(TraktCheckIn.Conflict.from(response.body))
+            }
+            response.status
+        }
     }
 
     /** A one-shot user action cannot inherit another account or even a refreshed credential.
@@ -389,6 +432,7 @@ object TraktAuth {
         operation: CredentialMutationCoordinator.Operation,
         spentToken: TokenPersistence.StoredToken,
         mirror: MirrorRefresh?,
+        playback: (() -> Boolean)? = null,
     ): TraktToken {
         if (!operation.isCurrent()) throw TraktAuthException.NotSignedIn
         ensureConfigured()
@@ -409,7 +453,11 @@ object TraktAuth {
             clearCurrent = ::signOut,
             awaitSiblingRotation = if (mirror == null) ::delay else null,
             request = {
-                if (mirror == null) {
+                if (playback != null) {
+                    ProviderMirrorTransport.postPlayback(operation,
+                        { playback() && currentStoredToken()?.lineage == spentToken.lineage },
+                        "$API_BASE/oauth/token", baseHeaders(), body) ?: throw TraktAuthException.SessionChanged
+                } else if (mirror == null) {
                     IntegrationsHttp.request(
                         method = "POST",
                         urlString = "$API_BASE/oauth/token",
@@ -739,7 +787,7 @@ data class TraktToken(
         get() = traktTokenExpired(expiresAtSeconds, expiresIn, System.currentTimeMillis() / 1000L)
 }
 
-private fun traktTokenExpired(expiresAt: Long, lifetime: Long, now: Long): Boolean {
+internal fun traktTokenExpired(expiresAt: Long, lifetime: Long, now: Long): Boolean {
     val leeway = minOf(1800L, lifetime / 2) // 30 minutes, matching the Apple defaultLeeway.
     return expiresAt - now <= leeway
 }

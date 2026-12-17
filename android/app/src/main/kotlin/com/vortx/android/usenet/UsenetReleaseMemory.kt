@@ -1,6 +1,8 @@
 package com.vortx.android.usenet
 
 import android.content.SharedPreferences
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.engine.VortxServer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,18 +11,10 @@ import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * What this device remembers about usenet releases it tried: a release whose articles were missing on every
- * provider (dead, for 30 days) and a release that played (for 14 days). The ranker lists known-dead rows last
- * and labels both kinds; nothing is ever hidden.
- *
- * A release is one post, however many NZB links reach it. An engine that advertises release outcomes returns
- * the post's hash with every create, so a second indexer's link to the same post shares a played mark once the
- * engine has read it. Without a hash a verdict is kept for the link alone.
- *
- * Such an engine keeps its own book of dead and played releases (`POST /nzb/outcomes`). Its answers for the links
- * of an open source list are held here in memory only, never saved, and win over this device's own marks: a dead
- * verdict comes only from the engine's answer for that very link, and a dead hint (another NZB of the post was
- * dead) is never read as dead. Without such an engine, this device's own marks are the fallback.
+ * A direct missing verdict can retire a playback mark. A hint about another listing never does.
+ * The legacy memory shares marks by post. When releaseOutcomes is enabled, the engine can only say
+ * that a listing opened. Playback started requires a rendered frame for the exact indexed native create.
+ * Only a matching row can read the proof. Every mirror must be missing to sink that row.
  *
  * Per device, never synced. Only digests are saved: an NZB link can carry an indexer API key, so neither a
  * link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed (a
@@ -44,9 +38,10 @@ class UsenetReleaseMemory(
     private val storage: Storage,
     /** Who reads and writes the memory, as [ownerOf] names it. The session manager sets it in the app. */
     private val owner: () -> String = { activeOwner() },
+    nativeFeatures: Int? = if (storage is PreferencesStorage) VortxServer.protectedFeatures else null,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    enum class Verdict(val wire: String) { DEAD("dead"), PLAYED("played") }
+    enum class Verdict(val wire: String) { DEAD("dead"), PLAYED("played"), OPENED("opened") }
 
     /**
      * Where the memory's one JSON value lives, and apart from it the engine forget owed and the owner the engine's
@@ -84,7 +79,13 @@ class UsenetReleaseMemory(
         }
     }
 
-    internal data class Record(val verdict: Verdict, val at: Long)
+    internal data class Record(val verdict: Verdict, val at: Long, val bindings: Map<String, String>? = null) {
+        // Only frame records have these link digest -> post digest pairs. Empty means unidentified.
+        fun contradictedBy(posts: Map<String, String>, gaps: Map<String, Long> = emptyMap()): Boolean =
+            bindings?.any { (key, post) ->
+                posts[key]?.let { it != post } == true || (gaps[key] ?: Long.MIN_VALUE) >= at / 1000
+            } == true
+    }
 
     /**
      * What the on-device engine answered for one listed NZB link. [verdict] is null when the engine holds nothing
@@ -126,12 +127,18 @@ class UsenetReleaseMemory(
         private val engine: Map<String, EngineVerdict?>,
         private val active: () -> Boolean = { true },
         private val current: () -> Boolean = { true },
+        val releaseOutcomes: Boolean = false,
         private val clock: () -> Long,
     ) {
         val isEmpty: Boolean get() = !current() || (releases.isEmpty() && (!active() || engine.values.all { it == null }))
 
-        fun verdict(urls: List<String>): Verdict? =
-            if (isEmpty) null else verdict(links, releases, if (active()) engine else emptyMap(), urls.map(::linkKey), clock())
+        fun verdict(urls: List<String>, fileIdx: Int? = null, includesMissing: Boolean = true): Verdict? {
+            if (isEmpty) return null
+            val answers = if (active()) engine else emptyMap()
+            val keys = urls.map(::linkKey)
+            return if (releaseOutcomes) scopedVerdict(releases, answers, keys.toSet(), fileIdx, clock(), includesMissing)
+                else verdict(links, releases, answers, keys, clock())
+        }
 
         companion object {
             val EMPTY = Snapshot(0, null, emptyMap(), emptyMap(), emptyMap()) { 0L }
@@ -171,6 +178,23 @@ class UsenetReleaseMemory(
     private var bookOwner: String? = runCatching { storage.readBookOwner() }.getOrNull()
     private var changes = 0L
     private var captured: Snapshot? = null
+    // Standalone memories opt in explicitly. Production also negotiates the response format on each create.
+    private val canScope = nativeFeatures == null || (nativeFeatures in 0..7 && nativeFeatures and 1 == 1)
+    private var scoped = nativeFeatures != null && canScope && RemoteConfig.isFeatureOn("releaseOutcomes", true)
+    // The digest binds an indexed native create to the exact mount. Never store the playback URL.
+    private data class FrameAdmission(
+        val key: String, val owner: String?, val generation: Long, val bindings: Map<String, String>,
+    )
+    private val frameAdmissions = mutableMapOf<String, FrameAdmission>()
+    private val pending = mutableMapOf<String, UUID>()
+    val releaseOutcomes: Boolean get() = synchronized(lock) { scoped }
+
+    fun setReleaseOutcomes(requested: Boolean) = changeEngine { engine ->
+        val enabled = requested && canScope
+        if (scoped == enabled) return@changeEngine engine
+        scoped = enabled
+        engine.copy(answers = emptyMap(), stale = emptySet(), generation = engine.generation + 1)
+    }
     private val revisions = MutableStateFlow(0L)
 
     /** Advances after every change, for a source list to rebuild its ranking. */
@@ -190,7 +214,7 @@ class UsenetReleaseMemory(
             val generation = engine.generation
             Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, engine.answers,
                 { proof == null || proof.get()?.readable() == true },
-                { owner() == reader && engineGeneration == generation }, now)
+                { owner() == reader && engineGeneration == generation }, scoped, now)
                 .also { captured = it }
         }
     }
@@ -202,6 +226,8 @@ class UsenetReleaseMemory(
     internal fun ownerChanged() {
         synchronized(lock) {
             engine = Engine(generation = engine.generation + 1)
+            frameAdmissions.clear()
+            pending.clear()
             // The engine's device-wide book is asked to forget by the lookups (see [activateAccount]).
             changes += 1
             captured = null
@@ -220,14 +246,50 @@ class UsenetReleaseMemory(
     /** Every attempt reached providers and the release's articles were missing on all of them. */
     fun recordDead(urls: List<String>, postHash: String?) = record(Verdict.DEAD, urls, postHash)
 
-    /** The release played on this device. */
+    private fun frameBindings(keys: Set<String>, current: State): Map<String, String> =
+        keys.associateWith { key -> postKey(engine.posts[key]) ?: current.links[key]?.post.orEmpty() }
+
+    fun admitFirstFrame(playbackUrl: String, urls: List<String>, fileIdx: Int?, generation: Long) {
+        if (playbackUrl.isEmpty() || !releaseOutcomes) return
+        val mount = digest(playbackUrl)
+        val keys = urls.map(::linkKey).toSet()
+        synchronized(lock) {
+            if (!scoped || engine.generation != generation) return
+            if (frameAdmissions.size >= 32) frameAdmissions.clear()
+            frameAdmissions.remove(mount)
+            val current = visible()
+            frameKey(keys, fileIdx)?.let {
+                frameAdmissions[mount] = FrameAdmission(it, current.owner, generation, frameBindings(keys, current))
+            }
+        }
+    }
+
+    fun recordFirstFrame(playbackUrl: String, urls: List<String>, fileIdx: Int?) = synchronized(ownerLock) {
+        val mount = digest(playbackUrl)
+        val keys = urls.map(::linkKey).toSet()
+        mutate { current, at ->
+            val admission = frameAdmissions.remove(mount) ?: return@mutate current
+            if (!scoped || admission.owner != current.owner || admission.generation != engine.generation ||
+                admission.key != frameKey(keys, fileIdx) || admission.bindings != frameBindings(keys, current)) return@mutate current
+            // Engine timestamps have second precision. A gap in that second wins in either delivery order.
+            for (key in keys) {
+                val entry = engine.answers[key] ?: continue
+                if (entry.verdict == Verdict.DEAD && at < entry.expires && entry.at / 1000 >= at / 1000) return@mutate current
+            }
+            current.copy(releases = current.releases + (admission.key to Record(Verdict.PLAYED, at, admission.bindings)))
+        }
+    }
+
+    /** Legacy playback evidence has no selected-file or first-frame guarantee. */
     fun recordPlayed(urls: List<String>, postHash: String?) = record(Verdict.PLAYED, urls, postHash)
 
     /** The release opened: tie its links to the post, and a dead verdict for it no longer holds. */
     fun recordOpened(urls: List<String>, postHash: String?) {
         learnPost(urls, postHash)
         mutate { current, at ->
+            if (scoped && urls.toSet().size != 1) return@mutate current
             val (next, keys) = attach(current, urls.map(::linkKey), postHash, at)
+            if (scoped) return@mutate next
             next.copy(releases = next.releases.filterNot { (key, record) -> key in keys && record.verdict == Verdict.DEAD })
         }
     }
@@ -235,7 +297,9 @@ class UsenetReleaseMemory(
     /** Tie the links to the post the engine read, without an outcome of their own. */
     fun link(urls: List<String>, postHash: String) {
         learnPost(urls, postHash)
-        mutate { current, at -> attach(current, urls.map(::linkKey), postHash, at).first }
+        mutate { current, at ->
+            if (scoped && urls.toSet().size != 1) current else attach(current, urls.map(::linkKey), postHash, at).first
+        }
     }
 
     /**
@@ -291,6 +355,19 @@ class UsenetReleaseMemory(
 
     // ---- Engine answers (in memory only) ----
 
+    // Share the publishing lock with owner changes and creates. An obsolete response or completion
+    // must never publish into a newer read of the same listing.
+    internal fun beginLookup(keys: Set<String>, generation: Long, id: UUID): Set<String> = synchronized(lock) {
+        if (generation != engine.generation) return@synchronized emptySet()
+        (keys - pending.keys).also { granted -> granted.forEach { pending[it] = id } }
+    }
+
+    internal fun finishLookup(keys: Set<String>, id: UUID): Set<String> = synchronized(lock) {
+        keys.filterTo(mutableSetOf()) { pending[it] == id }.also { it.forEach(pending::remove) }
+    }
+
+    internal fun isPending(url: String, id: UUID): Boolean = synchronized(lock) { pending[linkKey(url)] == id }
+
     /**
      * Take the engine's answers for listed links, never while a forget is owed ([engineForgetOwed]). A link answered
      * again replaces its earlier answer; a link the engine judged with no verdict standing stays answered. With
@@ -298,8 +375,8 @@ class UsenetReleaseMemory(
      * was asked ([engineGeneration] when it was), so an answer about the previous account's book is dropped. A link
      * the engine names another post for than this device tied it to is no longer tied to that post.
      */
-    fun applyEngineAnswers(answers: List<EngineAnswer>, generation: Long? = null) {
-        applyAnswers(answers, generation, null)
+    fun applyEngineAnswers(answers: List<EngineAnswer>, generation: Long? = null, lookup: UUID? = null) {
+        applyAnswers(answers, generation, null, lookup)
     }
 
     internal fun forgetProtected(expected: String, generation: Long, admit: () -> Boolean, fence: () -> Unit): Boolean =
@@ -329,47 +406,63 @@ class UsenetReleaseMemory(
     }
 
     internal fun applyProtected(session: ProtectedNzbRuntime.Session, generation: Long,
-        answers: List<EngineAnswer>): Boolean = synchronized(ownerLock) {
+        answers: List<EngineAnswer>, lookup: UUID? = null): Boolean = synchronized(ownerLock) {
         synchronized(lock) {
             if (!accepts(session, generation)) return false
             // This fresh, owner-isolated book cannot discharge an older, durable forget obligation.
-            applyAnswers(answers, generation, session)
+            applyAnswers(answers, generation, session, lookup)
             if (!accepts(session, generation)) return false
             marksMissing = true
             true
         }
     }
 
-    private fun applyAnswers(answers: List<EngineAnswer>, generation: Long?, session: ProtectedNzbRuntime.Session?) {
-        var taken = true
-        changeEngine { engine ->
-            // While a forget is owed the answers may come from the previous account's book: nothing is taken.
-            if ((session == null && forgetOwed != null) || (generation != null && generation != engine.generation)) {
-                taken = false
-                return@changeEngine engine
-            }
-            val next = (if (engine.answers.size + answers.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.answers))
+    private fun applyAnswers(answers: List<EngineAnswer>, generation: Long?, session: ProtectedNzbRuntime.Session?, lookup: UUID?) {
+        val changed = synchronized(lock) {
+            if ((session == null && forgetOwed != null) || (generation != null && generation != engine.generation)) return
+            val current = answers.filter { lookup == null || pending[linkKey(it.url)] == lookup }
+            if (current.isEmpty()) return
+            val next = if (engine.answers.size + current.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.answers)
             val posts = HashMap(engine.posts)
             val stale = HashSet(engine.stale)
-            for (answer in answers) {
+            val named = mutableMapOf<String, String>()
+            val gaps = mutableMapOf<String, Long>()
+            for (answer in current) {
                 val key = linkKey(answer.url)
                 stale -= key
-                validPostHash(answer.postHash)?.let { posts[key] = it }
+                val hash = validPostHash(answer.postHash)
+                val prior = engine.answers[key]
+                if (scoped && prior?.verdict == Verdict.DEAD && hash == engine.posts[key] &&
+                    answer.at * 1000 <= prior.at && answer.verdict != null) {
+                    next[key] = prior
+                    continue
+                }
+                hash?.let { posts[key] = it }
+                postKey(hash)?.let { named[key] = it }
+                if (answer.verdict == Verdict.DEAD) gaps[key] = answer.at
                 next[key] = answer.verdict?.let { EngineVerdict(it, answer.at * 1000, answer.expires * 1000) }
             }
-            engine.copy(session = session?.let { java.lang.ref.WeakReference(it) }, answers = next, stale = stale,
+            frameAdmissions.entries.removeAll { (_, admission) ->
+                admission.bindings.any { (key, old) -> named[key]?.let { it != old } == true }
+            }
+            val visible = visible()
+            val links = visible.links.filter { (key, link) -> named[key]?.let { it == link.post } != false }
+            val releases = visible.releases.filterValues { !it.contradictedBy(named, gaps) }
+            val save = links.size != visible.links.size || releases.size != visible.releases.size
+            val notify = save || engine.answers != next || session !== engine.session?.get()
+            engine = engine.copy(session = session?.let { java.lang.ref.WeakReference(it) }, answers = next, stale = stale,
                 posts = if (posts.size > ENGINE_CAPACITY) emptyMap() else posts)
+            if (save) {
+                state = visible.copy(links = links, releases = releases)
+                runCatching { storage.write(encode(state)) }
+            }
+            if (notify) {
+                changes++
+                captured = null
+            }
+            notify
         }
-        if (!taken) return
-        val named = answers.mapNotNull { answer -> postKey(answer.postHash)?.let { linkKey(answer.url) to it } }
-        if (named.isEmpty()) return
-        mutate { current, _ ->
-            if (generation != null && (generation != engine.generation ||
-                (session != null && !accepts(session, generation)))) return@mutate current
-            val links = current.links.toMutableMap()
-            for ((link, post) in named) if (links[link]?.let { it.post != post } == true) links.remove(link)
-            current.copy(links = links)
-        }
+        if (changed) revisions.value = revision
     }
 
     /** Whether the local engine last asked marks releases missing on every provider. */
@@ -398,6 +491,8 @@ class UsenetReleaseMemory(
         val key = ownerKey(owner)
         synchronized(lock) {
             if (!changed && bookOwner == key) return false
+            frameAdmissions.clear()
+            pending.clear()
             bookOwner = key
             val token = UUID.randomUUID().toString()
             val saved = runCatching { storage.writeForgetOwed(token) }.isSuccess
@@ -432,7 +527,9 @@ class UsenetReleaseMemory(
     /** A play attempt may have changed what the engine remembers for these links: drop their answers, ask again. */
     fun engineAnswersStale(urls: List<String>) = changeEngine { engine ->
         val keys = urls.map(::linkKey)
-        engine.copy(answers = engine.answers - keys.toSet(), stale = engine.stale + keys)
+        keys.forEach(pending::remove)
+        val retired = keys.filterNot { scoped && engine.answers[it]?.verdict == Verdict.DEAD }.toSet()
+        engine.copy(answers = engine.answers - retired, stale = engine.stale + keys)
     }
 
     /** Links to ask the engine about again, by link digest. */
@@ -454,10 +551,12 @@ class UsenetReleaseMemory(
     private fun learnPost(urls: List<String>, postHash: String?) {
         val hash = validPostHash(postHash) ?: return
         val keys = urls.map(::linkKey)
-        synchronized(lock) {
+        changeEngine { engine ->
+            if (scoped && keys.toSet().size != 1) return@changeEngine engine
+            val redirected = keys.filter { scoped && engine.posts[it] != hash }.toSet()
             val posts = if (engine.posts.size + keys.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.posts)
             keys.forEach { posts[it] = hash }
-            engine = engine.copy(posts = posts)
+            engine.copy(posts = posts, answers = engine.answers - redirected)
         }
     }
 
@@ -467,6 +566,10 @@ class UsenetReleaseMemory(
             val next = change(engine)
             val visible = next.answers != engine.answers || next.generation != engine.generation ||
                 !engine.stale.containsAll(next.stale)
+            if (next.generation != engine.generation) {
+                frameAdmissions.clear()
+                pending.clear()
+            }
             engine = next
             if (visible) {
                 changes += 1
@@ -478,6 +581,7 @@ class UsenetReleaseMemory(
     }
 
     private fun record(verdict: Verdict, urls: List<String>, postHash: String?) = mutate { current, at ->
+        if (scoped && verdict == Verdict.PLAYED) return@mutate current
         val (next, keys) = attach(current, urls.map(::linkKey), postHash, at)
         next.copy(releases = next.releases + keys.associateWith { Record(verdict, at) })
     }
@@ -584,11 +688,11 @@ class UsenetReleaseMemory(
          */
         fun rememberedReleasesNote(marksMissing: Boolean): String =
             if (marksMissing) {
-                "This device remembers releases that played for 14 days and marks them Played fine. Releases " +
+                "This device remembers openings for 14 days. Playback started means a first frame was shown. Releases " +
                     "missing on all your providers are listed last and marked Unavailable for 30 days, while your " +
                     "providers stay the same."
             } else {
-                "This device remembers releases that played for 14 days and marks them Played fine."
+                "This device remembers openings for 14 days. Playback started means a first frame was shown."
             }
 
         private fun activeOwner(): String = activeOwnerName ?: SIGNED_OUT_OWNER
@@ -641,6 +745,10 @@ class UsenetReleaseMemory(
             val post = postKey(postHash)
             val nextLinks = state.links.toMutableMap()
             val nextReleases = state.releases.toMutableMap()
+            if (post != null) {
+                val named = links.associateWith { post }
+                nextReleases.entries.removeAll { it.value.contradictedBy(named) }
+            }
             val keys = HashSet<String>()
             for (link in links) {
                 if (post != null) {
@@ -657,13 +765,40 @@ class UsenetReleaseMemory(
             return state.copy(links = nextLinks, releases = nextReleases) to keys
         }
 
-        /**
-         * One row's verdict from the links it lists (every mirror of its release). Played when the engine holds a
-         * played verdict for any of them. Dead only when every link the engine answered for is dead (a link it has
-         * not judged yet does not count): another mirror may still play. A played mark this device made after the
-         * engine's newest dead verdict wins over it (the release played through TorBox). Without an engine
-         * verdict, this device's own newest mark decides.
-         */
+        private fun frameKey(keys: Set<String>, fileIdx: Int?): String? {
+            if (fileIdx == null || fileIdx < 0 || keys.size !in 1..32) return null
+            return "f" + linkKey("$fileIdx|" + keys.sorted().joinToString(","))
+        }
+
+        // A frame proves this file in one exact row. A successful create does not name a winning
+        // mirror, so the frame is never copied to its post or to a sibling listing.
+        private fun scopedVerdict(
+            releases: Map<String, Record>, engine: Map<String, EngineVerdict?>,
+            keys: Set<String>, fileIdx: Int?, at: Long, includesMissing: Boolean,
+        ): Verdict? {
+            if (keys.isEmpty()) return null
+            var missing = 0
+            var lastGap = Long.MIN_VALUE
+            var opened = false
+            for (key in keys) {
+                val entry = engine[key] ?: continue
+                if (entry.at > at || at >= entry.expires) continue
+                if (entry.verdict == Verdict.DEAD) {
+                    if (includesMissing) {
+                        missing += 1
+                        lastGap = maxOf(lastGap, entry.at)
+                    }
+                } else opened = true
+            }
+            val frame = if (releases.isEmpty()) null else frameKey(keys, fileIdx)?.let(releases::get)
+            if (frame?.verdict == Verdict.PLAYED && frame.bindings?.keys == keys && frame.at <= at &&
+                isLive(frame, at) && frame.at / 1000 > lastGap / 1000) {
+                return Verdict.PLAYED
+            }
+            if (missing == keys.size) return Verdict.DEAD
+            return if (missing == 0 && opened) Verdict.OPENED else null
+        }
+
         private fun verdict(
             links: Map<String, String>, releases: Map<String, Record>, engine: Map<String, EngineVerdict?>,
             keys: List<String>, at: Long,
@@ -677,26 +812,27 @@ class UsenetReleaseMemory(
                 val answer = engine[key] ?: continue
                 if (at >= answer.expires) continue
                 when (answer.verdict) {
-                    Verdict.PLAYED -> return Verdict.PLAYED
+                    Verdict.PLAYED, Verdict.OPENED -> return Verdict.PLAYED
                     Verdict.DEAD -> {
                         dead += 1
                         newestDead = maxOf(newestDead, answer.at)
                     }
                 }
             }
-            val own = if (releases.isEmpty()) null else newestRecord(links, releases, keys, at)
+            val own = if (releases.isEmpty()) null else newestRecord(links, releases, engine, keys, at)
             if (answered > 0 && dead == answered) {
                 return if (own?.verdict == Verdict.PLAYED && own.at > newestDead) Verdict.PLAYED else Verdict.DEAD
             }
             return own?.verdict
         }
 
-        private fun newestRecord(links: Map<String, String>, releases: Map<String, Record>, keys: List<String>, at: Long): Record? {
+        private fun newestRecord(links: Map<String, String>, releases: Map<String, Record>, engine: Map<String, EngineVerdict?>, keys: List<String>, at: Long): Record? {
             var newest: Record? = null
             for (link in keys) {
                 for (key in listOfNotNull(links[link], "l$link")) {
                     val record = releases[key] ?: continue
                     if (!isLive(record, at)) continue
+                    if (key.startsWith("p") && record.verdict == Verdict.PLAYED && engine.containsKey(link) && engine[link] == null) continue
                     if (record.at > (newest?.at ?: Long.MIN_VALUE)) newest = record
                 }
             }
@@ -725,7 +861,9 @@ class UsenetReleaseMemory(
             state.links.forEach { (key, link) -> links.put(key, JSONObject().put("post", link.post).put("at", link.at)) }
             val releases = JSONObject()
             state.releases.forEach { (key, record) ->
-                releases.put(key, JSONObject().put("verdict", record.verdict.wire).put("at", record.at))
+                val entry = JSONObject().put("verdict", record.verdict.wire).put("at", record.at)
+                record.bindings?.let { entry.put("bindings", JSONObject(it)) }
+                releases.put(key, entry)
             }
             return JSONObject().put("owner", state.owner).put("links", links).put("releases", releases).toString()
         }
@@ -745,7 +883,10 @@ class UsenetReleaseMemory(
                 all.keys().forEach { key ->
                     val record = all.optJSONObject(key) ?: return@forEach
                     val verdict = Verdict.entries.firstOrNull { it.wire == record.optString("verdict") } ?: return@forEach
-                    if (record.has("at")) releases[key] = Record(verdict, record.optLong("at"))
+                    val bindings = record.optJSONObject("bindings")?.takeIf { it.length() in 1..32 }?.let { hashes ->
+                        hashes.keys().asSequence().associateWith { hashes.optString(it) }
+                    }
+                    if (record.has("at")) releases[key] = Record(verdict, record.optLong("at"), bindings)
                 }
             }
             val owner = value.optString("owner").takeIf { it.startsWith("o") }

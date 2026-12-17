@@ -68,7 +68,10 @@ class TvBingePreloadContractTest {
         assertTrue(app.contains("val launchedPlayerViewModel = remember(playable) { playerVm }"))
         assertTrue(app.contains("launchedPlayerViewModel !== playerVm && (advancingEpisode || retryingSource)"))
         assertTrue(app.contains("DisposableEffect(historyIdentity, playerOwnerKey)"))
-        assertTrue(app.contains("onDispose { cancelPreload() }"))
+        val dispose = app.substringAfter("DisposableEffect(historyIdentity, playerOwnerKey)")
+            .substringAfter("onDispose {").substringBefore("}")
+        assertTrue(dispose.contains("cancelPreload()"))
+        assertTrue(dispose.contains("launchedPlayerViewModel?.stopNextVideo()"))
         val exit = app.substringAfter("fun exitPlayer() {").substringBefore("LaunchedEffect(")
         assertTrue(exit.contains("cancelPreload()"))
         assertTrue(exit.contains("advancingEpisode = false"))
@@ -76,14 +79,14 @@ class TvBingePreloadContractTest {
         assertTrue(exit.contains("returnToBrowse()"))
         assertTrue(app.contains("playerVm?.abandonPlaybackRoute()"))
         assertTrue(app.contains("takeIf { it === launchedPlayerViewModel && !retryingSource }"))
-        assertTrue(app.contains("if (advancingEpisode || retryingSource) return@onWarmNext"))
+        assertTrue(app.contains("if (!ownsReplacement() || advancingEpisode || retryingSource || manualSourcePick) return@onWarmNext"))
         assertTrue(app.contains("BackHandler(onBack = ::exitPlayer)"))
         assertTrue(app.contains("onBack = ::exitPlayer"))
         assertTrue(app.contains("onError = ::exitPlayer"))
         assertFalse(app.contains("LaunchedEffect(advancingEpisode, retryPlayback)"))
         val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
         assertTrue(advance.contains("launchedPlayerPrincipal == currentPlayerPrincipal"))
-        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)"))
+        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)"))
         assertFalse(advance.contains("exitPlayer()"))
     }
 
@@ -107,7 +110,11 @@ class TvBingePreloadContractTest {
         val commit = resolver.substringAfter("commitAccepted = {")
         assertTrue(commit.contains("invalidateWarmNextSource()"))
         assertTrue(commit.indexOf("invalidateWarmNextSource()") < commit.indexOf("lastPlayedSource = source"))
-        assertTrue(commit.contains("sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))"))
+        assertFalse(commit.contains("sourceSticky.record("))
+        assertTrue(commit.substringAfter("commitPublished = {").contains("stageSourcePresentation(source, resolution.playable"))
+        val accepted = vm.substringAfter("fun confirmPresentedSource(").substringBefore("fun recordBingeDimensions(")
+        assertTrue(accepted.contains("if (presentation.explicit)"))
+        assertTrue(accepted.contains("sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))"))
     }
 
     @Test

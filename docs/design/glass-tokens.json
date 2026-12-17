@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Use the current profile accent over clear glass, 10% on regular surfaces, 65% in active Party chat and 80% on chat controls. Focus adds a rim. Keep icons, text and shadows independent of the tint. Reduce Transparency, high contrast and explicitly disabled effects retain solid surfaces.",
+  "about": "Use the current profile accent over clear glass, 10% on regular surfaces, 24% on navigation and source controls, 22% on video buttons, 84% for selection and 94% for primary actions. Shade episode captions by 64%. Party chat uses 65% and chat controls use 80%. Focus adds a rim. Keep icons, text and shadows independent of the tint. Reduce Transparency, high contrast and explicitly disabled effects retain solid surfaces.",
   "tests": {
     "apple": "app/Tests/GlassTokensParityTests.swift (scripts/test-glass-tokens.sh)",
     "android": "android/app/src/test/kotlin/com/vortx/android/ui/theme/GlassTokensParityTest.kt",
@@ -45,7 +45,15 @@
     "panel": 0.10,
     "badge": 0.10,
     "field": 0.10,
-    "chipSelected": 0.10
+    "chipSelected": 0.84,
+    "navigation": 0.24,
+    "source": 0.24,
+    "playerControl": 0.22,
+    "primary": 0.94,
+    "episodeShade": 0.64,
+    "seekRemaining": 0.52,
+    "seekBuffered": 0.78,
+    "seekSegment": 0.90
   },
   "rim": {
     "defaultTop": 0.14,
@@ -101,9 +109,9 @@
       },
       "alpha": {
         "disc": 0.10,
-        "prominentTint": 0.10,
+        "prominentTint": 0.94,
         "cinemaTint": 0.10,
-        "active": 0.10
+        "active": 0.84
       },
       "sheenTop": 0.0,
       "rimTopScale": 1.9,
@@ -121,7 +129,7 @@
     "android": {
       "inkSecondary": "#BCB1A1",
       "alpha": {
-        "prominentTint": 0.10
+        "prominentTint": 0.94
       },
       "sheenTop": 0.0,
       "rimTopScale": 1.0,
@@ -139,7 +147,7 @@
       "inkSecondary": "#D4CFC1",
       "radiusPill": 999,
       "tabBar": {
-        "fill": [217, 119, 6, 0.10],
+        "fill": [217, 119, 6, 0.24],
         "blurPx": 22,
         "saturate": 1.3
       }

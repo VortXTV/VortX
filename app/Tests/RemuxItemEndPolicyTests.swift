@@ -388,8 +388,14 @@ enum RemuxItemEndPolicyTests {
                   "let recoveryRepair = self.recoverySeekSettlement.fail(requestID: requestID)",
                   "self.invalidateSeekRequests()", "seekItem?.cancelPendingSeeks()",
                   "let repairSourceSeconds = recoveryRepair?.sourceSeconds ?? sourceSeconds",
-                  "self.remountForSeek(sourceSeconds: repairSourceSeconds)", "self.emit(MPVProperty.endFileError",
-                  "return", "self.seekEndBoundary.finish", "self.completeSeekAdmission"]))
+                  "if !self.remountForSeek(sourceSeconds: repairSourceSeconds), let seekLoadToken",
+                  "self.emitUnfinishedSeekFailure(sourceSeconds: repairSourceSeconds, loadToken: seekLoadToken)",
+                  "return", "self.seekEndBoundary.finish", "self.completeSeekAdmission"])
+              && containsInOrder(sourceSection(engine, from: "private func emitUnfinishedSeekFailure(",
+                                               to: "private func registerSeekAdmission("), [
+                  "guard loadToken == activeLoadToken",
+                  "seekDestination.record(sourceSeconds: sourceSeconds, ownership: seekDestinationOwnership)",
+                  "emit(MPVProperty.endFileError", "loadToken: loadToken, seekRequestID: seekRequestGeneration"]))
         check("wiring: successful seek corrects paused position and cue from the producer's same actual landing",
               containsInOrder(completion, ["let landing = self.player.currentTime().seconds",
                   "self.completeSeekAdmission", "playerSeconds: landing", "self.publishSeekPosition(playerSeconds: landing, positionSettled: true)"]))
@@ -404,9 +410,17 @@ enum RemuxItemEndPolicyTests {
                   "self.remountForSeek(sourceSeconds: repairSourceSeconds)"])
                 && seekDeadline?.contains("player.play()") == false)
         check("wiring: completion reanchors producer immediately from accepted actual landing",
-              containsInOrder(server, ["func completePreparedSeek", "if seekAnchorState.completeSeek",
-                  "refreshProducerLeadGate(playbackReceipt: playerSeconds)", "playbackClockLock.unlock()",
-                  "func cancelPreparedSeek"]))
+              containsInOrder(sourceSection(server, from: "func completePreparedSeek(",
+                                           to: "func cancelPreparedSeek("), [
+                  "playbackClockLock.lock()", "let hadProvisionalReservation = seekAnchorState.pendingReceipt?.requestID == requestID",
+                  "let previousEpoch = seekAnchorState.playbackReceiptEpoch",
+                  "let completed = seekAnchorState.completeSeek(requestID: requestID, playerSeconds: playerSeconds)",
+                  "if completed || (hadProvisionalReservation && seekAnchorState.playbackReceiptEpoch != previousEpoch)",
+                  "reanchorProducerAfterSeekChange()", "playbackClockLock.unlock()"])
+              && containsInOrder(sourceSection(server, from: "private func reanchorProducerAfterSeekChange(",
+                                               to: "func prepareForSeek("), [
+                  "producerLeadNeedsReanchor = true",
+                  "refreshProducerLeadGate(playbackReceipt: seekAnchorState.producerBudgetAnchorSeconds)"]))
         check(
             "wiring: explicit Play during recovery updates intent but cannot start before restoration",
             containsInOrder(engine, [
@@ -511,8 +525,14 @@ enum RemuxItemEndPolicyTests {
                 "pendingPlaybackIntent = beginPlaybackRemountIntent(from: currentItem)",
                 "let freshItem = AVPlayerItem(asset: AVURLAsset(url: playlistURL))",
                 "pendingPlaybackIntent?.bind(",
-                "player.replaceCurrentItem(with: freshItem)",
+                "replaceContributionPlayerItem(with: freshItem)",
+                "publishSubtitleContributionLoad(for: loadToken)",
+                "observe(freshItem, loadToken: loadToken)",
             ])
+                && containsInOrder(sourceSection(engine, from: "private func replaceContributionPlayerItem(",
+                                                 to: "private func publishSubtitleContributionLoad("), [
+                    "retireSubtitleContributionLoad()", "player.replaceCurrentItem(with: replacement)",
+                ])
                 && containsInOrder(engine, [
                     "private func loadSelectionGroups()",
                     "let restore = replacementReady",

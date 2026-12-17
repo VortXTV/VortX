@@ -162,6 +162,7 @@ final class WatchPartyPanelModel: ObservableObject {
     private var phonePlayer: Playback?
     private var selectedNotice: WatchPartyWire.Control = .browse
     private var selectionForPlayer: @MainActor () -> WatchPartyWire.Selection? = { nil }
+    private var phoneTV: @MainActor () -> WatchPartyPhone.TV? = { nil }
     private var performPhoneControl: @MainActor (WatchPartyPhone.Command) -> Bool
     private var performControl: @MainActor (WatchPartyWire.Control) -> Bool
 
@@ -286,13 +287,15 @@ final class WatchPartyPanelModel: ObservableObject {
             return self.phonePlayer == self.playback()
         }
         client.performPhoneControl = { [weak self] command in
-            guard let self, self.canUseRoom, self.isHost, !self.isBusy, self.preview == nil,
-                  self.chatForeground, !self.chatPictureInPicture, self.visibleChat?.mode == .on,
-                  let reservation = self.activeHost, reservation.deadline > Date(),
-                  let context = self.inviteContext(), context.auth == self.sessionAuth else { return false }
-            guard let player = self.playback(), player == self.phonePlayer else { return false }
+            guard let self, self.hasPhonePlayer else { return false }
             return self.performPhoneControl(command)
         }
+        #if os(tvOS)
+        client.readPhoneTV = { [weak self] in
+            guard let self, self.hasPhonePlayer else { return nil }
+            return self.phoneTV()
+        }
+        #endif
         client.onRoomEnded = { [weak self] in
             guard let self, let active = self.activeHost else { return }
             self.reservations.clear(ifMatching: active)
@@ -345,6 +348,13 @@ final class WatchPartyPanelModel: ObservableObject {
         client.onLeaseProof = { [weak self] in self?.drainInitialStateReplay() }
     }
 
+    private var hasPhonePlayer: Bool {
+        guard canControlFromPhone, !isBusy, preview == nil, chatForeground, !chatPictureInPicture,
+              visibleChat?.mode == .on, let context = inviteContext(), context.auth == sessionAuth,
+              let player = playback(), player == phonePlayer else { return false }
+        return true
+    }
+
     /// Attach the currently accepted load. A disappearing old window may only remove its
     /// own binding. Neither a load nor its callbacks own the socket, chat or room proof.
     func attach(_ id: UUID, current: @escaping @MainActor () -> Playback?,
@@ -352,7 +362,8 @@ final class WatchPartyPanelModel: ObservableObject {
                 title: @escaping @MainActor () -> String?,
                 selection: @escaping @MainActor () -> WatchPartyWire.Selection?,
                 performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool,
-                performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool) {
+                performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool,
+                phoneTV: @escaping @MainActor () -> WatchPartyPhone.TV? = { nil }) {
         guard let live = current(), live.auth == currentAuth(), live.localOwnerGeneration == id,
               live.target.stillOwnsCurrentContext(core: .shared), attachment != id else { return }
         if let old = attachment { detach(old) }
@@ -363,6 +374,7 @@ final class WatchPartyPanelModel: ObservableObject {
         self.selectionForPlayer = selection
         self.performControl = performControl
         self.performPhoneControl = performPhoneControl
+        self.phoneTV = phoneTV
         playbackChanged()
     }
 
@@ -377,6 +389,7 @@ final class WatchPartyPanelModel: ObservableObject {
         selectionForPlayer = { nil }
         performControl = { _ in false }
         performPhoneControl = { _ in false }
+        phoneTV = { nil }
         // A live PiP session may outlast the player view. Keep its privacy observer through
         // the final transition so chat can be offered again after PiP actually closes.
         if !chatPictureInPicture { chatPrivacyObserver = nil }
@@ -384,6 +397,7 @@ final class WatchPartyPanelModel: ObservableObject {
     }
 
     func playbackChanged() {
+        client.phone?.forgetTV()
         followingTitle = nil
         // Only an explicitly approved phone follows accepted player changes. Discard an
         // unconfirmed QR or approval rather than granting it against another load.
@@ -1638,8 +1652,13 @@ private struct WatchPartyPhoneSetup: View {
                         .accessibilityLabel(Text(verbatim: code.map(String.init).joined(separator: " ")))
                 }
                 if phone.host && model.canControlFromPhone {
+                    #if os(tvOS)
+                    Text("This phone can see playback time, play, pause, skip and change TV audio and subtitles during this party, including future episodes. Controls wait while you browse.")
+                        .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                    #else
                     Text("Allow this phone to play, pause and skip during this party, including future episodes. Controls wait while you browse.")
                         .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                    #endif
                 }
                 Button(phone.host ? "Chat only" : "Allow chat") {
                     model.approveChatPhone(ticket: phone.ticket, remote: false)

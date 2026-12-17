@@ -209,11 +209,18 @@ data class MetaItem(
     val continueWatchingPermit: String? = null,
     val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
     val continueWatchingUnavailableMessage: String? = null,
+    /** Preserve the editorial card's display fallback without treating it as proof of a matching title. */
+    @Transient internal val inferredEditorialType: Boolean = false,
+    /** Home server titles must not trigger automatic artwork, rating or hero lookups. */
+    @Transient internal val serverTitleOnly: Boolean = false,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
     val resumeLabel: String? get() = resumeSeconds?.let { resumeTimecode(it) }
 }
+
+/** An explicit action when reaching the last visible card cannot safely trigger another fetch. */
+enum class CatalogPagePrompt(val label: String) { RETRY("Retry"), CONTINUE("Continue catalog") }
 
 /// A named row of items, e.g. "Continue Watching" or an add-on catalog like "Cinemeta - Popular".
 /// [type] is the catalog's declared content type (`request.path.type`, e.g. "movie" / "series" / "tv" /
@@ -232,6 +239,9 @@ data class Catalog(
     val pageLoading: Boolean = false,
     val type: String? = null,
     val statusMessage: String? = null,
+    /** Opaque continuation identity. Copies of an older row cannot advance its replacement. */
+    val pageGeneration: java.util.UUID? = null,
+    val pagePrompt: CatalogPagePrompt? = null,
 )
 
 /// One episode of a series, mirroring the engine's `CoreVideo`. [season]/[episode] drive the season
@@ -244,6 +254,9 @@ data class Episode(
     val overview: String? = null,
     val thumbnail: String? = null,
     val released: String? = null,
+    /** Keep missing catalogue coordinates distinct from the display defaults of zero. */
+    val hasExplicitSeason: Boolean = true,
+    val hasExplicitEpisode: Boolean = true,
 ) {
     /// The [released] string parsed as an instant (non-breaking -- display still uses the raw string).
     /// Live/EPG schedules carry an ISO-8601 timestamp here; `OffsetDateTime.parse` handles both the
@@ -468,7 +481,27 @@ data class LibraryItemInfo(
 }
 
 /** Opaque process-local object. The repository creates a new one for each owner and installed configuration. */
-class SourceInstallation internal constructor(internal val usenetRouteSlot: String? = null)
+class SourceInstallation internal constructor(
+    internal val usenetRouteSlot: String? = null,
+    internal val serviceRoutes: com.vortx.android.usenet.AddonUsenetSelection? = null,
+)
+
+/** Menu-only metadata. Never a media input, a delivery header or a durable playback grant. */
+data class StreamSubtitle(
+    val id: String,
+    val url: String,
+    val lang: String,
+    val label: String?,
+    val forced: Boolean,
+    internal val installation: String,
+) {
+    override fun toString(): String = "StreamSubtitle(lang=$lang)"
+
+    internal companion object {
+        fun installation(base: String): String = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(base.toByteArray(Charsets.UTF_8)).toHexString()
+    }
+}
 
 /// A single playable source for a title, mirroring the engine's `CoreStream`. The UI shows
 /// [addon] (which add-on returned it), the human [title]/[description] the add-on wrote, and the
@@ -540,7 +573,16 @@ data class StreamSource(
     @Transient val sourceInstallation: SourceInstallation? = null,
     @Transient val measurement: SourceMeasurement? = null,
     @Transient internal val serverDecoderRow: String? = null,
+    // Issued only after a community script was admitted for this viewer and exact request.
+    @Transient internal val communityJsAdmission: ((StreamSource) -> Boolean)? = null,
+    @Transient internal val streamSubtitles: List<StreamSubtitle> = emptyList(),
+    @Transient val archive: Archive? = null,
 ) {
+    /** Refusal only. No volume handles, playback metadata or add-on filters. */
+    data class Archive(val ordinal: Int, val member: Int?, val lengths: List<Long?>)
+    val isFeatureCandidate: Boolean get() = archive == null && !isYouTubeTrailer
+    val archiveNotice: String? get() = archive?.let { "$addon · ${it.ordinal + 1} · $title\n$description" }
+
     internal val hasServerDecoders: Boolean get() = isMediaServer && !nativePlaybackToken.isNullOrBlank() &&
         !vortxProvider.isNullOrBlank() && serverDecoderRow == id
 
@@ -591,6 +633,7 @@ data class StreamSource(
     /// which is not wired on Android) and when [torrentsDisabled] gates it out. This is the pure
     /// URL-construction half; the live resolve path applies its own debrid/torrent resolution.
     fun playableUrl(torBoxConfigured: Boolean, torrentsDisabled: Boolean = false): String? {
+        if (archive != null) return null
         url?.let { return it }
         if (isUsenet && torBoxConfigured) usenetUrls.firstOrNull()?.let { return it }
         if (!ytId.isNullOrEmpty()) return "$TRAILER_RESOLVER_BASE/yt/$ytId"
@@ -638,6 +681,9 @@ sealed class SourceMeasurement {
 
     internal data class Swarm(
         val hash: String, val observedMs: Long, val seeders: Long?, val ageSeconds: Long?,
+        // Display only. Neither an unbound decoder result nor a stale row is a viewer's current observation.
+        val currentViewer: (() -> Boolean)? = null,
+        val currentPublication: (() -> Boolean)? = null,
     ) : SourceMeasurement()
 
     final override fun toString() = "SourceMeasurement"
@@ -675,6 +721,7 @@ data class StreamGroup(
     /// CoreBridge.swift:984) -- [addon] is a display label (host string) and is not unique enough
     /// to filter by. Empty for a group whose request carried no base (kept, never filtered).
     val base: String = "",
+    @Transient internal val pinOrigin: com.vortx.android.sources.SourcePinOrigin? = null,
 ) {
     /// Exact configured transport identity, including configuration path/query. Never render or log it.
     /// Older local/synthetic groups without a base retain label-scoped identity; equal such labels cannot
@@ -815,7 +862,10 @@ data class Playable(
     /// Opaque, in-memory proof for the provider file accepted by this player. Not logged or synced.
     val providerRenewal: com.vortx.android.debrid.ProviderRenewal? = null,
     private val providerAdmission: (() -> Boolean)? = null,
+    /** Timing reads only. Never persisted or used for progress, tracking or contributions. */
+    @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
+    @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
 ) {
     internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 

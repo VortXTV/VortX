@@ -36,13 +36,40 @@ class LastStreamStoreAccountOwnerTest {
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
     @After fun quit() = LastStreamStore.resetOwnerForTest()
 
+    @Test fun closeOfAnEarlierPlayerCannotReplaceALaterEpisodesPositionForTheSameSeries() {
+        LastStreamStore.activateAccount("account-a")
+        val previous = store()
+        val current = store()
+        play(previous, "series", "old")
+        play(current, "series", "new")
+        current.saveProgress("series", "new", positionMs = 42_000L, force = true)
+        previous.saveProgress("series", "old", positionMs = 510_000L, force = true)
+        assertEquals(42_000L, current.load()?.positionMs)
+    }
+
+    @Test fun sameScreenLateFlushAndOwnerRoundTripCannotReviveAnOldMount() {
+        LastStreamStore.activateAccount(null)
+        val current = store()
+        play(current, "series", "first")
+        play(current, "series", "second")
+        current.saveProgress("series", "first", 180_000L, force = true)
+        assertEquals(60_000L, current.load()?.positionMs)
+        current.saveProgress("series", "second", 70_000L, force = true)
+        assertEquals(70_000L, current.load()?.positionMs)
+        LastStreamStore.activateAccount("different")
+        LastStreamStore.activateAccount(null)
+        current.saveProgress("series", "second", 191_000L, force = true)
+        assertEquals(70_000L, current.load()?.positionMs)
+        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("second"))
+    }
+
     @Test fun opaqueServerPlaybackDoesNotExposeAnUnresumableLastStream() {
         LastStreamStore.activateAccount("account-a")
         val source = StreamSource("server-private", "Server", "Private", isMediaServer = true)
         store().saveReady("item", MediaType.MOVIE, Playable("https://example.invalid/item", "old"),
-            source.copy(isMediaServer = false), null, null)
+            source.copy(isMediaServer = false), null, null, "direct")
         assertEquals("item", store().load()?.mediaId)
-        store().saveReady("item", MediaType.MOVIE, Playable("vortx-server://media/opaque", "Private"), source, null, null)
+        store().saveReady("item", MediaType.MOVIE, Playable("vortx-server://media/opaque", "Private"), source, null, null, "server")
         assertNull(store().load())
         assertNull(prefs.getString(ownerKey, null))
     }
@@ -60,13 +87,14 @@ class LastStreamStoreAccountOwnerTest {
         prefs.edit().putString(profileKey, legacy.toString()).apply()
     }
 
-    private fun play(store: LastStreamStore, mediaId: String) = store.saveReady(
+    private fun play(store: LastStreamStore, mediaId: String, mount: String = "test") = store.saveReady(
         mediaId = mediaId,
         mediaType = MediaType.MOVIE,
         playable = Playable(url = "https://cdn.example.invalid/$mediaId.mkv?token=signed", title = mediaId, startPositionMs = 60_000L),
         source = StreamSource(id = "source-$mediaId", addon = "Addon", title = "1080p", url = "https://addon.example.invalid/$mediaId"),
         ref = null,
         linkSavedAtMs = 1_000L,
+        progressOwner = mount,
     )
 
     @Test fun `the account that saved a source reads it back, also after a restart`() {
@@ -93,7 +121,7 @@ class LastStreamStoreAccountOwnerTest {
         LastStreamStore.activateAccount("account-b")
         val next = store()
         assertNull(next.load())
-        next.saveProgress("tt0001", positionMs = 120_000L, force = true)
+        next.saveProgress("tt0001", "test", positionMs = 120_000L, force = true)
         assertEquals("a progress tick of another account must not rewrite the saved source", saved, prefs.getString(ownerKey, null))
         play(next, "tt0002")
         assertEquals("tt0002", next.load()?.mediaId)
@@ -121,7 +149,7 @@ class LastStreamStoreAccountOwnerTest {
             val store = store()
             assertNull("no owner reads a source that names nobody ($owner)", store.load())
             assertFalse("it is deleted the first time the store sees it ($owner)", prefs.contains(ownerKey))
-            store.saveProgress("tt0001", positionMs = 120_000L, force = true)
+            store.saveProgress("tt0001", "test", positionMs = 120_000L, force = true)
             assertFalse("a progress tick does not bring it back ($owner)", prefs.contains(ownerKey))
             assertFalse("no owner is recorded for sources from before the update ($owner)", prefs.contains(unrecordedOwnerKey))
         }
@@ -168,7 +196,7 @@ class LastStreamStoreAccountOwnerTest {
         val early = store()
         assertNull("a cold start does not read the signed-out device's source before the session is read", early.load())
         play(early, "tt0002")
-        early.saveProgress("tt0001", positionMs = 120_000L, force = true)
+        early.saveProgress("tt0001", "test", positionMs = 120_000L, force = true)
         assertEquals("nothing is saved under an owner nobody confirmed", saved, prefs.getString(ownerKey, null))
     }
 

@@ -38,10 +38,16 @@ const guardStart = source.indexOf('        let mustRestore = !hasAppliedAccountD
 const guardEnd = source.indexOf('\n        let pulled:', guardStart);
 assert(guardStart > 0 && guardEnd > guardStart, 'Pending-push pull guard boundary');
 const pullGuard = source.slice(guardStart, guardEnd);
+// Older guards do not record why a pull was deferred.
+const outcomeFixture = pullGuard.includes('outcome = .pending')
+  ? 'enum PullOutcome { case pending }\n        var outcome: PullOutcome?\n        defer { _ = outcome }\n        ' : '';
+// Startup has no receive receipt. Older baseline guards predate conditional pulls.
+const conditionalCheck = pullGuard.includes('var conditionalVersion:')
+  ? '\n        precondition(conditionalVersion == nil)' : '';
 const template = await readFile(resolve(root, 'app/Tests/NativeSyncStartupHarness.swift.in'), 'utf8');
 const generated = template.replace('/* PRODUCTION_METHODS */', extracted)
   .replace('/* PRODUCTION_RESTORE_FALLBACK */', fallback)
-  .replace('/* PRODUCTION_PULL_GUARD */', pullGuard);
+  .replace('/* PRODUCTION_PULL_GUARD */', outcomeFixture + pullGuard + conditionalCheck);
 assert(!generated.includes('/* PRODUCTION_'), 'Every production injection must be resolved');
 const generatedPath = resolve(out, 'Combined.swift');
 const executable = resolve(out, 'startup-probe');

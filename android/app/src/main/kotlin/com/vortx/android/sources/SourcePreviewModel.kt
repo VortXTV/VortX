@@ -104,8 +104,8 @@ class SourcePreviewModel(
             val bestId = best?.id
             // Match Apple's kept set: playable, non-trailer survivors of the filters. Android has no
             // pre-resolved playable URL for a raw torrent (it resolves at play time), so a URL is not
-            // required here, mirroring [StreamRanking.playablePairs]'s `!isYouTubeTrailer` predicate.
-            val flat = ranked.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+            // required here, mirroring [StreamRanking.playablePairs]'s `isFeatureCandidate` predicate.
+            val flat = ranked.flatMap { it.streams }.filter { it.isFeatureCandidate }
             val top = flat.take(topN).map { s ->
                 Row(
                     id = s.id,

@@ -206,6 +206,10 @@ protocol PlayerEngine: AnyObject {
 
     // Video sizing
     func setVideoSize(_ mode: String)
+    #if os(iOS)
+    /// Temporary, linear magnification of the picture, independent of the saved aspect.
+    func setPictureZoom(_ scale: CGFloat)
+    #endif
     var videoSizeMode: String { get }
 
     // Tracks + subtitles
@@ -317,6 +321,16 @@ protocol PlayerEngine: AnyObject {
 }
 
 extension PlayerEngine {
+    /// The mounted player can differ from the preference after fallback.
+    var diagnosticLane: String {
+        #if VORTX_AETHER_ENGINE
+        if self is AetherEngineController { return "aether" }
+        #endif
+        if self is AVPlayerEngineController { return "avplayer" }
+        if self is MPVMetalViewController { return "libmpv" }
+        return "unknown"
+    }
+
     func captureSubtitleContributionLoad(for token: PlayerLoadToken) -> SubtitlePoolClient.ContributionLoad? { nil }
     /// Engines with cached inventories retain their existing per-type behavior. libmpv overrides
     /// this requirement to avoid walking its native track list twice in one chrome refresh.

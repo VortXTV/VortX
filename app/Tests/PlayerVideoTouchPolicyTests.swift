@@ -17,6 +17,13 @@
         check(!policy.consumePinch(heldPinch), "duplicate pinch end cannot repeat action")
         check(!policy.consumeTap(two), "tap after pinch end remains suppressed in same cycle")
 
+        let tooMany = policy.began([100, 101])
+        check(policy.claimPinch() == tooMany, "two fingers start a picture zoom")
+        _ = policy.began([102])
+        policy.finished([100, 101, 102])
+        check(!policy.consumePinch(tooMany), "a third contact invalidates the pinch")
+        check(!policy.consumeTap(tooMany), "cancelled zoom cannot become a tap")
+
         let afterPinch = policy.began([4])
         policy.finished([4])
         check(policy.consumeTap(afterPinch), "first new tap after pinch must work")

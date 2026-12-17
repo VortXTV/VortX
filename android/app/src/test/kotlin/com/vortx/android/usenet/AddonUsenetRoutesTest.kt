@@ -1,5 +1,6 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.debrid.DebridService
 import com.vortx.android.engine.VortxAccountScope
 import com.vortx.android.engine.VortxNativeOwner
 import com.vortx.android.engine.VortxResourceAddon
@@ -10,6 +11,21 @@ import org.junit.Test
 class AddonUsenetRoutesTest {
     private val owner = VortxNativeOwner(VortxAccountScope("account.one", "owner"), "viewer", 1)
     private val installation = VortxResourceAddon.fromTransportUrl("https://addon.invalid/private-token/manifest.json")
+
+    @Test fun serviceEditsRoundTripWithoutReenablingExplicitUsenetChoices() {
+        val legacy = requireNotNull(AddonUsenetRoutes.decode("001"))
+        assertEquals(DebridService.entries.toSet(), legacy.services)
+        val restricted = legacy.copy(services = setOf(DebridService.PREMIUMIZE))
+        val encoded = restricted.encode()
+        assertEquals(restricted, AddonUsenetRoutes.decode(encoded))
+        assertNull(AddonUsenetRoutes.decode(encoded.dropLast(1)))
+        val store = AddonUsenetStore({ encoded }) { _, _ -> false }
+        assertFalse(requireNotNull(store.capture("a")).admitsCloud())
+        assertFalse(requireNotNull(store.capture("a")).routes.addon)
+        assertFalse(requireNotNull(store.capture("a")).routes.saved)
+        assertFalse(store.save(requireNotNull(store.capture("a")), legacy))
+        assertTrue(requireNotNull(store.capture("a")).routes.services.isEmpty())
+    }
 
     @Test fun slotsSeparateInstallationsAccountsAndViewersAcrossReloads() {
         val slot = AddonUsenetStore.slot(owner, installation.id)
@@ -68,12 +84,12 @@ class AddonUsenetRoutesTest {
         assertFalse(beforeRead())
         assertFalse(original.current())
         val retry = requireNotNull(store.capture("slot"))
-        assertEquals("000", retry.routes.encode())
+        assertEquals(AddonUsenetRoutes.blocked, retry.routes)
         assertFalse(retry.admitsCloud())
         fail = false
         // Even when the editor leaves every route off it must repair the actual persisted state.
         assertTrue(store.save(retry, retry.routes))
-        assertEquals("000", stored)
+        assertEquals(AddonUsenetRoutes.blocked, AddonUsenetRoutes.decode(stored))
         assertFalse(retry.current())
         assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes()))
         assertTrue(requireNotNull(store.capture("slot")).admitsCloud())
@@ -96,12 +112,12 @@ class AddonUsenetRoutesTest {
             assertNull(store.capture(slot))
             val cancel = requireNotNull(store.edit(slot))
             assertTrue(cancel.replacingDamagedRecord)
-            assertEquals("000", cancel.routes.encode())
+            assertEquals(AddonUsenetRoutes.blocked, cancel.routes)
             assertEquals("111x", record.readText())
             val retry = requireNotNull(store.edit(slot))
             assertFalse(store.save(cancel, AddonUsenetRoutes()))
             assertTrue(store.save(retry, retry.routes))
-            assertEquals("000", open().capture(slot)?.routes?.encode())
+            assertEquals(AddonUsenetRoutes.blocked, open().capture(slot)?.routes)
             record.writeText("01?")
             val stale = requireNotNull(store.edit(slot))
             record.writeText("001")

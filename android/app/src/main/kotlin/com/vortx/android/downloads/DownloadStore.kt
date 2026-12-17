@@ -5,6 +5,8 @@ import android.text.format.Formatter
 import android.util.AtomicFile
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.usenet.RecoveryFiles
+import com.vortx.android.usenet.RecoveryInput
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -97,6 +99,19 @@ object DownloadStore {
      */
     fun partFileFor(record: DownloadRecord): File = File(downloadsDirectory(), "${record.localFilename}.part")
 
+    /** Recheck before opening for append. A peer never replaces a complete file or a pending reclaim. */
+    internal fun checkedPeerPart(record: DownloadRecord, directory: File): File {
+        val files = checkNotNull(managedFilesFor(record, directory))
+        val part = File(directory, record.localFilename + ".part")
+        check(files.part.name == part.name && files.tombstone.name == record.localFilename + RECLAIM_TOMBSTONE_SUFFIX)
+        fun absent(file: File) = java.nio.file.Files.notExists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        check(absent(files.media) && absent(files.tombstone))
+        check(!java.nio.file.Files.isSymbolicLink(part.toPath()))
+        if (record.bytesDone == 0L) check(absent(part))
+        else check(part.isFile && part.length() == record.bytesDone)
+        return part
+    }
+
     /**
      * Create the Downloads directory. THROWS on a real failure so the worker can surface a directory-creation
      * fault at the write step instead of a later opaque error, mirroring Apple's
@@ -147,6 +162,11 @@ object DownloadStore {
 
     /** Display only. Check the worker's managed partial off the UI thread, never the progress estimate alone. */
     internal fun retryAction(record: DownloadRecord): DownloadRetryAction? {
+        if (record.remoteURL == PeerDownload.MARKER) {
+            return DownloadRetryAction.CHOOSE_SOURCE.takeIf {
+                this.record(record.id) === record && PeerReselection.supports(record)
+            }
+        }
         if (this.record(record.id) != record) return null
         val part = managedFilesFor(record)?.part?.takeIf { it.name == "${record.localFilename}.part" }
         val partialBytes = part?.let { if (it.isFile) it.length() else 0L }
@@ -157,6 +177,13 @@ object DownloadStore {
 
     // MARK: Persistence
 
+    /** A repair interrupted between the index write and final rename has no authority
+     * to play a file at that name, even if the file has the correct size. */
+    internal fun settledRecoveryRows(rows: List<DownloadRecord>, directory: File) = rows.filter { row ->
+        !ServerDownloads.recovered(row) || (managedMediaFilename.matches(row.localFilename) &&
+            row.localFilename.startsWith("${row.id}.") && !RecoveryStaging.pending(File(directory, row.localFilename)))
+    }
+
     private fun loadLocked(): DownloadIndexHydration.Receipt<List<DownloadRecord>> {
         val file = indexFile()
         return DownloadIndexHydration.readAtomically(
@@ -166,7 +193,7 @@ object DownloadStore {
         ).also { receipt ->
             if (receipt is DownloadIndexHydration.Receipt.Loaded) {
                 val sorted = receipt.value.sortedByDescending { it.addedAt }
-                _records.value = sorted.map {
+                _records.value = settledRecoveryRows(sorted, downloadsDirectory()).map {
                     if (it.serverOriginal != null && it.state in setOf(DownloadState.DOWNLOADING, DownloadState.QUEUED))
                         it.copy(state = DownloadState.PAUSED, transferGeneration = null, errorText = ServerDownloads.RESELECT)
                     else it
@@ -183,13 +210,16 @@ object DownloadStore {
      * bytes are flushed (`fd.sync`) and finalized, so a process death cannot turn a media tombstone into a claimed
      * committed deletion merely because a direct index overwrite was torn.
      */
-    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean {
+    internal fun indexBytes(records: List<DownloadRecord>): ByteArray? {
         val array = JSONArray()
         records.forEach { array.put(recordToJson(it)) }
+        return array.toString().toByteArray(Charsets.UTF_8).takeIf { it.size <= DownloadIndexHydration.MAX_INDEX_BYTES }
+    }
+
+    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean {
         return runCatching {
             ensureDownloadsDirectoryExists()
-            val bytes = array.toString().toByteArray(Charsets.UTF_8)
-            if (replacementCurrent != null && bytes.size > DownloadIndexHydration.MAX_INDEX_BYTES) return@runCatching false
+            val bytes = indexBytes(records) ?: return@runCatching false
             val atomic = AtomicFile(indexFile())
             val output = atomic.startWrite()
             fun writeAndSync() {
@@ -255,12 +285,52 @@ object DownloadStore {
             receipt.value.associate { it.id to it.localFilename } == rows.associate { it.id to it.localFilename }
     }
 
-    private fun recoveryIndexReadyLocked(current: () -> Boolean): Boolean {
+    private fun recoveryIndexReceipt(): DownloadIndexHydration.Receipt<List<DownloadRecord>> {
         val file = indexFile()
-        val receipt = DownloadIndexHydration.readAtomically(file, { AtomicFile(file).openRead() }, ::decodeIndexRecords)
-        return recoveryIndexReady(receipt, _records.value, downloadsDirectory()) {
+        return DownloadIndexHydration.readAtomically(file, { AtomicFile(file).openRead() }, ::decodeIndexRecords)
+    }
+
+    private fun recoveryIndexReadyLocked(current: () -> Boolean): Boolean {
+        return recoveryIndexReady(recoveryIndexReceipt(), _records.value, downloadsDirectory()) {
             current() && persistLocked(emptyList(), current)
         }
+    }
+
+    /** Both staging names belong to this one random transfer. The verified header
+     * selects the final extension, never a filename supplied by a document provider. */
+    internal fun beginRecovery(row: DownloadRecord, current: () -> Boolean): RecoveryFiles.Output? =
+        hydrationGate.withLock {
+            if (!current() || !ServerDownloads.recovered(row) || row.localFilename != "${row.id}.mp4" ||
+                row.bytesTotal !in 12..RecoveryFiles.MAX_VIDEO || _records.value.any {
+                    it.id == row.id || it.serverOriginal == row.serverOriginal
+                }) return@withLock null
+            val mp4 = managedFilesFor(row) ?: return@withLock null
+            val mkv = managedFilesFor(row.copy(localFilename = "${row.id}.mkv")) ?: return@withLock null
+            for (files in listOf(mp4, mkv)) {
+                if (files.tombstone.name != files.media.name + RECLAIM_TOMBSTONE_SUFFIX ||
+                    files.part.name != files.media.name + ".part" || files.media.exists() ||
+                    files.part.exists() || files.tombstone.exists()) return@withLock null
+            }
+            if (!recoveryIndexReadyLocked(current) || !current()) return@withLock null
+            RecoveryDocument.create(mp4.tombstone, mkv.tombstone)
+        }
+
+    /** Called under the manager's viewer and generation gate with all media IO complete. */
+    internal fun commitRecovery(row: DownloadRecord, current: () -> Boolean): Boolean = hydrationGate.withLock {
+        val files = managedFilesFor(row) ?: return@withLock false
+        val rows = _records.value
+        if (!ServerDownloads.recovered(row) ||
+            files.tombstone.name != row.localFilename + RECLAIM_TOMBSTONE_SUFFIX ||
+            files.part.name != row.localFilename + ".part" ||
+            rows.any { it.id == row.id || it.localFilename == row.localFilename ||
+                it.serverOriginal == row.serverOriginal }) return@withLock false
+        if (!recoveryIndexReadyLocked(current)) return@withLock false
+        val updated = downloadIndexAfterUpsert(rows, row)
+        val moved = RecoveryStaging.commit(files.tombstone, files.media, files.part, row.bytesTotal, current,
+            writeIndex = { persistLocked(updated, current) },
+            rollback = { persistLocked(rows) { true } })
+        if (moved) _records.value = updated
+        moved
     }
 
     /** Reuse the atomic reclaim protocol in reverse. Until the index commits, a private
@@ -270,11 +340,13 @@ object DownloadStore {
     ): Boolean {
         val files = managedFilesFor(row) ?: return false
         val staged = files.tombstone
-        if (!ServerDownloads.recovered(row) || bytes.size.toLong() != row.bytesTotal ||
+        if (!ServerDownloads.recovered(row) || bytes.size > RecoveryInput.LIMIT || bytes.size.toLong() != row.bytesTotal ||
             staged.name != row.localFilename + RECLAIM_TOMBSTONE_SUFFIX || files.media.exists() ||
             files.part.exists() || !current()) return false
         if (!admit { hydrationGate.withLock { recoveryIndexReadyLocked(current) && current() && staged.createNewFile() } })
             return false
+        val key = RecoveryStaging.fileKey(staged) ?: return false
+        fun ownsFile() = RecoveryStaging.fileKey(staged) == key
         var committed = false
         try {
             staged.outputStream().use { output ->
@@ -304,25 +376,9 @@ object DownloadStore {
             } finally {
                 chunk.fill(0)
             }
-            return admit {
-                hydrationGate.withLock {
-                    val rows = _records.value
-                    if (!current() || files.media.exists() || files.part.exists() || staged.length() != row.bytesTotal ||
-                        rows.any { it.id == row.id || it.localFilename == row.localFilename ||
-                            it.serverOriginal == row.serverOriginal }) return@withLock false
-                    val updated = downloadIndexAfterUpsert(rows, row)
-                    if (!recoveryIndexReadyLocked(current) || !persistLocked(updated, current)) return@withLock false
-                    if (!runCatching { current() && !files.media.exists() && staged.renameTo(files.media) }.getOrDefault(false)) {
-                        persistLocked(rows)
-                        return@withLock false
-                    }
-                    committed = true
-                    _records.value = updated
-                    true
-                }
-            }
+            return admit { commitRecovery(row) { current() && ownsFile() }.also { committed = it } }
         } finally {
-            if (!committed) staged.delete()
+            if (!committed && ownsFile()) staged.delete()
         }
     }
 
@@ -361,12 +417,15 @@ object DownloadStore {
      * Atomically mutate only when the current row still satisfies [predicate]. Returns the published row, or null
      * when the id disappeared or its ownership changed before this callback arrived.
      * With [requireDurable], a failed disk commit leaves the published row untouched and returns null.
+     * With [verifyResponse], read the committed index back before admitting body bytes. Report a
+     * storage failure to the worker separately from a retired generation.
      */
     internal fun updateIf(
         id: String,
         persistIndex: Boolean = true,
         predicate: (DownloadRecord) -> Boolean,
         requireDurable: Boolean = false,
+        verifyResponse: Boolean = false,
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? = hydrationGate.withLock {
         val current = _records.value
@@ -374,9 +433,13 @@ object DownloadStore {
         if (index < 0 || !predicate(current[index])) return@withLock null
         val updated = mutate(current[index])
         val updatedRecords = current.toMutableList().also { it[index] = updated }
-        if (requireDurable && !persistLocked(updatedRecords)) return@withLock null
+        if (verifyResponse) {
+            if (!persistLocked(updatedRecords) { _records.value === current }) {
+                throw DownloadWriteException("Could not save the download details", null)
+            }
+        } else if (requireDurable && !persistLocked(updatedRecords)) return@withLock null
         _records.value = updatedRecords
-        if (persistIndex && !requireDurable) persistLocked()
+        if (persistIndex && !requireDurable && !verifyResponse) persistLocked()
         updated
     }
 
@@ -455,10 +518,10 @@ object DownloadStore {
      * Validate every filename before deletion/rename. A corrupted or hostile index can still render a row, but it
      * can never make this store touch a path outside its private Downloads directory.
      */
-    private fun managedFilesFor(record: DownloadRecord): ManagedFiles? = runCatching {
+    private fun managedFilesFor(record: DownloadRecord, folder: File? = null): ManagedFiles? = runCatching {
         val filename = record.localFilename
         if (!managedMediaFilename.matches(filename) || !filename.startsWith("${record.id}.")) return@runCatching null
-        val directory = downloadsDirectory().canonicalFile
+        val directory = (folder ?: downloadsDirectory()).canonicalFile
         val media = File(directory, filename).canonicalFile
         if (media.parentFile != directory || media.name != filename) return@runCatching null
         ManagedFiles(
@@ -478,7 +541,8 @@ object DownloadStore {
     private fun recoverReclaimArtifactsLocked() {
         val directory = downloadsDirectory().canonicalFile
         val recordsByFilename = _records.value.associateBy { it.localFilename }
-        directory.listFiles().orEmpty().forEach { file ->
+        val contents = directory.listFiles().orEmpty()
+        contents.forEach { file ->
             val name = file.name
             // A valid-looking filename can still be a symlink. Canonical validation prevents recovery cleanup from
             // traversing it to an arbitrary target outside the managed owner directory.
@@ -490,7 +554,8 @@ object DownloadStore {
                     if (!managedMediaFilename.matches(mediaName)) return@forEach
                     val record = recordsByFilename[mediaName]
                     val media = runCatching { File(directory, mediaName).canonicalFile }.getOrNull() ?: return@forEach
-                    if (media.parentFile != directory || media.name != mediaName) return@forEach
+                    if (media.parentFile != directory || media.name != mediaName || RecoveryStaging.pending(media))
+                        return@forEach
                     DownloadReclaimTransaction().recoverTombstone(
                         mediaFile = media,
                         tombstoneFile = canonicalArtifact,
@@ -499,11 +564,25 @@ object DownloadStore {
                 }
                 name.endsWith(".part") -> {
                     val mediaName = name.removeSuffix(".part")
-                    if (!managedMediaFilename.matches(mediaName)) return@forEach
+                    if (!managedMediaFilename.matches(mediaName) || RecoveryStaging.pending(File(directory, mediaName)))
+                        return@forEach
                     val record = recordsByFilename[mediaName]
                     if (record == null || record.state == DownloadState.COMPLETED) runCatching { canonicalArtifact.delete() }
                 }
             }
+        }
+
+        // Read back any attempted index repair once, and only when a pending marker exists.
+        // Keep all marked files out of generic tombstone handling until this last pass.
+        val durableNames by lazy {
+            (recoveryIndexReceipt() as? DownloadIndexHydration.Receipt.Loaded)?.value?.map { it.localFilename }?.toSet()
+        }
+        for (file in contents) {
+            if (!file.name.endsWith(RecoveryStaging.PENDING_SUFFIX)) continue
+            val name = file.name.removeSuffix(RecoveryStaging.PENDING_SUFFIX)
+            if (!managedMediaFilename.matches(name) || name in recordsByFilename) continue
+            RecoveryStaging.cleanInterrupted(File(directory, name), File(directory, name + RECLAIM_TOMBSTONE_SUFFIX),
+                indexCleared = durableNames?.contains(name) == false)
         }
     }
 
@@ -644,6 +723,8 @@ object DownloadStore {
         record.retryNote?.let { put("retryNote", it) }
         record.taskIdentifier?.let { put("taskIdentifier", it) }
         record.seasonBoundary?.let { put("seasonBoundary", it.toJson()) }
+        record.peerCheckpoint?.takeIf { hasManagedCanonicalIdentity(record) && PeerCheckpoint.eligible(record, it) }
+            ?.let { put("peerCheckpoint", it) }
     }
 
     internal fun recordFromJson(json: JSONObject): DownloadRecord? {
@@ -692,7 +773,10 @@ object DownloadStore {
             taskIdentifier = if (json.has("taskIdentifier")) json.optInt("taskIdentifier") else null,
             seasonBoundary = DownloadedSeasonBoundary.read(json.optJSONObject("seasonBoundary")),
         )
-        return ServerDownloads.sanitize(row, declared = json.has("serverOriginal"))
+        val safe = ServerDownloads.sanitize(row, declared = json.has("serverOriginal"))
+        val tag = json.opt("peerCheckpoint") as? String ?: return safe
+        return if (hasManagedCanonicalIdentity(safe) && PeerCheckpoint.eligible(safe, tag))
+            safe.copy(peerCheckpoint = tag) else safe
     }
 
     /**

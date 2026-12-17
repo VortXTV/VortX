@@ -50,6 +50,7 @@ final class MediaServerStore: ObservableObject {
         let capture = registry.capture()
         let admitted = registry.isMigrationEligible(capture)
         if let installed, installed.owner == capture, installed.admitted == admitted { return installed }
+        installed?.forgetWatchGrants()
         let next = MediaServerStore(owner: capture, admitted: admitted)
         installed = next
         return next
@@ -90,6 +91,29 @@ final class MediaServerStore: ObservableObject {
         Self.tokenAccount(record, namespace: owner.namespace)
     }
 
+    // Device consent is separate from the portable server list and the sync-logins preference.
+    private var watchPrefix: String { "vortx.device.jellyfin.watch.\(owner.namespace)." }
+
+    func watchKey(_ record: MediaServerRecord, profile: UUID) -> String? {
+        guard record.kind == .jellyfin, !record.needsReauth, !record.userId.isEmpty,
+              let address = record.urls.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              URL(string: address)?.scheme?.lowercased() == "https",
+              servers.contains(record) else { return nil }
+        let scope = Self.tokenAccount(record, namespace: owner.namespace + ":" + profile.uuidString)
+        return watchPrefix + record.id.uuidString + "." + scope
+    }
+
+    private func forgetWatchGrants(_ id: UUID? = nil) {
+        #if ACCOUNT_PROVIDER_SETTLEMENT_TESTING
+        if settlementFixtureIO != nil { return }
+        #endif
+        let prefix = watchPrefix + (id.map { $0.uuidString + "." } ?? "")
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     private init(owner: CredentialScopeRegistry.Capture, admitted: Bool) {
         self.owner = owner
         self.admitted = admitted
@@ -126,6 +150,17 @@ final class MediaServerStore: ObservableObject {
         set { guard isCurrent else { return }; UserDefaults.standard.set(newValue, forKey: syncLoginsKey); nudgeSync() }
     }
 
+    // Artwork affects Home only. Changing it must not retire a playing file or sync to other devices.
+    @Published private(set) var homePosterRevision = UUID()
+    var showHomePosters: Bool {
+        get { isCurrent && (UserDefaults.standard.object(forKey: prefix + "homePosters") as? Bool ?? true) }
+        set {
+            guard isCurrent, newValue != showHomePosters else { return }
+            UserDefaults.standard.set(newValue, forKey: prefix + "homePosters")
+            homePosterRevision = UUID()
+        }
+    }
+
     // MARK: Token access (Keychain)
 
     /// The access token for a server, or nil when absent (a synced-without-token server, or one that needs
@@ -157,6 +192,7 @@ final class MediaServerStore: ObservableObject {
                   case .value(let stored) = Keychain.confirmedString(plexAccountTokenAccount),
                   stored.utf8.elementsEqual(plexAccountToken.utf8), isCurrent else { return false }
         }
+        if record.kind == .jellyfin { forgetWatchGrants(record.id) }
         clearRemovedTombstone(record.id)
         var next = servers.filter { $0.id != record.id }
         next.insert(record, at: 0)
@@ -170,6 +206,7 @@ final class MediaServerStore: ObservableObject {
     func remove(id: UUID) {
         guard let record = servers.first(where: { $0.id == id }),
               Keychain.set(nil, for: tokenAccount(record)) == .success, isCurrent else { return }
+        if record.kind == .jellyfin { forgetWatchGrants(id) }
         servers.removeAll { $0.id == id }
         stampRemovedTombstone(id)
         save()
@@ -179,6 +216,7 @@ final class MediaServerStore: ObservableObject {
     /// notice; never blocks the other servers. No-op if already flagged or unknown.
     func markNeedsReauth(id: UUID) {
         guard let idx = servers.firstIndex(where: { $0.id == id }), !servers[idx].needsReauth else { return }
+        if servers[idx].kind == .jellyfin { forgetWatchGrants(id) }
         servers[idx].needsReauth = true
         save(rotateGrants: false)
     }
@@ -228,6 +266,7 @@ final class MediaServerStore: ObservableObject {
         guard isCurrent else { return }
         let saved = loadRecords()
         guard servers != saved else { return }
+        for old in servers where !saved.contains(old) { forgetWatchGrants(old.id) }
         servers = saved
         reloadCoordinator()
     }
@@ -468,6 +507,12 @@ final class MediaServerStore: ObservableObject {
             failureStage = .persistenceUnverified
             let bytes = try JSONEncoder().encode(next)
             guard io.persist(bytes, removed, owns), owns(), try io.list() == bytes, try io.removed() == removed else { return .refused(.persistenceUnverified) }
+            for old in servers where old.kind == .jellyfin {
+                let slot = tokenAccount(old)
+                if actions[slot] != nil || !next.contains(where: { !$0.needsReauth && tokenAccount($0) == slot }) {
+                    forgetWatchGrants(old.id)
+                }
+            }
             if !actions.isEmpty || next != servers { grantRevision = UUID() }
             coordinatorReloadGeneration = UUID() // Retire older queued coordinator projections.
             servers = next

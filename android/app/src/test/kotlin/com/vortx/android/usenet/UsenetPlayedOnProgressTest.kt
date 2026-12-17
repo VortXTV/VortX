@@ -84,6 +84,25 @@ class UsenetPlayedOnProgressTest {
     }
 
     @Test
+    fun resolutionAloneCannotRememberAReleaseBeforeThePlayerPresentsIt() {
+        val path = "src/main/kotlin/com/vortx/android/"
+        val model = read(path + "ui/viewmodel/DetailViewModel.kt")
+        val confirming = body(model, "fun confirmPresentedSource(")
+        val outside = model.replace(confirming, "")
+        assertFalse(outside.contains("lastStreamStore.saveReady("))
+        assertFalse(outside.contains("sourceSticky.record("))
+        assertTrue(confirming.contains("presentation.confirms(video, progressOwner)"))
+        assertTrue(confirming.contains("lastStreamStore.saveReady("))
+        assertTrue(confirming.contains("sourceSticky.record("))
+        assertTrue(confirming.contains("rememberWatchedClass("))
+        for (file in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            val shell = read(path + file)
+            assertTrue(shell.contains("onSourcePresented ="))
+            assertTrue(shell.contains("confirmPresentedSource("))
+        }
+    }
+
+    @Test
     fun theCloseFlushNeverRemembersAReleaseAsPlayed() {
         val model = read("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
         val flush = body(model, "fun recordLastStreamProgress(")
@@ -91,9 +110,9 @@ class UsenetPlayedOnProgressTest {
 
         val app = read("src/main/kotlin/com/vortx/android/ui/VortXApp.kt")
         val close = app.substringAfter("DisposableEffect(historyIdentity, advanceVm) {").substringBefore("\n            }")
-        assertTrue("the close flush saves the last stream only", close.contains("recordLastStreamProgress(lastProgress.positionMs, force = true)"))
+        assertTrue("the close flush saves the last stream only", close.contains("recordLastStreamProgress(lastProgress.snapshot, force = true)"))
         assertTrue("the close flush never reaches the played path", !close.contains("recordPlaybackProgress("))
         val progress = app.substringAfter("onProgress = { point ->").substringBefore("\n                    },")
-        assertTrue("player progress goes through the played path", progress.contains("advanceVm?.recordPlaybackProgress(pos)"))
+        assertTrue("player progress goes through the played path", progress.contains("advanceVm?.recordPlaybackProgress(point)"))
     }
 }

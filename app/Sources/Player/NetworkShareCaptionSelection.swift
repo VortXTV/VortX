@@ -4,6 +4,16 @@ import Foundation
 /// into a player. Neither the share URL nor its login is a subtitle identity.
 @MainActor
 struct NetworkShareCaptionSelection {
+    static func preferred(_ choices: [NetworkShareSubtitle], preferences: TrackPreferences,
+                          language: String? = nil) -> NetworkShareSubtitle? {
+        guard !choices.isEmpty else { return nil }
+        for hint in language.map({ [$0] }) ?? preferences.subtitleLanguages {
+            if let match = NetworkSharePolicy.preferredSubtitle(choices, language: hint,
+                    rejected: preferences.rejectTerms, canonical: TrackSelector.canonical) { return match }
+        }
+        return nil
+    }
+
     let player: any PlayerEngine
     let load: PlayerLoadToken
     let owner: PlayerSubtitleAlignmentOwner

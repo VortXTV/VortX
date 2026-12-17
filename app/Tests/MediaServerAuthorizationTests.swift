@@ -47,11 +47,14 @@ struct MediaServerRecord: Identifiable, Equatable {
     nonisolated static let deviceId = "fixture-device"
     nonisolated static let plexClientIdentifier = "fixture-client"
     var syncLogins = false
+    var showHomePosters = true { didSet { homePosterRevision = UUID() } }
+    var homePosterRevision = UUID()
     var grantRevision = UUID()
     var isCurrent = true
     var servers: [MediaServerRecord] = []
     var key: String?
     func token(for id: UUID) -> String? { key }
+    func watchKey(_ record: MediaServerRecord, profile: UUID) -> String? { nil }
     func configs() -> [MediaServerConfig] {
         servers.compactMap { r in
             guard !r.needsReauth, let key else { return nil }
@@ -73,26 +76,74 @@ struct MediaServerRecord: Identifiable, Equatable {
     }
 }
 
-struct MetaPreview: Equatable, Sendable { let id: String; let type: String }
+struct MetaPreview: Equatable, Sendable {
+    let id: String
+    let type: String
+    let name: String
+    let poster: String?
+    let posterShape: String?
+    let popularity: Double?
+}
 enum CinemetaPreviewResolver {
-    static func preview(imdb: String, type: String, fallbackTitle: String) async -> MetaPreview? {
+    static func preview(imdb: String, type: String, fallbackTitle: String, requireMatch: Bool = false) async -> MetaPreview? {
         let expire = ServerFixture.edit { state in
             state.previewTypes.append(type)
+            state.previews.append(imdb)
+            state.active += 1
+            state.peak = max(state.peak, state.active)
             return state.expireAfterPreview
+        }
+        defer { ServerFixture.edit { $0.active -= 1 } }
+        while !Task.isCancelled && ServerFixture.edit({ $0.holdPosters }) {
+            try? await Task.sleep(for: .milliseconds(4))
         }
         if let expire {
             await MainActor.run {
                 if let owner = MediaServerOwner.current { owner.expired(expire) }
             }
         }
-        return MetaPreview(id: imdb, type: type)
+        if imdb == "tt1000002" { return nil }
+        return MetaPreview(id: imdb == "tt1000001" ? "tt9876543" : imdb, type: type, name: "Online",
+                           poster: requireMatch ? "https://image.invalid/cover" : nil,
+                           posterShape: nil, popularity: nil)
     }
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) { fatalError("unexpected log") } }
+#if MEDIA_SERVER_SOURCE_FIXTURES
+enum SourceContributorSettlement: Equatable { case inactive, pending, terminal }
+struct CoreStreamSourceGroup: Equatable, Sendable {
+    let id: String
+    let addon: String
+    let streams: [CoreStream]
+}
+struct CoreStream: Decodable, Equatable, Sendable {
+    var communityPlaybackGrant: UUID?
+    var isCommunityJavaScriptProvider: Bool { false }
+    var requestHeaders: [String: String]?
+    var vortxProvider: String?
+    var url: String?
+    var name: String?
+    var mediaServerSelectionID: UUID?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+    var mediaServerLinkedFile: Bool?
+    var mediaServerPlaybackURL: URL?
+}
+#else
 struct CoreStream {
+    var communityPlaybackGrant: UUID?
     let isCommunityJavaScriptProvider: Bool
     let requestHeaders: [String: String]?
     let vortxProvider: String?
+}
+#endif
+
+// The separate playback ledger harness exercises the device opt-in.
+struct ServerEditionPlayback {
+    static let shared = Self()
+    let available = false
+    func enabled(_ owner: MediaServerOwner) -> Bool { false }
+    func setEnabled(_ enabled: Bool, for owner: MediaServerOwner) -> Bool { false }
 }
 
 // Only the app's theme and optional QR decoration are replaced for the Settings typecheck.
@@ -122,15 +173,25 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
     struct State {
         var status = 200
         var payload: String?
+        var pages: [(Int, String)] = []
         var requests = [URLRequest]()
         var wire = [String]()
         var hold = false
+        var waitingFor: Set<String> = []
+        var waiting: [String: ServerFixture] = [:]
         var holdLatestUser: String?
         var latestStatus: [String: Int] = [:]
         var previewTypes: [String] = []
+        var previews: [String] = []
+        var active = 0
+        var peak = 0
+        var holdPosters = false
         var expireAfterPreview: UUID?
         var held: ServerFixture?
         var revokeOnChunk = false
+        var partEntity = "edition-1"
+        var wrongTotal = false
+        var partType = "video/mp4"
         var approved: Bool?
         var networkError = false
     }
@@ -149,6 +210,15 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                        onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
         let snap = edit { $0.wire.append(String(decoding: wire, as: UTF8.self)); return $0 }
         let seek = req.headers["Range"] == "bytes=2-4"
+        if req.url.path.contains("/library/parts/") {
+            var headers = ["content-type": snap.partType, "etag": snap.partEntity, "set-cookie": token,
+                           "content-length": seek ? "3" : "17"]
+            if seek { headers["content-range"] = snap.wrongTotal ? "bytes 2-4/18" : "bytes 2-4/17" }
+            try await onHead(.init(statusCode: snap.status == 200 && seek ? 206 : snap.status, headers: headers))
+            if snap.revokeOnChunk { await MainActor.run { CoreBridge.shared.generation = UUID() } }
+            try await onBody(Data(repeating: 88, count: seek ? 3 : 17))
+            return
+        }
         let status = snap.status == 200 && seek ? 206 : snap.status
         var headers = ["content-type": "video/mp4", "location": "https://other.fixture.invalid/",
                        "set-cookie": token, "etag": token, "content-length": seek ? "3" : "6"]
@@ -159,14 +229,23 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    private func isLatest(for user: String) -> Bool {
+        guard let url = request.url else { return false }
+        if url.path == "/home/Users/\(user)/Items/Latest" { return true }
+        return url.path == "/home/Items/Latest" && URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.contains(URLQueryItem(name: "userId", value: user)) == true
+    }
     override func startLoading() {
         let snap = Self.edit { state in
             state.requests.append(request)
-            let heldPath = state.holdLatestUser.map { "/Users/\($0)/Items/Latest" }
-            if state.hold || heldPath.map({ request.url?.path.hasSuffix($0) == true }) == true { state.held = self }
+            if let path = request.url?.path, state.waitingFor.contains(path) {
+                state.waiting[path] = self
+            }
+            if state.hold || state.holdLatestUser.map({ isLatest(for: $0) }) == true { state.held = self }
             return state
         }
         guard snap.held !== self else { return }
+        guard !snap.waiting.values.contains(where: { $0 === self }) else { return }
         if snap.networkError { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return }
         respond(snap)
     }
@@ -194,10 +273,11 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         case "Items": body = #"{"Items":[\#(item)]}"#
         default: body = "{}"
         }
-        let latestStatus = snap.latestStatus.first { url.path.hasSuffix("/Users/\($0.key)/Items/Latest") }?.value
-        let code = url.path.contains("/expired/") ? 401 : url.path.contains("/denied/") ? 403 : (latestStatus ?? snap.status)
+        let latestStatus = snap.latestStatus.first { isLatest(for: $0.key) }?.value
+        let page = Self.edit { $0.pages.isEmpty ? nil : $0.pages.removeFirst() }
+        let code = url.path.contains("/expired/") ? 401 : url.path.contains("/denied/") ? 403 : (page?.0 ?? latestStatus ?? snap.status)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data((snap.payload ?? body).utf8))
+        client?.urlProtocol(self, didLoad: Data((page?.1 ?? snap.payload ?? body).utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 }
@@ -284,21 +364,23 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
 
     static func catalogue(_ record: MediaServerRecord) async throws {
         let profiles = ProfileStore.shared
-        check(MediaServerOwner.current != nil, "settled owner allowed")
+        check(MediaServerOwner.current != nil && MediaServerOwner.watchOwner != nil, "settled owner allowed")
         profiles.active?.isOwner = false
-        check(MediaServerOwner.current != nil, "shared adult profile keeps main account grants")
+        check(MediaServerOwner.current != nil && MediaServerOwner.watchOwner == nil,
+              "shared adult profile can play without linking private history")
         profiles.active?.usesOwnAccount = true
-        check(MediaServerOwner.current == nil, "independent account cannot borrow the main account grant")
+        check(MediaServerOwner.current == nil && MediaServerOwner.watchOwner == nil,
+              "independent account cannot borrow the main account grant")
         profiles.active?.isOwner = true
         check(MediaServerOwner.current != nil, "canonical owner takes precedence over an old independent flag")
         let model = MediaServerCatalogsModel()
         profiles.active?.isKids = true
         ServerFixture.reset()
         model.refresh()
-        check(MediaServerOwner.current == nil && ServerFixture.edit { $0.requests.isEmpty }, "no requests for Kids")
+        check(MediaServerOwner.watchOwner == nil && MediaServerOwner.current == nil && ServerFixture.edit { $0.requests.isEmpty }, "no requests for Kids")
         profiles.active?.isKids = false
         profiles.pinChallenge = UUID()
-        check(MediaServerOwner.current == nil, "pending PIN blocks access")
+        check(MediaServerOwner.current == nil && MediaServerOwner.watchOwner == nil, "pending PIN blocks access")
         profiles.pinChallenge = nil
         store.add(record, token: token)
         model.refresh()
@@ -306,7 +388,51 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(model.rails[0].items.map(\.id) == ["tt1234567"] &&
               ServerFixture.edit { $0.requests.count == 2 && $0.requests.allSatisfy { single($0) } },
               "only returned catalogue IDs with one current carrier each")
+        check(ServerFixture.edit { $0.requests.allSatisfy { req in
+            guard let url = req.url, url.path == "/home/Items/Latest",
+                  let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+            return query.filter { $0.name == "userId" } == [URLQueryItem(name: "userId", value: record.userId)]
+                && query.contains(URLQueryItem(name: "Limit", value: "25"))
+        } }, "Jellyfin requests the supported operation with the current viewer and original prefix")
+        for status in [404, 405] {
+            let legacy = MediaServerCatalogsModel()
+            ServerFixture.reset()
+            ServerFixture.edit { $0.pages = [(status, "{}"), (200, "[]"), (200, "[]")] }
+            legacy.refresh()
+            await legacy.fixtureRefresh?.value
+            let requests = ServerFixture.edit { $0.requests }
+            check(legacy.notices.first?.state == .empty && requests.count == 3 &&
+                  requests.map { $0.url?.path } == ["/home/Items/Latest", "/home/Users/user1/Items/Latest",
+                      "/home/Users/user1/Items/Latest"] && requests.allSatisfy { single($0) },
+                  "unsupported Jellyfin operation \(status) uses legacy for this server only")
+        }
+        for status in [400, 403, 429, 500] {
+            let unavailable = MediaServerCatalogsModel()
+            ServerFixture.reset()
+            ServerFixture.edit { $0.status = status }
+            unavailable.refresh()
+            await unavailable.fixtureRefresh?.value
+            check(ServerFixture.edit { $0.requests.count == 1 } && unavailable.rails.isEmpty,
+                  "Jellyfin HTTP \(status) never tries a different operation")
+        }
+        let oldServer = MediaServerCatalogsModel()
+        ServerFixture.reset()
+        ServerFixture.edit { $0.status = 404 }
+        oldServer.refresh()
+        await oldServer.fixtureRefresh?.value
+        check(oldServer.notices.first?.state == .unsupported && ServerFixture.edit { $0.requests.count == 2 },
+              "two unsupported operations stop and stay distinct from an empty library")
+        let retired = MediaServerCatalogsModel()
+        ServerFixture.reset()
+        ServerFixture.edit { $0.hold = true; $0.status = 405 }
+        retired.refresh()
+        try await wait { ServerFixture.edit { $0.held != nil } }
+        let rejected = ServerFixture.edit { s in s.hold = false; return s }
         CoreBridge.shared.generation = UUID()
+        rejected.held?.respond(rejected)
+        await retired.fixtureRefresh?.value
+        check(ServerFixture.edit { $0.requests.count == 1 } && retired.rails.isEmpty,
+              "an obsolete user cannot request the fallback route")
         check(model.rails.isEmpty, "previous owner hidden immediately without a refresh")
         ServerFixture.reset()
         ServerFixture.edit { $0.hold = true }
@@ -343,9 +469,110 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
             try await wait { model.notices.first?.state == .empty }
             check(ServerFixture.edit {
                 kind == .plex ? $0.requests[0].url?.query?.contains("X-Plex-Token=") == true :
-                    $0.requests[0].value(forHTTPHeaderField: "X-Emby-Token") == token
+                    $0.requests[0].value(forHTTPHeaderField: "X-Emby-Token") == token &&
+                    $0.requests.allSatisfy { $0.url?.path == "/home/Users/user1/Items/Latest" }
             }, "retained \(kind) catalogue transport")
         }
+    }
+
+    static func posterAdmission(_ record: MediaServerRecord) async throws {
+        store.add(record, token: token)
+        ServerFixture.reset()
+        let model = MediaServerCatalogsModel()
+        var rows = (0..<32).map { i in
+            ["Type": "Movie", "Name": "Title \(i)", "ProviderIds": ["Imdb": "tt\(1000000 + i)"]] as [String: Any]
+        }
+        rows[3]["Name"] = "/private/local-name.mkv"
+        rows[4]["Name"] = "private-name.mkv"
+        rows[5]["Name"] = token
+        let privateNames = ["Clip.mts", "Clip.ogv", "Clip.3GP", "Clip.vob", "Clip.divx", "Clip.mkv?download=1",
+                            "Title?session=private", "folder%2Fclip", "authorization: private", "Name#key=private"]
+        for (index, name) in privateNames.enumerated() { rows[index + 6]["Name"] = name }
+        rows[16]["Name"] = "Who Framed Roger Rabbit?"
+        rows[17]["Name"] = "Love & Thunder"
+        rows[18]["Name"] = "Private link.STRM"
+        rows.insert(rows[0], at: 1)
+        rows.insert(["Type": "Episode", "Name": "Wrong kind", "ProviderIds": ["Imdb": "tt9876543"]], at: 0)
+        rows.insert(["Name": "Unroutable"], at: 0)
+        let movies = String(decoding: try JSONSerialization.data(withJSONObject: rows), as: UTF8.self)
+        ServerFixture.edit {
+            $0.pages = [(200, movies), (200, "[]")]
+            $0.holdPosters = true
+        }
+        model.refresh()
+        try await wait { ServerFixture.edit { $0.active >= 4 } }
+        let ids = (0..<25).map { "tt\(1000000 + $0)" }
+        check(model.rails.first?.items.map(\.id) == ids, "ordered server titles precede even the first poster")
+        let initial = model.rails[0].items
+        check(initial[18].name == initial[18].id, "server link files stay private")
+        check(initial[0].name == "Title 0" && initial[3...15].allSatisfy { $0.name == $0.id } &&
+              initial[16].name == "Who Framed Roger Rabbit?" && initial[17].name == "Love & Thunder" &&
+              initial.allSatisfy { $0.poster == nil }, "server fallback excludes paths, file names and secrets")
+        ServerFixture.edit { $0.holdPosters = false }
+        await model.fixtureRefresh?.value
+        check(ServerFixture.edit { $0.peak == 4 && $0.previews.count == 25 && Set($0.previews) == Set(ids) },
+              "bounded unique artwork requests stay inside the server cap")
+        let cards = model.rails.first?.items ?? []
+        check(cards.map(\.id) == ids && cards[0].poster != nil && cards[1] == initial[1] && cards[2] == initial[2],
+              "missing or mismatched artwork cannot erase or replace a title")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.pages = [(200, movies), (200, "[]")]; $0.holdPosters = true }
+        model.expireFixtureCache()
+        model.refresh()
+        try await wait { ServerFixture.edit { $0.active == 4 } }
+        store.showHomePosters = false
+        ServerFixture.edit { $0.holdPosters = false }
+        await model.fixtureRefresh?.value
+        check(model.rails.isEmpty && ServerFixture.edit { $0.previews.count == 4 },
+              "a changed artwork preference retires the old results and pending requests")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.pages = [(200, movies), (200, "[]")] }
+        model.refresh()
+        await model.fixtureRefresh?.value
+        check(model.rails.first?.items == initial && ServerFixture.edit { $0.previews.isEmpty },
+              "server titles work with online artwork disabled")
+        let plex = MediaServerRecord(name: "Living room", kind: .plex, urls: [base], userId: "")
+        store.add(plex, token: token)
+        ServerFixture.reset()
+        ServerFixture.edit {
+            $0.payload = #"""
+            {"MediaContainer":{"Metadata":[
+              {"type":"episode","title":"Episode","Guid":[{"id":"imdb://tt1234561"}]},
+              {"type":"season","title":"Season","Guid":[{"id":"imdb://tt1234562"}]},
+              {"type":"show","title":"Show","Guid":[{"id":"imdb://tt1234563"}]},
+              {"type":"movie","title":"Movie","Guid":[{"id":"imdb://tt1234564"}]}
+            ]}}
+            """#
+        }
+        model.refresh()
+        await model.fixtureRefresh?.value
+        check(model.rails.flatMap(\.items).map(\.id) == ["tt1234564", "tt1234563"],
+              "Plex seasons and episodes never lend their own identity to a series")
+        store.add(record, token: token)
+        store.showHomePosters = true
+        ServerFixture.reset()
+        ServerFixture.edit { $0.holdPosters = true }
+        model.refresh()
+        try await wait { ServerFixture.edit { $0.active == 1 } }
+        store.remove(id: record.id)
+        ServerFixture.edit { $0.holdPosters = false }
+        await model.fixtureRefresh?.value
+        check(model.rails.isEmpty, "removed server stays hidden even after the poster arrives")
+
+        store.add(record, token: token)
+        ServerFixture.reset()
+        ServerFixture.edit { $0.pages = [(200, movies), (200, "[]")]; $0.holdPosters = true }
+        var leaving: MediaServerCatalogsModel? = MediaServerCatalogsModel()
+        let wasReleased = { [weak leaving] in leaving == nil }
+        leaving?.refresh()
+        let task = leaving?.fixtureRefresh
+        try await wait { ServerFixture.edit { $0.active == 4 } }
+        leaving = nil
+        let released = wasReleased()
+        ServerFixture.edit { $0.holdPosters = false }
+        await task?.value
+        check(released && ServerFixture.edit { $0.previews.count == 4 },
+              "leaving Home releases the shelf and retires pending poster lookups")
     }
 
     static func cachedRefusals(_ record: MediaServerRecord) async throws {
@@ -545,20 +772,209 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         } catch { check(true, "profile switch stops an in-flight body") }
     }
 
+    static func pagedLookup(_ original: MediaServerRecord) async throws {
+        for kind in [MediaServerKind.jellyfin, .emby, .plex] {
+            var record = original
+            record.kind = kind
+            let plex = kind == .plex
+            func page(_ start: Int, _ total: Int, _ rows: [String]) -> String {
+                let items = rows.joined(separator: ",")
+                if plex {
+                    return #"{"MediaContainer":{"offset":\#(start),"totalSize":\#(total),"size":\#(rows.count),"Metadata":[\#(items)]}}"#
+                }
+                return #"{"StartIndex":\#(start),"TotalRecordCount":\#(total),"Items":[\#(items)]}"#
+            }
+            func item(_ id: Int, _ type: String, _ guid: String = "tt123", year: Int = 2024, extra: String = "") -> String {
+                let imdb = guid.hasPrefix("tt")
+                if plex {
+                    let tag = imdb ? "imdb" : "tmdb"
+                    let kind = type == "Series" ? "show" : type.lowercased()
+                    return #"{"ratingKey":"\#(id)","type":"\#(kind)","title":"Fixture","year":\#(year),"guid":"\#(tag)://\#(guid)","Media":[{"id":\#(id),"Part":[{"id":\#(id)0,"key":"/library/parts/\#(id)0/1/file.mp4"}]}]\#(extra)}"#
+                }
+                let tag = imdb ? "Imdb" : "Tmdb"
+                return #"{"Id":"\#(id)","Type":"\#(type)","Name":"Fixture","ProductionYear":\#(year),"ProviderIds":{"\#(tag)":"\#(guid)"},"MediaSources":[{"Id":"\#(id)","Size":8192,"RunTimeTicks":1000000000}],"PlayAccess":"Full","CanDownload":true,"Etag":"v"\#(extra)}"#
+            }
+            func leaf(_ id: Int, _ number: Int, _ end: Int, parent: String = "41", season: Int = 0) -> String {
+                let fields = plex
+                    ? #","grandparentRatingKey":"\#(parent)","parentIndex":\#(season),"index":\#(number),"indexEnd":\#(end)"#
+                    : #","SeriesId":"\#(parent)","ParentIndexNumber":\#(season),"IndexNumber":\#(number),"IndexNumberEnd":\#(end)"#
+                return item(id, "Episode", extra: fields)
+            }
+            func load(_ pages: [String], id: String? = "tt123", year: Int? = 2024, number: Int? = nil,
+                      lastStatus: Int = 200) async -> (rows: [MediaServerHit], offsets: [Int], incomplete: Bool) {
+                store.add(record, token: token)
+                ServerFixture.reset()
+                ServerFixture.edit {
+                    $0.pages = pages.enumerated().map { ($0.offset == pages.count - 1 ? lastStatus : 200, $0.element) }
+                }
+                var incomplete = false
+                let hits = await MediaServerCoordinator.shared.find(imdb: id, season: number == nil ? nil : 0, episode: number,
+                    title: "Fixture", year: year, onOmission: { incomplete = true })
+                let offsets = ServerFixture.edit { state in state.requests.map { request in
+                    let start = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                        .queryItems?.first { $0.name == "StartIndex" }?.value
+                    return Int((plex ? request.value(forHTTPHeaderField: "X-Plex-Container-Start") : start) ?? "0") ?? -1
+                } }
+                return (hits, offsets, incomplete)
+            }
+            for seed in 0..<30 {
+                let guid = seed.isMultiple(of: 2) ? "tt123" : "123"
+                let result = await load([
+                    page(0, 3, [item(12, "Movie", "tt999", year: 1999)]),
+                    page(1, 3, [item(13, "Movie", guid), item(15 + seed, "Movie", guid)])
+                ], id: seed.isMultiple(of: 2) ? "tt123" : "tmdb:123")
+                check(result.offsets == [0, 1] && Set(result.rows.map(\.itemId)) == ["13", String(15 + seed)],
+                      "\(kind) typed result with both editions on a later page \(seed)")
+            }
+            let conflict = plex
+                ? item(12, "Movie", extra: #","Guid":[{"id":"tmdb://12"},{"id":"com.plexapp.agents.themoviedb://13"}]"#)
+                : item(12, "Movie").replacingOccurrences(of: #""Imdb":"tt123""#,
+                    with: #""Imdb":"tt123","Tmdb":"12","TMDB":"13""#)
+            let contradictory = page(0, 1, [conflict])
+            let conflictedID = await load([contradictory, contradictory])
+            let conflictedTitle = await load([contradictory], id: nil)
+            check(conflictedID.rows.isEmpty && conflictedTitle.rows.isEmpty,
+                  "\(kind) conflicting secondary aliases exclude both discovery paths")
+            let remakes = [page(0, 2, [item(12, "Movie", year: 1999)]), page(1, 2, [item(13, "Movie")])]
+            let known = await load(remakes, id: nil)
+            let unknown = await load(remakes, id: nil, year: nil)
+            check(known.rows.map(\.itemId) == ["13"] && unknown.rows.isEmpty && unknown.offsets == [0, 1],
+                  "\(kind) never choose the first remake without the year")
+            for number in 3...5 {
+                let result = await load([
+                    page(0, 1, [item(41, "Series")]),
+                    page(0, 4, [leaf(10, number, number, parent: "42"), leaf(11, number, number, season: 1),
+                                leaf(12, number, number - 1)]),
+                    page(3, 4, [leaf(13, 3, 5)])
+                ], number: number)
+                check(result.rows.map(\.itemId) == ["13"] && result.offsets == [0, 0, 3]
+                        && result.rows[0].watchTitle == nil && result.rows[0].originalDownloadAllowed != true
+                        && result.rows[0].editionName?.contains("3–5") == true,
+                      "\(kind) inclusive multi-episode special requires a proven parent and no single-episode grant \(number)")
+            }
+            let numberField = plex ? "indexEnd" : "IndexNumberEnd"
+            let invalid = leaf(12, 3, 5).replacingOccurrences(of: "\"\(numberField)\":5", with: "\"\(numberField)\":\"invalid\"")
+            let decimal = leaf(15, 3, 5).replacingOccurrences(of: "\"\(numberField)\":5", with: "\"\(numberField)\":\"5\"")
+            let sparse = await load([
+                page(0, 1, [item(41, "Series")]), page(0, 3, [invalid, leaf(14, 4, 4), decimal])
+            ], number: 4)
+            check(Set(sparse.rows.map(\.itemId)) == ["14", "15"],
+                  "\(kind) invalid end fields cannot suppress complete neighbouring files")
+            let duplicate = await load([
+                page(0, 1, [item(41, "Series")]),
+                page(0, 3, [leaf(12, 3, 3), leaf(12, 3, 3, season: 1), leaf(15, 3, 3)])
+            ], number: 3)
+            check(duplicate.rows.map(\.itemId) == ["15"] && duplicate.rows[0].watchTitle == nil && duplicate.incomplete,
+                  "\(kind) repeated item across seasons cannot hide behind the episode filter")
+            let sameTitle = await load([page(0, 2, [item(12, "Movie"), item(12, "Movie", year: 1999)])], id: nil)
+            check(sameTitle.rows.isEmpty && sameTitle.incomplete, "\(kind) conflicting repeated item across years")
+            let sameItem = await load([page(0, 2, [item(12, "Movie"), item(12, "Series", "tt999")])])
+            check(sameItem.rows.isEmpty && sameItem.incomplete, "\(kind) conflicting repeated item across types")
+            var deep = [page(0, 1, [item(41, "Series")])]
+            for offset in stride(from: 0, to: 1002, by: 200) {
+                deep.append(page(offset, 1002, (offset..<min(1002, offset + 200)).map {
+                    leaf($0 + 50, $0 + 1, $0 + 1)
+                }))
+            }
+            let deepResult = await load(deep, number: 1002)
+            check(deepResult.rows.map(\.itemId) == ["1051"] && deepResult.offsets == [0, 0, 200, 400, 600, 800, 1000],
+                  "\(kind) exact episode past the former thousand-item cap")
+            let timed = await MediaServerCoordinator.$discoveryClock.withValue({
+                ServerFixture.edit { Double($0.requests.count) * 8 }
+            }) {
+                await load((0..<3).map { page($0, 3, [item(13 + $0, "Movie")]) })
+            }
+            check(timed.incomplete && timed.rows.map(\.itemId) == ["13"] && timed.rows[0].watchTitle == nil &&
+                    ServerFixture.edit { $0.requests.map(\.timeoutInterval) } == [15, 7],
+                  "\(kind) two eight-second responses cannot reset the fifteen-second deadline")
+            if kind == .jellyfin {
+                let padding = String(repeating: " ", count: 1_900_000)
+                let bounded = await load((0..<6).map { page($0, 6, [item(13 + $0, "Movie")]) + padding })
+                check(bounded.incomplete && bounded.rows.count == 4 && bounded.offsets == [0, 1, 2, 3, 4],
+                      "decoded-byte budget spans every page")
+            }
+            let large = String(repeating: " ", count: 2_097_153)
+            let tooLarge = await load([page(0, 1, [item(13, "Movie")]) + large])
+            check(tooLarge.incomplete && tooLarge.rows.isEmpty && tooLarge.offsets == [0],
+                  "\(kind) decoded page cap applies before admitting a first title")
+            let hugeContinuation = await load([page(0, 2, [item(13, "Movie")]), page(1, 2, [item(14, "Movie")]) + large])
+            let timeouts = ServerFixture.edit { $0.requests.map(\.timeoutInterval) }
+            check(hugeContinuation.incomplete && hugeContinuation.rows.map(\.itemId) == ["13"] &&
+                    timeouts.count == 2 && timeouts[1] < timeouts[0] && timeouts[0] <= 15,
+                  "\(kind) later body cap preserves only earlier typed files and uses the remaining time")
+            let firstPage = page(0, 3, [item(13, "Movie")])
+            for status in [200, 503, 401, 403] {
+                let result = await load([firstPage, firstPage], lastStatus: status)
+                let retained = status == 200 || status == 503
+                check(result.offsets == [0, 1] && result.rows.count == (retained ? 1 : 0)
+                    && (!retained || (result.incomplete && result.rows[0].watchTitle == nil)),
+                    "\(kind) partial response \(status) never grants unproved history or access")
+            }
+            let failed = await load([page(0, 2, [item(11, "Movie", "tt999")]), ""], lastStatus: 503)
+            check(failed.rows.isEmpty && failed.offsets == [0, 1] && failed.incomplete,
+                  "\(kind) incomplete typed search cannot become a name match")
+            let changed = await load([firstPage, page(1, 2, [item(14, "Movie")])])
+            check(changed.rows.map(\.itemId) == ["13"] && changed.incomplete,
+                  "\(kind) conflicting total stops without merging the changed page")
+            let alias = await load([firstPage, page(1, 3, [item(13, "Movie", "tt999")])])
+            check(alias.rows.isEmpty && alias.incomplete, "\(kind) duplicate identity on a fresh page revokes the item")
+            let unnumbered = await load(["tt123", "tt999"].map {
+                page(0, 2, [item(13, "Movie", $0)]).replacingOccurrences(of: plex ? #""offset":0,"# : #""StartIndex":0,"#, with: "")
+            })
+            check(unnumbered.rows.isEmpty && unnumbered.incomplete && unnumbered.offsets == [0, 1],
+                  "\(kind) changed item without returned cursor cannot masquerade as an identical repeat")
+            let title = await load([firstPage, firstPage], id: nil)
+            check(title.rows.isEmpty && title.offsets == [0, 1] && title.incomplete,
+                  "\(kind) incomplete title search cannot select a remake")
+            let overBudget = await load((0..<2).map { page($0, 2, [item(20 + $0, "Movie", "tt999")]) }
+                + (0..<12).map { page($0, 300_000, [item(40 + $0, "Movie", "tt999")]) })
+            check(overBudget.rows.isEmpty && overBudget.offsets.count == 12 && overBudget.incomplete,
+                  "\(kind) external ID and title share one finite page budget")
+
+            store.add(record, token: token)
+            ServerFixture.reset()
+            ServerFixture.edit { $0.hold = true; $0.pages = [(200, firstPage)] }
+            let stale = Task {
+                await MediaServerCoordinator.shared.find(imdb: "tt123", season: nil, episode: nil, title: "Fixture", year: nil)
+            }
+            try await wait { ServerFixture.edit { $0.held != nil } }
+            let held = ServerFixture.edit { $0 }
+            store.grantRevision = UUID()
+            held.held?.respond(held)
+            let retired = await stale.value
+            check(retired.isEmpty && ServerFixture.edit { $0.requests.count == 1 },
+                  "\(kind) retiring the viewer cancels at the current page")
+            ServerFixture.reset()
+            ServerFixture.edit { $0.hold = true }
+            let blocked = Task {
+                await MediaServerCoordinator.shared.find(imdb: "tt123", season: nil, episode: nil, title: "Fixture", year: nil)
+            }
+            try await wait { ServerFixture.edit { $0.held != nil } }
+            let start = ProcessInfo.processInfo.systemUptime
+            blocked.cancel()
+            let cancelled = await blocked.value
+            check(cancelled.isEmpty && ServerFixture.edit { $0.requests.count == 1 } &&
+                    ProcessInfo.processInfo.systemUptime - start < 1, "\(kind) caller cancellation interrupts the page")
+        }
+        store.add(original, token: token)
+        ServerFixture.reset()
+    }
+
     static func editions(_ record: MediaServerRecord) async throws {
         let a = #"{"Id":"v1","Name":"Cinema","Container":"mp4","Size":9876543,"Bitrate":2000000,"RunTimeTicks":72000000000,"MediaStreams":[{"Type":"Video","Width":1920,"Height":800,"VideoRangeType":"HLG","Profile":"Main 10"},{"Type":"Subtitle","IsExternal":true}]}"#
         let b = #"{"Id":"v2","Name":"Longer","Container":"mp4","MediaStreams":[{"Type":"Video","Height":1080}]}"#
         let unavailable = #"{"Id":"no","Name":"Unavailable","SupportsDirectPlay":false}"#
         func item(_ versions: [String], extra: String = "") -> String {
-            #"{"Items":[{"Id":"movie1","Name":"Fixture","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(versions.joined(separator: ","))]\#(extra)}]}"#
+            #"{"TotalRecordCount":1,"Items":[{"Id":"movie1","Name":"Fixture","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(versions.joined(separator: ","))]\#(extra)}]}"#
         }
-        func load(_ payload: String) async -> ([MediaServerHit], Bool) {
+        func load(_ payload: String, requests: Int = 1) async -> ([MediaServerHit], Bool) {
             ServerFixture.reset()
             ServerFixture.edit { $0.payload = payload }
             var omitted = false
             let hits = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: nil, episode: nil,
                 title: "Fixture", year: 2026, onOmission: { omitted = true })
-            check(ServerFixture.edit { $0.requests.count == 1 }, "no retry or extra edition request")
+            check(ServerFixture.edit { $0.requests.count == requests && (requests == 1 ||
+                $0.requests.last?.url?.query?.contains("StartIndex=1") == true) }, "only declared edition pages are requested")
             return (hits, omitted)
         }
         store.add(record, token: token)
@@ -569,10 +985,83 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let missing = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 4, episode: 9, title: "Show", year: nil)
         check(missing.isEmpty && ServerFixture.edit { $0.requests.count == 4 },
               "verified series missing a child cannot fall through to a second title search")
+        let single = #"{"Id":"movie1","Size":9876543,"RunTimeTicks":72000000000,"Container":"mp4"}"#
+        let evidence = #","PlayAccess":"Full","Etag":"verified""#
+        func checkParts() async {
+            let whole = #","PartCount":1,"AdditionalPartCount":0,"HasAdditionalParts":false,"AdditionalParts":[]"#
+            let valid = #"{"Id":"movie1"\#(whole)}"#
+            let (complete, skipped) = await load(item([valid], extra: evidence + whole))
+            check(!skipped && complete.map(\.editionID) == ["movie1"], "explicitly complete file remains playable")
+            let partial = #"{"Id":"movie1","PartCount":1,"HasAdditionalParts":false,"AdditionalParts":[{}]}"#
+            let (lone, denied) = await load(item([partial], extra: evidence))
+            check(lone.isEmpty && denied, "contradictory source cannot play or obtain a watched grant")
+            let (duplicate, _) = await load(item([valid, partial, b]))
+            check(duplicate.map(\.editionID) == ["v2"], "a split duplicate cannot authorise its matching edition")
+            let broken = #"{"Id":"movie1","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"PartCount":{},"MediaSources":[\#(valid)]}"#
+            let sibling = #"{"Id":"movie2","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(b)]}"#
+            let (items, dropped) = await load(#"{"TotalRecordCount":2,"Items":[\#(broken),\#(sibling)]}"#)
+            check(dropped && items.map(\.itemId) == ["movie2"], "a malformed item keeps its independent sibling playable")
+            for fields in [
+                #","AdditionalPartCount":1"#, #","HasAdditionalParts":true"#, #","AdditionalParts":[{"Id":"part2"}]"#,
+                #","PartCount":1,"AdditionalPartCount":1"#, #","PartCount":1,"HasAdditionalParts":true"#,
+                #","PartCount":1,"AdditionalParts":["part2"]"#, #","PartCount":0"#, #","PartCount":"bad""#,
+                #","AdditionalPartCount":false"#, #","AdditionalPartCount":-1"#, #","HasAdditionalParts":0"#,
+                #","HasAdditionalParts":"false""#, #","AdditionalParts":{}"#
+            ] {
+                let bad = #"{"Id":"movie1"\#(fields)}"#
+                let (blocked, refused) = await load(item([valid], extra: evidence + fields))
+                check(blocked.isEmpty && refused, "reject incomplete item \(fields)")
+                let (cuts, omitted) = await load(item([bad, b], extra: evidence + whole))
+                check(omitted && cuts.map(\.editionID) == ["v2"] && cuts.first?.watchTitle == nil,
+                      "reject incomplete source but retain independent edition \(fields)")
+            }
+        }
+        await checkParts()
+        let (unique, _) = await load(item([single], extra: evidence))
+        guard let picked = unique.first?.playbackRoute, let owner = MediaServerOwner.current else { throw URLError(.badURL) }
+        check(MediaServerCoordinator.shared.watchSelection(route: picked, owner: owner)?.watchTitle == "tt1234567",
+              "exact provider match carries one file proof on its authenticated route")
+        let complete = item([single], extra: evidence)
+        for (index, unproved) in [
+            complete.replacingOccurrences(of: #""TotalRecordCount":1"#, with: #""TotalRecordCount":2"#),
+            complete.replacingOccurrences(of: #""TotalRecordCount":1"#, with: #""TotalRecordCount":1,"StartIndex":1"#),
+            complete.replacingOccurrences(of: #""TotalRecordCount":1,"#, with: ""),
+            complete.replacingOccurrences(of: #""Imdb":"tt1234567""#, with: #""Imdb":"tt1234567","Imdb":"tt1234567""#),
+            complete.replacingOccurrences(of: #""Imdb":"tt1234567""#, with: #""Imdb":"tt1234567","IMDb":"tt1234567""#)
+        ].enumerated() {
+            let (unproven, _) = await load(unproved, requests: index == 0 ? 2 : 1)
+            check(unproven.count == 1 && unproven.first?.watchTitle == nil,
+                  "incomplete or ambiguous source evidence keeps playback without a watch grant")
+        }
+        let (watchSplit, _) = await load(item([single, b], extra: evidence))
+        check(watchSplit.count == 2 && watchSplit.allSatisfy { $0.watchTitle == nil }, "multiple editions stay playable without a watch grant")
+        let (noVersion, _) = await load(item([single]))
+        check(noVersion.first?.watchTitle == nil, "unversioned item cannot sync history")
+        store.grantRevision = UUID()
+        check(MediaServerCoordinator.shared.watchSelection(route: picked, owner: owner) == nil,
+              "stale route cannot sync after server grants rotate")
         let (first, omitted) = await load(item([unavailable, b, a]))
+        let fields = ServerFixture.edit { $0.requests.last?.url }.flatMap {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "Fields" }?.value
+        }
+        check(["Etag", "CanDownload", "PlayAccess"].allSatisfy { fields?.contains($0) == true },
+              "Jellyfin must request the revision and separate download policy before offering a server original")
         check(first.map(\.editionID) == ["v1", "v2"] && omitted, "unavailable first copy leaves both versions")
         guard let cinema = first.first, let route = cinema.playbackRoute,
               let linked = CommunityStreamGateway.shared.linkedFileForFixture(route) else { throw URLError(.badURL) }
+        check(cinema.editionDigest?.count == 64 && first[1].editionDigest == nil,
+              "a missing file size or duration cannot establish a resume proof")
+        let eligible = await load(item([a, b], extra: #","Etag":"revision","CanDownload":true"#))
+        check(eligible.0.first?.originalDownloadAllowed == true && eligible.0.first?.originalCount == 2 &&
+              eligible.0.first?.originalTicks == 72000000000 && eligible.0.first?.originalRevision == "revision",
+              "file proof carries the declared version, bytes and exact permission")
+        let denied = a.replacingOccurrences(of: #""Id":"v1""#, with: #""Id":"v1","CanDownload":false"#)
+        check((await load(item([denied], extra: #","Etag":"revision","CanDownload":true"#))).0.first?.originalDownloadAllowed == false,
+              "a per-source refusal survives a title-wide permission")
+        check((await load(item([a], extra: #","Etag":"revision","CanDownload":"true""#))).0.first?.originalDownloadAllowed == false,
+              "string-valued permissions cannot enable download")
+        let changedRevision = await load(item([a], extra: #","Etag":"revision-2""#))
+        check(changedRevision.0.first?.editionDigest != cinema.editionDigest, "server revision changes the file witness")
         check(cinema.resolution == 1080 && cinema.formatDetails.contains("HLG") &&
               cinema.formatDetails.contains("Main 10") && cinema.sizeBytes == 9876543 &&
               cinema.durationMS == 7200000 && cinema.externalSubtitleCount == 1,
@@ -614,6 +1103,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var other = record
         other.kind = .emby
         store.add(other, token: token)
+        await checkParts()
         let (emby, _) = await load(item([b, a]))
         check(emby.count == 2 && emby[1].streamURL.query?.contains("mediaSourceId=v2") == true &&
               emby[1].streamURL.query?.contains("api_key=") == true, "Emby retains its selected legacy transport")
@@ -629,6 +1119,135 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let leaf = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 1, episode: 1, title: "Show", year: nil)
         check(leaf.map(\.itemId) == ["102"] && ServerFixture.edit { $0.requests.count == 2 },
               "canonical scalar Plex GUID resolves only the matching parent")
+        let stack = #"{"id":50,"duration":12000,"container":"mp4","Part":[{"id":51,"index":0,"key":"/library/parts/51/1/file.mp4","size":17,"duration":3000},{"id":56,"index":1,"key":"/library/parts/56/2/file.mp4","size":17,"duration":5000},{"id":54,"index":2,"key":"/library/parts/54/1/file.mp4","size":17,"duration":4000}]}"#
+        let sibling = #"{"id":77,"Part":[{"id":78,"key":"/library/parts/78/1/file.mkv"}]}"#
+        let heights: [(String, Int?)] = [
+            ("1440", 1440), ("576", 576), ("540", 540), ("2160", 2160), ("360", 360),
+            ("4K", 2160), ("1080", 1080), ("720", 720), ("480", 480),
+            ("0", nil), ("+1080", nil), ("2160p", nil), ("1e3", nil), ("21600", nil),
+            ("81985529216486895", nil), ("576 ", nil), ("SD", nil)
+        ]
+        for (label, expected) in heights {
+            let field = "\"videoResolution\":\"\(label)\",\"Part\":"
+            let versions = [sibling, stack].map { $0.replacingOccurrences(of: "\"Part\":", with: field) }
+            let (matches, _) = await load(plex(versions))
+            check(matches.count == 2 && matches.allSatisfy { $0.resolution == expected },
+                  "Plex single and split edition resolution label \(label)")
+        }
+        let cropped = one.replacingOccurrences(of: "\"1080\"", with: "\"2160\"")
+        check(await load(plex([cropped])).0.first?.resolution == 1080,
+              "Plex prefers observed dimensions to a conflicting quality label")
+        let (joined, dropped) = await load(plex([sibling, stack]))
+        check(!dropped && joined.map(\.editionID) == ["50","77"] && joined.first?.durationMS == 12000 &&
+              joined.first?.sizeBytes == 51 && joined.first?.originalPart == nil &&
+              joined.first?.editionDigest != nil && joined.first?.streamURL.absoluteString.contains(token) == false,
+              "Plex offers one ordered three-file edition alongside a separate valid version")
+        check(joined.first?.playbackRoute?.scheme == "vortx-plex" && ServerFixture.edit { $0.wire.isEmpty },
+              "multipart discovery mints one bound logical route without opening any part")
+        func fetch(_ lease: PlexMultipartGrant.Lease, _ output: Output) async throws {
+            guard let local = lease.url, let reader = gateway.bufferedFileForFixture(local) else { throw URLError(.badURL) }
+            try await reader.stream({ true })(.init(url: local, headers: ["Range": "bytes=2-4"]),
+                { await output.accept($0) }, { await output.append($0) })
+        }
+        guard let route = joined.first?.playbackRoute, let grant = PlexMultipartGrant.resolve(route),
+              let middle = grant.open(1), let firstURL = middle.url else { throw URLError(.badURL) }
+        #if PLEX_MULTIPART_FIXTURES
+        PlexMultipartPlaybackTests.run(route)
+        #endif
+        let bytes = Output()
+        try await fetch(middle, bytes)
+        let served = await bytes.head
+        check(await bytes.data.count == 3 && served?.headers["etag"] == nil && served?.headers["set-cookie"] == nil &&
+              ServerFixture.edit { $0.wire.count == 1 && $0.wire[0].contains("/library/parts/56/2/file.mp4 HTTP/1.1") &&
+                  $0.wire[0].contains("X-Plex-Token: " + token) && $0.wire[0].contains("Range: bytes=2-4") },
+              "one exact credential-free player URL forwards only the authorized middle range")
+        middle.close()
+        check(gateway.bufferedFileForFixture(firstURL) == nil && !middle.current, "the previous part URL dies on close")
+        guard let second = grant.open(1) else { throw URLError(.badURL) }
+        ServerFixture.edit { $0.partEntity = "replacement" }
+        do { try await fetch(second, Output()); check(false, "accepted a different part entity") }
+        catch { check(grant.open(2) == nil, "a changed part validator retires the complete edition") }
+        for failure in [302, 403, 416, -1, -2] {
+            let copy = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+            guard let copy, let lease = copy.open(0) else { throw URLError(.badURL) }
+            ServerFixture.edit {
+                if failure > 0 { $0.status = failure }
+                $0.wrongTotal = failure == -1
+                $0.revokeOnChunk = failure == -2
+            }
+            let blocked = Output()
+            do { try await fetch(lease, blocked); check(false, "unverified part served") }
+            catch {
+                check(await blocked.data.isEmpty && copy.open(1) == nil && ServerFixture.edit { $0.wire.count == 1 },
+                      "a rejected, inconsistent or revoked part cannot yield bytes or continue")
+            }
+        }
+        let aliasEdition = #"{"id":"050","Part":[{"id":66,"key":"/library/parts/66/1/file.mp4"}]}"#
+        let conflicting = await load(plex([stack, aliasEdition, sibling]))
+        check(conflicting.0.map(\.editionID) == ["77"], "a padded media ID also counts as an edition claim")
+        let format = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        guard let format, let formatLease = format.open(0) else { throw URLError(.badURL) }
+        ServerFixture.edit { $0.partType = #"video/mp4; codecs="avc1.42,mp4a.40""# }
+        try await fetch(formatLease, Output())
+        ServerFixture.edit { $0.partType = "video/mp4; param=x, text/html" }
+        let contradictory = Output()
+        try? await fetch(formatLease, contradictory)
+        let contradictoryBytes = await contradictory.data
+        let omittedRoute = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        _ = await load(plex([sibling]))
+        let emptyRoute = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        _ = await load(plex([]))
+        check(omittedRoute?.current == false && emptyRoute?.current == false,
+              "a matched item with omitted or empty versions revokes disappeared assemblies")
+        check(contradictoryBytes.isEmpty && !format.current, "only a single video type reaches the decoder")
+        for playlist in ["video/x-mpegurl", "video/dash+xml"] {
+            let candidate = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+            guard let candidate, let lease = candidate.open(0) else { throw URLError(.badURL) }
+            ServerFixture.edit { $0.partType = playlist }
+            let rejected = Output()
+            try? await fetch(lease, rejected)
+            check(await rejected.data.isEmpty && !candidate.current, "a playlist cannot enter a multipart original")
+        }
+        let previous = await load(plex([stack])).0.first?.playbackRoute
+        let changed = await load(plex([stack.replacingOccurrences(of: "/56/2/", with: "/56/8/")]))
+        check(changed.0.first?.editionDigest != joined.first?.editionDigest &&
+              previous.flatMap { PlexMultipartGrant.resolve($0) } == nil,
+              "a replacement middle file revokes the whole saved position")
+        let asSingle = one.replacingOccurrences(of: #""id":11"#, with: #""id":50"#)
+        let stale = changed.0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        let singleEdition = await load(plex([asSingle]))
+        check(singleEdition.0.map(\.editionID) == ["50"] && stale != nil && stale?.open(1) == nil,
+              "a single original supersedes an old assembly with the same media ID")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.payload = plex([stack]); $0.hold = true }
+        let earlier = Task { await find() }
+        try await wait { ServerFixture.edit { $0.held != nil } }
+        let pending = ServerFixture.edit { state in state.hold = false; return state }
+        let replacement = await load(plex([stack.replacingOccurrences(of: "/56/2/", with: "/56/9/")]))
+        pending.held?.respond(pending)
+        let late = await earlier.value
+        check(late.isEmpty && replacement.0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) } != nil,
+              "a delayed old response cannot revoke a newer edition or mint an obsolete route")
+        for broken in [stack.replacingOccurrences(of: "\"index\":1", with: "\"index\":2"),
+                       stack.replacingOccurrences(of: "\"index\":1,", with: ""),
+                       stack.replacingOccurrences(of: "/56/2/", with: "/56//"),
+                       stack.replacingOccurrences(of: "/56/2/", with: "/51/2/"),
+                       stack.replacingOccurrences(of: "12000", with: "11000"),
+                       stack.replacingOccurrences(of: "\"id\":56", with: "\"id\":56,\"accessible\":false"),
+                       stack.replacingOccurrences(of: "\"size\":17", with: "\"size\":9223372036854775807"),
+                       stack.replacingOccurrences(of: "\"duration\":5000", with: "\"duration\":0"),
+                       stack.replacingOccurrences(of: "/54/1/file.mp4", with: "/54/1/playlist.m3u8")] {
+            let (remaining, missing) = await load(plex([broken, sibling]))
+            check(missing && remaining.map(\.editionID) == ["77"], "an invalid split cannot hide a valid sibling")
+        }
+        check((await load(plex([one, stack, sibling]))).0.map(\.editionID) == ["77"],
+              "a complete split and a different edition cannot claim the same part")
+        let truncated = one.replacingOccurrences(of: #""Part""#, with: #""partCount":2,"Part""#)
+        let padded = #"{"id":99,"Part":[{"id":"051"}]}"#
+        let aliases = await load(plex([padded, one, sibling]))
+        let incomplete = await load(plex([truncated, sibling]))
+        check(aliases.0.map(\.editionID) == ["77"] && incomplete.0.map(\.editionID) == ["77"],
+              "padded claims and an explicit incomplete part count withdraw only the affected originals")
         let corruptMedia = #"{"id":"11","Part":[{"size":9223372036854775808}]}"#
         check((await load(plex([corruptMedia, one, two]))).0.map(\.editionID) == ["12"],
               "Plex numeric and string ids still collide after a malformed body")
@@ -661,6 +1280,20 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
             check(result.0.map(\.editionID) == ["12"] && result.1,
                   "a standalone alias of a split part is withheld even when the split copy is invalid")
         }
+        let timed = one.replacingOccurrences(of: #""size":500"#, with: #""size":500,"duration":61000"#)
+        let timedHit = await load(plex([timed]))
+        let replaced = await load(plex([timed.replacingOccurrences(of: "/51/1/", with: "/51/2/")]))
+        check(timedHit.0.first?.editionDigest?.count == 64 && timedHit.0.first?.durationMS == 61000 &&
+              timedHit.0.first?.editionDigest != replaced.0.first?.editionDigest,
+              "Plex binds the actual part duration and exact replacement path")
+        let permittedShape = one.replacingOccurrences(of: #""id":11"#,
+            with: #""id":11,"duration":100,"container":"mkv""#)
+        for level in [#""ratingKey":"72""#, #""id":11"#, #""id":51"#] {
+            let denied = plex([permittedShape]).replacingOccurrences(of: level, with: level + #","canDownload":false"#)
+            let candidate = await load(denied)
+            check(candidate.0.count == 1 && candidate.0.first?.originalDownloadAllowed == false,
+                  "Plex download refusal survives discovery without hiding playback")
+        }
         let (copies, ignored) = await load(plex([split, two, one]))
         check(copies.map(\.editionID) == ["11", "12"] && ignored &&
               copies[0].streamURL.path.hasSuffix("/51/1/file.mkv") &&
@@ -685,14 +1318,153 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         }
     }
 
+    #if MEDIA_SERVER_SOURCE_FIXTURES
+    static func progressive(_ record: MediaServerRecord) async throws {
+        var slow = record
+        slow.id = UUID()
+        slow.urls = [base + "/slow"]
+        let target = SourceIndexIdentity.mediaServerTarget(metaID: "tt1234567")!
+        let fastPath = "/home/Items", slowPath = "/home/slow/Items"
+        var samples = [Double]()
+        for iteration in 0..<20 {
+            ServerFixture.reset()
+            store.add(slow, token: token)
+            store.servers.append(record)
+            ServerFixture.edit { $0.waitingFor = [slowPath, fastPath] }
+            let source = MediaServerSource()
+            let start = ProcessInfo.processInfo.systemUptime
+            source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+            try await wait { ServerFixture.edit { $0.waiting.count == 2 } }
+            let held = ServerFixture.edit { $0 }
+            try await Task.sleep(for: .milliseconds(100))
+            held.waiting[fastPath]?.respond(held)
+            while source.groups.isEmpty && ProcessInfo.processInfo.systemUptime - start < 0.3 {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+            guard let first = source.groups.first?.streams.first, first.vortxProvider == record.id.uuidString else {
+                print("FAIL the fast manual copy is missing while the other server is stalled")
+                exit(1)
+            }
+            samples.append(elapsed)
+            check(source.admits(first, for: target) && source.settlementState(for: target) == .pending &&
+                  source.settledGroups.isEmpty && source.messages(for: target).map(\.server) == [slow.id],
+                  "the exact manual row is live without settling the automatic chooser")
+            if iteration == 0 { try await Task.sleep(for: .milliseconds(4900)) }
+            held.waiting[slowPath]?.respond(held)
+            try await wait { source.settlementState(for: target) == .terminal }
+            check(source.groups.map(\.id) == [slow, record].map { "mediaserver:\($0.id.uuidString)" } &&
+                  source.groups[0].addon != source.groups[1].addon && source.admits(first, for: target),
+                  "late response restores configured order without replacing a live tap or aliasing two servers")
+        }
+        print("manual first row p95 ms \(Int(samples.sorted()[18])) across \(samples.count) runs")
+        check(samples.sorted()[18] < 300, "early manual response meets the latency budget")
+        typealias Stage = MediaServerCoordinator.Stage
+        let replies: [(Int, String?, Stage)] = [
+            (401, nil, .reconnect), (403, nil, .denied), (405, nil, .unsupported), (501, nil, .unsupported),
+            (404, nil, .unavailable), (408, nil, .unavailable), (429, nil, .unavailable), (500, nil, .unavailable),
+            (502, nil, .unavailable), (503, nil, .unavailable), (504, nil, .unavailable), (302, nil, .unavailable),
+            (200, "", .malformed), (200, "not json", .malformed), (200, "{}", .malformed), (200, "null", .malformed),
+            (200, #"{"Items":null}"#, .malformed), (200, #"{"Items":42}"#, .malformed),
+            (200, #"{"Items":[null]}"#, .malformed), (200, #"{"Items":"bad"}"#, .malformed),
+            (200, #"{"Items":[]}"#, .empty),
+        ]
+        for (code, body, expected) in replies {
+            ServerFixture.reset()
+            store.add(record, token: token)
+            ServerFixture.edit { $0.status = code; $0.payload = body }
+            let source = MediaServerSource()
+            source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+            try await wait { source.settlementState(for: target) == .terminal }
+            let notices = source.messages(for: target)
+            check(notices.count == 1 && notices.first?.stage == expected && source.groups.isEmpty &&
+                  store.servers[0].needsReauth == (expected == .reconnect) &&
+                  ServerFixture.edit { $0.requests.count == (expected == .empty ? 2 : 1) },
+                  "only a clean miss permits the title fallback, status \(code) \(expected)")
+        }
+        ServerFixture.reset()
+        store.add(slow, token: token)
+        store.servers.append(record)
+        ServerFixture.edit { $0.waitingFor = [slowPath] }
+        let source = MediaServerSource()
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        try await wait { !source.groups.isEmpty && ServerFixture.edit { $0.waiting[slowPath] != nil } }
+        let displayed = source.groups[0].streams[0]
+        var delayed = ServerFixture.edit { state in state.waitingFor = []; return state }
+        delayed.status = 503
+        delayed.waiting[slowPath]?.respond(delayed)
+        try await wait { source.settlementState(for: target) == .terminal }
+        let failed = source.messages(for: target)[0]
+        check(failed.canRetry && failed.server == slow.id && source.admits(displayed, for: target),
+              "an unavailable server preserves its healthy sibling")
+        source.retry(failed, for: target)
+        source.retry(failed, for: target)
+        check(source.settlementState(for: target) == .pending && source.admits(displayed, for: target),
+              "a manual retry keeps existing taps and reopens the settlement barrier")
+        try await wait { source.settlementState(for: target) == .terminal }
+        source.retry(failed, for: target)
+        check(source.messages(for: target).isEmpty && source.settledGroups.count == 2 &&
+              source.admits(displayed, for: target) &&
+              ServerFixture.edit { $0.requests.count == 3 && $0.requests.last?.url?.path == slowPath },
+              "recovery touches the failed server once and an old retry cannot run again")
+
+        MediaServerOwner.current?.expired(slow.id)
+        guard source.messages(for: target).first?.stage == .reconnect,
+              source.admits(displayed, for: target) else {
+            print("FAIL a different page's login refusal must replace a ready status without losing healthy taps")
+            exit(1)
+        }
+        source.clearResults()
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        check(source.messages(for: target).first?.stage == .reconnect && source.groups.count == 1 &&
+              ServerFixture.edit { $0.requests.count == 3 },
+              "a cached page shows the same reconnect reason without requesting links")
+        store.add(slow, token: token)
+        store.servers.append(record)
+        source.invalidateCache()
+        ServerFixture.reset()
+        ServerFixture.edit { $0.waitingFor = [slowPath] }
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        try await wait { !source.groups.isEmpty && ServerFixture.edit { $0.waiting[slowPath] != nil } }
+        delayed = ServerFixture.edit { $0 }
+        delayed.status = 401
+        store.add(record, token: token)
+        store.servers.append(slow)
+        delayed.waiting[slowPath]?.respond(delayed)
+        try await wait { source.groups.isEmpty }
+        check(source.messages(for: target).isEmpty && !source.admits(displayed, for: target) &&
+              store.servers.allSatisfy { !$0.needsReauth }, "replaced login rejects a late denial and all prior taps")
+        ServerFixture.reset()
+        var plex = record
+        plex.kind = .plex
+        store.add(plex, token: token)
+        ServerFixture.edit { $0.payload = "{}" }
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        try await wait { source.settlementState(for: target) == .terminal }
+        guard source.messages(for: target).first?.stage == .malformed && ServerFixture.edit({ $0.requests.count }) == 1 else {
+            print("FAIL a missing Plex container is a malformed reply, never an empty search")
+            exit(1)
+        }
+        ServerFixture.reset()
+    }
+    #endif
+
     static func main() async throws {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
         try await link()
         try await catalogue(record)
+        try await posterAdmission(record)
         try await cachedRefusals(record)
         try await concurrent(record)
         try await play(record)
+        try await pagedLookup(record)
         try await editions(record)
+        #if MEDIA_SERVER_SOURCE_FIXTURES
+        try await progressive(record)
+        #endif
+        #if SERVER_ORIGINAL_FIXTURES
+        try await ServerOriginalTests.run()
+        #endif
         print("PASS all \(checks) server checks")
     }
 }

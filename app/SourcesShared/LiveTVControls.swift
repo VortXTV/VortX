@@ -11,9 +11,9 @@ extension View {
 
     /// The channel's menu: add or remove the favourite, and for a programme that has not started, a reminder.
     /// A long press on Apple TV and iPhone, a right click on Mac, and the same choices as VoiceOver actions.
-    func liveChannelMenu(key: String, name: String, programme: LiveGuideProgramme? = nil, now: Date = Date(),
+    func liveChannelMenu(_ channel: LiveGuideChannel, programme: LiveGuideProgramme? = nil, now: Date = Date(),
                          onPreview: (() -> Void)? = nil, onWatch: (() -> Void)? = nil) -> some View {
-        modifier(LiveChannelMenu(key: key, name: name, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
+        modifier(LiveChannelMenu(channel: channel, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
     }
 }
 
@@ -25,9 +25,25 @@ private struct LiveTVProfileBinding: ViewModifier {
     }
 }
 
+/// A menu can outlive the viewer or the line-up that supplied its legacy alias.
+@MainActor struct LiveStationAccess {
+    private let binding = LiveTVPreferences.shared.binding
+    private let registry = CoreBridge.shared.nativeRegistryBinding
+    private let owner = PlaybackMutationTarget.capture(core: CoreBridge.shared)
+
+    var isCurrent: Bool {
+        let live = LiveTVPreferences.shared
+        return live.binding == binding && live.profileID == (ProfileStore.shared.activeID?.uuidString ?? "default") &&
+            registry != nil && CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
+    }
+
+    func accepts(_ channel: LiveGuideChannel) -> Bool {
+        isCurrent && LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
+    }
+}
+
 private struct LiveChannelMenu: ViewModifier {
-    let key: String
-    let name: String
+    let channel: LiveGuideChannel
     let programme: LiveGuideProgramme?
     let now: Date
     let onPreview: (() -> Void)?
@@ -40,42 +56,48 @@ private struct LiveChannelMenu: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        let access = LiveStationAccess()
+        let key = live.favouriteKey(for: channel)
         let favourite = live.isFavourite(key)
         let programme = remindable
-        let reminded = programme.map { live.hasReminder(channelKey: key, start: $0.start) } ?? false
+        let reminded = programme.map { live.hasReminder(channelKey: live.reminderKey(for: channel, start: $0.start), start: $0.start) } ?? false
         return content
             .contextMenu {
                 if let onWatch {
-                    Button(action: onWatch) { Label("Watch now", systemImage: "play.fill") }
+                    Button { if access.accepts(channel) { onWatch() } } label: { Label("Watch now", systemImage: "play.fill") }
                 }
                 if let onPreview {
-                    Button(action: onPreview) { Label("Programme details", systemImage: "info.circle") }
+                    Button { if access.accepts(channel) { onPreview() } } label: { Label("Programme details", systemImage: "info.circle") }
                 }
                 if let programme {
-                    Button { toggleReminder(programme) } label: {
+                    Button { if access.accepts(channel) { toggleReminder(programme) } } label: {
                         reminded ? Label("Cancel reminder", systemImage: "bell.slash") : Label("Remind me", systemImage: "bell")
                     }
                 }
-                Button { live.toggleFavourite(key) } label: {
+                Button {
+                    if access.accepts(channel) { live.toggleFavourite(channel.key, legacy: channel.legacyKey) }
+                } label: {
                     favourite ? Label("Remove from favourites", systemImage: "star.slash")
                         : Label("Add to favourites", systemImage: "star")
                 }
             }
             .accessibilityActions {
                 if let onPreview {
-                    Button(action: onPreview) { Text("Programme details") }
+                    Button { if access.accepts(channel) { onPreview() } } label: { Text("Programme details") }
                 }
                 if let programme {
-                    Button { toggleReminder(programme) } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
+                    Button { if access.accepts(channel) { toggleReminder(programme) } } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
                 }
-                Button { live.toggleFavourite(key) } label: {
+                Button {
+                    if access.accepts(channel) { live.toggleFavourite(channel.key, legacy: channel.legacyKey) }
+                } label: {
                     favourite ? Text("Remove from favourites") : Text("Add to favourites")
                 }
             }
     }
 
     private func toggleReminder(_ programme: LiveGuideProgramme) {
-        live.toggleReminder(LiveReminder(channelKey: key, channelName: name, title: programme.title,
+        live.toggleReminder(LiveReminder(channelKey: live.reminderKey(for: channel, start: programme.start), channelName: channel.name, title: programme.title,
                                          start: programme.start, end: programme.end))
     }
 }
@@ -105,6 +127,7 @@ struct LiveReminderBanner: View {
     }
 
     private func banner(_ reminder: LiveReminder) -> some View {
+        let access = LiveStationAccess()
         let started = reminder.start <= now
         let watchable = canWatch(reminder.channelKey)
         let time = reminder.start.formatted(date: .omitted, time: .shortened)
@@ -124,10 +147,10 @@ struct LiveReminderBanner: View {
             .accessibilityElement(children: .combine)
             Spacer(minLength: Theme.Space.sm)
             if canWatch(reminder.channelKey) {
-                Button { onWatch(reminder) } label: { Label("Watch", systemImage: "play.fill") }
+                Button { if access.isCurrent { onWatch(reminder) } } label: { Label("Watch", systemImage: "play.fill") }
                     .buttonStyle(ChipButtonStyle(selected: true))
             }
-            Button { live.dismissReminder(reminder) } label: { Label("Dismiss", systemImage: "xmark") }
+            Button { if access.isCurrent { live.dismissReminder(reminder) } } label: { Label("Dismiss", systemImage: "xmark") }
                 .buttonStyle(ChipButtonStyle(selected: !watchable))
         }
         .padding(Theme.Space.sm)

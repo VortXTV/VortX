@@ -23,6 +23,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift \
   app/SourcesShared/ProfileAddonPreferences.swift \
+  app/SourcesShared/InstalledDebridAccess.swift \
   app/SourcesShared/CoreModels.swift \
   app/SourcesShared/SourceSettlementPolicy.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
@@ -30,6 +31,9 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/StreamRanking.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
   app/SourcesShared/SourceTitleMatch.swift \
+  app/SourcesShared/NextEpisodePreparationWork.swift \
+  app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
+  app/SourcesShared/PreparedEpisodePickStore.swift \
   "$binge_test_dir/WatchedRelease.swift" \
   app/Tests/BingeSourceMemoryRaceContractTests.swift -o "$binge_test_dir/ranking"
 "$binge_test_dir/ranking"
@@ -45,6 +49,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift \
   app/SourcesShared/ProfileAddonPreferences.swift \
+  app/SourcesShared/InstalledDebridAccess.swift \
   app/SourcesShared/CoreModels.swift \
   app/SourcesShared/SourceSettlementPolicy.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \

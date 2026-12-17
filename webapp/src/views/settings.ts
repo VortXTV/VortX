@@ -1,4 +1,5 @@
 import { actionOf, escapeHtml } from "../lib/dom";
+import { currentOfflineHost, offlineStatus, refreshOfflineStatus } from "../lib/offlineStorage";
 import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
@@ -7,7 +8,7 @@ import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "..
 import { sessionOwner } from "../lib/vault";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
-import { exportBackup, importBackup } from "../lib/store";
+import { exportBackup, hasWatchClockWarning, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
   profiles,
@@ -186,7 +187,7 @@ export function renderSettings(target: HTMLElement): void {
         <span class="settings-footer" role="status" data-settings-status></span>
         <button type="button" class="chip" data-settings-return hidden>Back to search</button>
       </div>
-      ${profilesSection()}
+      ${profilesSection(!unavailable && !active.kids && !!currentSession())}
       ${accountSection()}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled)}
@@ -198,6 +199,7 @@ export function renderSettings(target: HTMLElement): void {
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
+      ${offlineSection()}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
@@ -212,6 +214,8 @@ export function renderSettings(target: HTMLElement): void {
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
   diagnostic = playbackSample(target, active);
+  const status = target.querySelector<HTMLElement>("[data-offline-status]");
+  if (status && !unavailable && !active.kids) void refreshOfflineStatus(status);
 }
 
 // Playback can keep the page mounted after a rejected account update. Retire those controls
@@ -241,7 +245,7 @@ function row(label: string, control: string, sub?: string, note?: string, public
     </div>`;
 }
 
-function profilesSection(): string {
+function profilesSection(canManageAccount: boolean): string {
   const list = profiles();
   const activeId = activeProfileId();
   const chips = list
@@ -270,10 +274,13 @@ function profilesSection(): string {
       ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`, undefined, undefined, "Delete this profile")}
     </div>`;
 
+  const manage = canManageAccount ? row("Manage account profiles",
+    '<a class="chip" href="https://vortx.tv/dashboard#profiles-list" target="_blank" rel="noopener noreferrer" aria-label="Open dashboard to manage account profiles in a new tab">Open dashboard</a>',
+    "If prompted, sign in to the same account and scroll to Profiles on the dashboard.") : "";
   return group(
     "Profiles",
-    `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}`,
-    hasNativeProfiles() ? "Account profiles are managed in the VortX app. Open Profiles there to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
+    `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}${manage}`,
+    hasNativeProfiles() ? "Open Profiles in the VortX app to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
       : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
   );
 }
@@ -304,15 +311,24 @@ function accountSyncMessage(): string {
   if (status.reconnectRequired) return "Sign out and sign in again to continue syncing. Changes queued on this browser are retained.";
   if (status.unavailable) return "Account data couldn’t be loaded. Select Sync now to retry. Existing data is preserved.";
   if (status.empty) return "This account doesn’t have an encrypted backup yet.";
-  if (status.projectionPending) return "Account update received. Supported browser data updates automatically; some native data or profile protections still require VortX.";
+  const clockNotice = hasWatchClockWarning()
+    ? "Some watch history is dated in the future. Check the date and time on your devices. Progress may appear out of order."
+    : "";
+  if (status.projectionPending) return "Account update received. Supported browser data updates automatically; some native data or profile protections still require VortX." +
+    (clockNotice ? " " + clockNotice : "");
+  if (clockNotice) return clockNotice;
   if (hasNativeProfiles()) return "Account updates apply automatically. Account Watchlist, trailer autoplay, direct-only links and performance settings sync with durable offline retries. Browser Save is local; other native profile-setting and playback edits stay queued pending compatible sync support. Metadata API keys sync independently.";
   return status.appliedVersion === undefined ? "Checking for account updates…" : "Account updates apply automatically while this page is active.";
 }
 
-if (typeof window !== "undefined") window.addEventListener("vortx:account-sync-changed", () => {
+function refreshAccountSyncMessage(): void {
   const label = host?.querySelector<HTMLElement>("[data-account-sync-status]");
   if (label) label.textContent = accountSyncMessage();
-});
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("vortx:account-sync-changed", refreshAccountSyncMessage);
+  window.addEventListener("vortx:profile-changed", refreshAccountSyncMessage);
+}
 
 function metadataSection(mdblistKey: string, tmdbKey: string): string {
   const body =
@@ -689,6 +705,17 @@ function subtitleStyleSection(
 function controllerSection(on: boolean, family: GlyphFamily | null): string {
   const label = "Use a game controller";
   return group("Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
+}
+
+function offlineSection(): string {
+  return group("Offline downloads", `
+    <div class="settings-row">
+      <div class="settings-row-label" data-setting-label="Video storage">
+        <span>Streaming only</span>
+        <span class="settings-row-sub" data-offline-status role="status">${escapeHtml(offlineStatus(currentOfflineHost()))}</span>
+      </div>
+    </div>`,
+    "Videos don’t download in the background. Local backups include settings and library data, without video files.");
 }
 
 function backupSection(): string {

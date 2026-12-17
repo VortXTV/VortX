@@ -214,7 +214,8 @@ enum MDBListUserLists {
 
     /// Report a failed cursor alongside any usable earlier titles. A refused key or list invalidates them.
     static func fetchItems(listID: Int, key rawKey: String, cap: Int,
-                           transport: any MDBListTransport) async -> Result<MDBListItemsResult, MDBListFailure> {
+                           transport: any MDBListTransport,
+                           isSelected: @MainActor @Sendable () -> Bool = { true }) async -> Result<MDBListItemsResult, MDBListFailure> {
         let key: String
         switch usableKey(rawKey) {
         case .success(let usable): key = usable
@@ -229,6 +230,7 @@ enum MDBListUserLists {
         var requests = 0
         var partialFailure: MDBListFailure?
         while requests < maxPages {
+            guard !Task.isCancelled, await isSelected() else { return .failure(.network) }
             guard let url = itemsURL(listID: listID, key: key, limit: limit, cursor: cursor) else {
                 return .failure(.badResponse)
             }
@@ -252,8 +254,16 @@ enum MDBListUserLists {
                 break
             }
             entries += page.entries
-            if entries.count >= cap || quota?.remaining == 0 { break }
-            guard let next = page.nextCursor, page.hasMore != false, seenCursors.insert(next).inserted else { break }
+            if entries.count >= cap || page.hasMore == false { break }
+            if page.nextCursor == nil && page.hasMore != true { break }
+            if quota?.remaining == 0 {
+                partialFailure = .dailyLimit
+                break
+            }
+            guard let next = page.nextCursor, seenCursors.insert(next).inserted, requests < maxPages else {
+                partialFailure = .badResponse
+                break
+            }
             cursor = next
         }
         return .success(MDBListItemsResult(entries: Array(entries.prefix(cap)), quota: quota,
@@ -433,6 +443,25 @@ enum MDBListUserLists {
         var seen = Set<Int>()
         let unique = ids.filter { $0 > 0 && seen.insert($0).inserted }
         return "[" + unique.map(String.init).joined(separator: ",") + "]"
+    }
+
+    static func viewerScope(account: String, profile: UUID) -> String {
+        SHA256.hash(data: Data("viewer:\(account):\(profile.uuidString)".utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The device-local map contains account/profile scopes and list IDs. No provider credential is stored here.
+    static func choices(_ raw: String?, viewer: String?) -> [Int] {
+        guard let viewer, let raw else { return [] }
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).first == "[" { return decodeShownLists(raw) }
+        let scopes = try? JSONDecoder().decode([String: [Int]].self, from: Data(raw.utf8))
+        return Array((scopes?[viewer] ?? []).prefix(maxShownLists))
+    }
+
+    static func updatingChoices(_ raw: String?, viewer: String, ids: [Int]) -> String {
+        var scopes = (try? JSONDecoder().decode([String: [Int]].self, from: Data((raw ?? "").utf8))) ?? [:]
+        scopes[viewer] = ids.isEmpty ? nil : ids
+        guard !scopes.isEmpty, let data = try? JSONEncoder().encode(scopes) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// The lists to show: chosen ones this key can still see, in the viewer's MDBList order, capped. A list

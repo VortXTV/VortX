@@ -9,7 +9,13 @@ public enum PlaybackState: Equatable { case idle, loading, playing, paused, seek
 public enum VideoFormat { case sdr, hdr10, hdr10Plus, hlg, dolbyVision }
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
 public enum AudioDelivery: String { case pcm }
-public struct LoadOptions { public var httpHeaders: [String:String] = [:]; public var autoplay = true; public var isLive = false; public init() {} }
+public struct LoadOptions {
+    public var httpHeaders: [String:String] = [:]
+    public var autoplay = true
+    public var isLive = false
+    public var audioDelaySeconds = 0.0
+    public init() {}
+}
 public struct TrackInfo: Equatable {
     public var id: Int; public var name: String; public var language: String? = nil
     public var codec = "aac"; public var channels = 2; public var isDefault = true; public var isForced = false
@@ -94,6 +100,7 @@ public final class AetherPlayerView: NSView {}
     public init() throws { Self.latest = self }
     public func bind(view: AetherPlayerView) {}
     public func load(url: URL, startPosition: Double?, options: LoadOptions) async throws {
+        audioDelaySeconds = options.audioDelaySeconds
         state = .loading; hasFirstFrameReadyForDisplay = false; clock.currentTime = startPosition ?? 0
     }
     public func play() { state = .playing }
@@ -109,7 +116,8 @@ public final class AetherPlayerView: NSView {}
     public func seek(to seconds: Double) async { await seek(to: seconds, exact: false) }
     public func seek(to seconds: Double, exact: Bool) async { seekRequests.append((seconds, exact)) }
     public func setRate(_ rate: Float) {}
-    public func setAudioDelay(_ seconds: Double) {}
+    public private(set) var audioDelaySeconds = 0.0
+    public func setAudioDelay(_ seconds: Double) { audioDelaySeconds = min(2, max(-2, seconds)) }
     public func selectAudioTrack(index: Int) { activeAudioTrackIndex = index }
     public func selectSubtitleTrack(index: Int) { activeSubtitleTrackIndex = index }
     public func clearSubtitle() { subtitleCues = []; activeSubtitleTrackIndex = nil }

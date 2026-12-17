@@ -25,8 +25,8 @@ private final class Fixture {
     let identity = #"{"ocs":{"meta":{"status":"ok","statuscode":100},"data":{"id":"uid"}}}"#
     var ok: [(Int, String)] { [(200, initial), (200, grant), (200, identity)] }
 
-    func session() -> NextcloudTVSession {
-        NextcloudTVSession(admitted: { self.admitted }, send: { request, _ in
+    func session(_ access: NextcloudTVAccess? = nil) -> NextcloudTVSession {
+        NextcloudTVSession(admitted: { self.admitted }, access: access, send: { request, _ in
             await self.respond(request)
         }, now: { self.clock }, pause: { self.waits += 1 })
     }
@@ -45,6 +45,29 @@ private final class Fixture {
             await Task.yield()
         }
         fatalError("Expected a held request")
+    }
+}
+
+/// The production certified-store implementation with a memory-only backend. No test touches a device account.
+private final class LocalAccess {
+    private var slots: [String: String] = [:]
+    var failWrites = false
+    var keys: [String] { Array(slots.keys) }
+    lazy var storage = KeychainFailureClosedStore(
+        readSecure: { [unowned self] key in self.slots[key].map(CredentialDurableReadResult.value) ?? .missing },
+        writeSecure: { [unowned self] value, key in
+            guard !self.failWrites else { return .failure }
+            self.slots[key] = value
+            return .success
+        },
+        invalidationAccount: { "marker." + $0 }, invalidationSentinel: "invalid",
+        isLegacyInvalidated: { _ in false }, clearLegacyInvalidated: { _ in },
+        purgeAllLegacy: {}, purgeLegacy: { _ in }
+    )
+
+    @MainActor func access(_ fixture: Fixture, account: UUID, profile: UUID) -> NextcloudTVAccess {
+        NextcloudTVAccess(account: account, profile: profile, owns: { fixture.admitted },
+                          read: storage.confirmedRead, replace: storage.compareAndSetConfirmed)
     }
 }
 
@@ -85,6 +108,7 @@ enum NextcloudTVLoginTests {
         await browser.connect(f.base)?.value
         guard case .approved = browser.phase else { fatalError("Valid approval") }
         check(f.calls.count == 4 && f.waits == 1, "No DAV access before choosing a folder")
+        check(!browser.canRemember && !browser.canRevoke, "Temporary adult sessions have no saved-owner controls")
         check(f.calls[0].url?.absoluteString == f.base + "/index.php/login/v2" && f.calls[0].httpMethod == "POST"
               && f.calls[0].httpBody == nil, "Anonymous initiation on the chosen instance")
         check(f.calls.prefix(3).allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && !$0.httpShouldHandleCookies },
@@ -185,6 +209,183 @@ enum NextcloudTVLoginTests {
         expire.clock = expire.clock.advanced(by: .seconds(900))
         session.checkLifetime()
         check(session.chooseFolder() == nil && expire.calls.count == 3, "Session has an absolute expiry")
+        let owner = UUID(), adult = UUID()
+        let cloud = Fixture(), secure = LocalAccess()
+        let access = secure.access(cloud, account: owner, profile: adult)
+        cloud.replies = cloud.ok
+        let temporary = cloud.session(access)
+        await temporary.connect(cloud.base)?.value
+        check(temporary.canRemember && !temporary.remembered && secure.keys.isEmpty, "QR approval never persists by itself")
+        temporary.retire()
+        check(!temporary.remember() && secure.keys.isEmpty, "Close retires the pending save")
+        cloud.replies = cloud.ok
+        let first = cloud.session(access)
+        await first.connect(cloud.base)?.value
+        check(first.remember() && first.remembered && !first.canRemember, "Explicit secure save")
+        check(secure.keys.count == 1 && !secure.keys[0].contains(owner.uuidString.lowercased()) &&
+              !secure.keys[0].contains(adult.uuidString.lowercased()) && !secure.keys[0].contains("viewer") &&
+              !secure.keys[0].contains("cloud.invalid"), "No identity or server in the secure slot label")
+        first.retire()
+        let other = cloud.session(secure.access(cloud, account: UUID(), profile: adult))
+        let sibling = cloud.session(secure.access(cloud, account: owner, profile: UUID()))
+        check(!other.remembered && !sibling.remembered && other.reconnect() == nil &&
+              sibling.revoke() == nil && !sibling.forget(), "Separate profile and account slots")
+        let restored = cloud.session(access)
+        check(restored.remembered && cloud.calls.count == 6 && restored.connect(cloud.base) == nil,
+              "Reopening neither reconnects nor overwrites a remembered grant")
+        cloud.replies = [(200, cloud.identity), (207, listing)]
+        await restored.reconnect()?.value
+        guard case .approved = restored.phase else { fatalError("Revalidate identity on explicit reconnect") }
+        check(cloud.calls.count == 7 && cloud.calls.last?.httpMethod == "GET" &&
+              cloud.calls.last?.value(forHTTPHeaderField: "Authorization") == expected, "No new QR or automatic folder access")
+        await restored.chooseFolder()?.value
+        guard case .listing(let reopened) = restored.phase else { fatalError("Reconnect and browse") }
+        check(reopened.choosing && !reopened.canGoUp, "Reopening does not persist a private directory")
+        restored.retire()
+        let old = cloud.session(access)
+        let replacement = cloud.session(access)
+        check(replacement.forget() && secure.keys.isEmpty && cloud.calls.count == 8, "Local forget is offline")
+        cloud.replies = cloud.ok
+        await replacement.connect(cloud.base)?.value
+        check(replacement.remember(), "Re-approval after removal")
+        check(!old.forget() && old.revoke() == nil && cloud.calls.count == 11 &&
+              cloud.session(access).remembered, "An old screen cannot remove or revoke a replacement with identical credentials")
+        let revoked = cloud.session(access)
+        cloud.replies = [(200, #"{"ocs":{"meta":{"status":"ok","statuscode":200},"data":[]}}"#)]
+        await revoked.revoke()?.value
+        check(secure.keys.isEmpty && !revoked.remembered && revoked.notice == .revoked &&
+              revoked.reconnect() == nil && revoked.chooseFolder() == nil, "Local and remote grant revoked")
+        let request = cloud.calls.last!
+        check(request.httpMethod == "DELETE" && request.url?.absoluteString == cloud.base + "/ocs/v2.php/core/apppassword" &&
+              request.value(forHTTPHeaderField: "OCS-APIRequest") == "true" &&
+              request.value(forHTTPHeaderField: "Authorization") == expected && request.httpBody == nil,
+              "Revoke only this app password, at the original installation")
+        for failure in [(500, ""), (200, "{}"), (200, #"{"ocs":{"meta":{"status":"failure","statuscode":200}}}"#)] {
+            let mock = Fixture(), local = LocalAccess()
+            mock.replies = mock.ok + [failure]
+            let connected = mock.session(local.access(mock, account: owner, profile: adult))
+            await connected.connect(mock.base)?.value
+            check(connected.remember(), "Prepare revoke")
+            await connected.revoke()?.value
+            check(local.keys.isEmpty && connected.notice == .unconfirmed && connected.revoke() == nil &&
+                  mock.calls.count == 4, "Remove locally before the one attempt, never claim an unconfirmed revoke")
+        }
+        for mode in 0..<7 {
+            let mock = Fixture(), local = LocalAccess()
+            let ownerSlot = local.access(mock, account: owner, profile: adult)
+            mock.replies = mock.ok
+            let connected = mock.session(ownerSlot)
+            await connected.connect(mock.base)?.value
+            check(connected.remember(), "Prepare stored grant")
+            connected.retire()
+            let opened = mock.session(ownerSlot)
+            switch mode {
+            case 0:
+                mock.admitted = false
+                check(opened.reconnect() == nil && opened.revoke() == nil && !opened.forget() &&
+                      !local.keys.isEmpty && mock.calls.count == 3, "No storage change or request under a retired viewer")
+            case 1, 2:
+                mock.hold = 4
+                mock.replies = [(200, mock.identity)]
+                let pending = mode == 1 ? opened.reconnect() : opened.revoke()
+                await mock.waitForRequest()
+                if mode == 2 { check(local.keys.isEmpty, "Local revoke precedes the provider call") }
+                mock.admitted = false
+                opened.checkLifetime()
+                mock.admitted = true
+                mock.held?.resume()
+                await pending?.value
+                guard case .retired = opened.phase else { fatalError("Late provider response after switch back") }
+                check(opened.chooseFolder() == nil && opened.notice == nil && mock.calls.count == 4, "No late restore or success")
+            case 3, 4:
+                mock.replies = mode == 3 ? [(401, "")] : [(200, mock.identity.replacingOccurrences(of: "uid", with: "other"))]
+                await opened.reconnect()?.value
+                check(local.keys.isEmpty && opened.reconnect() == nil && opened.chooseFolder() == nil &&
+                      mock.calls.count == 4, "Denied or changed identity must never gain DAV access")
+            case 5:
+                local.failWrites = true
+                check(opened.revoke() == nil && !local.keys.isEmpty && mock.calls.count == 3 &&
+                      opened.notice == .storage, "An uncertain local removal cannot report success or dispatch")
+            default:
+                mock.hold = 4
+                mock.replies = [(200, mock.identity)]
+                let pending = opened.reconnect()
+                await mock.waitForRequest()
+                check(mock.session(ownerSlot).forget(), "Revoke pending access from another screen")
+                mock.held?.resume()
+                await pending?.value
+                check(opened.chooseFolder() == nil && local.keys.isEmpty && mock.calls.count == 4,
+                      "In-flight responses cannot restore removed access")
+            }
+        }
+        for deniedDAV in [true, false] {
+            let mock = Fixture(), local = LocalAccess()
+            let ownerSlot = local.access(mock, account: owner, profile: adult)
+            let connected = mock.session(ownerSlot)
+            mock.replies = mock.ok
+            await connected.connect(mock.base)?.value
+            check(connected.remember(), "Set up explicit authenticated denial")
+            if deniedDAV {
+                mock.replies = [(403, "")]
+                await connected.chooseFolder()?.value
+            } else {
+                connected.retire()
+                mock.replies = [(200, #"{"ocs":{"meta":{"status":"failure","statuscode":401},"data":[]}}"#)]
+                await mock.session(ownerSlot).reconnect()?.value
+            }
+            check(local.keys.isEmpty && !mock.session(ownerSlot).remembered && mock.calls.count == 4,
+                  "Both HTTP and nested OCS authentication denials invalidate the saved grant")
+        }
+        // Two independently approved screens may receive the same provider app password.
+        // Replacement before dispatch, including save then forget, must retire the stale DELETE.
+        for mode in 0..<5 {
+            let mock = Fixture(), local = LocalAccess()
+            let firstSlot = local.access(mock, account: owner, profile: adult)
+            let secondSlot = local.access(mock, account: owner, profile: adult)
+            let earlier = mock.session(firstSlot), later = mock.session(secondSlot)
+            mock.replies = mock.ok + mock.ok + [(200, #"{"ocs":{"meta":{"status":"ok","statuscode":200},"data":[]}}"#)]
+            await earlier.connect(mock.base)?.value
+            await later.connect(mock.base)?.value
+            check(earlier.canRemember && later.canRemember, "Two approvals with separate owner screens")
+            if mode == 0 { check(earlier.remember(), "Remember the first approval") }
+            if mode == 4 {
+                mock.hold = 7
+                let pending = earlier.revoke()
+                await mock.waitForRequest()
+                check(!later.remember() && local.keys.isEmpty, "Do not save during an in-flight DELETE")
+                mock.held?.resume()
+                await pending?.value
+                check(earlier.notice == .revoked && local.keys.isEmpty, "Held DELETE can finish for the original owner")
+                check(!later.remember() && later.revoke() == nil, "A revoked temporary approval cannot be saved or revoked again")
+                continue
+            }
+            var pending = mode <= 1 ? earlier.revoke() : nil
+            check(later.remember(), "Replace from the second screen before dispatch")
+            if mode == 3 { check(later.forget(), "The slot is empty again, with a new revision") }
+            if mode >= 2 { pending = earlier.revoke() }
+            await pending?.value
+            check(mock.calls.allSatisfy { $0.httpMethod != "DELETE" } && earlier.notice != .revoked &&
+                  mock.session(secondSlot).remembered == (mode != 3), "No stale provider mutation or success")
+        }
+        let expiredSave = Fixture(), offline = LocalAccess()
+        let unavailable = expiredSave.session(offline.access(expiredSave, account: owner, profile: adult))
+        expiredSave.replies = expiredSave.ok
+        await unavailable.connect(expiredSave.base)?.value
+        expiredSave.clock = expiredSave.clock.advanced(by: .seconds(900))
+        check(!unavailable.remember() && unavailable.revoke() == nil && offline.keys.isEmpty,
+              "Do not persist or revive expired temporary grant")
+        let resume = Fixture(), durable = LocalAccess()
+        let saved = resume.session(durable.access(resume, account: owner, profile: adult))
+        resume.replies = resume.ok + [(500, ""), (200, resume.identity)]
+        await saved.connect(resume.base)?.value
+        check(saved.remember(), "Prepare explicit retry")
+        resume.clock = resume.clock.advanced(by: .seconds(900))
+        saved.checkLifetime()
+        await saved.reconnect()?.value
+        check(saved.remembered && resume.calls.count == 4 && saved.chooseFolder() == nil, "Offline does not impersonate revocation")
+        await saved.reconnect()?.value
+        guard case .approved = saved.phase else { fatalError("Manual retry after a transient error") }
+        check(saved.forget() && saved.chooseFolder() == nil && resume.calls.count == 5, "Forget removes active and saved grants")
         print("PASS Nextcloud TV login, \(count) checks")
     }
 }

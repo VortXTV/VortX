@@ -152,3 +152,120 @@ test("account adapter unions removals, preserves foreign fields, and respects no
     "Apple byProfile removals are folded before web hydration",
   );
 });
+
+test("an overlay finish preserves newer rewatches, unknown fields, other viewers and title-only removal channels", async () => {
+  await account.signOut();
+  const s = {
+    token: "synthetic-cw",
+    account: { id: "acct-finish", email: "finish@example.test", username: "viewer" },
+    dataKey: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const store = await import("./store.ts");
+  local.delete("vortx.web.cw.removed.v1");
+  local.delete("vortx.web.cw.v1");
+  store.recordProgress({ ...remoteEntry(), resumeId: "tt0903747:5:16" }, 95, 100);
+  const [finish] = webProgressTombstones();
+  assert.ok(finish);
+  const newer = new Date(finish.removedAt + 5000).toISOString();
+  const original = {
+    removed: { owner: [{ keys: ["legacy"], removedAt: 1 }], byProfile: { other: [] }, extra: true },
+    finished: { owner: [], byProfile: { other: [{ keys: ["foreign"], removedAt: 1 }] }, extra: "keep" },
+    owner: [remoteEntry({ lastWatched: finish.removedAt - 1 })],
+    byProfile: { other: [remoteEntry()], overlay: [
+      remoteEntry({ lastWatched: newer, future: true }),
+      remoteEntry({ v: "tt0903747:5:17", lastWatched: finish.removedAt - 1 }),
+    ] },
+  };
+  const readServer = await installServer(s, { webProgress: original });
+  await admit(vault, s, account);
+  await __continueWatchingSyncTestHooks.pushWebProgress(s, "overlay", {
+    entries: [remoteEntry({ lastWatched: finish.removedAt, t: 110 })], tombstones: [finish], revision: 1,
+  });
+  const { webProgress: result } = await readServer();
+  assert.deepEqual(result.removed, original.removed);
+  assert.deepEqual(result.owner, original.owner);
+  assert.deepEqual(result.byProfile.other, original.byProfile.other);
+  assert.deepEqual(result.finished, { ...original.finished, byProfile: { ...original.finished.byProfile, overlay: [finish] } });
+  const rewatch = result.byProfile.overlay.find(row => row.v === "tt0903747:5:16");
+  assert.equal(rewatch.future, true);
+  assert.equal(rewatch.t, 900);
+  assert.equal(result.byProfile.overlay.length, 2);
+});
+
+test("unknown same-target marker data prevents an overwrite without blocking unrelated scopes", async (t) => {
+  const { episodeFinishKeys } = await import("./continue-watching-dedupe.ts");
+  const episode = { keys: [...episodeFinishKeys(remoteEntry(), remoteEntry().v)], removedAt: Date.now() };
+  const title = { keys: ["series\u001ftt0903747"], removedAt: episode.removedAt };
+  for (const [field, previous, incoming] of [
+    ["finished", { ...episode, future: { retain: true } }, episode],
+    ["removed", { ...title, keys: [...title.keys, ...episode.keys] }, title],
+    ["removed", { ...title, keys: [] }, title],
+  ]) await t.test(`${field} preserves ${Object.hasOwn(previous, "future") ? "unknown fields" : previous.keys.length ? "mixed keys" : "empty keys"}`, async () => {
+    await account.signOut();
+    const s = {
+      token: "synthetic-markers",
+      account: { id: `acct-markers-${field}-${previous.keys.length}`, email: "markers@example.test", username: "viewer" },
+      dataKey: crypto.getRandomValues(new Uint8Array(32)),
+    };
+    const initial = { webProgress: { [field]: { owner: [previous] } } };
+    const readServer = await installServer(s, initial);
+    await admit(vault, s, account);
+    const edit = { entries: [], tombstones: [incoming], revision: 1 };
+    await assert.rejects(__continueWatchingSyncTestHooks.pushWebProgress(s, "", edit), /Unrecognized progress markers/);
+    assert.deepEqual(await readServer(), initial);
+    await __continueWatchingSyncTestHooks.pushWebProgress(s, "other", edit);
+    const result = (await readServer()).webProgress[field];
+    assert.deepEqual(result.owner, [previous]);
+    assert.deepEqual(result.byProfile.other, [incoming]);
+  });
+});
+
+test("finishing a series retains unrelated legacy rows without v and with string playback times", async () => {
+  await account.signOut();
+  const s = {
+    token: "synthetic-reader",
+    account: { id: "acct-reader", email: "reader@example.test", username: "viewer" },
+    dataKey: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const { episodeFinishKeys } = await import("./continue-watching-dedupe.ts");
+  const episode = { keys: [...episodeFinishKeys(remoteEntry(), remoteEntry().v)], removedAt: Date.now() };
+  const first = { id: "tt555", type: "movie", name: "Old", t: "20", d: "100", future: ["keep"] };
+  const second = { ...first, id: "tt556", v: "tt556", t: "33.5", lastWatched: "2024-02-21T12:34:00Z" };
+  const readServer = await installServer(s, { webProgress: { owner: [first, second, remoteEntry()] } });
+  await admit(vault, s, account);
+  await __continueWatchingSyncTestHooks.pushWebProgress(s, "", { entries: [], tombstones: [episode], revision: 1 });
+  const result = await readServer();
+  assert.deepEqual(result.webProgress.owner.map(r => [r.id, r.v, r.t, r.d, r.future]), [
+    ["tt556", "tt556", 33.5, 100, ["keep"]], ["tt555", "tt555", 20, 100, ["keep"]],
+  ]);
+  assert.equal(result.webProgress.owner[1].lastWatched, 0, "undated rows never acquire fabricated freshness");
+});
+
+test("the watch clock hint follows only the selected, available account binding", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts");
+  const { setNativeProfiles, setActiveProfile } = await import("./profiles.ts");
+  const { setNativeAccountProjection, hasWatchClockWarning } = await import("./store.ts");
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const { ownerProfileId, scope, watches } = doc.nativeSync;
+  Object.values(watches[ownerProfileId].log)[0].resume_at = Math.floor(Date.now() / 1000) + 90_000;
+  const view = projectNativeSync(doc, scope);
+  const roster = view.profiles.map(p => ({ ...p, look: {}, restricted: false }));
+  try {
+    setNativeProfiles(scope, roster);
+    setNativeAccountProjection(view);
+    setActiveProfile(ownerProfileId);
+    assert.equal(hasWatchClockWarning(), true);
+    setActiveProfile(roster.find(p => !p.main).id);
+    assert.equal(hasWatchClockWarning(), false);
+    setActiveProfile(ownerProfileId);
+    setNativeProfiles(scope, roster.map(p => ({ ...p, binding: "changed" })));
+    assert.equal(hasWatchClockWarning(), false);
+    setNativeProfiles(scope, roster);
+    setNativeAccountProjection(null);
+    assert.equal(hasWatchClockWarning(), false);
+  } finally {
+    setNativeAccountProjection(null);
+    setNativeProfiles("", null);
+  }
+});
