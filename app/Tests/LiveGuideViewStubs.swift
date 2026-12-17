@@ -4,7 +4,10 @@ import AVFoundation
 // Extra signature stubs for scripts/test-live-guide-views.sh, on top of ForYouViewStubs.swift and
 // NetworkShareViewStubs.swift. Each mirrors the real declaration's name and shape; behavior is irrelevant.
 
-extension Theme.Palette { static let surface1 = Color.gray }
+extension Theme.Palette {
+    static let surface1 = Color.gray
+    @MainActor static var onAccent: Color { .white }
+}
 
 extension View {
     func vortxGlassListRow<S: InsettableShape>(in shape: S) -> some View { self }
