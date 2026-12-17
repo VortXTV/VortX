@@ -57,8 +57,11 @@ struct TVSourceSearchControls: View {
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.xs + 2)
         .frame(width: 520, alignment: .leading)
-        .background { Color.clear.vortxGlassChip(selected: selection.search.isActive, tint: Theme.Palette.accent) }
-        .overlay(Capsule(style: .continuous).strokeBorder(Theme.Palette.accent, lineWidth: fieldFocused ? 3 : 0))
+        .vortxSourceGlass(in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Theme.Palette.accent, lineWidth: fieldFocused ? 3 : (selection.search.isActive ? 2 : 0))
+                .allowsHitTesting(false)
+        }
         .scaleEffect(fieldFocused && !reduceMotion ? 1.04 : 1)
         .padding(5)
         .animation(reduceMotion ? nil : Theme.Motion.focus, value: fieldFocused)

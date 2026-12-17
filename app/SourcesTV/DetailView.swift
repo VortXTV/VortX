@@ -5406,7 +5406,7 @@ struct CoreStreamList: View {
         } else if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream), checkedSwarms: torboxSearch.currentSwarmCounts()) }
-                    .buttonStyle(RowFocusStyle())
+                    .buttonStyle(RowFocusStyle(source: true))
                     .accessibilityHint("Press to play. Long-press for player options and source actions.")
                     .contextMenu {
                         sourcePlayerMenu(stream, origin: origin)
@@ -5429,7 +5429,7 @@ struct CoreStreamList: View {
             // first row blocked the whole "All sources" list from scrolling (issue #77). The enabled:false
             // label still dims and shows the lock icon, so it reads as non-playable.
             Button {} label: { streamLabel(addon, stream, enabled: false) }
-                .buttonStyle(RowFocusStyle())
+                .buttonStyle(RowFocusStyle(source: true))
                 .contextMenu { sourceBackToTop }
         }
     }
@@ -5598,7 +5598,7 @@ struct CoreStreamList: View {
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                     if let desc = stream.description, !desc.isEmpty {
-                        Text(desc).font(.system(size: 18)).foregroundStyle(Theme.Palette.textSecondary)
+                        Text(desc).font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.Palette.textPrimary)
                             .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(desc)))
                             .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))

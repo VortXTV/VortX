@@ -100,6 +100,76 @@ enum ProfileGlassControlRenderingTests {
             }
         }
     }
+    // Deliver to our own offscreen panel only. A Button with clear padding
+    // can pass centre-only tests while clicks on its visible face fall through.
+    private static func checkMacPresses() {
+        final class Presses {
+            var watch = 0, play = 0, row = 0, download = 0
+            var counts: [Int] { [watch, play, row, download] }
+        }
+        let presses = Presses()
+        let tested = VStack(spacing: 0) {
+            Button { presses.watch += 1 } label: {
+                Label("Watch in 1080p", systemImage: "play.fill")
+            }
+            .buttonStyle(PrimaryActionStyle())
+            .frame(height: 80)
+            Button { presses.play += 1 } label: { Label("Play", systemImage: "play.fill") }
+                .buttonStyle(HeroPlayButtonStyle())
+                .frame(width: 400, height: 80)
+            HStack(spacing: 10) {
+                Button { presses.row += 1 } label: {
+                    HStack {
+                        Image(systemName: "play.circle.fill")
+                        Text("Source")
+                        Spacer()
+                    }.padding(20).frame(width: 340, height: 84)
+                }
+                .buttonStyle(iOSSourceRowFocusStyle(reduceTransparency: false, highContrast: false))
+                .contextMenu { Button("Options") {} }
+                Button { presses.download += 1 } label: {
+                    Image(systemName: "arrow.down.circle").frame(width: 50, height: 50).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }.frame(height: 100)
+        }
+        .frame(width: 440, height: 260)
+        .environmentObject(ThemeManager.shared)
+        let panel = NSPanel(contentRect: NSRect(x: -5000, y: -5000, width: 440, height: 260),
+                            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = NSHostingView(rootView: tested)
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.10))
+        let tests: [(Int?, [Int], [Int])] = [
+            (0, [145, 220, 295], [202, 220, 238]),
+            (1, [34, 170, 220, 265, 406], [122, 140, 158]),
+            (2, [33, 52, 160, 310, 347], [27, 50, 73]),
+            (3, [391, 401, 414], [50]),
+            (nil, [6, 365, 433], [50])
+        ]
+        var missed: [String] = []
+        for (target, xs, ys) in tests {
+            for x in xs {
+                for y in ys {
+                    var expected = presses.counts
+                    if let target { expected[target] += 1 }
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y),
+                            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                            windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                            clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+                        panel.sendEvent(event)
+                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.012))
+                    }
+                    if presses.counts != expected { missed.append("\(target ?? -1) at \(x),\(y)") }
+                }
+            }
+        }
+        print("Mac first presses \(presses.counts) missed \(missed)")
+        check(missed.isEmpty, "Wrong first press \(missed)")
+    }
     static func main() throws {
         _ = NSApplication.shared
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -113,6 +183,7 @@ enum ProfileGlassControlRenderingTests {
             check(source.contains(".safeAreaInset(edge: .bottom, spacing: 0) { bottomTabBarRow }"),
                   "shipping compact branch contains the intended inset")
         }
+        checkMacPresses()
         let foreground = NSColor(Theme.Palette.textPrimary).usingColorSpace(.sRGB)!
         for oled in [false, true] {
             ThemeManager.shared.oled = oled
@@ -129,9 +200,12 @@ enum ProfileGlassControlRenderingTests {
                         if reduced || contrast {
                             check(delta(a, b) < 0.025 && b.alphaComponent >= 0.98,
                                   "opaque \(option.id)/oled=\(oled)/active=\(active)/\(mode) ignores backdrop")
-                            let fg = luminance(foreground), bg = luminance(b)
+                            let fg = luminance(active ? NSColor(Theme.Palette.onAccent).usingColorSpace(.sRGB)! : foreground), bg = luminance(b)
                             check((max(fg, bg) + 0.05) / (min(fg, bg) + 0.05) >= 4.5,
                                   "accessible control ink in \(option.id)/\(mode)")
+                        } else if active {
+                            check((0.25...0.74).contains(delta(a, b)),
+                                  "selection has a clear profile fill and still transmits the scene in \(option.id): \(a), \(b)")
                         } else {
                             check(delta(a, b) > 2.30 && b.redComponent > 0.78,
                                   "glass keeps the scene visible in \(option.id)/active=\(active)")
@@ -140,6 +214,41 @@ enum ProfileGlassControlRenderingTests {
                 }
             }
         }
+        for option in ThemeManager.accents {
+            ThemeManager.shared.accentID = option.id
+            let sample: (Color) -> NSColor = { backdrop in
+                let view = ZStack {
+                    backdrop
+                    Color.clear.frame(width: 90, height: 44)
+                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: 14))
+                }.frame(width: 120, height: 66)
+                return rgb(render(view, width: 120, height: 66), 60, 33)
+            }
+            let a = sample(.black), b = sample(.white)
+            let accent = NSColor(Theme.Palette.accent).usingColorSpace(.sRGB)!
+            check(delta(a, accent) < 0.19 && delta(b, accent) < 0.19 && (0.08...0.29).contains(delta(a, b)),
+                  "prominent \(option.id) stays filled over both bright and dark backgrounds")
+        }
+        // Imported highlights may be white even when the validated accent needs white ink.
+        let importedBase = Color(.sRGB, white: 96.0 / 255, opacity: 1)
+        ThemeManager.shared.localAppearance = .init(
+            accent: importedBase, bright: .white, onAccent: .white, canvas: .black,
+            surface1: .black, surface2: .black, surface3: .black, hairline: .gray, focusRing: .white,
+            playerAccent: importedBase, oled: true, textScale: 1, isCurrent: { true })
+        for background in [Color.white, .black] {
+            let selected = render(face(active: true, reduced: false, contrast: false,
+                                       enabled: true, backdrop: background), width: 180, height: 110)
+            let primary = render(ZStack {
+                background
+                Color.clear.frame(width: 100, height: 48)
+                    .vortxGlassProminent(in: Capsule(), tint: Theme.Palette.accentBright)
+            }, width: 180, height: 110)
+            for panel in [selected, primary] {
+                check(1.05 / (luminance(rgb(panel, 90, 55)) + 0.05) >= 4.5,
+                      "imported accent must not put light ink on a white highlight")
+            }
+        }
+        ThemeManager.shared.localAppearance = nil
         for enabled in [true, false] {
             ThemeManager.shared.accentID = "ocean"
             let blue = render(face(active: true, reduced: false, contrast: false, enabled: enabled, backdrop: .white),
@@ -214,12 +323,13 @@ enum ProfileGlassControlRenderingTests {
         // Compare in ImageRenderer's output colour space, including its wide-gamut conversion.
         let reference = renderShell(ZStack {
             Color(.sRGB, red: 1, green: 0, blue: 1)
-            Theme.Palette.accent.opacity(0.1)
+            Theme.Palette.accent.opacity(0.24)
+            Color.black.opacity(0.38)
         })
         let expectedMenu = rgb(reference, 190, 815)
         let pill = rgb(bitmap, 190, 815)
         check(margin.alphaComponent >= 0.98 && delta(margin, pill) > 0.08 && delta(pill, expectedMenu) < 0.07,
-              "the pill shows the profile at 10% over magenta, sampled \(pill) expected \(expectedMenu)")
+              "the menu protects its 24% profile tint over magenta, sampled \(pill) expected \(expectedMenu)")
         check(inset.menuHeight > 0 && inset.reserved == inset.menuHeight && inset.viewport + inset.reserved == 844,
               "the compact screen reserves the measured navigation height")
         try bitmap.representation(using: .png, properties: [:])!

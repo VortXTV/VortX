@@ -147,6 +147,7 @@ struct GoogleCastPlaybackOverlay: View {
 
     private func promptLabel(_ title: LocalizedStringKey, active: Bool = false) -> some View {
         Text(title).font(.headline)
+            .foregroundStyle(active ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16).padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 44)

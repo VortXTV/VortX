@@ -4885,7 +4885,7 @@ struct iOSDetailView: View {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .semibold))
                     .frame(width: 38, height: 38)
-                    .vortxGlassDisc()
+                    .vortxGlassControl(in: Circle())
             }
             .buttonStyle(.plain)
             .padding(.trailing, 12)
@@ -5201,7 +5201,8 @@ struct iOSDetailView: View {
                     EmptyView()
                     #endif
                 }
-            )
+            ),
+            reservesActionSpace: !selectingEpisodes
         )
     }
 
@@ -5844,55 +5845,58 @@ struct CinemaEpisodeRailCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            artwork
+            artwork.opacity(isWatched ? 0.58 : 1)
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack(spacing: Theme.Space.xs) {
                     Text(coordinate).font(Theme.Typography.eyebrow).tracking(1.2)
-                        .foregroundStyle(Theme.Palette.accent)
+                        .foregroundStyle(Theme.Palette.accentBright)
                     Spacer(minLength: 0)
                     Text(status).font(Theme.Typography.eyebrow)
-                        .foregroundStyle(isWatched ? Theme.Palette.textTertiary : Theme.Palette.accent)
+                        .foregroundStyle(isWatched ? Color.white.opacity(0.86) : Theme.Palette.accentBright)
                         .lineLimit(1)
                     trailingStatus
                 }
                 Text(video.episodeTitle).font(Theme.Typography.cardTitle)
-                    .foregroundStyle(isWatched ? Theme.Palette.textTertiary : Theme.Palette.textPrimary)
+                    .foregroundStyle(isWatched ? Color.white.opacity(0.86) : Theme.Palette.textPrimary)
                     .lineLimit(2)
                 if let aired = video.released, aired.count >= 10 {
                     Text(String(aired.prefix(10))).font(Theme.Typography.label)
-                        .foregroundStyle(Theme.Palette.textTertiary)
+                        .foregroundStyle(Color.white.opacity(0.86))
                 }
                 if let runtimeLabel {
                     Label(runtimeLabel, systemImage: "clock")
-                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .font(Theme.Typography.label).foregroundStyle(Color.white.opacity(0.92))
                 }
                 if let qualityLabel {
                     Text(qualityLabel).font(Theme.Typography.label)
-                        .foregroundStyle(Theme.Palette.textTertiary).lineLimit(2)
+                        .foregroundStyle(Color.white.opacity(0.86)).lineLimit(2)
                 }
                 if spoilerHidden {
                     Label("Tap to reveal", systemImage: "eye.slash").font(Theme.Typography.label)
-                        .foregroundStyle(Theme.Palette.textTertiary).accessibilityLabel("Description hidden")
+                        .foregroundStyle(Color.white.opacity(0.86)).accessibilityLabel("Description hidden")
                 } else if let overview = video.overview, !overview.isEmpty {
-                    Text(overview).font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                    Text(overview).font(Theme.Typography.body).foregroundStyle(Color.white.opacity(0.92))
                         .lineLimit(4).fixedSize(horizontal: false, vertical: true)
                 }
                 Text(progress > 0.01 ? "Resume episode" : "Open sources")
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+                    .font(Theme.Typography.label).foregroundStyle(Color.white.opacity(0.86)).lineLimit(1)
             }
         }
         .padding(Theme.Space.md)
         .frame(width: cardWidth, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                .fill(Color.black.opacity(VortXGlass.episodeShade)).allowsHitTesting(false)
+        }
         .vortxGlassTintedSurface(
             in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
-            fillAlpha: VortXGlass.cardFillAlpha,
+            fillAlpha: VortXGlass.sourceTint,
             tint: Theme.Palette.accent,
             tintAlpha: VortXInlineGlassPolicy.tintAlpha(
                 reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased),
             shadow: .card,
             contained: true,
             forceOpaque: reduceTransparency || accessibilityContrast == .increased)
-        .opacity(isWatched ? 0.58 : 1)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(coordinate): \(video.episodeTitle)")
         .accessibilityValue([status, runtimeLabel, qualityLabel].compactMap { $0 }.joined(separator: ", "))
@@ -7996,19 +8000,15 @@ private struct iOSSourceRowFocusContent: View {
         #endif
         let label = configuration.label
             .environment(\.sourceBadgeHighlighted, active)
-            .vortxGlassTintedSurface(
+            .vortxSourceGlass(
                 in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
-                fillAlpha: active ? VortXGlass.rowFocusFillAlpha : VortXGlass.cardFillAlpha,
-                tint: Theme.Palette.accent,
-                tintAlpha: VortXInlineGlassPolicy.tintAlpha(
-                    reduceTransparency: reduceTransparency, highContrast: highContrast),
-                shadow: .flat,
-                contained: true,
                 forceOpaque: reduceTransparency || highContrast)
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.accent, lineWidth: active ? 3 : 0)
+                    .allowsHitTesting(false)
             )
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .scaleEffect(active && !reduceMotion ? 1.015 : (configuration.isPressed ? 0.99 : 1))
             .shadow(color: active ? Theme.Palette.accent.opacity(0.28) : .clear, radius: 22, y: 10)
             .animation(reduceMotion ? nil : Theme.Motion.focus, value: active)
@@ -8404,7 +8404,11 @@ struct iOSSourceList: View {
             }
             .frame(minHeight: 44)
             .padding(.horizontal, Theme.Space.md)
-            .background { Color.clear.vortxGlassChip(selected: sourceSearchFocused, tint: Theme.Palette.accent) }
+            .vortxSourceGlass(in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Theme.Palette.accent, lineWidth: sourceSearchFocused ? 2 : 0)
+                    .allowsHitTesting(false)
+            }
             Text("Sources · \(count) of \(streamCount) · Every word must match the add-on, release or format.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
@@ -8763,22 +8767,18 @@ struct iOSSourceList: View {
                     .font(Theme.Typography.eyebrow)
                     .lineLimit(1)
             }
-            .foregroundStyle(selected ? Theme.Palette.accent : Theme.Palette.textSecondary)
+            .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+            .vortxGlassInk(!selected)
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.sm)
             .frame(minWidth: 104, alignment: .leading)
-            .vortxGlassTintedSurface(
+            .vortxSourceGlass(
                 in: Capsule(style: .continuous),
-                fillAlpha: selected ? VortXGlass.rowFocusFillAlpha : VortXGlass.cardFillAlpha,
-                tint: Theme.Palette.accent,
-                tintAlpha: VortXInlineGlassPolicy.tintAlpha(
-                    reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased),
-                shadow: .flat,
-                contained: true,
-                forceOpaque: reduceTransparency || accessibilityContrast == .increased)
+                selected: selected, shadow: .disc, forceOpaque: reduceTransparency || accessibilityContrast == .increased)
             .overlay {
                 Capsule(style: .continuous)
                     .strokeBorder(selected ? Theme.Palette.accent : .clear, lineWidth: selected ? 1.5 : 0)
+                    .allowsHitTesting(false)
             }
         }
         .vortxCardButton(radius: 28)
@@ -8903,27 +8903,22 @@ struct iOSSourceList: View {
             HStack(spacing: Theme.Space.sm) {
                 Text(group.addon.uppercased())
                     .font(Theme.Typography.eyebrow).tracking(1.5)
-                    .foregroundStyle(Theme.Palette.accent)
+                    .foregroundStyle(.white)
                 Text("\(group.streams.count)")
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
+                    .font(Theme.Typography.label).foregroundStyle(.white)
                 Spacer(minLength: 0)
                 Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .foregroundStyle(.white)
             }
+            .vortxGlassInk()
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.sm)
             .frame(maxWidth: .infinity, alignment: .leading)
             // Glass the collapsible per-addon section header so the grouping reads as a deliberate
             // raised card, matching the settings-card language used across the app's chrome.
-            .vortxGlassTintedSurface(
+            .vortxSourceGlass(
                 in: RoundedRectangle(cornerRadius: Theme.Radius.card + 4, style: .continuous),
-                fillAlpha: VortXGlass.cardFillAlpha,
-                tint: Theme.Palette.accent,
-                tintAlpha: VortXInlineGlassPolicy.tintAlpha(
-                    reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased),
-                shadow: .flat,
-                contained: true,
                 forceOpaque: reduceTransparency || accessibilityContrast == .increased)
             .contentShape(Rectangle())
         }
@@ -9027,14 +9022,8 @@ struct iOSSourceList: View {
         } else {
             iOSStreamLabel(addon: addon, stream: stream, enabled: false, pinned: false,
                            debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
-                .vortxGlassTintedSurface(
+                .vortxSourceGlass(
                     in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
-                    fillAlpha: VortXGlass.cardFillAlpha,
-                    tint: Theme.Palette.accent,
-                    tintAlpha: VortXInlineGlassPolicy.tintAlpha(
-                        reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased),
-                    shadow: .flat,
-                    contained: true,
                     forceOpaque: reduceTransparency || accessibilityContrast == .increased)
         }
     }
@@ -9221,7 +9210,7 @@ struct iOSStreamLabel: View {
                 let showsFacts = compactLabels
                 #endif
                 if let swarm = facts.swarmDescription, !showsFacts || facts.seeders == nil {
-                    Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
                 }
                 if !compactLabels || stream.mediaServerSelectionID != nil {
                     let lines = SourcePresentationPolicy.text(
@@ -9232,7 +9221,7 @@ struct iOSStreamLabel: View {
                         Text(verbatim: line)
                             .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(line)))
                             .font(Theme.Typography.label)
-                            .foregroundStyle(Theme.Palette.textSecondary)
+                            .foregroundStyle(Theme.Palette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))

@@ -19,17 +19,17 @@ function assertCurrentPlayerGlass(player, glass) {
     for (const contract of [
         "@Environment(\\.accessibilityReduceTransparency)", "@Environment(\\.colorSchemeContrast)",
         "@Environment(\\.isEnabled)", "reduceTransparencyOverride ?? systemReduceTransparency",
-        "contrastOverride ?? systemContrast", ".vortxGlassInk()",
-        ".overlay { shape.strokeBorder(border,", ".contentShape(shape)",
+        "contrastOverride ?? systemContrast", ".vortxGlassInk(!selected)",
+        "shape.strokeBorder(border,", ".allowsHitTesting(false)", ".contentShape(shape)",
         "VortXPlayerChromePolicy.requiresContrast(", "reduceTransparency: reduceTransparency, highContrast: contrast == .increased",
         "glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false)",
         "if opaque {", "shape.fill(neutral)", "Color(.sRGB, white: 0.08, opacity: 1)",
         "isEnabled ? .white : .white.opacity",
-        "VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled)",
+        "VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled, tint: tint)",
         "shape.fill(.ultraThinMaterial).opacity(VortXGlass.frostOpacity)",
         "active && isEnabled ? Theme.Palette.playerGlassAccent : Color.white"
     ]) assert(surface.includes(contract), "current player surface contract: " + contract);
-    assert(!surface.includes("Theme.Palette.onAccent"), "playback glyphs remain white");
+    assert(surface.includes("selected ? Theme.Palette.onAccent : foreground"), "selected glyphs adapt to the filled face");
     assert(!surface.includes("return Theme.Palette.accent"), "transport cannot become a solid accent disc");
     assert(!surface.includes("shadow(color: Theme.Palette.accent"), "no accent-colored outer shadow");
     assert.doesNotMatch(surface, /controlVeilAlpha|controlTintAlpha|shape\.fill\(Theme\.Palette/);
@@ -47,7 +47,7 @@ function assertCurrentPlayerGlass(player, glass) {
     ]) assert(plate.includes(contract), "shared backplate contract: " + contract);
     const shared = section("private struct VortXGlassModifier", "private struct SolidRim", glass);
     assert(shared.includes("reduceTransparency: reduceTransparency || forceOpaque"));
-    const solid = section("if resolved == .solid", "} else {", shared);
+    const solid = section("if resolved == .solid", "SolidRim(shape:", shared);
     assert(solid.includes("shape.fill(VortXGlass.solidFace(opaqueTVFill))"));
     assert(!solid.includes("materialOpacity") && !solid.includes("VortXGlass.fill("));
     assert(shared.includes("shape.fill(.ultraThinMaterial).opacity(min(materialOpacity, VortXGlass.frostOpacity))"));
@@ -269,7 +269,7 @@ test("glass contracts reject missing accessibility, shaped glass, ink protection
         ["increased contrast", source.replaceAll("highContrast: contrast == .increased", "highContrast: false"), glassSource],
         ["disabled controls", source.replace("active && isEnabled ? Theme.Palette.playerGlassAccent", "active ? Theme.Palette.playerGlassAccent"), glassSource],
         ["shape", source.replace("VortXGlass.liquidGlass(Color.clear, in: shape", "VortXGlass.liquidGlass(Color.clear, in: Rectangle()"), glassSource],
-        ["ink protection", source.replaceAll(".vortxGlassInk()", ""), glassSource],
+        ["ink protection", source.replaceAll(".vortxGlassInk(!selected)", ""), glassSource],
         ["opaque shared face", source, glassSource.replace("forceOpaque: requiresContrast", "forceOpaque: false")],
         ["opaque material opacity", source, glassSource.replace("shape.fill(VortXGlass.solidFace(opaqueTVFill))",
             "shape.fill(VortXGlass.solidFace(opaqueTVFill)).opacity(materialOpacity)")],

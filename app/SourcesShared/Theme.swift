@@ -259,10 +259,9 @@ private struct PrimaryActionContent: View {
             VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
         let label = configuration.label
             .font(font ?? Theme.Typography.label)
-            .foregroundStyle(deviceTier == .solid ? Theme.Palette.onAccent : .white)
+            .foregroundStyle(Theme.Palette.onAccent)
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.md)
-            // The transparent primary face takes its accent on the rim.
             .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
                                  tint: active ? Theme.Palette.accentBright : Theme.Palette.accent)
             .overlay {
@@ -286,13 +285,15 @@ private struct PrimaryActionContent: View {
 
 /// List row (stream, episode, addon): a surface card that brightens and gains an ember ring on focus.
 struct RowFocusStyle: ButtonStyle {
+    var source = false
     func makeBody(configuration: Configuration) -> some View {
-        RowFocusContent(configuration: configuration)
+        RowFocusContent(configuration: configuration, source: source)
     }
 }
 
 private struct RowFocusContent: View {
     let configuration: ButtonStyleConfiguration
+    let source: Bool
     @Environment(\.isFocused) private var focused
     @ReducedMotion private var reduceMotion
     @EnvironmentObject private var theme: ThemeManager   // observe so a theme change repaints this style
@@ -316,7 +317,8 @@ private struct RowFocusContent: View {
             // only where VortX owns the shadow). `focused` lifts the fill alpha for the same brighten the
             // old surface1 -> surface2 step gave; the `flat` shadow inside means it never fights the lift
             // shadow here.
-            .vortxGlassRow(focused: active)
+            .vortxGlassRow(focused: active, source: source)
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.accent, lineWidth: active ? 3 : 0)
@@ -368,17 +370,24 @@ struct CircleIconDisc: View {
     let diameter: CGFloat
     let tint: Color
     var body: some View {
-        Image(systemName: systemName)
-            .font(.system(size: diameter * 0.42, weight: .semibold))
+        let back = systemName == "chevron.left" || systemName == "chevron.backward"
+        let image = Image(systemName: systemName)
+            .font(.system(size: diameter * 0.42, weight: back ? .bold : .semibold))
             .foregroundStyle(tint)
             .frame(width: diameter, height: diameter)
             // Floating chrome over the hero art on the shared DISC glass primitive: warm fill at
             // discFillAlpha + top highlight + tight `.disc` shadow, with a shape-clipped material blur on
             // every OS (never Apple `glassEffect`, whose un-clipped bloom halos a tight disc), and an opaque
             // warm fallback under Reduce Transparency. The extra hairline and hit shape ride on top.
-            .vortxGlassDisc(in: Circle())
-            .overlay(Circle().strokeBorder(Theme.Palette.textPrimary.opacity(0.10), lineWidth: 1))
-            .contentShape(Circle())
+        Group {
+            if back {
+                image.vortxGlassInk().vortxNavigationGlass(in: Circle(), shadow: .disc)
+            } else {
+                image.vortxGlassDisc(in: Circle())
+            }
+        }
+        .overlay(Circle().strokeBorder(Theme.Palette.textPrimary.opacity(0.10), lineWidth: 1).allowsHitTesting(false))
+        .contentShape(Circle())
     }
 }
 
@@ -445,7 +454,7 @@ struct HeroPlayButtonStyle: ButtonStyle {
                 VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
             let label = configuration.label
                 .font(Theme.Typography.cardTitle.weight(.bold))
-                .foregroundStyle(deviceTier == .solid ? Theme.Palette.onAccent : .white)
+                .foregroundStyle(Theme.Palette.onAccent)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Space.md)
                 // Preserve label contrast independently of the selected profile accent.

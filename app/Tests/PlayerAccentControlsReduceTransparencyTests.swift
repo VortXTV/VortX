@@ -135,17 +135,20 @@ private enum PlayerAccentControlsReduceTransparencyTests {
             let normalActiveProminentBright = pixel(render(AccentProbe(reduceTransparency: false,
                                                                        disabled: false, active: true,
                                                                        prominent: true, backdrop: .white)))
-            // The blank centre tracks the video. Darken the pixels immediately next to
-            // the glyph instead of using an opaque, full-button contrast plate.
-            for value in [normalOffBright, normalActiveBright,
-                          normalProminentBright, normalActiveProminentBright] {
-                precondition(near(value.red, 0.90 + 0.10 * CGFloat(accent.base.0), tolerance: 0.035)
-                          && near(value.green, 0.90 + 0.10 * CGFloat(accent.base.1), tolerance: 0.035)
-                          && near(value.blue, 0.90 + 0.10 * CGFloat(accent.base.2), tolerance: 0.035),
-                             "one ten percent profile accent (\(accent.id), \(value))")
+            // Check the composited centre separately from the glyph, rim and drop shadow.
+            for (value, color, alpha) in [(normalOffBright, accent.base, 0.22),
+                                          (normalProminentBright, accent.base, 0.22),
+                                          (normalActiveBright, accent.bright, 0.84),
+                                          (normalActiveProminentBright, accent.bright, 0.84)] {
+                func channel(_ x: Double) -> CGFloat { CGFloat(1 - alpha + alpha * x) }
+                precondition(near(value.red, channel(color.0), tolerance: 0.035)
+                          && near(value.green, channel(color.1), tolerance: 0.035)
+                          && near(value.blue, channel(color.2), tolerance: 0.035),
+                             "single profile face (\(accent.id), \(value), \(alpha))")
             }
-            precondition(distance(normalOffDark, normalOffBright) > 2.0)
-            precondition(distance(normalOffDark, normalActiveDark) < 0.025)
+            precondition(distance(normalOffDark, normalOffBright) > 1.75)
+            precondition(distance(normalOffDark, normalActiveDark) > 0.22)
+            precondition(distance(normalActiveDark, normalActiveBright) < 0.66)
             let brightGlyph = render(AccentProbe(reduceTransparency: false, disabled: false,
                                                   glyph: true, backdrop: .white))
             assertWhiteGlyph(pixel(brightGlyph), label: "glass glyph (\(accent.id))")

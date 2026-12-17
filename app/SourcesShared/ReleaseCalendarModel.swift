@@ -832,7 +832,8 @@ struct UpcomingView: View {
                         Button { day = date } label: {
                             VStack(spacing: 2) {
                                 Text(date, format: .dateTime.day()).lineLimit(1)
-                                Circle().fill(Theme.Palette.accent).frame(width: 6, height: 6)
+                                    .foregroundStyle(chosen ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+                                Circle().fill(chosen ? Theme.Palette.onAccent : Theme.Palette.accent).frame(width: 6, height: 6)
                                     .opacity(days.contains(date) ? 1 : 0)
                             }
                             .frame(maxWidth: .infinity, minHeight: 44)

@@ -71,8 +71,8 @@ struct VortXPlayerBackdrop: View {
     }
 }
 
-/// Desktop's additional rounded bottom container. Geometry, edge light and shadow remain owned by
-/// the existing layout; accessibility and Effects-off keep a fully opaque face.
+/// Only the explicit contrast fallback groups the timeline and controls on a solid panel.
+/// Transparent playback keeps independent button faces and the original layout insets.
 private struct VortXPlayerBottomBackplateModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -82,14 +82,18 @@ private struct VortXPlayerBottomBackplateModifier: ViewModifier {
         let requiresContrast = VortXPlayerChromePolicy.requiresContrast(
             reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
             glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false))
-        content.modifier(VortXGlassModifier(
-            shape: RoundedRectangle(cornerRadius: 22, style: .continuous),
-            fillAlpha: VortXPlayerChromePolicy.backplateFillAlpha(requiresContrast: requiresContrast),
-            highlightTop: 0.14, shadow: .bar,
-            forceOpaque: requiresContrast,
-            materialOpacity: VortXPlayerChromePolicy.backplateMaterialOpacity(requiresContrast: requiresContrast),
-            role: .panel,
-            tone: .scrim))
+        if requiresContrast {
+            content.modifier(VortXGlassModifier(
+                shape: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                fillAlpha: VortXPlayerChromePolicy.backplateFillAlpha(requiresContrast: requiresContrast),
+                highlightTop: 0.14, shadow: .bar,
+                forceOpaque: requiresContrast,
+                materialOpacity: VortXPlayerChromePolicy.backplateMaterialOpacity(requiresContrast: requiresContrast),
+                role: .panel,
+                tone: .scrim))
+        } else {
+            content
+        }
     }
 }
 
@@ -127,6 +131,13 @@ private struct VortXPlayerTimeLabelProtectionModifier: ViewModifier {
 /// One layer of the current profile’s accent. Party chat needs extra contrast for reading.
 enum VortXGlass {
     static let normalTint = 0.10
+    static let navigationTint = 0.24
+    static let sourceTint = 0.24
+    static let playerControlTint = 0.22
+    static let episodeShade = 0.64
+    static let seekRemaining = 0.52
+    static let seekBuffered = 0.78
+    static let seekSegment = 0.90
     static let partyChatTint = 0.65
     static let partyChatControlTint = 0.80
     // The field or button sits on the chat panel, even when chat is inside the room.
@@ -149,9 +160,9 @@ enum VortXGlass {
     static let badgeFillAlpha = normalTint
     static let fieldFillAlpha = normalTint
     static let discFillAlpha = normalTint
-    static let prominentTintAlpha = normalTint
-    static let chipSelectedAlpha = normalTint
-    static let activeTintAlpha = normalTint
+    static let prominentTintAlpha = 0.94
+    static let chipSelectedAlpha = 0.84
+    static let activeTintAlpha = chipSelectedAlpha
     static let liquidTintGlyph = normalTint
     static let liquidTintPrimary = normalTint
     static let liquidTintSecondary = normalTint
@@ -220,6 +231,13 @@ enum VortXGlass {
     /// shorthand); a warn / amber or destructive tint can be passed so one active-state path serves every
     /// meaning without hardcoding the accent.
     static func activeTint(_ tint: Color) -> Color { tint.opacity(activeTintAlpha) }
+
+    @MainActor static func selectedFace(_ tint: Color) -> Color {
+        guard tint == Theme.Palette.accent else { return activeTint(tint) }
+        // Imported themes validate their ink against the base colour only. The highlight
+        // can be an unrelated colour and must never sit beneath that text.
+        return ThemeManager.shared.imported == nil ? activeTint(Theme.Palette.accentBright) : tint
+    }
     @MainActor static func activeTint() -> Color { activeTint(Theme.Palette.accent) }
 
     // MARK: Shadow presets (soft drop shadow under a raised element)
@@ -794,7 +812,11 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     var cap: VortXGlassTier = .liquid
     var partyChat: Bool = false
     @ObservedObject private var theme = ThemeManager.shared
-    private var chatTint: Color? { partyChat ? Theme.Palette.accent.opacity(VortXGlass.partyChatTint) : nil }
+    var faceTint: Color? = nil
+    var selectedFace = false
+    private var surfaceTint: Color? {
+        partyChat ? Theme.Palette.accent.opacity(VortXGlass.partyChatTint) : faceTint
+    }
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @GlassDeviceTier private var deviceTier
 
@@ -812,13 +834,17 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
         return content.environment(\.hasGlassAncestor, resolved != .solid).background {
             if resolved == .solid {
                 ZStack {
-                    shape.fill(VortXGlass.solidFace(opaqueTVFill))
+                    if selectedFace, let faceTint {
+                        shape.fill(Theme.Palette.surface1).overlay { shape.fill(faceTint) }
+                    } else {
+                        shape.fill(VortXGlass.solidFace(opaqueTVFill))
+                    }
                     SolidRim(shape: shape, top: highlightTop)
                 }
             } else {
                 face(resolved)
                     .background {
-                        if !nested && shadow.radius > 0 {
+                        if (!nested || role == .chrome || role == .primaryAction) && shadow.radius > 0 {
                             // A soft shadow from the perimeter leaves the video clear at the centre.
                             let lift = shape.strokeBorder(shadow.color, lineWidth: min(3, shadow.radius * 0.25))
                                 .blur(radius: min(10, shadow.radius * 0.5))
@@ -851,6 +877,8 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
                 shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyChatTint))
             } else if onPartyChat && role == .chrome {
                 shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyControlTint))
+            } else if let faceTint {
+                shape.fill(faceTint)
             } else {
                 Color.clear
             }
@@ -862,13 +890,13 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     @ViewBuilder private func material(_ tier: VortXGlassTier) -> some View {
         switch tier {
         case .liquid:
-            VortXGlass.liquidGlass(Color.clear, in: shape, interactive: interactive, tint: chatTint)
+            VortXGlass.liquidGlass(Color.clear, in: shape, interactive: interactive, tint: surfaceTint)
         case .frost:
             shape.fill(.ultraThinMaterial).opacity(min(materialOpacity, VortXGlass.frostOpacity))
-                .overlay { shape.fill(chatTint ?? VortXGlass.fill(min(fillAlpha, VortXGlass.normalTint), tone: tone)) }
+                .overlay { shape.fill(surfaceTint ?? VortXGlass.fill(min(fillAlpha, VortXGlass.normalTint), tone: tone)) }
         case .tint:
             let face = VortXGlass.tintFill(fillAlpha, tone: tone, role: role, ink: ink)
-            shape.fill(chatTint ?? VortXGlass.fill(face.alpha, tone: face.tone))
+            shape.fill(surfaceTint ?? VortXGlass.fill(face.alpha, tone: face.tone))
         case .solid:
             EmptyView()
         }
@@ -890,20 +918,25 @@ private struct SolidRim<S: InsettableShape>: View {
     }
 }
 
-/// The accessible solid action keeps on-accent ink. On glass only the rim takes the accent.
+/// The action uses its profile colour in every tier, with a solid fill for accessibility.
 private struct VortXGlassProminentModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let tint: Color
     @GlassDeviceTier private var deviceTier
 
     @ViewBuilder func body(content: Content) -> some View {
-        if deviceTier == .solid {
-            content.background { shape.fill(tint).overlay { SolidRim(shape: shape, top: 0.18) } }
+        let imported = ThemeManager.shared.imported != nil
+        if deviceTier == .solid || imported {
+            content.background {
+                shape.fill(imported ? Theme.Palette.accent : tint).overlay { SolidRim(shape: shape, top: 0.18) }
+                    .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
+                    .allowsHitTesting(false)
+            }
         } else {
-            content.vortxGlassInk()
+            content
                 .modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.prominentTintAlpha,
                                              highlightTop: 0.18, shadow: .disc, role: .primaryAction,
-                                             interactive: true))
+                                             interactive: true, faceTint: tint.opacity(VortXGlass.prominentTintAlpha)))
                 .overlay { shape.strokeBorder(tint, lineWidth: 1.5).allowsHitTesting(false) }
         }
     }
@@ -1030,14 +1063,19 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
     var cap: VortXGlassTier = .liquid
     let active: Bool
     let shadow: VortXGlass.Shadow
+    var idleTint: Double? = nil
     @ObservedObject private var theme = ThemeManager.shared
     @Environment(\.isEnabled) private var enabled
 
     func body(content: Content) -> some View {
-        content.vortxGlassInk()
-            .modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.controlLiquidTintAlpha,
+        let selection = tint ?? Theme.Palette.accent
+        return content.vortxGlassInk(!active)
+            .modifier(VortXGlassModifier(shape: shape, fillAlpha: active ? VortXGlass.chipSelectedAlpha : VortXGlass.controlLiquidTintAlpha,
                                          highlightTop: 0.18, shadow: shadow, role: .chrome,
-                                         interactive: enabled, cap: cap))
+                                         interactive: enabled, cap: cap,
+                                         faceTint: active ? VortXGlass.selectedFace(selection)
+                                                          : idleTint.map { Theme.Palette.accent.opacity($0) },
+                                         selectedFace: active))
             .overlay {
                 if active {
                     shape.strokeBorder(tint ?? Theme.Palette.accent, lineWidth: 2)
@@ -1050,14 +1088,44 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
 
 extension View {
     /// Protect the ink locally over bright footage without an opaque label plate.
-    func vortxGlassInk() -> some View {
-        shadow(color: .black.opacity(VortXGlass.inkShadowAlpha), radius: 1)
-            .shadow(color: .black.opacity(0.70), radius: 2, y: 1)
+    func vortxGlassInk(_ enabled: Bool = true) -> some View {
+        shadow(color: .black.opacity(enabled ? VortXGlass.inkShadowAlpha : 0), radius: 1)
+            .shadow(color: .black.opacity(enabled ? 0.70 : 0), radius: 2, y: 1)
+    }
+
+    /// Extra protection only in the bounds of floating controls that cross bright artwork.
+    func vortxNavigationGlass<S: InsettableShape>(in shape: S, shadow: VortXGlass.Shadow = .bar) -> some View {
+        background { shape.fill(Color.black.opacity(0.38)).allowsHitTesting(false) }
+            .modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.navigationTint,
+                                         highlightTop: 0.18, shadow: shadow, role: .chrome,
+                                         faceTint: Theme.Palette.accent.opacity(VortXGlass.navigationTint)))
+    }
+
+    /// Give the countdown and title their own frosted face over bright credit sequences.
+    func vortxUpNextPanel(radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background { shape.fill(Color.black.opacity(0.54)).allowsHitTesting(false) }
+            .modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.navigationTint,
+                                         highlightTop: 0.18, shadow: .card, role: .panel,
+                                         faceTint: Theme.Palette.accent.opacity(VortXGlass.navigationTint)))
+    }
+
+    /// Source lists can include hundreds of rows. Keep the frosted edge and profile colour
+    /// without scheduling an interactive material or a drop shadow for every result.
+    func vortxSourceGlass<S: InsettableShape>(in shape: S, selected: Bool = false,
+                                             shadow: VortXGlass.Shadow = .flat, forceOpaque: Bool = false) -> some View {
+        modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.sourceTint,
+                                    highlightTop: 0.18, shadow: shadow, hugsTightly: true,
+                                    forceOpaque: forceOpaque, role: .content,
+                                    faceTint: selected ? VortXGlass.selectedFace(Theme.Palette.accent)
+                                                       : Theme.Palette.accent.opacity(VortXGlass.sourceTint),
+                                    selectedFace: selected))
+            .contentShape(shape)
     }
 
     func vortxGlassControl<S: InsettableShape>(in shape: S, active: Bool = false,
-                                              shadow: VortXGlass.Shadow = .disc) -> some View {
-        modifier(VortXGlassControlModifier(shape: shape, active: active, shadow: shadow))
+                                              shadow: VortXGlass.Shadow = .disc, idleTint: Double? = nil) -> some View {
+        modifier(VortXGlassControlModifier(shape: shape, active: active, shadow: shadow, idleTint: idleTint))
     }
     /// Cinema Glass's broad media and library surfaces. This stays separate from the compact row preset:
     /// cards are intentionally a little more raised and use the shared rounded Cinema radius, while still
@@ -1073,7 +1141,7 @@ extension View {
     /// `vortxGlassActive` / `activeFill`: Settings rows and Library doorway cards are ambient surfaces, not
     /// selected controls, so they get a restrained tint with the normal glass edge and no accent glow.
     /// Inline rows, compact controls and Cinema cards share the same clear face.
-    /// Only the rim takes a profile tint.
+    /// A stronger requested face uses the existing material layer, keeping one colour pass.
     func vortxGlassTintedSurface<S: InsettableShape>(
         in shape: S,
         fillAlpha: Double = VortXGlass.cardFillAlpha,
@@ -1096,7 +1164,8 @@ extension View {
             forceOpaque: forceOpaque,
             materialOpacity: contained ? 0.55 : 1,
             role: .content,
-            tone: tone
+            tone: tone,
+            faceTint: fillAlpha > VortXGlass.normalTint ? tint.opacity(fillAlpha) : nil
         ))
     }
 
@@ -1120,13 +1189,20 @@ extension View {
                                     role: role, tone: tone))
     }
 
-    /// Selected chrome keeps its clear face and gains a distinct edge.
+    /// Selection stays visible independently of hover and keyboard focus.
     @ViewBuilder func vortxGlassActive<S: InsettableShape>(
         _ active: Bool,
         tint: Color = Theme.Palette.accent,
         in shape: S
     ) -> some View {
-        overlay { if active { shape.strokeBorder(tint, lineWidth: 2).allowsHitTesting(false) } }
+        background {
+            if active {
+                shape.fill(VortXGlass.selectedFace(tint))
+                    .shadow(color: .black.opacity(0.32), radius: 4, y: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+            .overlay { if active { shape.strokeBorder(tint, lineWidth: 1.5).allowsHitTesting(false) } }
     }
 
     /// Reuse the same face as the source menus. Keep custom selection colors and draw one rim.
@@ -1139,14 +1215,15 @@ extension View {
     /// scale (RowFocusStyle applies those on top). `focused` lifts the fill alpha so the row brightens on
     /// focus the way the old surface1 -> surface2 step did. Uses a `flat` (near-zero) shadow because
     /// RowFocusStyle owns the focus lift shadow, so the two never fight.
-    func vortxGlassRow(focused: Bool) -> some View {
+    func vortxGlassRow(focused: Bool, source: Bool = false) -> some View {
         modifier(VortXGlassModifier(
             shape: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
             fillAlpha: focused ? VortXGlass.rowFocusFillAlpha : VortXGlass.cardFillAlpha,
             highlightTop: 0.14,
             shadow: .flat,
             opaqueTVFill: focused ? Theme.Palette.surface2 : Theme.Palette.surface1,
-            role: .content
+            role: .content,
+            faceTint: source ? Theme.Palette.accent.opacity(VortXGlass.sourceTint) : nil
         ))
     }
 
@@ -1200,9 +1277,10 @@ extension View {
         modifier(VortXGlassStripModifier(edge: edge, fillAlpha: VortXGlass.barFillAlpha))
     }
 
-    /// Primary actions carry the profile accent in their outline.
+    /// A filled action with the same hit region as its visible face.
     func vortxGlassProminent<S: InsettableShape>(in shape: S, tint: Color = Theme.Palette.accent) -> some View {
         modifier(VortXGlassProminentModifier(shape: shape, tint: tint))
+            .contentShape(shape)
     }
 
     /// The settings-card composite: profile-tinted card glass with the settings padding + radius defaults, so a

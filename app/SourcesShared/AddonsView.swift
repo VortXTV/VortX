@@ -101,7 +101,7 @@ private struct AddonSurfaceModifier: ViewModifier {
         let radius = wide ? Theme.Radius.card + 4 : Theme.Radius.card
         content.vortxGlassTintedSurface(
             in: RoundedRectangle(cornerRadius: radius, style: .continuous),
-            fillAlpha: VortXGlass.cardFillAlpha,
+            fillAlpha: VortXGlass.sourceTint,
             tint: Theme.Palette.accent,
             tintAlpha: VortXInlineGlassPolicy.tintAlpha(
                 reduceTransparency: reduceTransparency, highContrast: contrast == .increased),

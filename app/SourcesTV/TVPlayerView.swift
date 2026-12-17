@@ -4158,19 +4158,19 @@ struct TVPlayerView: View {
                 // Track + played fill in the viewer's chosen seek-bar style (classic/wave/heartbeat/…).
                 // Only the visual swaps; the knob, chapter ticks, and scrub logic below are unchanged.
                 SeekBarTrack(style: SeekBarStyle.current, progress: frac,
-                             accent: Theme.Palette.accent,
-                             track: Theme.Palette.textPrimary.opacity(0.22),
+                             accent: Theme.Palette.accentBright,
+                             track: Theme.Palette.textPrimary.opacity(VortXGlass.seekRemaining),
                              buffered: duration > 0 ? min(1, max(0, bufferedTime / duration)) : 0,
                              animated: showInfo && !showOptions && !loadFailed
                                  && !isPaused && !scrubbing && !accessibilityReduceMotion)
                     .frame(width: w, height: focused ? 24 : 16)
                 // Chapter boundary ticks along the bar (decorative; the knob still reads over them).
                 ForEach(chapterFractions, id: \.self) { f in
-                    Capsule().fill(.white.opacity(0.5)).frame(width: 2, height: barH).offset(x: w * f)
+                    Capsule().fill(.white.opacity(0.88)).frame(width: 2, height: barH).offset(x: w * f)
                 }
-                Circle().fill(Theme.Palette.accent).frame(width: knob, height: knob)
-                    .overlay(Circle().stroke(Theme.Palette.canvas, lineWidth: focused ? 3 : 0))
-                    .shadow(color: Theme.Palette.accent.opacity(0.6), radius: focused ? 10 : 6)
+                Circle().fill(Color.white).frame(width: knob, height: knob)
+                    .overlay(Circle().strokeBorder(Theme.Palette.accentBright, lineWidth: focused ? 4 : 2))
+                    .shadow(color: .black.opacity(0.52), radius: focused ? 5 : 3, y: 2)
                     .offset(x: max(0, w * frac - knob / 2))
             }
             .frame(maxHeight: .infinity, alignment: .center)
@@ -4215,8 +4215,8 @@ struct TVPlayerView: View {
         let d: CGFloat = big ? 92 : 64
         return Image(systemName: icon)
             .font(.system(size: big ? 38 : 26, weight: .semibold))
-            .foregroundStyle(.white)
-            .vortxGlassInk()
+            .foregroundStyle(sel ? Theme.Palette.onAccent : .white)
+            .vortxGlassInk(!sel)
             .frame(width: d, height: d)
             .background { ctrlButtonBackground(sel) }
             .scaleEffect(accessibilityReduceMotion ? 1.0 : (sel ? 1.12 : 1.0))
@@ -4225,8 +4225,7 @@ struct TVPlayerView: View {
 
     @ViewBuilder private func ctrlButtonBackground(_ selected: Bool) -> some View {
         Color.clear
-            .vortxGlass(in: Circle(), fillAlpha: VortXGlass.discFillAlpha, shadow: .disc, role: .chrome)
-            .vortxGlassActive(selected, tint: Theme.Palette.playerGlassAccent, in: Circle())
+            .vortxGlassControl(in: Circle(), active: selected, idleTint: VortXGlass.playerControlTint)
     }
 
     // MARK: - Options panel (audio / subtitles / episodes), driven by optionRow
@@ -6697,19 +6696,19 @@ struct TVPlayerView: View {
                                     HStack {
                                         if let badges = row.sourceBadges, badges.palette != nil {
                                             badges.line
-                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.textPrimary)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
                                                 .environment(\.sourceBadgeHighlighted, i == optionRow)
                                         } else {
                                             Text(row.label).lineLimit(1)
-                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.textPrimary)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
                                         }
                                         Spacer()
                                         if row.isSelected {
                                             Image(systemName: "checkmark")
-                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.accent)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.accent)
                                         } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
                                             Text(row.detail)
-                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.textSecondary)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
                                         }
                                     }
                                     .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
@@ -11946,6 +11945,7 @@ struct TVPlayerView: View {
         let interactionEpoch = autoSkipCountdown.epoch
         let interactionSource = sourceSwitchGeneration
         let interactionEpisode = episodeSwitchGeneration
+        let cancelFocused = skipPillFocusedCancel && autoSkipRemaining(for: segment) != nil
         return VStack {
             Spacer()
             HStack {
@@ -11961,7 +11961,7 @@ struct TVPlayerView: View {
                         skipTo(latest)
                     } label: {
                         HStack(spacing: Theme.Space.sm) {
-                            Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
+                            Image(systemName: "forward.fill")
                             if let remaining = autoSkipRemaining(for: segment) {
                                 Text(segment.countdownLabel(remaining: remaining))
                                     .fontWeight(.semibold).monospacedDigit()
@@ -11971,15 +11971,15 @@ struct TVPlayerView: View {
                         }
                         .padding(.leading, Theme.Space.xl).padding(.vertical, Theme.Space.md)
                         .padding(.trailing, Theme.Space.sm)
-                        // Glass ember skip pill (mockup .skippill): warm glass with an ember hairline and ember
-                        // glyph, upgrading to Liquid Glass on tvOS 26. Ink label, ember icon.
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
-                                    fillAlpha: VortXGlass.barFillAlpha, shadow: .pill)
+                        .foregroundStyle(Theme.Palette.onAccent)
+                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                                .strokeBorder(Theme.Palette.accent.opacity(0.5), lineWidth: 1)
+                                .strokeBorder(.white, lineWidth: cancelFocused ? 0 : 3)
+                                .allowsHitTesting(false)
                         }
+                        .scaleEffect(cancelFocused || accessibilityReduceMotion ? 1 : 1.04)
+                        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                     }
                     .vortxSelfFocusButton()
                     .accessibilityLabel(segment.skipNowLabel)
@@ -11995,15 +11995,16 @@ struct TVPlayerView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(Theme.Palette.textPrimary)
+                                .foregroundStyle(cancelFocused ? Theme.Palette.onAccent : .white)
                                 .frame(width: 44, height: 44)
-                                .contentShape(Circle())
+                                .vortxGlassControl(in: Circle(), active: cancelFocused, idleTint: VortXGlass.playerControlTint)
+                                .background { Circle().fill(.black.opacity(0.48)).allowsHitTesting(false) }
                                 .overlay {
-                                    Circle().stroke(
-                                        Theme.Palette.accent,
-                                        lineWidth: skipPillFocusedCancel ? 2 : 0
-                                    )
+                                    Circle().strokeBorder(.white, lineWidth: cancelFocused ? 3 : 0)
+                                        .allowsHitTesting(false)
                                 }
+                                .scaleEffect(cancelFocused && !accessibilityReduceMotion ? 1.12 : 1)
+                                .contentShape(Circle())
                         }
                         .vortxSelfFocusButton()
                         .accessibilityLabel(segment.cancelLabel)
@@ -12027,7 +12028,7 @@ struct TVPlayerView: View {
                 HStack(spacing: 28) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("UP NEXT").font(.caption.weight(.bold)).tracking(2)
-                            .foregroundStyle(Theme.Palette.textTertiary)
+                            .foregroundStyle(.white)
                         if let label = nextEpisodeLabel {
                             Text(label).font(.title3.weight(.semibold))
                                 .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
@@ -12035,9 +12036,9 @@ struct TVPlayerView: View {
                         if let segment = currentSkip, segment.kind == .credits,
                            let remaining = autoSkipRemaining(for: segment) {
                             Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
-                                .font(.callout).foregroundStyle(Theme.Palette.textSecondary)
+                                .font(.callout).foregroundStyle(.white.opacity(0.94))
                         } else if let r = upNextRemaining {
-                            Text("Playing in \(String(r))s").font(.callout).foregroundStyle(Theme.Palette.textSecondary)
+                            Text("Playing in \(String(r))s").font(.callout).foregroundStyle(.white.opacity(0.94))
                         }
                     }
                     upNextButton("Play Now", systemImage: "play.fill", highlighted: !upNextWantsCredits)
@@ -12045,9 +12046,7 @@ struct TVPlayerView: View {
                 }
                 .padding(.horizontal, 32).padding(.vertical, 22)
                 .frame(maxWidth: 820, alignment: .leading)
-                // Floating Up Next card on the warm card glass, matching the iOS end-of-episode card.
-                .vortxGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous),
-                            fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
+                .vortxUpNextPanel(radius: 20)
                 .padding(Theme.Space.screenEdge * 1.5)
             }
         }
@@ -12069,12 +12068,9 @@ struct TVPlayerView: View {
             Text(title).lineLimit(1)
         }
         .font(.headline.weight(.semibold))
-        .foregroundStyle(highlighted ? .white : Theme.Palette.textPrimary)
+        .foregroundStyle(highlighted ? Theme.Palette.onAccent : .white)
         .padding(.horizontal, horizontalPadding).padding(.vertical, verticalPadding)
-        // Highlighted (Play Now / focused) stays a prominent solid-ember pill for 10-foot legibility;
-        // the idle pill (Watch Credits) rides the warm glass. The opaque accent layer sits above the
-        // glass so, when highlighted, it reads as solid ember rather than tinted glass.
-        .vortxGlassControl(in: Capsule(), active: highlighted)
+        .vortxGlassControl(in: Capsule(), active: highlighted, idleTint: 0.42)
         .scaleEffect(accessibilityReduceMotion ? 1.0 : (highlighted ? 1.06 : 1.0))
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -16913,9 +16909,9 @@ private struct TVPlayerTimeLabel: View {
                 // The selected label wears the same solid accent pill as a selected transport disc, the 10-foot
                 // focus mark; at rest it keeps the time label protection over bright pictures.
                 Text(label.text).font(.callout.monospacedDigit())
-                    .foregroundStyle(.white)
+                    .foregroundStyle(focused ? Theme.Palette.onAccent : .white)
                     .padding(.horizontal, focused ? 14 : 0).padding(.vertical, focused ? 4 : 0)
-                    .vortxGlassActive(focused, tint: Theme.Palette.playerGlassAccent, in: Capsule())
+                    .vortxGlassActive(focused, in: Capsule())
                     .vortxPlayerTimeLabelProtection()
                     .scaleEffect(reduceMotion || !focused ? 1 : 1.08, anchor: .trailing)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)

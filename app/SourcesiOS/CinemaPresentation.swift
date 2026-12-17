@@ -335,6 +335,7 @@ struct CinemaQuickView: View {
                         .font(.system(size: 17, weight: .semibold))
                 }
             }
+            .foregroundStyle(isWatchlisted ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
             .frame(width: 46, height: 46)
         }
         .buttonStyle(.plain)

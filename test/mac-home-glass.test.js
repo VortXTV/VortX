@@ -37,7 +37,9 @@ test("Mac Home modes share the floating navigation and leave the scroll view und
 test("Mac navigation and actions use the app glass gate", () => {
     const actions = between(root, "private var browseActions:", "private func homeModeButton(");
     const nav = between(root, "private var horizontalTabBar:", "private var horizontalTabItems:");
-    for (const area of [actions, nav, hero]) {
+    assert.match(nav, /\.vortxNavigationGlass\(in: Capsule\(\)\)/);
+    assert.match(glass, /func vortxNavigationGlass[\s\S]*?role: \.chrome,\s*faceTint: Theme\.Palette\.accent\.opacity\(VortXGlass\.navigationTint\)/);
+    for (const area of [actions, hero]) {
         assert.match(area, /#if os\(macOS\)\s*\.vortxGlass\(in: Capsule\(\),[^)]*role: \.chrome\)/);
     }
     const entry = between(lobby, "private var entryButton:", "var body:");
@@ -56,9 +58,10 @@ test("both Mac room presenters use one translucent sheet with accessible fallbac
     const surface = between(glass, "struct VortXDialogSurface:", "func vortxDialogSurface()");
     assert(surface.includes("@GlassDeviceTier private var tier"));
     assert.match(surface, /switch tier \{\s*case \.solid:\s*Theme\.Palette\.canvas/);
-    assert.match(surface, /case \.frost, \.liquid:\s*Rectangle\(\).fill\(\.ultraThinMaterial\)/);
-    assert.match(surface, /#else\s*content.presentationBackground \{ surface \}/);
-    assert.match(surface, /\.presentationBackground\(\.ultraThinMaterial\)/, "iOS samples artwork through the native sheet");
+    assert.match(surface, /case \.frost:\s*Rectangle\(\).fill\(\.ultraThinMaterial\)\.opacity\(VortXGlass\.frostOpacity\)/);
+    assert.match(surface, /case \.liquid:\s*VortXGlass\.liquidGlass\(Color\.clear, in: Rectangle\(\)\)/);
+    assert.match(surface, /pane\.presentationBackground \{ surface\.ignoresSafeArea\(\) \}/);
+    assert.match(surface, /else \{\s*pane\.background \{ surface\.ignoresSafeArea\(\) \}/);
     const roomBody = between(room, "struct WatchPartyRoomPanel: View", "model.reviewPending()");
     const content = roomBody.split(".vortxGlassPanel(in: RoundedRectangle(cornerRadius: 32")[1].split("#else")[1];
     assert(content.includes(".buttonStyle(ChipButtonStyle("));

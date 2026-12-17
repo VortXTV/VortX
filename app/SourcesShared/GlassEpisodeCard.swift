@@ -30,13 +30,14 @@ struct GlassEpisodeCard: View {
     let width: CGFloat
     let artwork: AnyView
     var trailingStatus: AnyView? = nil
+    var reservesActionSpace = false
     /// Apple TV reads from across the room: larger type and chips.
     var tenFoot = false
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isFocused) private var isFocused
-    /// A watched episode reads as done at a glance: the whole card dims and its art loses most of its colour,
+    /// A watched episode reads as done at a glance: the artwork dims and loses most of its colour,
     /// as the episode rows did before the glass cards. Focus (tvOS) lifts it back so it stays readable there.
     private var dulled: Bool { model.isWatched && !isFocused }
     private static let watchedSaturation: Double = 0.15
@@ -51,6 +52,7 @@ struct GlassEpisodeCard: View {
             artwork
                 .frame(width: width, height: artHeight)
                 .clipped()
+                .overlay { if dulled { Color.black.opacity(Self.watchedShade).allowsHitTesting(false) } }
                 .overlay(alignment: .top) { chips }
                 .overlay(alignment: .bottom) { progressBar }
             panel.vortxGlassInk()
@@ -66,13 +68,6 @@ struct GlassEpisodeCard: View {
         // Fading the card's opacity instead let the oversized blurred art behind the panel show through the
         // sharp art above it, a smeared double image, and left the panel's blur in full colour.
         .saturation(dulled ? Self.watchedSaturation : 1)
-        .overlay {
-            if dulled {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(Color.black.opacity(Self.watchedShade))
-                    .allowsHitTesting(false)
-            }
-        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Episode \(model.number): \(model.title)")
         .accessibilityValue(accessibilityStatus)
@@ -131,14 +126,14 @@ struct GlassEpisodeCard: View {
                 Text(eyebrow)
                     .font(.system(size: tenFoot ? 15 : 12, weight: .heavy))
                     .tracking(tenFoot ? 2 : 1.6)
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .foregroundStyle(Color.white.opacity(0.93))
                 if model.topRated {
                     Label("Top rated", systemImage: "star.fill")
                         .labelStyle(.titleAndIcon)
                         .font(.system(size: tenFoot ? 15 : 12, weight: .heavy))
                         .tracking(tenFoot ? 1.6 : 1.2)
                         .textCase(.uppercase)
-                        .foregroundStyle(Theme.Palette.accent)
+                        .foregroundStyle(Theme.Palette.accentBright)
                 }
                 Spacer(minLength: 0)
                 if let trailingStatus { trailingStatus }
@@ -152,22 +147,24 @@ struct GlassEpisodeCard: View {
                 .lineLimit(1)
             ZStack(alignment: .topLeading) {
                 Text(model.overview ?? " ")
-                    .font(.system(size: tenFoot ? 19 : 14.5))
-                    .foregroundStyle(Color.white.opacity(0.78))
+                    .font(.system(size: tenFoot ? 19 : 14.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.94))
                     .lineLimit(2, reservesSpace: true)
                     .opacity(model.overview?.isEmpty == false ? 1 : 0)
                 if model.overview?.isEmpty != false, let hint = model.spoilerHint {
                     Label(hint, systemImage: "eye.slash")
-                        .font(.system(size: tenFoot ? 18 : 13.5))
-                        .foregroundStyle(Color.white.opacity(0.6))
+                        .font(.system(size: tenFoot ? 18 : 13.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.92))
                 }
             }
             .frame(height: ((tenFoot ? 19 : 14.5) * 1.25 * 2).rounded(.up), alignment: .topLeading)
             Text(footer ?? " ")
                 .font(.system(size: tenFoot ? 17 : 13.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(Color.white.opacity(0.96))
                 .lineLimit(1)
                 .frame(height: tenFoot ? 24 : 18, alignment: .leading)
+                // The adjacent 38 pt menu has its own trailing inset and separate hit region.
+                .padding(.trailing, reservesActionSpace ? 44 : 0)
                 .padding(.top, 2)
         }
         .padding(.horizontal, tenFoot ? 20 : 16)
@@ -188,8 +185,9 @@ struct GlassEpisodeCard: View {
                     .frame(width: width, height: width)
                     .scaleEffect(1.6)
                     .blur(radius: tenFoot ? 26 : 30, opaque: true)
-                    .saturation(1.3)
+                    .saturation(0.92)
                 VortXGlass.fill()
+                Color.black.opacity(VortXGlass.episodeShade)
             }
             .clipped()
             .allowsHitTesting(false)
@@ -233,6 +231,7 @@ struct GlassChip: View {
     var systemImage: String? = nil
     var prominent = false
     var tenFoot = false
+    @GlassDeviceTier private var tier
 
     var body: some View {
         HStack(spacing: tenFoot ? 8 : 6) {
@@ -243,12 +242,25 @@ struct GlassChip: View {
                 Text(text).font(.system(size: tenFoot ? 17 : 13, weight: .semibold))
             }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(prominent ? Theme.Palette.onAccent : .white)
         .padding(.horizontal, tenFoot ? 14 : 10)
         .frame(height: tenFoot ? 38 : 28)
-        .vortxGlassInk()
-        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+        .vortxGlassInk(!prominent)
         .vortxGlassActive(prominent, in: Capsule())
+        .background {
+            Group {
+                switch tier {
+                case .solid:
+                    Capsule().fill(Theme.Palette.surface1)
+                case .tint:
+                    Capsule().fill(Color.black.opacity(0.62))
+                case .frost, .liquid:
+                    Capsule().fill(.ultraThinMaterial)
+                        .overlay { Capsule().fill(Color.black.opacity(prominent ? 0.20 : 0.54)) }
+                }
+            }
+            .allowsHitTesting(false)
+        }
         .accessibilityElement(children: .combine)
     }
 }

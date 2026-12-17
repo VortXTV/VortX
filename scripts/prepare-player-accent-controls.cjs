@@ -89,6 +89,7 @@ const palette = `
 // This RAM-only shell does not construct the persistent application ThemeManager.
 @MainActor private final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
+    let imported: Bool? = nil
 }
 
 private struct AccentSpec {

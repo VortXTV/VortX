@@ -154,9 +154,9 @@ private func homeContracts(_ root: String) throws {
 
 private func glassContracts(player: String, glass: String, theme: String) throws {
     let surface = try region(player, from: "private struct PlayerControlSurfaceModifier<", to: "\n}\n")
-    try require(surface.contains("VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled)")
-                    && surface.contains("else if onGlass {")
-                    && surface.contains("shape.fill(VortXGlass.fill())")
+    try require(surface.contains("VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled, tint: tint)")
+                    && surface.contains("else if onGlass ||")
+                    && surface.contains("shape.fill(tint)") && surface.contains("VortXGlass.playerControlTint")
                     && surface.contains(".shadow(color: .black.opacity(isEnabled ? 0.22 : 0.08), radius: 4, y: 2)")
                     && !surface.contains(".glassEffect(") && !surface.contains(".interactive()"),
                 "macOS player controls route through the shared glass, with a light shadow and no local tracking")

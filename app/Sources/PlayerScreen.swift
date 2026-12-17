@@ -351,7 +351,7 @@ private struct PlayerBufferedBand: View {
             if ahead > head {
                 let sx = sliderInset + CGFloat(head) * trackWidth
                 let width = CGFloat(ahead - head) * trackWidth
-                Capsule().fill(.white.opacity(0.42))
+                Capsule().fill(.white.opacity(VortXGlass.seekBuffered))
                     .frame(width: max(1, width), height: 3)
                     .position(x: sx + max(1, width) / 2, y: height / 2)
                     .allowsHitTesting(false)
@@ -431,7 +431,7 @@ private struct PlayerChapterMarkers: View {
 
     var body: some View {
         ForEach(fractions, id: \.self) { fraction in
-            Capsule().fill(.white.opacity(0.55))
+            Capsule().fill(.white.opacity(0.88))
                 .frame(width: 2, height: 8)
                 .position(x: sliderInset + CGFloat(fraction) * trackWidth, y: height / 2)
         }
@@ -453,10 +453,10 @@ private struct PlayerSkipTimelineBands: View {
                 let end = CGFloat(segment.end / duration)
                 let x = 10 + start * trackWidth
                 let width = max(2, (end - start) * trackWidth)
-                Capsule().fill(segment.kind == .intro ? Color.cyan.opacity(0.45)
-                               : segment.kind == .recap ? Color.yellow.opacity(0.45)
-                               : segment.kind == .credits ? Color.purple.opacity(0.45)
-                               : Color.orange.opacity(0.45))
+                Capsule().fill(segment.kind == .intro ? Color.cyan.opacity(VortXGlass.seekSegment)
+                               : segment.kind == .recap ? Color.yellow.opacity(VortXGlass.seekSegment)
+                               : segment.kind == .credits ? Color.purple.opacity(VortXGlass.seekSegment)
+                               : Color.orange.opacity(VortXGlass.seekSegment))
                     .frame(width: width, height: 5)
                     .position(x: x + width / 2, y: size.height / 2)
             }
@@ -480,7 +480,7 @@ private struct PlayerEditedSegmentMarkers: View {
             let width = max(2, endX - x)
             let y = size.height / 2
             ZStack(alignment: .topLeading) {
-                Rectangle().fill(Color.white.opacity(0.35))
+                Rectangle().fill(Color.white.opacity(0.72))
                     .frame(width: width, height: 6)
                     .position(x: x + width / 2, y: y)
                 Capsule().fill(Color.white)
@@ -642,25 +642,28 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
         let opaque = VortXPlayerChromePolicy.requiresContrast(
             reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
             glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false))
+        let selected = active && isEnabled && !opaque
+        let tint = selected ? VortXGlass.selectedFace(Theme.Palette.accent)
+                            : Theme.Palette.accent.opacity(VortXGlass.playerControlTint)
         return content
-            .foregroundStyle(foreground)
-            .vortxGlassInk()
+            .foregroundStyle(selected ? Theme.Palette.onAccent : foreground)
+            .vortxGlassInk(!selected)
             .background {
                 if opaque {
                     shape.fill(neutral)
-                } else if onGlass {
-                    // The Mac toolbar already owns the glass. Only draw this button's rim and ink.
-                    Color.clear
-                } else if VisualEffects.reducedForAuto && glassChoice != "on" {
-                    shape.fill(VortXGlass.fill())
+                } else if onGlass || (VisualEffects.reducedForAuto && glassChoice != "on") {
+                    shape.fill(tint)
                 } else if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
-                    VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled)
+                    VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled, tint: tint)
                 } else {
                     shape.fill(.ultraThinMaterial).opacity(VortXGlass.frostOpacity)
-                        .overlay { shape.fill(VortXGlass.fill()) }
+                        .overlay { shape.fill(tint) }
                 }
             }
-            .overlay { shape.strokeBorder(border, lineWidth: active || contrast == .increased ? 2 : 0.7) }
+            .overlay {
+                shape.strokeBorder(border, lineWidth: active || contrast == .increased ? 2 : 0.7)
+                    .allowsHitTesting(false)
+            }
             .contentShape(shape)
             .shadow(color: .black.opacity(isEnabled ? 0.22 : 0.08), radius: 4, y: 2)
     }
@@ -10159,16 +10162,16 @@ struct PlayerScreen: View {
         let interactionEpoch = autoSkipCountdownShown.epoch
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.7))
+                Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.94))
                 if let label = nextEpisodeLabel {
                     Text(label).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                 }
                 if let segment = currentSkip, segment.kind == .credits,
                    let remaining = autoSkipRemaining(for: segment) {
                     Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
-                        .font(.caption).foregroundStyle(.white.opacity(0.7))
+                        .font(.caption).foregroundStyle(.white.opacity(0.94))
                 } else if let r = upNextRemaining {
-                    Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.7))
+                    Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.94))
                 }
             }
             Spacer(minLength: 8)
@@ -10178,9 +10181,9 @@ struct PlayerScreen: View {
                       autoSkipCountdown.epoch == interactionEpoch else { return }
                 watchCredits()
             } label: {
-                Text("Watch Credits").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                Text("Watch Credits").font(.subheadline.weight(.bold)).foregroundStyle(Theme.Palette.onAccent)
                     .padding(.horizontal, 14).padding(.vertical, 9)
-                    .vortxGlassControl(in: Capsule())
+                    .vortxGlassControl(in: Capsule(), active: true)
             }
             .buttonStyle(.plain)
             Button {
@@ -10189,19 +10192,15 @@ struct PlayerScreen: View {
                       autoSkipCountdown.epoch == interactionEpoch else { return }
                 goToNextEpisode()
             } label: {
-                Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.bold))
+                    .foregroundStyle(Theme.Palette.onAccent)
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .vortxGlassControl(in: Capsule(), active: true)
+                    .vortxGlassProminent(in: Capsule())
             }
             .buttonStyle(.plain)
         }
         .padding(16)
-        // Floating Up Next card over the video tail on the shared VortX glass card preset (warm tint + top
-        // highlight + card shadow), upgrading to Liquid Glass on OS 26. Non-interactive surface (its own
-        // buttons stay pressable). Background only; countdown / auto-advance logic unchanged.
-        .vortxGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-                    fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
+        .vortxUpNextPanel(radius: 18)
         .frame(maxWidth: 480)
         .padding(.horizontal, 24).padding(.bottom, 96)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
@@ -10231,7 +10230,7 @@ struct PlayerScreen: View {
                     .accessibilityLabel("Stop watching")
                     Button { continueStillWatching() } label: {
                         Label("Continue", systemImage: "play.fill").font(.headline.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Theme.Palette.onAccent)
                             .frame(maxWidth: .infinity).padding(.vertical, 12)
                             .vortxGlassControl(in: Capsule(), active: true)
                     }
@@ -12245,7 +12244,7 @@ struct PlayerScreen: View {
                 buffer: bufferClock,
                 size: size,
                 chapterFractions: chapterFractions,
-                accent: Theme.Palette.accent,
+                accent: Theme.Palette.accentBright,
                 animated: !isPaused && controlsVisible && !isLocked,
                 skipSegments: skipSegments,
                 showSkipEditor: skipEditorTimelineValues.visible,
@@ -12613,7 +12612,7 @@ struct PlayerScreen: View {
                     } label: {
                         Text(alreadySubmitted ? "Resubmit" : "Submit")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(alreadySubmitted ? Color.yellow : Color.white)
+                            .foregroundStyle(Theme.Palette.onAccent)
                             .padding(.horizontal, 10).padding(.vertical, 5)
                             .vortxGlassControl(in: Capsule(), active: true)
                     }
@@ -12904,7 +12903,7 @@ struct PlayerScreen: View {
                         skipImmediately(latest)
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
+                            Image(systemName: "forward.fill")
                             if let remaining = autoSkipRemaining(for: segment) {
                                 Text(segment.countdownLabel(remaining: remaining))
                                     .fontWeight(.semibold).monospacedDigit()
@@ -12913,15 +12912,8 @@ struct PlayerScreen: View {
                             }
                         }
                         .padding(.leading, 22).padding(.vertical, 12).padding(.trailing, 12)
-                        // Glass ember skip pill (mockup .skippill): warm glass with an ember hairline and ember
-                        // glyph, upgrading to Liquid Glass on OS 26. Ink label, ember icon.
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
-                                    fillAlpha: VortXGlass.barFillAlpha, shadow: .pill)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                                .strokeBorder(Theme.Palette.accent.opacity(0.5), lineWidth: 1)
-                        }
+                        .foregroundStyle(Theme.Palette.onAccent)
+                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -12940,7 +12932,9 @@ struct PlayerScreen: View {
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(Theme.Palette.textPrimary)
                                 .frame(width: 44, height: 44)
-                                .contentShape(Circle())
+                                .vortxGlassControl(in: Circle(), idleTint: VortXGlass.playerControlTint)
+                            .background { Circle().fill(.black.opacity(0.48)).allowsHitTesting(false) }
+                            .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(segment.cancelLabel)
@@ -14842,13 +14836,13 @@ struct PlayerScreen: View {
                         if let badges = row.sourceBadges, badges.palette != nil {
                             badges.line.foregroundStyle(.white)
                         } else {
-                            Text(row.label).foregroundStyle(.white).lineLimit(1)
+                            Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(1)
                         }
                         Spacer()
                         if row.selected {
-                            Image(systemName: "checkmark").foregroundStyle(Theme.Palette.accent)
+                            Image(systemName: "checkmark").foregroundStyle(row.selected ? Theme.Palette.onAccent : Theme.Palette.accent)
                         } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
-                            Text(row.detail).font(.subheadline).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                            Text(row.detail).font(.subheadline).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white.opacity(0.86)).lineLimit(1)
                         }
                     }
                     .padding(.horizontal).padding(.vertical, 13)

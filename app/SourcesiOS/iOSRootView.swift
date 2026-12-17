@@ -605,9 +605,9 @@ struct iOSRootView: View {
                     .fixedSize()
                 Image(systemName: discover ? "safari" : "house.fill")
             }
-            .font(.system(size: 14, weight: selected ? .semibold : .medium))
-            .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .vortxGlassInk()
+            .font(.system(size: 14, weight: selected ? .bold : .semibold))
+            .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+            .vortxGlassInk(!selected)
             .frame(minWidth: 44, minHeight: 44)
             .vortxGlassActive(selected, in: Capsule())
             .contentShape(Capsule())
@@ -808,11 +808,7 @@ struct iOSRootView: View {
             horizontalTabItems.fixedSize(horizontal: true, vertical: true)
             scrollingHorizontalTabBar
         }
-        #if os(macOS)
-        .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
-        #else
-        .vortxGlass(in: Capsule())
-        #endif
+        .vortxNavigationGlass(in: Capsule())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
@@ -874,11 +870,11 @@ struct iOSRootView: View {
                         }
                     }
                 Text(item.title)
-                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    .font(.system(size: 14, weight: selected ? .bold : .semibold))
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .vortxGlassInk()
+            .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+            .vortxGlassInk(!selected)
             .padding(.horizontal, 14)
             .frame(minHeight: 44)
             .vortxGlassActive(selected, in: Capsule())
@@ -1170,7 +1166,7 @@ struct CinemaTabBarChrome<Content: View>: View {
             .accessibilityLabel("Tabs")
             .padding(.horizontal, Theme.Space.sm)
             .padding(.vertical, Theme.Space.xs)
-            .vortxGlassControl(in: RoundedRectangle(cornerRadius: 26, style: .continuous), shadow: .bar)
+            .vortxNavigationGlass(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)
     }
@@ -1191,9 +1187,9 @@ struct CinemaCompactTabLabel: View {
                 .frame(height: 22)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3)
+                .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
+                .vortxGlassInk(!selected)
                 .vortxGlassActive(selected, in: Capsule())
-                .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
-            .vortxGlassInk()
                 .overlay(alignment: .topTrailing) {
                     if let downloadBadge, downloadBadge > 0 {
                         Text(downloadBadge > 9 ? "9+" : "\(downloadBadge)")
@@ -1207,8 +1203,9 @@ struct CinemaCompactTabLabel: View {
                     }
                 }
             Text(title)
-                .font(.system(size: fontSize, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Theme.Palette.accent : Theme.Palette.textSecondary)
+                .font(.system(size: fontSize, weight: selected ? .bold : .semibold))
+                .foregroundStyle(.white)
+                .vortxGlassInk()
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
@@ -7591,11 +7588,13 @@ private struct MacBackAffordance: ViewModifier {
         Button { dismiss() } label: {
             Label("Back", systemImage: "chevron.left")
                 .labelStyle(.titleAndIcon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.Palette.textPrimary)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .vortxGlassInk()
                 .padding(.horizontal, Theme.Space.sm)
                 .padding(.vertical, 6)
-                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
+                .vortxNavigationGlass(in: Capsule(), shadow: .disc)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .padding(.leading, Theme.Space.md)

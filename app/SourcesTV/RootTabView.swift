@@ -1054,10 +1054,10 @@ struct RootTabView: View {
     private func applyTabBarAccent() {
         let tier = tabBarTier
         let item = UITabBarItemAppearance()
-        let normalInk = tier == .liquid ? UIColor.white : UIColor(Theme.Palette.textSecondary)
+        let normalInk = UIColor.white
         item.normal.titleTextAttributes = [.foregroundColor: normalInk]
         item.normal.iconColor = normalInk
-        let selectedInk = tier == .solid ? UIColor(Theme.Palette.onAccent) : .white
+        let selectedInk = UIColor(Theme.Palette.onAccent)
         item.selected.titleTextAttributes = [.foregroundColor: selectedInk]
         item.selected.iconColor = selectedInk
         item.focused.titleTextAttributes = [.foregroundColor: selectedInk]
@@ -1072,13 +1072,13 @@ struct RootTabView: View {
             appearance.backgroundImage = nil
         case .frost, .tint:
             appearance.configureWithTransparentBackground()
-            appearance.backgroundColor = UIColor(VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim))
+            appearance.backgroundColor = UIColor(Theme.Palette.accent.opacity(VortXGlass.navigationTint))
         case .solid:
             appearance.configureWithOpaqueBackground()
             appearance.backgroundColor = UIColor(Theme.Palette.surface1)
         }
         let active = UIColor(Theme.Palette.accent)
-        appearance.selectionIndicatorTintColor = tier == .solid ? active : active.withAlphaComponent(VortXGlass.normalTint)
+        appearance.selectionIndicatorTintColor = tier == .solid ? active : UIColor(VortXGlass.selectedFace(Theme.Palette.accent))
         appearance.inlineLayoutAppearance = item
         appearance.stackedLayoutAppearance = item
         appearance.compactInlineLayoutAppearance = item

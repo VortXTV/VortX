@@ -5,6 +5,7 @@ import SwiftUI
 // ThemeManager ladder, but no real preferences, profile store or singleton is constructed by this test.
 final class ThemeManager: ObservableObject, @unchecked Sendable {
     static let shared = ThemeManager()
+    let imported: Bool? = nil
     let textScale = 1.0
     var effectiveTextScale: Double { textScale }
     var playerGlassAccent: Color { accent }
