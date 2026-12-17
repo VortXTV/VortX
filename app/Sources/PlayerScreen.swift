@@ -12922,6 +12922,7 @@ struct PlayerScreen: View {
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                                 .strokeBorder(Theme.Palette.accent.opacity(0.5), lineWidth: 1)
                         }
+                        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(segment.skipNowLabel)
