@@ -109,6 +109,50 @@ enum ProfileGlassControlRenderingTests {
             }
         }
     }
+
+    private static func click(_ panel: NSPanel, x: Int, y: Int) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            panel.sendEvent(event)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.012))
+        }
+    }
+
+    // The title can truncate. Both actions must fit at their natural width
+    // and take a single click, even near the edges of the visible glass.
+    private static func checkUpNext() {
+        final class Taps { var credits = 0, play = 0 }
+        for width in [272, 327, 480] {
+            let taps = Taps()
+            let card = PlayerUpNextCard(
+                nextEpisodeLabel: "S3 E12 · The long journey back to the station", creditSeconds: 12, upNextRemaining: nil,
+                watchCredits: { taps.credits += 1 }, goToNextEpisode: { taps.play += 1 })
+                .frame(width: CGFloat(width), height: 210, alignment: .bottom)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .environment(\.layoutDirection, .leftToRight)
+                .environmentObject(ThemeManager.shared)
+            let panel = NSPanel(contentRect: NSRect(x: -5000, y: -5000, width: width, height: 210),
+                                styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.contentView = NSHostingView(rootView: card)
+            panel.orderBack(nil)
+            defer { panel.orderOut(nil) }
+            panel.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            for (index, offset) in [0, -30, 30].enumerated() {
+                click(panel, x: width - 184 + offset, y: 35)
+                check(taps.credits == index + 1 && taps.play == index,
+                      "Watch Credits at \(width), offset \(offset) should fire alone")
+                click(panel, x: width - 65 + offset, y: 35)
+                check(taps.credits == index + 1 && taps.play == index + 1,
+                      "Play Now at \(width), offset \(offset) should fire alone")
+            }
+        }
+    }
+
     // Deliver to our own offscreen panel only. A Button with clear padding
     // can pass centre-only tests while clicks on its visible face fall through.
     private static func checkMacPresses() {
@@ -164,14 +208,7 @@ enum ProfileGlassControlRenderingTests {
                 for y in ys {
                     var expected = presses.counts
                     if let target { expected[target] += 1 }
-                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                        let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y),
-                            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                            windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
-                            clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
-                        panel.sendEvent(event)
-                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.012))
-                    }
+                    click(panel, x: x, y: y)
                     if presses.counts != expected { missed.append("\(target ?? -1) at \(x),\(y)") }
                 }
             }
@@ -193,6 +230,7 @@ enum ProfileGlassControlRenderingTests {
                   "shipping compact branch contains the intended inset")
         }
         checkMacPresses()
+        checkUpNext()
         let foreground = NSColor(Theme.Palette.textPrimary).usingColorSpace(.sRGB)!
         for oled in [false, true] {
             ThemeManager.shared.oled = oled

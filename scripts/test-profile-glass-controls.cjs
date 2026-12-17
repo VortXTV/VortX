@@ -61,6 +61,7 @@ ${block(detail, 'private struct iOSSourceRowFocusStyle:').replace(/^private /, '
 ${block(detail, 'private struct iOSSourceRowFocusContent:')}
 ${block(root, 'struct CinemaTabBarChrome<')}
 ${block(root, 'struct CinemaCompactTabLabel:')}
+${block(read('app/Sources/PlayerScreen.swift'), 'private struct PlayerUpNextCard:').replace(/^private /, '')}
 `;
 fs.writeFileSync(path.join(out, 'ProductionControls.swift'), generated);
 // Compile the whole Theme with the same collaborators as the glass-tier gate.
@@ -70,7 +71,7 @@ const swiftInputs = [
   'app/SourcesShared/VisualEffects.swift', 'app/SourcesShared/ReducedMotion.swift', 'app/Sources/Player/PerformanceMode.swift',
   'app/Tests/ProfileGlassControlRenderingTests.swift'
 ];
-const files = [...swiftInputs, 'app/SourcesiOS/iOSDetailView.swift', 'app/SourcesShared/SourceRowBadges.swift', 'app/SourcesShared/ThemeManager.swift', 'app/SourcesiOS/iOSRootView.swift'];
+const files = [...swiftInputs, 'app/Sources/PlayerScreen.swift', 'app/SourcesiOS/iOSDetailView.swift', 'app/SourcesShared/SourceRowBadges.swift', 'app/SourcesShared/ThemeManager.swift', 'app/SourcesiOS/iOSRootView.swift'];
 const hashes = Object.fromEntries(files.map(file => [file, crypto.createHash('sha256').update(read(file)).digest('hex')]));
 fs.writeFileSync(path.join(out, 'profile-controls-extraction.json'), JSON.stringify({
   sourceHead:cp.execFileSync('git',['-C',repo,'rev-parse','HEAD'],{encoding:'utf8'}).trim(), hashes,

@@ -694,6 +694,69 @@ private extension View {
     }
 }
 
+private struct PlayerUpNextCard: View {
+    let nextEpisodeLabel: String?
+    let creditSeconds: Int?
+    let upNextRemaining: Int?
+    let watchCredits: () -> Void
+    let goToNextEpisode: () -> Void
+
+    var body: some View {
+        let details = VStack(alignment: .leading, spacing: 2) {
+            Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.94))
+            if let label = nextEpisodeLabel {
+                Text(label).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+            }
+            if let seconds = creditSeconds {
+                Text("Skipping credits in \(seconds)s")
+                    .font(.caption).foregroundStyle(.white.opacity(0.94))
+            } else if let r = upNextRemaining {
+                Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.94))
+            }
+        }
+        let credits = Button(action: watchCredits) {
+            Text("Watch Credits").font(.subheadline.weight(.bold)).foregroundStyle(Theme.Palette.onAccent)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .frame(minHeight: 44)
+                .vortxGlassControl(in: RoundedRectangle(cornerRadius: 16, style: .continuous), active: true)
+        }
+        .buttonStyle(.plain)
+        let play = Button(action: goToNextEpisode) {
+            Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.bold))
+                .foregroundStyle(Theme.Palette.onAccent)
+                .padding(.horizontal, 16).padding(.vertical, 9)
+                .frame(minHeight: 44)
+                .vortxGlassProminent(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+
+        // Preserve complete action labels when the title, text size or language needs more room.
+        let actions = HStack(spacing: 12) {
+            credits
+            play
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                details.frame(minWidth: 128, idealWidth: 168, maxWidth: .infinity, alignment: .leading)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                details.frame(idealWidth: 160, maxWidth: .infinity, alignment: .leading)
+                actions.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                details
+                credits
+                play
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .vortxUpNextPanel(radius: 18)
+        .frame(maxWidth: 480)
+    }
+}
+
 private struct PlayerControlButton: View {
     let icon: String
     let title: String
@@ -10160,48 +10223,27 @@ struct PlayerScreen: View {
         // Read through the rendered copy: this band can show with no skip prompt, and a new epoch must
         // re-render it so its buttons capture the current one.
         let interactionEpoch = autoSkipCountdownShown.epoch
-        return HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.94))
-                if let label = nextEpisodeLabel {
-                    Text(label).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                }
-                if let segment = currentSkip, segment.kind == .credits,
-                   let remaining = autoSkipRemaining(for: segment) {
-                    Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
-                        .font(.caption).foregroundStyle(.white.opacity(0.94))
-                } else if let r = upNextRemaining {
-                    Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.94))
-                }
-            }
-            Spacer(minLength: 8)
-            Button {
+        let creditSeconds: Int?
+        if let segment = currentSkip, segment.kind == .credits, let remaining = autoSkipRemaining(for: segment) {
+            creditSeconds = max(1, Int(remaining.rounded(.up)))
+        } else {
+            creditSeconds = nil
+        }
+        return PlayerUpNextCard(
+            nextEpisodeLabel: nextEpisodeLabel, creditSeconds: creditSeconds, upNextRemaining: upNextRemaining,
+            watchCredits: {
                 guard hasStartedPlaying, !loadFailed,
                       autoSkipMediaIdentity == interactionMediaID,
                       autoSkipCountdown.epoch == interactionEpoch else { return }
                 watchCredits()
-            } label: {
-                Text("Watch Credits").font(.subheadline.weight(.bold)).foregroundStyle(Theme.Palette.onAccent)
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .vortxGlassControl(in: Capsule(), active: true)
-            }
-            .buttonStyle(.plain)
-            Button {
+            },
+            goToNextEpisode: {
                 guard hasStartedPlaying, !loadFailed,
                       autoSkipMediaIdentity == interactionMediaID,
                       autoSkipCountdown.epoch == interactionEpoch else { return }
                 goToNextEpisode()
-            } label: {
-                Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.bold))
-                    .foregroundStyle(Theme.Palette.onAccent)
-                    .padding(.horizontal, 16).padding(.vertical, 9)
-                    .vortxGlassProminent(in: Capsule())
             }
-            .buttonStyle(.plain)
-        }
-        .padding(16)
-        .vortxUpNextPanel(radius: 18)
-        .frame(maxWidth: 480)
+        )
         .padding(.horizontal, 24).padding(.bottom, 96)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .transition(.move(edge: .bottom).combined(with: .opacity))
