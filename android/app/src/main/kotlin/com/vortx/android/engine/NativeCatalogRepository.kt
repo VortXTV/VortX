@@ -1681,7 +1681,9 @@ internal class NativeCatalogRepository(
                         PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
                         linked.episode?.season, linked.episode?.episode, linked.detail.name, linked.detail.poster,
                         PlaybackContext.Provenance(source.addon, source.quality, false, null, null),
-                        nativeSessionRevision = read.owner.revision)
+                        nativeSessionRevision = read.owner.revision,
+                        hasExplicitSeason = linked.episode?.hasExplicitSeason == true,
+                        hasExplicitEpisode = linked.episode?.hasExplicitEpisode == true)
                     SourceBinding(read.owner, target, server = server)
                 }
                 check(binding.server === server && binding.owner == read.owner) { "Server selection expired" }
@@ -1888,7 +1890,10 @@ internal class NativeCatalogRepository(
                         val playbackContext = PlaybackContext(
                             PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
                             selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
-                            PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
+                            PlaybackContext.Provenance(source.addon, source.quality, false, null, null),
+                            nativeSessionRevision = read.owner.revision,
+                            hasExplicitSeason = selectedEpisode?.hasExplicitSeason == true,
+                            hasExplicitEpisode = selectedEpisode?.hasExplicitEpisode == true)
                         val binding = context.bindings.getOrPut(token) {
                             SourceBinding(read.owner, playbackContext, poolBinding, null,
                                 source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation),

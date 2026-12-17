@@ -13,6 +13,30 @@ import java.net.URI
 /// leave the phone on Apple (the in-process streaming server's loopback torrent URL) can never be cast
 /// here either.
 object CastEligibility {
+    internal data class Episode(val season: Int?, val number: Int?)
+
+    // Source titles can contain a filename or the add-on's full description.
+    internal fun catalogueTitle(playable: Playable): String? {
+        val row = playable.playbackContext
+        if (row != null && playable.watchPartyVideoId?.let { it != row.videoId } == true) return null
+        val raw = row?.title ?: playable.mediaRef?.title ?: return null
+        if (raw.length > 120 || raw.any { it.isISOControl() || it.category == CharCategory.FORMAT }) return null
+        return raw.trim().takeIf { it.isNotEmpty() && it != row?.contentId && it != row?.videoId &&
+            "://" !in it && !it.contains("magnet:", ignoreCase = true) }
+    }
+
+    internal fun episode(playable: Playable): Episode? {
+        if (playable.isLive || playable.isTrailer) return null
+        // The mounted catalogue row is independent of whether a tracker recognises the show.
+        playable.playbackContext?.let { row ->
+            if (row.type != "series" || playable.watchPartyVideoId?.let { it != row.videoId } == true) return null
+            return Episode(row.season?.takeIf { row.hasExplicitSeason && it >= 0 },
+                row.episode?.takeIf { row.hasExplicitEpisode && it > 0 })
+        }
+        val ref = playable.mediaRef?.takeIf { it.isSeries } ?: return null
+        return Episode(ref.season?.takeIf { it >= 0 }, ref.episode?.takeIf { it > 0 })
+    }
+
     // Legacy receivers may declare neither output. They still have to acknowledge this specific load.
     internal fun canSendVideo(audioOut: Boolean, videoOut: Boolean) = videoOut || !audioOut
 

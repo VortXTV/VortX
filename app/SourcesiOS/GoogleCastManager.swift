@@ -14,6 +14,7 @@ import UIKit
         let owner: UUID
         let url: URL
         let title: String
+        let episode: GoogleCastEpisode?
         let transport: () -> (position: Double, duration: Double, paused: Bool)?
         let torrent: Bool
         let selectedServer: URL?
@@ -260,8 +261,10 @@ import UIKit
     private func loadExplicitItem(_ approval: GoogleCastLoadApproval, subtitle: ExternalSubtitle?) {
         guard permitsLoad(approval, sharing: subtitle != nil), let item, let transport = item.transport(),
               let url = preparedURL, let type = preparedType, let client else { retire(); return }
-        let metadata = GCKMediaMetadata(metadataType: .movie)
+        let metadata = GCKMediaMetadata(metadataType: item.episode == nil ? .movie : .tvShow)
         metadata.setString(item.title, forKey: kGCKMetadataKeyTitle)
+        if let season = item.episode?.season { metadata.setInteger(season, forKey: kGCKMetadataKeySeasonNumber) }
+        if let episode = item.episode?.episode { metadata.setInteger(episode, forKey: kGCKMetadataKeyEpisodeNumber) }
         // No artwork, provider tracks or local files are exported.
         let media = GCKMediaInformationBuilder(contentURL: url)
         media.streamType = .buffered; media.contentType = type; media.metadata = metadata

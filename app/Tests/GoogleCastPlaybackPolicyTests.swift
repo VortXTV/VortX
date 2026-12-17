@@ -7,6 +7,26 @@ import Foundation
         func check(_ name: String, _ condition: @autoclosure () -> Bool) {
             if !condition() { failures += 1; print("FAIL: \(name)") }
         }
+        func title(_ value: String?) -> String {
+            GoogleCastPlaybackPolicy.catalogueTitle(value, libraryID: "series-id", videoID: "episode-id")
+        }
+        check("show the catalogue name", title(" Show ") == "Show")
+        for hidden: String? in [nil, "", "series-id", "episode-id", "https://host/link", "Magnet:link",
+                                "Header\nValue", "A\u{202E}B", String(repeating: "x", count: 121)] {
+            check("omit identifiers and links from receiver titles", title(hidden) == "VortX")
+        }
+        let show = GoogleCastEpisode(isSeries: true, season: 0, episode: 6)
+        check("Cast preserves specials", show?.season == 0 && show?.episode == 6)
+        check("a series without numbers still casts as television",
+              GoogleCastEpisode(isSeries: true, season: nil, episode: nil) != nil)
+        check("a movie cannot inherit episode numbers",
+              GoogleCastEpisode(isSeries: false, season: 2, episode: 3) == nil)
+        let malformed = GoogleCastEpisode(isSeries: true, season: -1, episode: 0)
+        check("omit invalid numbers", malformed != nil && malformed?.season == nil && malformed?.episode == nil)
+        let oversized = GoogleCastEpisode(isSeries: true, season: Int.max, episode: Int.max)
+        check("omit numbers outside the receiver integer range", oversized?.season == nil && oversized?.episode == nil)
+        let absolute = GoogleCastEpisode(isSeries: true, season: nil, episode: 173)
+        check("keep an explicit absolute number", absolute?.season == nil && absolute?.episode == 173)
         let server = URL(string: "http://192.168.1.20:11470")!
         let hash = String(repeating: "a", count: 40)
         let torrent = server.appendingPathComponent("\(hash)/3")

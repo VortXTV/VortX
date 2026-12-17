@@ -11683,9 +11683,15 @@ struct PlayerScreen: View {
                 && (curHeaders?.isEmpty ?? true) && curDebridRef?.nativeUsenetLease == nil
                 && !hasUncommittedIssuedMedia && !persistenceBlockedForExit
         }
+        let episode = curMeta.flatMap {
+            GoogleCastEpisode(isSeries: $0.usesSeriesLifecycle, season: $0.season, episode: $0.episode)
+        }
+        // The on-screen suffix can include a default season or row index. Send only catalogue numbers.
+        let castTitle = GoogleCastPlaybackPolicy.catalogueTitle(curMeta?.name, libraryID: curMeta?.libraryId,
+                                                               videoID: curMeta?.videoId)
         acceptedCastProgress = nil
         externalRouteGeneration = route
-        googleCast.cast(.init(owner: UUID(), url: sourceURL, title: curTitle,
+        googleCast.cast(.init(owner: UUID(), url: sourceURL, title: castTitle, episode: episode,
             transport: {
                 guard isCurrent(), !scrubbing, pendingLibmpvResumeSeek == nil,
                       postFrameResumeSeekWatchdogTarget == nil, suppressedResumeFloor == nil else { return nil }

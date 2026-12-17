@@ -20,8 +20,12 @@ object CastMediaRequest {
     /// Build the receiver load request for [playable], resuming at [startPositionMs] (clamped to >= 0).
     internal fun build(playable: Playable, startPositionMs: Long, loadId: String,
               approvedCaptionKey: String?, autoplay: Boolean, destination: CastMediaProbe.Destination): MediaLoadRequestData {
-        val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
-            putString(MediaMetadata.KEY_TITLE, playable.title)
+        val episode = CastEligibility.episode(playable)
+        val type = if (episode != null) MediaMetadata.MEDIA_TYPE_TV_SHOW else MediaMetadata.MEDIA_TYPE_MOVIE
+        val metadata = MediaMetadata(type).apply {
+            putString(MediaMetadata.KEY_TITLE, CastEligibility.catalogueTitle(playable) ?: "VortX")
+            episode?.season?.let { putInt(MediaMetadata.KEY_SEASON_NUMBER, it) }
+            episode?.number?.let { putInt(MediaMetadata.KEY_EPISODE_NUMBER, it) }
         }
 
         val caption = approvedCaptionKey?.let { key ->

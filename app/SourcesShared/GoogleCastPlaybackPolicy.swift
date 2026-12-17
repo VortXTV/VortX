@@ -1,8 +1,30 @@
 import Foundation
 
+/// Keep only explicit catalogue numbers for the receiver.
+struct GoogleCastEpisode {
+    let season: Int?
+    let episode: Int?
+
+    init?(isSeries: Bool, season: Int?, episode: Int?) {
+        guard isSeries else { return nil }
+        self.season = season.flatMap { (0...Int(Int32.max)).contains($0) ? $0 : nil }
+        self.episode = episode.flatMap { (1...Int(Int32.max)).contains($0) ? $0 : nil }
+    }
+}
+
 /// State from a receiver is useful only after the receiver echoes this explicit load's opaque ID.
 /// URL equality cannot establish ownership across account/source/episode changes or resumed sessions.
 struct GoogleCastPlaybackPolicy {
+    static func catalogueTitle(_ title: String?, libraryID: String?, videoID: String?) -> String {
+        guard let title, title.utf16.count <= 120,
+              !title.unicodeScalars.contains(where: { $0.properties.generalCategory == .control ||
+                  $0.properties.generalCategory == .format }) else { return "VortX" }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != libraryID, name != videoID,
+              !name.contains("://"), !name.lowercased().contains("magnet:") else { return "VortX" }
+        return name
+    }
+
     private(set) var owner: UUID?
     private(set) var confirmedPosition: Double = 0
     private(set) var duration: Double = 0

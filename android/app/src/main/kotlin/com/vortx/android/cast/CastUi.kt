@@ -261,17 +261,10 @@ fun CastOverlay(
             if (panel == null) {
                 Text(stringResource(R.string.cast_receiver_checking), color = Color.White)
             } else {
-                // Only catalogue metadata from the mounted item, never a receiver URL or a source label.
-                val context = playable.playbackContext
-                val ref = playable.mediaRef
-                val name = (context?.title ?: ref?.title)?.takeIf { it.isNotBlank() && it.length <= 120 &&
-                    "://" !in it && !it.contains("magnet:", ignoreCase = true) &&
-                    it.none { c -> c.isISOControl() || c.category == CharCategory.FORMAT } }
-                    ?: stringResource(R.string.cast_receiver_video)
-                val season = if (context != null) context.season else ref?.season
-                val episode = if (context != null) context.episode else ref?.episode
-                val title = if (season != null && season >= 0 && episode != null && episode > 0)
-                    stringResource(R.string.cast_receiver_episode, name, season, episode) else name
+                val name = CastEligibility.catalogueTitle(playable) ?: stringResource(R.string.cast_receiver_video)
+                val episode = CastEligibility.episode(playable)
+                val title = if (episode?.season != null && episode.number != null)
+                    stringResource(R.string.cast_receiver_episode, name, episode.season, episode.number) else name
                 Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, maxLines = 2)
                 val status = stringResource(when {
                     state.isBuffering -> R.string.cast_buffering
