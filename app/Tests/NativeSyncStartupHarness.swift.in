@@ -34,6 +34,8 @@ private final class CredentialScopeRegistry {
     var isSignedIn = true
     var realtimeActive = false
     var isApplyingRemote = false
+    var wsHeardAt: Date?
+    var lastPollPullAt: Date?
     var wsCapture: CredentialScopeRegistry.Capture?
     var ws: URLSessionWebSocketTask?
     var wsBackoff: Double = 1
@@ -54,6 +56,23 @@ private final class CredentialScopeRegistry {
     var pullAttempts = 0
     var remotePullsApplied = 0
     var restoreCalls = 0
+
+    // Startup exercises a cold mount with no earlier receive, concurrent writer or upload refusal.
+    struct ReceivedProviderCloudAuthority { let isCurrent: Bool }
+    enum UploadFailure { case upgradeRequired }
+    var backupUploadFailure: UploadFailure?
+    var nativeReceiveReceipt: Int?
+    func conditionalReceiveVersion(_ capture: CredentialScopeRegistry.Capture) -> Int? { nil }
+    func backupUploadReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool { false }
+    func activeSyncOperation(for capture: CredentialScopeRegistry.Capture) -> UUID? { nil }
+    func awaitSyncCompletion(_ id: UUID) async { preconditionFailure("Unexpected concurrent operation") }
+
+    func restoreNativeCheckpointWithCloudRead(credentialCapture capture: CredentialScopeRegistry.Capture,
+        userInitiated: Bool, cloudRead: ReceivedProviderCloudAuthority?) async -> Bool {
+        precondition(!userInitiated && cloudRead == nil)
+        return await restoreNativeCheckpoint(credentialCapture: capture)
+    }
+
     init(deleted: Bool, retireCapture: Bool, suppressMount: Bool, backgroundMount: Bool, pending: Bool) {
         self.deleted = deleted; self.retireCapture = retireCapture; self.suppressMount = suppressMount
         self.backgroundMount = backgroundMount; self.nativeDurablePushPending = pending
@@ -65,11 +84,9 @@ private final class CredentialScopeRegistry {
     func restoreAccountDocIfNeeded(credentialCapture capture: CredentialScopeRegistry.Capture) async -> Bool { hasAppliedAccountDoc }
     func flushDirtySettingsIfNeeded() {} // No legacy/default preference edits in this case.
     @discardableResult
-    func syncDown(force: Bool = false, credentialCapture capture: CredentialScopeRegistry.Capture) async -> Bool {
+    func syncDown(force: Bool = false, credentialCapture capture: CredentialScopeRegistry.Capture,
+                  routineReceive: Bool = false) async -> Bool {
         pullAttempts += 1
-        enum PullOutcome { case pending }
-        var outcome: PullOutcome?
-        defer { _ = outcome }
         /* PRODUCTION_PULL_GUARD */
         remotePullsApplied += 1
         return true
