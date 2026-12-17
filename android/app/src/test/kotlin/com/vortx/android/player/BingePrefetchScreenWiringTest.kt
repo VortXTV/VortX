@@ -20,6 +20,23 @@ class BingePrefetchScreenWiringTest {
     private val tv = File("src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt").readText()
     private val config = File("src/main/kotlin/com/vortx/android/config/RemoteConfig.kt").readText()
 
+    @Test fun `both shells and manual Next check authority before disturbing an open advance`() {
+        val returned = screen.substringAfter("val request = episodeHandoffRequest ?:").substringBefore("val pendingEpisodeSwitch =")
+        val manual = screen.substringAfter("fun requestEpisodeSwitch(").substringBefore("fun userEdgeSeek(")
+        for (entry in listOf(returned, manual)) {
+            val guard = entry.indexOf("sourceSwitchCoordinator.beginEpisodeRequest(")
+            assertTrue(guard >= 0 && guard < entry.indexOf("cancelAddonSubtitlePreparation()"))
+            assertFalse(entry.contains("sourceSwitchCoordinator.beginRequest("))
+        }
+        assertTrue(returned.contains("fromEnd = true"))
+        assertTrue(returned.contains("currentOnEpisodeHandoffQueued(request.sequence)"))
+        assertTrue(screen.contains("!sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)"))
+        for (host in listOf(phone, tv)) {
+            assertTrue(host.contains("episodeHandoffRequest = episodeHandoffRequest"))
+            assertTrue(host.contains("episodeHandoffRequest?.sequence == sequence"))
+        }
+    }
+
     @Test fun `the progress tick arms the value the warm hook returns through the shared gate`() {
         val loop = screen.substringAfter("// Periodic progress writeback while playing")
             .substringBefore("// Save-on-exit")

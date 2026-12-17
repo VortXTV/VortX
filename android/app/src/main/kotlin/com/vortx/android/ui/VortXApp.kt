@@ -1369,6 +1369,7 @@ fun VortXApp(
                     },
                     onSwitchSource = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
                         { source, playAdmission, automatic ->
+                            upNext = null
                             // A new explicit source can teach a different release family. Retire warm
                             // scheduling before AND after resolution; the accepted VM commit also
                             // invalidates its published cache, while a failed pick leaves choice intact.
@@ -1382,6 +1383,7 @@ fun VortXApp(
                     },
                     onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
                         { episodeId, playAdmission, automatic, advance ->
+                            upNext = null
                             // A manual episode target makes the current warm irrelevant immediately.
                             // The accepted transition re-keys the owner; a failed resolver may later
                             // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
@@ -1591,7 +1593,9 @@ fun VortXApp(
                         // presence, so it resets the streak (Apple's `noteInteraction`). Both paths play.
                         onAutoAdvance = { requestNext(automatic = true) },
                         onPlayNow = { requestNext(automatic = false) },
-                        onCancel = {
+                        onCancel = cancel@{
+                            if (upNext !== nextEp || !ownsReplacement()) return@cancel
+                            upNext = null
                             autoAdvanceStreak[0] = 0
                             advanceVm.abandonPlaybackRoute()
                             playing = null

@@ -16,6 +16,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerBingeHandoffTest {
+    @Test fun `same Next cannot retire a claimed warm resolver in either order`() {
+        val target = Episode("next", "Next", 1, 2)
+        for (automaticFirst in listOf(false, true)) {
+            val coordinator = PlayerSourceSwitchCoordinator()
+            val outer = coordinator.replaceOuterSession()
+            val initial = PlayerSourceSwitchState(outer, Playable("https://fixture.invalid/a", "A"), null)
+            assertTrue(coordinator.offerEpisodeHandoff(outer))
+            val first = requireNotNull(coordinator.beginEpisodeRequest(initial, target, fromEnd = automaticFirst))
+            val pending = beginPlayerEpisodeSwitch(initial, target, first, automaticFirst, advance = true)
+            assertNull(coordinator.beginEpisodeRequest(pending, target, fromEnd = !automaticFirst))
+            repeat(4) { assertNull(coordinator.beginEpisodeRequest(pending, target.copy(title = "Updated"))) }
+            assertTrue(coordinator.isCurrent(first))
+            assertTrue(coordinator.finishIfCurrent(first) {})
+            assertNull(coordinator.beginEpisodeRequest(initial.copy(revision = 1), target, fromEnd = true))
+            // A deliberate retry after failure and a different episode still get fresh authority.
+            val retry = requireNotNull(coordinator.beginEpisodeRequest(initial.copy(failedEpisode = target), target))
+            val retrying = beginPlayerEpisodeSwitch(initial, target, retry, retry = true)
+            val other = requireNotNull(coordinator.beginEpisodeRequest(retrying, Episode("other", "Other", 1, 3)))
+            assertFalse(coordinator.isCurrent(retry))
+            assertTrue(coordinator.isCurrent(other))
+        }
+    }
+
+    @Test fun `late EOF offer cannot replace an explicit source decision or outlive its owner`() {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val initial = PlayerSourceSwitchState(outer, Playable("https://fixture.invalid/a", "A"), null)
+        val target = Episode("next", "Next", 1, 2)
+        assertTrue(coordinator.offerEpisodeHandoff(outer))
+        val source = requireNotNull(coordinator.beginRequest(outer))
+        assertNull(coordinator.beginEpisodeRequest(initial, target, fromEnd = true))
+        assertTrue(coordinator.finishIfCurrent(source) {})
+        assertNull(coordinator.beginEpisodeRequest(initial, target, fromEnd = true))
+        assertTrue(coordinator.offerEpisodeHandoff(outer))
+        val replacement = coordinator.replaceOuterSession()
+        assertNull(coordinator.beginEpisodeRequest(initial.copy(outerSessionId = replacement), target, fromEnd = true))
+        assertNull(coordinator.beginEpisodeRequest(initial, target))
+    }
+
     @Test fun `cold audio capture rejects ABA and session reset without changing outgoing history or leaking incoming`() = runBlocking {
         for (change in listOf("none", "aba", "reset")) {
             val preference = PlaybackBingeAudioPreference().apply { select("fr") }

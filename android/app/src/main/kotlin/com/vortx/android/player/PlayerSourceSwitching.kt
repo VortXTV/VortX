@@ -48,6 +48,28 @@ internal class PlayerSourceSwitchCoordinator {
         return { liveAuthority.get() === captured }
     }
 
+    // The phone countdown and TV's automatic Next return through the shell after EOF.
+    // An intervening choice retires the offer, even if it has already finished or failed.
+    private var offeredEnd: LiveAuthority? = null
+
+    fun offerEpisodeHandoff(outerSessionId: Long): Boolean = synchronized(lock) {
+        val live = liveAuthority.get() ?: return@synchronized false
+        if (live.outerSessionId != outerSessionId || live.request != null || offeredEnd === live) return@synchronized false
+        offeredEnd = live
+        true
+    }
+
+    fun beginEpisodeRequest(
+        state: PlayerSourceSwitchState, episode: Episode, fromEnd: Boolean = false,
+    ): PlayerSourceSwitchAuthority? = synchronized(lock) {
+        val live = liveAuthority.get() ?: return@synchronized null
+        if (live.outerSessionId != state.outerSessionId || fromEnd && offeredEnd !== live) return@synchronized null
+        // Keep the first resolver and its original gesture, warm claim and admission checks.
+        val pending = state.pendingEpisodeSwitch
+        if (pending != null && pending.authority == live.request && pending.episode.id == episode.id) return@synchronized null
+        beginRequest(state.outerSessionId)
+    }
+
     fun beginRequest(outerSessionId: Long): PlayerSourceSwitchAuthority? = synchronized(lock) {
         val live = liveAuthority.get()?.takeIf { it.outerSessionId == outerSessionId } ?: return@synchronized null
         PlayerSourceSwitchAuthority(

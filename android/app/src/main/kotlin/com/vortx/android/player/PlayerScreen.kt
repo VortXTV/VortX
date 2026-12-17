@@ -1370,13 +1370,14 @@ fun PlayerScreen(
     LaunchedEffect(outerPlaybackSessionId, episodeHandoffRequest?.sequence) {
         val request = episodeHandoffRequest ?: return@LaunchedEffect
         if (playerExitRequested) return@LaunchedEffect
-        cancelAddonSubtitlePreparation()
-        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+        sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, request.episode, fromEnd = true)?.let { authority ->
+            cancelAddonSubtitlePreparation()
+            sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
             sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, request.episode, authority, request.automatic,
                 providerGesture = request.providerGesture, advance = true)
-            currentOnEpisodeHandoffQueued(request.sequence)
         }
+        // Drain a superseded offer as well, without touching the resolver that won.
+        currentOnEpisodeHandoffQueued(request.sequence)
     }
     val pendingEpisodeSwitch = sourceSwitchState.pendingEpisodeSwitch
     LaunchedEffect(pendingEpisodeSwitch?.authority) {
@@ -3254,6 +3255,8 @@ fun PlayerScreen(
                 return@LaunchedEffect
             }
         }
+        if (sourceSwitchState.sessionKey != playbackSessionKey ||
+            !sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
         BingeHandoffTrace.recorder.armAtEof()
         currentOnEnded()
     }
@@ -3347,12 +3350,12 @@ fun PlayerScreen(
         val resolver = currentOnSwitchEpisode
         val currentRef = sourceSwitchState.playable.mediaRef
         if (
-            resolver != null &&
+            resolver != null && !playerExitRequested && sourceSwitchState.sessionKey == playbackSessionKey &&
             !(currentRef?.isSeries == true && currentRef.season == episode.season && currentRef.episode == episode.episode)
         ) {
-            cancelAddonSubtitlePreparation()
-            sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-            sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+            sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, episode)?.let { authority ->
+                cancelAddonSubtitlePreparation()
+                sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
                 sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, episode, authority, advance = advance)
             }
         }
