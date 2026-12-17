@@ -1585,6 +1585,15 @@ final class CoreBridge: ObservableObject {
                 && original.facade?.watchlistBinding == original.binding
         }
     }
+    /// A cold read must never retire a session installed while it was awaiting disk.
+    /// A trip to another profile and back also invalidates the original request.
+    @MainActor func captureColdRestoreOwner() -> (@MainActor () -> Bool)? {
+        let owner = captureNativeMetadataClearOwner()
+        guard owner.facade == nil, let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return nil }
+        return { [weak self] in
+            LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && self?.nativeMetadataClearOwnerIsCurrent(owner) == true
+        }
+    }
     /// Call before ANY old.close/cancel/first publisher. A caller that already
     /// has this value must carry it, never recapture after a callout/queue hop.
     @MainActor private func captureOriginalMetadataClearAuthority(

@@ -858,6 +858,20 @@ enum FakeScene { case active, background }
         }
         do {
             let (h, a, _) = fixture()
+            // Another operation installed a certified session while a cold read
+            // was outstanding. Its superseded result must release the picker.
+            h.nativeSync.nativeCheckpointStatus = "restoring"
+            h.tap(a)
+            precondition(h.core.certified && h.deferredSelection.profileID == a.id)
+            h.nativeSync.nativeCheckpointStatus = "superseded"
+            h.resume()
+            await until("superseded restore releases deferred selection") { h.store.selected == [a.id] }
+            await drain()
+            precondition(h.deferredSelection.profileID == nil && h.store.selected == [a.id])
+            h.stop(); passed += 1
+        }
+        do {
+            let (h, a, _) = fixture()
             h.nativeSync.accountRestoreState = .restoring; h.tap(a)
             precondition(h.core.certified && h.deferredSelection.profileID == a.id)
             h.nativeSync.accountRestoreState = .failed
