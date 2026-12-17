@@ -37,6 +37,8 @@ private class State {
     var curMeta: Meta? = Meta()
     var assetSanityAttempt = Sanity()
     var markedWatched = false
+    var skipTimingPending = false
+    var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
     var watchedZoneSince: Double?
     var watchedDwell = WatchedPlaybackDwell<PlayerLoadToken>()
     var episodeSwitchGeneration = 0
@@ -143,6 +145,13 @@ private final class TV: State {
             let provisional = make(); provisional.duration = 10; provisional.sample(9.5, at: 0)
             if provisional is IOS { provisional.exit() }
             expect(provisional.core.marks == 0 && provisional.core.finishes == 0, "\(name) provisional duration does not complete film")
+            let pending = make(); pending.skipTimingPending = true; flowing(pending)
+            expect(pending.core.marks == 0, "\(name) pending Skip timing cannot complete the title")
+            let protected = make(); protected.skipTimeline = SkipTimeline(segments: [], protectedUntil: 910)
+            flowing(protected)
+            expect(protected.core.marks == 0, "\(name) protected playback cannot accrue watched dwell")
+            flowing(protected, from: 6, position: 910)
+            expect(protected.core.marks == 1, "\(name) a fresh dwell after the protection boundary can complete")
             let scrub = make(); scrub.scrubbing = true; flowing(scrub)
             if scrub is IOS { scrub.exit() }
             expect(scrub.core.marks == 0 && scrub.core.finishes == 0, "\(name) scrubbing and early exit retain CW")

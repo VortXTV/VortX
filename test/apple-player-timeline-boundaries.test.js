@@ -89,7 +89,9 @@ test("the entire bottom bar terminates metadata at concrete rendering boundaries
         "hover: seekHoverPreview", "buffer: bufferClock", "thumbnails: scrubThumbnails"]) {
         assert(factory.includes(binding), `retained timeline input: ${binding}`);
     }
-    for (const operation of ["issueSeek(to: target, reason: \"scrub\")", "reportSeek(target)",
+    assert.match(factory, /issueSeek\(to: target, reason: "scrub"\)\s+reportSeek\(currentTime\)\s+publishWatchPartyControl\("seek", position: currentTime\)/,
+        "report and share the accepted scrub position even if resume clamped the request");
+    for (const operation of ["issueSeek(to: target, reason: \"scrub\")",
         "scrubThumbnails.clear()", "scheduleHide()", "trickplayBubbleOffset(sliderWidth: width)"]) {
         assert(factory.includes(operation), `retained transport/preview operation: ${operation}`);
     }

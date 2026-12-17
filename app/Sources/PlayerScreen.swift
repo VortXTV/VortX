@@ -5120,10 +5120,15 @@ struct PlayerScreen: View {
                         togglePause: { viewerToggleFromWatchPartyInput() },
                         seekBy: { delta in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+                            guard delta.isFinite, currentTime.isFinite else { return }
+                            if handleDeferredResumeUserSeek(.relative(delta)) {
+                                pendingPlayerStep = nil
+                                publishWatchPartyControl("seek", position: currentTime)
+                                return
+                            }
                             let step = playerStep(by: delta)
                             let target = step?.target ?? currentTime + delta
                             if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
-                            if handleDeferredResumeUserSeek(.relative(delta)) { pendingPlayerStep = nil; return }
                             cancelPendingResumeForUserSeek()
                             if let step, step.replacesPending || coordinator.player is AVPlayerEngineController {
                                 coordinator.player?.seek(to: step.target)
@@ -5135,9 +5140,13 @@ struct PlayerScreen: View {
                         },
                         seekTo: { position in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
-                            if let visible = currentSkip, !visible.contains(position) { currentSkip = nil }
+                            guard position.isFinite else { return }
                             pendingPlayerStep = nil
-                            if handleDeferredResumeUserSeek(.absolute(position)) { return }
+                            if handleDeferredResumeUserSeek(.absolute(position)) {
+                                publishWatchPartyControl("seek", position: currentTime)
+                                return
+                            }
+                            if let visible = currentSkip, !visible.contains(position) { currentSkip = nil }
                             cancelPendingResumeForUserSeek()
                             coordinator.player?.seek(to: position)
                             publishWatchPartyControl("seek", position: position)
@@ -7999,6 +8008,7 @@ struct PlayerScreen: View {
             // Its seek API safely retargets that pending mount; merely changing UI state cannot.
             if let av = coordinator.player as? AVPlayerEngineController { av.seek(to: 0) }
         }
+        if let visible = currentSkip, !visible.contains(currentTime) { currentSkip = nil }
         return true
     }
 
@@ -12114,30 +12124,31 @@ struct PlayerScreen: View {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { googleCast.seek(to: target); return }
         #endif
-        // Scrubs and relative hops already publish at their input handlers. Only local
-        // chapter, restart and skip actions should be forwarded here, never incoming sync.
-        defer {
-            if reason == "chapter" || reason == "restart" || reason == "automatic-skip" || reason.hasPrefix("skip-") {
-                publishWatchPartyControl("seek", position: target)
-            }
-        }
         // A manual transport seek (and an automatic seek after its decision) retires any position-driven
         // countdown that was built from the old playhead. Cancelled/completed segment memory lives in the
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
-        if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
+        guard target.isFinite else { return }
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
-        if coordinator.player is MPVMetalViewController {
-            let owner = coordinator.player?.activeLoadToken
+        let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
+        let handled = handleDeferredResumeUserSeek(.absolute(target))
+        if let owner = mpvOwner, coordinator.player?.activeLoadToken == owner {
             if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
-                pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: target,
+                pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: handled ? currentTime : target,
                                                    now: ProcessInfo.processInfo.systemUptime)
                 pendingMPVPreview.begin(owner: owner)
             } else if reason == "skip" || reason.hasPrefix("skip-") || reason == "automatic-skip" || reason == "restart" {
                 pendingMPVPreview.begin(owner: owner)
             }
         }
-        if handleDeferredResumeUserSeek(.absolute(target)) { return }
+        // Scrubs and relative hops publish at their input handlers. Never echo incoming sync.
+        defer {
+            if reason == "chapter" || reason == "restart" || reason == "automatic-skip" || reason.hasPrefix("skip-") {
+                publishWatchPartyControl("seek", position: handled ? currentTime : target)
+            }
+        }
+        if handled { return }
+        if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
         cancelPendingResumeForUserSeek()
         if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
             assetSanityRequestedResume = target
@@ -12162,7 +12173,13 @@ struct PlayerScreen: View {
         if googleCast.state.owned { pendingPlayerStep = nil; googleCast.seek(by: delta); return }
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
-        if handleDeferredResumeUserSeek(.relative(delta)) { pendingPlayerStep = nil; scheduleHide(); return }
+        if handleDeferredResumeUserSeek(.relative(delta)) {
+            AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+            pendingPlayerStep = nil
+            publishWatchPartyControl("seek", position: currentTime)
+            scheduleHide()
+            return
+        }
         let step = playerStep(by: delta)
         let target = step?.target ?? min(max(currentTime + delta, 0), max(duration - 1, 0))
         issueSeek(to: target, reason: "relative")
@@ -12239,8 +12256,8 @@ struct PlayerScreen: View {
                         let target = scrubTarget
                         currentTime = target
                         issueSeek(to: target, reason: "scrub")
-                        reportSeek(target)
-                        publishWatchPartyControl("seek", position: target)
+                        reportSeek(currentTime)
+                        publishWatchPartyControl("seek", position: currentTime)
                         scrubThumbnails.clear()
                         scheduleHide()
                     }

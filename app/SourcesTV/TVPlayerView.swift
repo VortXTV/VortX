@@ -9248,6 +9248,7 @@ struct TVPlayerView: View {
             suppressedResumeFloor = nil
             currentTime = 0; lastSaved = 0
         }
+        if let visible = currentSkip, !visible.contains(currentTime) { currentSkip = nil }
         return true
     }
 
@@ -14968,23 +14969,26 @@ struct TVPlayerView: View {
         // Retire any countdown accumulated against the old playhead before issuing a user or automatic seek;
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
-        if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
+        guard target.isFinite else { return }
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
-        if coordinator.player is MPVMetalViewController {
-            let owner = coordinator.player?.activeLoadToken
+        let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
+        let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
+        let handled = handleDeferredResumeUserSeek(.absolute(target))
+        if let owner = mpvOwner, coordinator.player?.activeLoadToken == owner {
             if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
-                pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: target,
+                pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: handled ? currentTime : target,
                                                    now: ProcessInfo.processInfo.systemUptime)
                 pendingMPVPreview.begin(owner: owner)
             } else if reason == "skip" || reason.hasPrefix("skip-") || reason == "automatic-skip" || reason == "restart" {
                 pendingMPVPreview.begin(owner: owner)
             }
         }
-        let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
-        if handleDeferredResumeUserSeek(.absolute(target)) {
-            if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
+        if handled {
+            if reason == "scrub" { scrubTarget = currentTime }
+            if sharesUserSeek { shareWatchPartyControl("seek", at: currentTime) }
             return
         }
+        if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
         cancelPendingLibmpvResumeForUserSeek()
         suppressRapidBufferingRecovery(reason: "user seek")
         DiagnosticsLog.log(
@@ -15007,14 +15011,14 @@ struct TVPlayerView: View {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         subtitleTiming.playbackSeeked()
         guard delta.isFinite, currentTime.isFinite else { return }
+        if handleDeferredResumeUserSeek(.relative(delta)) {
+            pendingPlayerStep = nil
+            shareWatchPartyControl("seek", at: currentTime)
+            flashControls(); return
+        }
         let step = playerStep(by: delta)
         let partyTarget = step?.target ?? max(0, currentTime + delta)
         if let visible = currentSkip, !visible.contains(partyTarget) { currentSkip = nil }
-        if handleDeferredResumeUserSeek(.relative(delta)) {
-            pendingPlayerStep = nil
-            shareWatchPartyControl("seek", at: partyTarget)
-            flashControls(); return
-        }
         cancelPendingLibmpvResumeForUserSeek()
         suppressRapidBufferingRecovery(reason: "user relative seek")
         DiagnosticsLog.log(

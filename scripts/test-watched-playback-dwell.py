@@ -87,7 +87,8 @@ if new_policy:
 build = root / "app/build/watched-playback-dwell"
 build.mkdir(parents=True, exist_ok=True)
 (build / "CallsiteTests.swift").write_text(fixture)
-sources = [root / "app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift"]
+sources = [root / "app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift",
+           root / "app/Sources/Player/SkipSegments.swift"]
 helper = root / "app/SourcesShared/WatchedPlaybackDwell.swift"
 if new_policy:
     sources.append(helper)

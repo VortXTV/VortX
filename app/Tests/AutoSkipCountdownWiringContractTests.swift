@@ -132,9 +132,45 @@ enum AutoSkipCountdownWiringContractTests {
 
         let playerNowPlaying = section(player, from: "NowPlayingCenter.wireCommands(", to: "updateNowPlaying(at: d, force: true)")
         let tvNowPlaying = section(tv, from: "NowPlayingCenter.wireCommands(", to: "refreshNowPlaying(at: d, force: true)")
-        check(playerNowPlaying.contains("!visible.contains(currentTime + delta)") &&
-              playerNowPlaying.contains("!visible.contains(position)"),
+        // A second tap can move beyond the marker before the physical clock reports the first tap.
+        let relative = section(playerNowPlaying, from: "seekBy: { delta in", to: "seekTo: { position in")
+        let absolute = section(playerNowPlaying, from: "seekTo: { position in", to: "stepSeconds:")
+        func ordered(_ body: String, _ fragments: String...) -> Bool {
+            var rest = body[...]
+            for fragment in fragments {
+                guard let found = rest.range(of: fragment) else { return false }
+                rest = rest[found.upperBound...]
+            }
+            return true
+        }
+        check(ordered(relative, "let step = playerStep(by: delta)", "let target = step?.target ?? currentTime + delta",
+                      "if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }",
+                      "coordinator.player?.seek(to: step.target)", "coordinator.player?.seek(by: delta)") &&
+              ordered(absolute, "if let visible = currentSkip, !visible.contains(position) { currentSkip = nil }",
+                      "coordinator.player?.seek(to: position)"),
               "system seeks past a marker immediately retire the old Skip action")
+        for (name, screen, action) in [("iOS and Mac", player, relative), ("tvOS", tv, tvRelativeSeek)] {
+            let resume = section(screen, from: "private func handleDeferredResumeUserSeek(", to: "\n    }")
+            check(ordered(action, "handleDeferredResumeUserSeek(.relative(delta))", "let step = playerStep(by: delta)") &&
+                  ordered(resume, "currentTime = target", "currentTime = 0",
+                          "if let visible = currentSkip, !visible.contains(currentTime) { currentSkip = nil }", "return true"),
+                  "\(name) checks the accepted resume position before considering a jump from the previous frame")
+        }
+        for (name, issue) in [("iOS and Mac", playerIssueSeek), ("tvOS", tvIssueSeek)] {
+            check(ordered(issue, "let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken",
+                          "let handled = handleDeferredResumeUserSeek(.absolute(target))",
+                          "coordinator.player?.activeLoadToken == owner",
+                          "reason == \"scrub\" || reason == \"watch-party\" || reason == \"watch-party-sync\"",
+                          "PlayerSeekStep(mpvOwner: owner, destination: handled ? currentTime : target",
+                          "pendingMPVPreview.begin(owner: owner)", "if handled {"),
+                  "\(name) keeps the paused decoder receipt for the accepted scrub or party destination")
+        }
+        check(ordered(tvIssueSeek, "handleDeferredResumeUserSeek(.absolute(target))",
+                      "if sharesUserSeek { shareWatchPartyControl(\"seek\", at: currentTime) }",
+                      "!visible.contains(target)") &&
+              ordered(absolute, "handleDeferredResumeUserSeek(.absolute(position))",
+                      "publishWatchPartyControl(\"seek\", position: currentTime)", "!visible.contains(position)"),
+              "system seeks during resume use the accepted position for markers and Watch Party")
         check(playerNowPlaying.contains("seekBy: { delta in") &&
               playerNowPlaying.contains("AutoSkipCountdownPolicy.invalidatePending"),
               "iOS system transport seeks invalidate countdowns")
