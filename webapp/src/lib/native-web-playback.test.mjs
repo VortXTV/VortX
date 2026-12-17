@@ -1058,6 +1058,28 @@ test("Back still dismisses an overlay when its native bridge disappears", async 
   assert.ok(f.player.classList.contains("hidden"));
 });
 
+test("desktop EOF and late Next during stop and lookup request one episode", async () => {
+  const f = await setup();
+  await press();
+  const next = f.player.onclick, target = f.player.querySelector('[data-native-action="next"]');
+  const lookup = later();
+  f.rows = () => lookup.promise;
+  await finish();
+  next({ target });
+  await complete();
+  next({ target });
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  lookup.release(rows());
+  await flush();
+  await flush();
+  await press('[data-action="play-stream"]');
+  next({ target });
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  assert.deepEqual(f.starts, [75, 75]);
+});
+
 for (const action of ["finish", "close", "replace"]) {
   test("a pending manual Next survives only its own natural stop: " + action, async () => {
     const f = await setup();

@@ -1609,10 +1609,10 @@ const warmURL = "https://media.test/second.mp4";
 const secondItem = { id: "tt0001", type: "series", name: "Show", resumeId: "two" };
 const warmed = () => createdVideos.find(v => v.src === warmURL);
 const waitOffer = () => new Promise(resolve => setImmediate(resolve));
-async function warmPlay(offer) {
+async function warmPlay(offer, onNextEpisode = () => {}) {
   createdVideos.length = 0;
   await player.play("https://media.test/one.mp4", "First", {
-    item: { ...secondItem, resumeId: "one" }, onNextEpisode: () => {}, onPreloadNextEpisode: offer,
+    item: { ...secondItem, resumeId: "one" }, onNextEpisode, onPreloadNextEpisode: offer,
   });
   const first = video();
   first.videoHeight = 1080;
@@ -1668,6 +1668,41 @@ test("the player opens one silent detached video and adopts that element without
   assert.equal(warm.plays, 1);
   assert.equal(warm.muted, false);
 });
+
+for (const first of ["end", "Next"]) {
+  test(first + " followed by the other action adopts the prepared episode once", async () => {
+    const row = {};
+    let requests = 0, advances = 0;
+    const old = await warmPlay(async () => {
+      requests++;
+      return { url: warmURL, episodeId: "two", row, retained: () => true, current: () => true };
+    }, () => advances++);
+    clockTick(old, 1140);
+    await waitOffer();
+    const warm = warmed(), next = $("pl-next");
+    assert.ok(warm);
+    if (first === "end") end(old);
+    else next.click();
+    assert.equal(advances, 1);
+    now += 99;
+    next.click();
+    end(old);
+    next.click();
+    assert.equal(advances, 1, "a pending choice owns this transition");
+    let later = 0;
+    await player.play(warmURL, "Second", { item: secondItem, preloadedRow: row, onNextEpisode: () => later++ });
+    next.click();
+    end(old);
+    assert.equal(advances, 1);
+    assert.equal(later, 0);
+    assert.equal(video(), warm);
+    assert.equal(requests, 1);
+    assert.equal(warm.srcAssignments, 1);
+    assert.equal(warm.plays, 1);
+    $("pl-next").click();
+    assert.equal(later, 1, "the new episode can still advance");
+  });
+}
 
 test("a retired or mismatched media request is torn down even if the URL is identical", async () => {
   for (const reason of ["account", "row", "episode", "revoked", "error", "encrypted", "rewind", "closed", "late"]) {
