@@ -35,6 +35,7 @@ import androidx.compose.ui.res.stringResource
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourcePreset
 import com.vortx.android.sources.SourceType
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import java.util.Locale
@@ -104,7 +105,7 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 title = { Text("Sources", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
             )

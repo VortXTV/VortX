@@ -14,7 +14,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -72,7 +71,7 @@ import com.vortx.android.mediaserver.EmbyClient
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassRow
@@ -145,7 +144,7 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
             TopAppBar(
                 title = { Text("Media servers", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
                 },
             )
         },

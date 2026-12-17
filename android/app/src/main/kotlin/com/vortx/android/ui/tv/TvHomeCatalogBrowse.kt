@@ -22,6 +22,7 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.posterMenuFor
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 
 /** Full-grid projection of the live Home row, including client rails and the existing row paging owner. */
@@ -45,7 +46,8 @@ internal fun TvHomeCatalogBrowse(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            TvFilterChip("Back to Home", selected = false, onClick = onBack, modifier = Modifier.focusRequester(backFocus))
+            TvFilterChip("Back to Home", selected = false, onClick = onBack,
+                idleAlpha = VortXGlass.navigationFillAlpha, modifier = Modifier.focusRequester(backFocus))
             Text(catalog?.title ?: "Catalog unavailable", style = VortXTheme.type.sectionTitle)
         }
         if (catalog == null) {

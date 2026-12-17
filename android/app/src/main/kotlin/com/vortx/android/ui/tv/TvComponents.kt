@@ -74,9 +74,13 @@ import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
 
 /// A D-pad-focusable poster tile for the TV Home rows, built on androidx.tv's `Surface` so focus brings
 /// the couch-scale affordances for free: it scales up ([TvDimens.focusScale]), lights an accent-bright
@@ -225,16 +229,18 @@ fun TvSourceRow(
     focusRequester: FocusRequester? = null,
 ) {
     val colors = VortXTheme.colors
+    val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
     Surface(
         onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
+            .vortxControlLift(VortXShapes.control)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
+            containerColor = fill,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.control,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
             disabledContainerColor = colors.control,
         ),
@@ -291,22 +297,24 @@ fun TvPlayButton(
     focusRequester: FocusRequester? = null,
 ) {
     val colors = VortXTheme.colors
+    val action = colors.glassAction()
+    val ink = if (enabled) action.ink else colors.textTertiary
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier
+        modifier = modifier.vortxControlLift(VortXShapes.pill)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
-            contentColor = colors.textPrimary,
-            focusedContainerColor = colors.control,
-            focusedContentColor = colors.textPrimary,
+            containerColor = action.fill,
+            contentColor = ink,
+            focusedContainerColor = action.fill,
+            focusedContentColor = ink,
             disabledContainerColor = colors.control,
         ),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, colors.accentBright), shape = VortXShapes.pill),
-            focusedBorder = Border(BorderStroke(3.dp, Color.White), shape = VortXShapes.pill),
+            focusedBorder = Border(BorderStroke(3.dp, ink), shape = VortXShapes.pill),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
     ) {
@@ -314,11 +322,11 @@ fun TvPlayButton(
             modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = colors.textPrimary)
+            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = ink)
             Spacer(Modifier.width(10.dp))
             Text(
                 text = label,
-                style = VortXTheme.type.body.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
+                style = VortXTheme.type.body.copy(color = ink, fontWeight = FontWeight.SemiBold),
             )
         }
     }
@@ -408,30 +416,34 @@ fun TvFilterChip(
     enabled: Boolean = true,
     /** Optional leading glyph (the Trailer chip's clapperboard, as on Apple TV). */
     leadingIcon: ImageVector? = null,
+    idleAlpha: Float = VortXGlass.pillFillAlpha,
 ) {
     val colors = VortXTheme.colors
+    val selection = if (enabled && selected) colors.glassAction(VortXGlass.chipSelectedAlpha) else null
+    val fill = selection?.fill ?: colors.glassFill(idleAlpha)
+    val ink = selection?.ink ?: if (enabled) colors.textPrimary else colors.textTertiary
     val accessibilityStateDescription = stateDescription
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.semantics {
+        modifier = modifier.vortxControlLift(VortXShapes.pill).semantics {
             this.selected = selected
             accessibilityStateDescription?.let { this.stateDescription = it }
         },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
-            contentColor = if (selected) colors.accentBright else colors.textSecondary,
-            focusedContainerColor = colors.control,
-            focusedContentColor = colors.textPrimary,
+            containerColor = fill,
+            contentColor = ink,
+            focusedContainerColor = fill,
+            focusedContentColor = ink,
             disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.Transparent),
+            border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.White.copy(alpha = 0.18f)),
                 shape = VortXShapes.pill),
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(3.dp, selection?.ink ?: colors.accentBright),
                 shape = VortXShapes.pill,
             ),
         ),
@@ -441,10 +453,10 @@ fun TvFilterChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            leadingIcon?.let { Icon(it, contentDescription = null, modifier = Modifier.size(20.dp)) }
+            leadingIcon?.let { Icon(it, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp)) }
             Text(
                 text = label,
-                style = VortXTheme.type.label,
+                style = VortXTheme.type.label.copy(color = ink),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

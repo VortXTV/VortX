@@ -48,7 +48,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -180,10 +179,14 @@ import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.shimmer
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
+import com.vortx.android.ui.theme.GlassDropdownMenu
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxMenuChoice
+import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.vortxGlassChip
 import com.vortx.android.ui.theme.vortxGlassToast
@@ -1256,12 +1259,13 @@ private fun BackChip(onBack: () -> Unit, modifier: Modifier = Modifier) {
             // The chip is chrome, distinct from the backdrop art below it, which stays clean.
             .vortxGlass(
                 shape = VortXShapes.chip,
-                fillAlpha = VortXGlass.pillFillAlpha,
+                fillAlpha = VortXGlass.navigationFillAlpha,
+                highlight = 0.35f,
                 shadow = VortXGlass.Shadow.pill,
             ),
     ) {
         IconButton(onClick = onBack) {
-            Icon(VortXIcons.back, contentDescription = "Back", tint = Color.White)
+            GlassIcon(VortXIcons.back, contentDescription = "Back", tint = Color.White)
         }
     }
 }
@@ -1577,6 +1581,7 @@ private fun ActionsCluster(
             }
             Chip(
                 label = if (!sourcesOpen && hasServerCopies) "Sources · Server copies" else "Sources",
+                idleAlpha = VortXGlass.sourceFillAlpha,
                 selected = sourcesOpen,
                 leadingIcon = VortXIcons.listBullet,
                 onClick = onToggleSources,
@@ -1654,14 +1659,17 @@ private fun DetailPlayerChoiceChip(
     Box {
         Chip(
             label = "Player · ${current.label}",
+            idleAlpha = VortXGlass.sourceFillAlpha,
             selected = selected != PlayerEngineRouter.Override.AUTO,
             leadingIcon = VortXIcons.playRectangle,
             stateDescription = "Selected player: ${current.label}. Applies to this launch only.",
             onClick = { menuOpen = true },
         )
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        GlassDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             choices.forEach { choice ->
+                val active = if (choice.preference == selected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                 DropdownMenuItem(
+                    modifier = Modifier.vortxMenuChoice(active),
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
@@ -1670,11 +1678,11 @@ private fun DetailPlayerChoiceChip(
                                 } else {
                                     choice.label
                                 },
-                                style = VortXTheme.type.label,
+                                style = VortXTheme.type.label.copy(color = active?.ink ?: VortXTheme.colors.textPrimary),
                             )
                             Text(
                                 text = choice.detail,
-                                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
+                                style = VortXTheme.type.label.copy(color = active?.ink ?: VortXTheme.colors.textPrimary),
                             )
                         }
                     },
@@ -1700,14 +1708,15 @@ private fun DetailOverflowChip(onShare: () -> Unit, modifier: Modifier = Modifie
             .padding(VortXTheme.spacing.md)
             .vortxGlass(
                 shape = VortXShapes.chip,
-                fillAlpha = VortXGlass.pillFillAlpha,
+                fillAlpha = VortXGlass.navigationFillAlpha,
+                highlight = 0.35f,
                 shadow = VortXGlass.Shadow.pill,
             ),
     ) {
         IconButton(onClick = { menuOpen = true }) {
             Icon(VortXIcons.moreHoriz, contentDescription = "More", tint = Color.White)
         }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        GlassDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             DropdownMenuItem(
                 text = { Text("Share") },
                 onClick = { menuOpen = false; onShare() },
@@ -2275,13 +2284,12 @@ private const val ADDON_STRIP_STEP = 3
 @Composable
 private fun SourceAddonTab(title: String, count: Int, selected: Boolean, onClick: () -> Unit) {
     val colors = VortXTheme.colors
-    val tone = if (selected) colors.accent else colors.textSecondary
+    val tone = if (selected) colors.glassAction(VortXGlass.chipSelectedAlpha).ink else colors.textPrimary
     val sources = "$count source${if (count == 1) "" else "s"}"
     Column(
         modifier = Modifier
             .widthIn(min = 104.dp)
-            .vortxGlassChip(selected = selected)
-            .then(if (selected) Modifier.border(BorderStroke(1.5.dp, colors.accent), VortXShapes.chip) else Modifier)
+            .vortxGlassChip(selected = selected, idleAlpha = VortXGlass.sourceFillAlpha)
             .clickable(role = Role.Button, onClickLabel = "Show $title sources", onClick = onClick)
             .semantics { this.selected = selected }
             .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
@@ -2297,13 +2305,13 @@ private fun SourceAddonStepButton(forward: Boolean, enabled: Boolean, onClick: (
     val colors = VortXTheme.colors
     IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp)) {
         Box(
-            modifier = Modifier.size(34.dp).vortxGlassChip(selected = false),
+            modifier = Modifier.size(34.dp).vortxGlassChip(selected = false, idleAlpha = VortXGlass.sourceFillAlpha),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = if (forward) VortXIcons.chevronRight else VortXIcons.chevronLeft,
                 contentDescription = if (forward) "Scroll add-ons forward" else "Scroll add-ons back",
-                tint = if (enabled) colors.accent else colors.textTertiary,
+                tint = if (enabled) colors.textPrimary else colors.textTertiary,
             )
         }
     }
@@ -2326,7 +2334,7 @@ private fun SeasonMenu(
     onMarkSeasonWatched: (Boolean) -> Unit,
     onMarkSeriesWatched: (Boolean) -> Unit,
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    GlassDropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         DropdownMenuItem(text = { Text("Mark $seasonLabel watched") }, onClick = { onMarkSeasonWatched(true); onDismiss() })
         DropdownMenuItem(text = { Text("Mark $seasonLabel unwatched") }, onClick = { onMarkSeasonWatched(false); onDismiss() })
         DropdownMenuItem(text = { Text("Mark whole series watched") }, onClick = { onMarkSeriesWatched(true); onDismiss() })
@@ -2493,6 +2501,7 @@ private fun SourcesSection(
                     Text(text = "Sources · $total", style = VortXTheme.type.sectionTitle)
                     Chip(
                         label = "Re-find",
+                        idleAlpha = VortXGlass.sourceFillAlpha,
                         selected = false,
                         enabled = !resolving,
                         leadingIcon = VortXIcons.refresh,
@@ -2503,6 +2512,7 @@ private fun SourcesSection(
                     Chip(
                         label = if (serverOnly) "Show all matches" else "Server copies · $serverCount",
                         selected = serverOnly,
+                        idleAlpha = VortXGlass.sourceFillAlpha,
                         onClick = {
                             if (onFilterServerCopies()) {
                                 serverOnly = !serverOnly
@@ -2550,11 +2560,13 @@ private fun SourcesSection(
                             Chip(
                                 label = label,
                                 selected = key == sort,
+                                idleAlpha = VortXGlass.sourceFillAlpha,
                                 onClick = { onSortChange(key) },
                             )
                         }
                         if (anime != null) Chip(
-                            label = "Anime list", selected = anime.matches != null, enabled = !resolving, onClick = anime.open,
+                            label = "Anime list", idleAlpha = VortXGlass.sourceFillAlpha,
+                            selected = anime.matches != null, enabled = !resolving, onClick = anime.open,
                         )
                         // DET-2 two-level Quality menu: resolution tier (4K / 1080p / 720p / Others) then the
                         // flavour variants inside it (Dolby Vision · Remux, HDR · Atmos, …). A second nested
@@ -2567,11 +2579,12 @@ private fun SourcesSection(
                             Box {
                                 Chip(
                                     label = "Quality",
+                                    idleAlpha = VortXGlass.sourceFillAlpha,
                                     selected = qualityOpen,
                                     leadingIcon = VortXIcons.chevronUpDown,
                                     onClick = { qualityOpen = true; qualityTier = null },
                                 )
-                                DropdownMenu(
+                                GlassDropdownMenu(
                                     expanded = qualityOpen && qualityTier == null,
                                     onDismissRequest = { qualityOpen = false },
                                 ) {
@@ -2583,7 +2596,7 @@ private fun SourcesSection(
                                     }
                                 }
                                 val activeTier = qualityTier
-                                DropdownMenu(
+                                GlassDropdownMenu(
                                     expanded = qualityOpen && activeTier != null,
                                     onDismissRequest = { qualityOpen = false; qualityTier = null },
                                 ) {
@@ -2614,22 +2627,29 @@ private fun SourcesSection(
                                     TrackPreferences.commonLanguages.firstOrNull { it.first == code }?.second ?: code
                                 } ?: "Audio",
                                 selected = audioOpen || audioLanguageHint != null,
+                                idleAlpha = VortXGlass.sourceFillAlpha,
                                 onClick = { audioOpen = true },
                             )
-                            DropdownMenu(
+                            GlassDropdownMenu(
                                 expanded = audioOpen,
                                 onDismissRequest = { audioOpen = false },
                             ) {
+                                val automatic = if (audioLanguageHint == null) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                                 DropdownMenuItem(
-                                    text = { Text(if (audioLanguageHint == null) "✓ Auto" else "Auto") },
+                                    modifier = Modifier.vortxMenuChoice(automatic),
+                                    text = { Text(if (audioLanguageHint == null) "✓ Auto" else "Auto",
+                                        color = automatic?.ink ?: VortXTheme.colors.textPrimary) },
                                     onClick = {
                                         audioOpen = false
                                         onAudioLanguageHintChange(null)
                                     },
                                 )
                                 availableAudioLanguages.forEach { (code, name) ->
+                                    val language = if (audioLanguageHint == code) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                                     DropdownMenuItem(
-                                        text = { Text(if (audioLanguageHint == code) "✓ $name" else name) },
+                                        modifier = Modifier.vortxMenuChoice(language),
+                                        text = { Text(if (audioLanguageHint == code) "✓ $name" else name,
+                                            color = language?.ink ?: VortXTheme.colors.textPrimary) },
                                         onClick = {
                                             audioOpen = false
                                             onAudioLanguageHintChange(code)
@@ -2644,6 +2664,7 @@ private fun SourcesSection(
                         if (links.isNotEmpty()) {
                             Chip(
                                 label = "Copy all links",
+                                idleAlpha = VortXGlass.sourceFillAlpha,
                                 selected = false,
                                 onClick = { clipboard.setText(AnnotatedString(links.joinToString("\n"))) },
                             )
@@ -2657,7 +2678,8 @@ private fun SourcesSection(
                                 pinMenuFor = null
                                 renderLimit = SOURCE_WINDOW_INITIAL
                             },
-                            button = { label, selected, click -> Chip(label = label, selected = selected, onClick = click) },
+                            button = { label, selected, click -> Chip(label = label, selected = selected, onClick = click,
+                                idleAlpha = VortXGlass.sourceFillAlpha) },
                         )
                     }
                     if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -2797,24 +2819,25 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onToggle)
-            .vortxGlass(VortXShapes.chip, fillAlpha = VortXGlass.badgeFillAlpha, shadow = VortXGlass.Shadow.flat)
+            .vortxGlass(VortXShapes.chip, fillAlpha = VortXGlass.sourceFillAlpha,
+                highlight = 0.28f, shadow = VortXGlass.Shadow.disc)
             .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = addon.uppercase(),
-            style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accent),
+            style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.textPrimary),
         )
         Text(
             text = "$count",
-            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
+            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary),
         )
         Spacer(Modifier.weight(1f))
         Icon(
             imageVector = if (collapsed) VortXIcons.chevronDown else VortXIcons.chevronUp,
             contentDescription = if (collapsed) "Expand $addon sources" else "Collapse $addon sources",
-            tint = VortXTheme.colors.textSecondary,
+            tint = VortXTheme.colors.textPrimary,
         )
     }
 }
@@ -2869,7 +2892,7 @@ private fun StreamRowWithPinMenu(
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,
         )
-        DropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
+        GlassDropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
             PlayerLaunchPolicy.sourceChoices(source, MpvEngineFactory.isBundled).forEach { choice ->
                 DropdownMenuItem(
                     text = { Text("Play with ${choice.label}") },

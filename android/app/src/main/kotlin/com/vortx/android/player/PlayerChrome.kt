@@ -167,12 +167,16 @@ import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
+import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.theme.rememberGlassOpaque
 import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
+import com.vortx.android.ui.theme.vortxPlayerGlass
 import kotlin.math.roundToInt
 
 /// Sheets are shared by the phone and TV hosts. Focus trapping is only valid for the couch host: a phone
@@ -518,7 +522,7 @@ internal fun PlayerChrome(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .playerContrastGradient(top = true)
+                .playerHeaderContrast()
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 8.dp, vertical = 8.dp),
         ) {
@@ -530,6 +534,7 @@ internal fun PlayerChrome(
             ) {
                 PlaybackIconButton(
                     onClick = onBack,
+                    fillAlpha = VortXGlass.navigationFillAlpha,
                     modifier = if (isTvPlayer) {
                         Modifier
                             .focusRequester(tvChromeFocus)
@@ -542,7 +547,7 @@ internal fun PlayerChrome(
                         Modifier.focusRequester(tvChromeFocus)
                     },
                 ) {
-                    Icon(
+                    GlassIcon(
                         Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = stringResource(R.string.player_close_back),
                         tint = Color.White,
@@ -2774,8 +2779,6 @@ private fun ControlSelectionSheet(
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
                 .then(if (styledSources) Modifier else Modifier.verticalScroll(rememberScrollState()))
-                // The selection sheet is a VortX glass panel (was a flat near-black fill): high-alpha warm
-                // glass so track labels stay legible over bright video. Top-rounded, flush to the bottom.
                 .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -2786,15 +2789,31 @@ private fun ControlSelectionSheet(
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(text = title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 4.dp))
+            val raisedText = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow)
+            Text(text = title, style = raisedText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 4.dp))
             if (options.isEmpty()) {
-                Text(text = "None available", color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
+                Text(text = "None available", style = raisedText, color = Color.White, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             }
             val optionRow: @Composable (Int, SheetOption) -> Unit = { index, option ->
+                val selection = if (option.selected) {
+                    VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent)
+                } else null
+                val labelStyle = if (selection != null) LocalTextStyle.current else raisedText
+                val detailInk = selection?.ink ?: Color.White.copy(alpha = .88f)
+                var focused by remember { mutableStateOf(false) }
+                val shape = RoundedCornerShape(8.dp)
+                val face = if (selection != null || styledSources || focused) {
+                    Modifier.vortxGlass(shape, highlight = .28f, shadow = VortXGlass.Shadow.disc,
+                        activeFill = if (focused) Color.White else null,
+                        fill = selection?.fill ?: VortXTheme.colors.glassFill(
+                            if (styledSources) VortXGlass.sourceFillAlpha else VortXGlass.playerControlFillAlpha,
+                        ))
+                } else Modifier.clip(shape)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
+                        .onFocusChanged { focused = it.isFocused }
+                        .then(face)
                         .then(
                             if (index == firstEnabledIndex) {
                                 Modifier.focusRequester(firstOptionFocus)
@@ -2838,9 +2857,10 @@ private fun ControlSelectionSheet(
                             modifier = option.spokenLabel?.let { spoken ->
                                 Modifier.clearAndSetSemantics { contentDescription = spoken }
                             } ?: Modifier,
+                            style = labelStyle,
                             color = when {
-                                option.selected -> emberAccent
-                                option.enabled -> Color.White
+                                selection != null -> selection.ink
+                                option.enabled || option.isHeader -> Color.White
                                 else -> Color.White.copy(alpha = 0.65f)
                             },
                             fontWeight = when {
@@ -2852,7 +2872,8 @@ private fun ControlSelectionSheet(
                         if (longDetail) {
                             Text(
                                 text = option.detail,
-                                color = Color.White.copy(alpha = 0.65f),
+                                style = labelStyle,
+                                color = detailInk,
                                 fontSize = 12.sp,
                                 maxLines = 2,
                             )
@@ -2863,17 +2884,17 @@ private fun ControlSelectionSheet(
                         }
                     }
                     if (option.detail.isNotEmpty() && !longDetail) {
-                        Text(text = option.detail, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                        Text(text = option.detail, style = labelStyle, color = detailInk, fontSize = 13.sp)
                     }
                     if (option.showChevron) {
-                        Text(" ›", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp,
+                        Text(" ›", style = labelStyle, color = detailInk, fontSize = 13.sp,
                             modifier = Modifier.clearAndSetSemantics { })
                     }
                     if (option.selected) {
                         Icon(
                             imageVector = Icons.Filled.Check,
                             contentDescription = stringResource(R.string.player_current_selection),
-                            tint = emberAccent,
+                            tint = selection?.ink ?: Color.White,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -3168,10 +3189,9 @@ private fun PlayerErrorOverlay(
             ) {
                 Text(
                     text = "Choose another source",
-                    color = Color.White,
+                    color = VortXTheme.colors.glassAction(tint = emberAccent).ink,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp,
-                    // Primary recovery action as ember glass (was a solid accent slab).
                     modifier = Modifier
                         .vortxGlassProminent(shape = RoundedCornerShape(8.dp), tint = emberAccent)
                         .focusRequester(recoveryFocus)
@@ -3182,13 +3202,13 @@ private fun PlayerErrorOverlay(
                 Text(
                     text = "Back",
                     color = Color.White,
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     fontSize = 15.sp,
-                    // Secondary action as neutral VortX glass (was a flat white 12% fill).
                     modifier = Modifier
                         .vortxGlass(
                             shape = RoundedCornerShape(8.dp),
-                            fillAlpha = VortXGlass.fieldFillAlpha,
-                            shadow = VortXGlass.Shadow.flat,
+                            fillAlpha = VortXGlass.navigationFillAlpha,
+                            shadow = VortXGlass.Shadow.disc,
                         )
                         .clickable(onClick = onBack)
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
@@ -3260,7 +3280,6 @@ private fun TransportBar(
 
     Column(
         modifier = modifier
-            .playerContrastGradient(top = false)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .then(if (isTvPlayer) Modifier.focusGroup() else Modifier),
@@ -3310,7 +3329,7 @@ private fun TransportBar(
                         stateDescription = playbackState
                     },
             ) {
-                Icon(
+                GlassIcon(
                     imageVector = if (state.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                     contentDescription = stringResource(if (state.isPaused) R.string.player_transport_play else R.string.player_transport_pause),
                     tint = Color.White,
@@ -3327,7 +3346,7 @@ private fun TransportBar(
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
             ) {
-                Icon(
+                GlassIcon(
                     imageVector = backIcon,
                     contentDescription = backLabel,
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
@@ -3338,7 +3357,7 @@ private fun TransportBar(
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
             ) {
-                Icon(
+                GlassIcon(
                     imageVector = forwardIcon,
                     contentDescription = forwardLabel,
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
@@ -3356,7 +3375,7 @@ private fun TransportBar(
                     enabled = prevTarget != null,
                     modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
                 ) {
-                    Icon(
+                    GlassIcon(
                         imageVector = Icons.Filled.SkipPrevious,
                         contentDescription = stringResource(R.string.player_previous_chapter),
                         tint = if (prevTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
@@ -3367,7 +3386,7 @@ private fun TransportBar(
                     enabled = nextTarget != null,
                     modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
                 ) {
-                    Icon(
+                    GlassIcon(
                         imageVector = Icons.Filled.SkipNext,
                         contentDescription = stringResource(R.string.player_next_chapter),
                         tint = if (nextTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
@@ -3494,13 +3513,11 @@ private fun tvOverlayFocusExitModifier(isTvPlayer: Boolean): Modifier = if (isTv
 private fun tvOverlayFocusTrapModifier(isTvPlayer: Boolean): Modifier =
     if (isTvPlayer) tvOverlayFocusExitModifier(true).focusGroup() else Modifier
 
-/// One control-cluster icon button (white, or [tint]-highlighted when its state is active).
+/// The accessible header still backs the title. Transport contrast belongs to the separate buttons.
 @Composable
-private fun Modifier.playerContrastGradient(top: Boolean): Modifier {
+private fun Modifier.playerHeaderContrast(): Modifier {
     if (!rememberGlassOpaque()) return this
-    val edge = Color.Black.copy(alpha = if (top) 0.55f else 0.6f)
-    val stops = if (top) listOf(edge, Color.Transparent) else listOf(Color.Transparent, edge)
-    return background(Brush.verticalGradient(stops))
+    return background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)))
 }
 
 @Composable
@@ -3508,17 +3525,23 @@ private fun PlaybackIconButton(
     onClick: () -> Unit,
     modifier: Modifier,
     enabled: Boolean = true,
+    fillAlpha: Float = VortXGlass.playerControlFillAlpha,
     content: @Composable () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
     IconButton(
         onClick = onClick,
-        modifier = modifier.onFocusChanged { focused = it.isFocused }
-            .vortxGlass(CircleShape, shadow = VortXGlass.Shadow.disc,
-                activeFill = if (focused) VortXTheme.colors.accentBright else null),
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
         enabled = enabled,
-        content = content,
-    )
+    ) {
+        // The visual discs have breathing room inside the existing Material touch and TV focus targets.
+        Box(
+            modifier = Modifier.size(36.dp).vortxGlass(CircleShape, fillAlpha = fillAlpha,
+                highlight = 0.32f, shadow = VortXGlass.Shadow.disc,
+                activeFill = if (focused) VortXTheme.colors.accentBright else null),
+            contentAlignment = Alignment.Center,
+        ) { content() }
+    }
 }
 
 @Composable
@@ -3530,7 +3553,7 @@ private fun ChromeIcon(
     onClick: () -> Unit,
 ) {
     PlaybackIconButton(onClick = onClick, modifier = modifier) {
-        Icon(imageVector = icon, contentDescription = description, tint = tint)
+        GlassIcon(imageVector = icon, contentDescription = description, tint = tint)
     }
 }
 
@@ -3584,12 +3607,11 @@ private fun ChromeBadge(text: String, accent: Color) {
     Text(
         text = text,
         color = Color.White,
+        style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
         fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
-        // The SOURCE / DOLBY VISION / speed badges as ember glass (was a near-opaque accent fill): the
-        // prominent glass keeps the ember color but reads as tinted glass over the video frame.
         modifier = Modifier
-            .vortxGlassProminent(shape = RoundedCornerShape(6.dp), tint = accent)
+            .vortxPlayerGlass(shape = RoundedCornerShape(6.dp), tint = accent)
             .padding(horizontal = 8.dp, vertical = 3.dp),
     )
 }

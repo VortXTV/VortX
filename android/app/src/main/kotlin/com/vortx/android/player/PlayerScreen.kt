@@ -47,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -115,7 +116,10 @@ import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.cast.CastButton
 import com.vortx.android.cast.CastEligibility
 import com.vortx.android.cast.CastOverlay
@@ -169,6 +173,7 @@ import com.vortx.android.skip.mountedSkipIdentity
 import com.vortx.android.trickplay.CommunityTrickplay
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.ui.theme.vortxGlassProminent
+import com.vortx.android.ui.theme.vortxPlayerGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -4898,6 +4903,8 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
     val spokenLabel = if (remainingSeconds == null) displayLabel else playerCount(words.spoken, remainingSeconds)
     val cancelActionSelected = remainingSeconds != null && cancelFocused
     val primaryActionSelected = !cancelActionSelected
+    val action = VortXTheme.colors.glassAction(tint = emberAccent)
+    val shape = RoundedCornerShape(10.dp)
 
     Row(
         modifier = modifier
@@ -4910,10 +4917,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
         Row(
             modifier = Modifier
                 .sizeIn(minHeight = 48.dp)
-                .vortxGlassProminent(
-                    shape = RoundedCornerShape(10.dp),
-                    tint = if (primaryActionSelected) emberAccent else emberAccent.copy(alpha = 0.45f),
-                )
+                .vortxGlassProminent(shape, emberAccent)
                 .clickable(role = Role.Button) { onSkip(active) }
                 .clearAndSetSemantics {
                     contentDescription = spokenLabel
@@ -4926,25 +4930,25 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
             Icon(
                 imageVector = Icons.Filled.SkipNext,
                 contentDescription = null,
-                tint = Color.White,
+                tint = action.ink,
                 modifier = Modifier.size(18.dp),
             )
             Text(
                 text = displayLabel,
-                color = Color.White,
+                color = action.ink,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 14.sp,
             )
         }
         if (remainingSeconds != null) {
             val cancelLabel = stringResource(words.cancel)
+            val selection = if (cancelActionSelected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent) else null
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .vortxGlassProminent(
-                        shape = RoundedCornerShape(10.dp),
-                        tint = if (cancelActionSelected) emberAccent else emberAccent.copy(alpha = 0.45f),
-                    )
+                    .then(if (selection != null) Modifier.vortxGlass(shape, fill = selection.fill,
+                        activeFill = Color.White, shadow = VortXGlass.Shadow.disc)
+                    else Modifier.vortxPlayerGlass(shape, emberAccent))
                     .clickable(role = Role.Button) { onCancel(active) }
                     .clearAndSetSemantics {
                         contentDescription = cancelLabel
@@ -4954,7 +4958,8 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
             ) {
                 Text(
                     text = "×",
-                    color = Color.White,
+                    color = selection?.ink ?: Color.White,
+                    style = LocalTextStyle.current.copy(shadow = if (cancelActionSelected) null else VortXGlass.inkShadow),
                     fontWeight = FontWeight.Bold,
                     fontSize = 24.sp,
                 )

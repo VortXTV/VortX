@@ -47,7 +47,7 @@ import com.vortx.android.imports.MdbListUserList
 import com.vortx.android.imports.MdbListUserLists
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassRow
@@ -81,7 +81,7 @@ internal fun MdbListListsScreen(onBack: () -> Unit, modifier: Modifier = Modifie
                 title = { Text(stringResource(R.string.mdblist_lists_title), style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
             )

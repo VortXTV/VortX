@@ -27,7 +27,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -65,6 +64,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -107,9 +107,15 @@ import com.vortx.android.sources.SourcePinScope
 import com.vortx.android.sources.SourcePinStore
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.theme.GlassDropdownMenu
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxMenuChoice
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -490,7 +496,8 @@ private fun TvSourceSectionTabs(
     val keys = tvSourceGroupKeys(groups)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         item(key = "sources-all") {
-            TvFilterChip("All ($total)", jumpGroupKey == null, onClick = { onJump(null) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() })
+            TvFilterChip("All ($total)", jumpGroupKey == null, onClick = { onJump(null) },
+                idleAlpha = VortXGlass.sourceFillAlpha, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() })
         }
         itemsIndexed(groups, key = { index, _ -> keys[index] }) { index, group ->
             if (serverOnly && group.streams.isEmpty()) return@itemsIndexed
@@ -498,6 +505,7 @@ private fun TvSourceSectionTabs(
             TvFilterChip(
                 label = "${group.addon} (${group.streams.size})",
                 selected = jumpGroupKey == key,
+                idleAlpha = VortXGlass.sourceFillAlpha,
                 onClick = { onJump(key) },
                 modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() },
             )
@@ -811,18 +819,21 @@ private fun TvTorBoxWaitStrip(
 @Composable
 private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -> Unit, onFocused: () -> Unit) {
     val colors = VortXTheme.colors
+    val action = colors.glassAction()
+    val ink = if (enabled) action.ink else colors.textTertiary
     // The viewer's own media server is instant because it is theirs, not a cache: no Instant tag.
     val cached = StreamRanking.isCachedSource(source) && !source.isMediaServer
     Surface(
         onClick = onPlay,
         enabled = enabled,
-        modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) onFocused() },
+        modifier = Modifier.fillMaxWidth().vortxControlLift(VortXShapes.control)
+            .onFocusChanged { if (it.isFocused) onFocused() },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
-            contentColor = colors.textPrimary,
-            focusedContainerColor = colors.control,
-            focusedContentColor = colors.textPrimary,
+            containerColor = action.fill,
+            contentColor = ink,
+            focusedContainerColor = action.fill,
+            focusedContentColor = ink,
             disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
@@ -832,7 +843,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                 shape = VortXShapes.control,
             ),
             focusedBorder = Border(
-                border = BorderStroke(TvDimens.focusBorder, colors.accentBright),
+                border = BorderStroke(TvDimens.focusBorder, ink),
                 shape = VortXShapes.control,
             ),
         ),
@@ -842,25 +853,26 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            Icon(imageVector = VortXIcons.playFill, contentDescription = null)
+            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = ink)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = LocalTorrentLabel.current(source)?.let { "Watch Now · " + it } ?: "Watch Now",
-                    style = VortXTheme.type.eyebrow,
+                    style = VortXTheme.type.eyebrow.copy(color = ink),
                     maxLines = 1,
                 )
                 Text(
                     text = StreamRanking.watchLabel(source),
-                    style = VortXTheme.type.body.copy(fontWeight = FontWeight.SemiBold),
+                    style = VortXTheme.type.body.copy(color = ink, fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            TvSourceBadge(text = "BEST", tint = colors.control, onTint = colors.accentBright)
+            TvSourceBadge(text = "BEST", tint = Color.Transparent, onTint = ink, edge = ink)
             if (cached) {
                 val art = LocalBadgeArt.current
-                if (art == null) TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.accentBright)
-                else SourceBadge(art, "cached", "showsCached on Android TV")
+                if (art == null) TvSourceBadge(text = "Instant", tint = Color.Transparent, onTint = ink)
+                else SourceBadge(art, "cached", "showsCached on Android TV",
+                    (if (enabled) action.fill else colors.control).compositeOver(colors.surface1))
             }
         }
     }
@@ -899,21 +911,24 @@ private fun TvSourceControlsRow(
         modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() },
     ) {
         items(TV_SOURCE_SORT_OPTIONS, key = { it.first }) { (key, label) ->
-            TvFilterChip(label = label, selected = key == sort, onClick = { onSortChange(key) })
+            TvFilterChip(label = label, selected = key == sort, onClick = { onSortChange(key) },
+                idleAlpha = VortXGlass.sourceFillAlpha)
         }
         if (anime != null) item(key = "anime-list") {
-            TvFilterChip(label = "Anime list", selected = anime.matches != null, onClick = anime.open)
+            TvFilterChip(label = "Anime list", selected = anime.matches != null,
+                idleAlpha = VortXGlass.sourceFillAlpha, onClick = anime.open)
         }
         if (tiers.isNotEmpty()) {
             item(key = "quality-picker") {
                 Box {
                     TvFilterChip(
                         label = "Quality",
+                        idleAlpha = VortXGlass.sourceFillAlpha,
                         selected = qualityOpen,
                         onClick = { onQualityOpenChange(true); onQualityTierChange(null) },
                     )
                     // Level 1: the resolution tiers (4K / 1080p / 720p / Others).
-                    DropdownMenu(
+                    GlassDropdownMenu(
                         expanded = qualityOpen && qualityTier == null,
                         onDismissRequest = { onQualityOpenChange(false) },
                     ) {
@@ -926,7 +941,7 @@ private fun TvSourceControlsRow(
                     }
                     // Level 2: the flavour variants inside the chosen tier (Dolby Vision · Remux, HDR · Atmos …).
                     val activeTier = qualityTier
-                    DropdownMenu(
+                    GlassDropdownMenu(
                         expanded = qualityOpen && activeTier != null,
                         onDismissRequest = { onQualityOpenChange(false); onQualityTierChange(null) },
                     ) {
@@ -956,22 +971,29 @@ private fun TvSourceControlsRow(
                             ?: code
                     } ?: "Audio",
                     selected = audioOpen || audioLanguageHint != null,
+                    idleAlpha = VortXGlass.sourceFillAlpha,
                     onClick = { audioOpen = true },
                 )
-                DropdownMenu(
+                GlassDropdownMenu(
                     expanded = audioOpen,
                     onDismissRequest = { audioOpen = false },
                 ) {
+                    val automatic = if (audioLanguageHint == null) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                     DropdownMenuItem(
-                        text = { Text(if (audioLanguageHint == null) "✓ Auto" else "Auto") },
+                        modifier = Modifier.vortxMenuChoice(automatic),
+                        text = { Text(if (audioLanguageHint == null) "✓ Auto" else "Auto",
+                            color = automatic?.ink ?: VortXTheme.colors.textPrimary) },
                         onClick = {
                             audioOpen = false
                             onAudioLanguageHintChange(null)
                         },
                     )
                     audioLanguageOptions.forEach { (code, name) ->
+                        val language = if (audioLanguageHint == code) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                         DropdownMenuItem(
-                            text = { Text(if (audioLanguageHint == code) "✓ $name" else name) },
+                            modifier = Modifier.vortxMenuChoice(language),
+                            text = { Text(if (audioLanguageHint == code) "✓ $name" else name,
+                                color = language?.ink ?: VortXTheme.colors.textPrimary) },
                             onClick = {
                                 audioOpen = false
                                 onAudioLanguageHintChange(code)
@@ -986,7 +1008,8 @@ private fun TvSourceControlsRow(
                 filters = quickFilters,
                 comparisonGroups = comparisonGroups,
                 onChange = onQuickFiltersChange,
-                button = { label, selected, click -> TvFilterChip(label = label, selected = selected, onClick = click) },
+                button = { label, selected, click -> TvFilterChip(label = label, selected = selected, onClick = click,
+                    idleAlpha = VortXGlass.sourceFillAlpha) },
             )
         }
     }
@@ -999,19 +1022,21 @@ private fun TvSourceControlsRow(
 @Composable
 private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onToggle: () -> Unit, modifier: Modifier = Modifier) {
     val colors = VortXTheme.colors
+    val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
     Surface(
         onClick = onToggle,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().vortxControlLift(VortXShapes.chip),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.chip),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
+            containerColor = fill,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.control,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
             disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(0.28f)), shape = VortXShapes.chip),
             focusedBorder = Border(
                 border = BorderStroke(2.dp, colors.accentBright),
                 shape = VortXShapes.chip,
@@ -1023,13 +1048,13 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = addon.uppercase(), style = VortXTheme.type.eyebrow.copy(color = colors.accent))
-            Text(text = "$count", style = VortXTheme.type.label.copy(color = colors.textTertiary))
+            Text(text = addon.uppercase(), style = VortXTheme.type.eyebrow.copy(color = colors.textPrimary))
+            Text(text = "$count", style = VortXTheme.type.label.copy(color = colors.textPrimary))
             Box(modifier = Modifier.weight(1f))
             Icon(
                 imageVector = if (collapsed) VortXIcons.chevronDown else VortXIcons.chevronUp,
                 contentDescription = if (collapsed) "Expand $addon sources" else "Collapse $addon sources",
-                tint = colors.textSecondary,
+                tint = colors.textPrimary,
             )
         }
     }
@@ -1098,6 +1123,7 @@ private fun TvSourceDepthRow(
             release?.let(::sourceRowSpokenRelease),
         ).joinToString(", ")
         var focused by remember { mutableStateOf(false) }
+        val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
         Box {
             Surface(
                 onClick = { onPlay(source) },
@@ -1105,6 +1131,7 @@ private fun TvSourceDepthRow(
                 enabled = !resolving,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .vortxControlLift(VortXShapes.control)
                     .semantics {
                         contentDescription = spokenLabel
                         if (spokenState.isNotEmpty()) stateDescription = spokenState
@@ -1115,14 +1142,15 @@ private fun TvSourceDepthRow(
                     },
                 shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
                 colors = ClickableSurfaceDefaults.colors(
-                    containerColor = colors.control,
+                    containerColor = fill,
                     contentColor = colors.textPrimary,
-                    focusedContainerColor = colors.control,
+                    focusedContainerColor = fill,
                     focusedContentColor = colors.textPrimary,
                     disabledContainerColor = colors.control,
                 ),
                 scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
                 border = ClickableSurfaceDefaults.border(
+                    border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(0.28f)), shape = VortXShapes.control),
                     focusedBorder = Border(
                         border = BorderStroke(2.dp, colors.accentBright),
                         shape = VortXShapes.control,
@@ -1147,7 +1175,7 @@ private fun TvSourceDepthRow(
                             modifier = Modifier.padding(top = 2.dp),
                         ) {
                             facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
-                            Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                            Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textPrimary),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
                             size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
                             seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
@@ -1231,7 +1259,7 @@ private fun TvSourceDepthRow(
             }
             // The long-press menu starts with explicit, one-launch player choices for THIS source, then retains
             // the existing offline-download and pin actions.
-            DropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
+            GlassDropdownMenu(expanded = menuOpen, onDismissRequest = onDismissMenu) {
                 PlayerLaunchPolicy.sourceChoices(source, MpvEngineFactory.isBundled).forEach { choice ->
                     DropdownMenuItem(
                         text = { Text("Play with ${choice.label}") },

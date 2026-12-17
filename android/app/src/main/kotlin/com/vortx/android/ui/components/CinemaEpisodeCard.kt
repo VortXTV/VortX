@@ -77,7 +77,8 @@ fun CinemaEpisodeCard(
             }
             // The episode's own scores (IMDb, TMDB, Trakt), on the same glass plate the title cards use.
             scores?.let {
-                RatingScoresPlate(it, modifier = Modifier.align(Alignment.TopStart).padding(8.dp).padding(end = 32.dp))
+                RatingScoresPlate(it, modifier = Modifier.align(Alignment.TopStart).padding(8.dp).padding(end = 32.dp)
+                    .background(VortXGlass.scrimColor.copy(alpha = VortXGlass.episodeShadeAlpha), VortXShapes.pill))
             }
             progress?.takeIf { it.isFinite() && it > 0f }?.let { fraction ->
                 Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(VortXTheme.colors.surface3)) {
@@ -87,12 +88,12 @@ fun CinemaEpisodeCard(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(code, style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accent), modifier = Modifier.weight(1f))
-            Text(status, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+            Text(status, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary))
         }
         Text(title, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
         listOfNotNull(airDate?.takeIf(String::isNotBlank), runtime?.takeIf(String::isNotBlank)?.let { "Typical · $it" }, quality?.takeIf(String::isNotBlank))
             .takeIf { it.isNotEmpty() }?.let {
-                Text(it.joinToString(" · "), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(it.joinToString(" · "), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         overview?.takeIf(String::isNotBlank)?.let {
             Text(it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary), maxLines = 4, overflow = TextOverflow.Ellipsis)

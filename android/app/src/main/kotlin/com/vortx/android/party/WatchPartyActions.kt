@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Group
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -35,7 +34,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.ui.theme.GlassButton
-import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.NavigationIcon
 import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.Playback
@@ -49,9 +48,8 @@ internal fun WatchPartyToolbarIcon(room: WatchPartyRoom?) {
         onClick = room::open,
         modifier = Modifier.size(48.dp).semantics { stateDescription = state.partyActionDescription },
     ) {
-        Icon(Icons.Filled.Group, contentDescription = "Watch Party",
-            tint = if (state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED)
-                VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary)
+        NavigationIcon(Icons.Filled.Group, contentDescription = "Watch Party",
+            active = state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED)
     }
 }
 

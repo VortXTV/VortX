@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,7 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.whatsnew.ChangelogBlock
 import com.vortx.android.whatsnew.ChangelogBlockKind
@@ -40,7 +39,7 @@ fun WhatsNewScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
-                Icon(VortXIcons.back, contentDescription = "Back", tint = VortXTheme.colors.textPrimary)
+                NavigationBackIcon(contentDescription = "Back", tint = VortXTheme.colors.textPrimary)
             }
             Spacer(Modifier.width(VortXTheme.spacing.sm))
             Column {

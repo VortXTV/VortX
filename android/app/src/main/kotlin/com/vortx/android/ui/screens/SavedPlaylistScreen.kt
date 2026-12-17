@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -54,7 +53,7 @@ import com.vortx.android.playlists.SavedPlaylistStore
 import com.vortx.android.playlists.SavedPlaylistSummary
 import com.vortx.android.playlists.SavedPlaylistWriteResult
 import com.vortx.android.ui.theme.GlassButton
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -195,7 +194,7 @@ internal fun SavedPlaylistScreen(
                 navigationIcon = {
                     IconButton(onClick = {
                         if (selectedHandle != null || selectedDraftHandle != null) backFromDetail() else onBack()
-                    }) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    }) { NavigationBackIcon(contentDescription = "Back") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
             )

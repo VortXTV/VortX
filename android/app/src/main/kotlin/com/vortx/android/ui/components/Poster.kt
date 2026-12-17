@@ -127,7 +127,8 @@ fun BoxScope.PosterArt(
 fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
     val backdrop = cinemaLandscapeArtwork(item).takeIf { !item.background.isNullOrBlank() }
     val poster = item.poster?.trim()?.takeIf { it.isNotEmpty() && it != backdrop?.trim() }
-    val scrim = Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)))
+    val scrim = if (item.resumeLabel != null) VortXGlass.episodeShade
+        else Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)))
     ArtworkOverFallback(
         preferred = listOf(backdrop),
         contentDescription = null,
@@ -138,7 +139,6 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
                 modifier = Modifier.fillMaxSize(),
                 placeholder = { DefaultPosterArt(item.name) },
             )
-            Box(Modifier.fillMaxSize().background(scrim))
             if (poster != null) {
                 FallbackArtwork(
                     urls = listOf(poster),
@@ -147,11 +147,12 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
                     contentScale = ContentScale.Fit,
                 )
             }
+            Box(Modifier.fillMaxSize().background(scrim))
         },
         preferredOverlay = { Box(Modifier.fillMaxSize().background(scrim)) },
     )
     item.resumeLabel?.let { label ->
-        Badge(label, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp))
+        Badge(label, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp), style = BadgeStyle.Status)
     }
     // The wide art here is never baked, so the title's scores ride on it as the live badge.
     if (item.id.startsWith("tt") || item.imdbRating != null) {
@@ -317,7 +318,7 @@ fun LoadingRail(title: String = "Loading your library", modifier: Modifier = Mod
     }
 }
 
-/// Neutral badges have secondary text. Status and quality use primary text, with an accent edge for quality.
+/// The badge edge distinguishes quality from neutral and status labels.
 enum class BadgeStyle { Neutral, Status, Quality }
 
 /// A small capsule label, e.g. the add-on name or a "TORRENT" tag on a source row: now the VortX glass
@@ -330,7 +331,8 @@ fun Badge(text: String, modifier: Modifier = Modifier, style: BadgeStyle = Badge
     androidx.compose.material3.Text(
         text = text.uppercase(),
         style = VortXTheme.type.eyebrow.copy(
-            color = if (style == BadgeStyle.Neutral) colors.textSecondary else colors.textPrimary,
+            color = colors.textPrimary,
+            shadow = if (style == BadgeStyle.Status) VortXGlass.inkShadow else null,
             fontWeight = FontWeight.SemiBold,
         ),
         modifier = modifier

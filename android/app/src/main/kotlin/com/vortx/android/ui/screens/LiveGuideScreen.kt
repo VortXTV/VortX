@@ -68,6 +68,7 @@ import com.vortx.android.ui.components.liveChannelActions
 import com.vortx.android.ui.components.rememberDueReminder
 import com.vortx.android.ui.components.rememberLiveGuideLoader
 import com.vortx.android.ui.components.rememberLiveTVPreferences
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
@@ -108,7 +109,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("TV guide", style = VortXTheme.type.screenTitle) },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(VortXIcons.back, "Back") } },
+            navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = VortXTheme.spacing.edge),

@@ -31,11 +31,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -64,6 +64,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -226,7 +227,14 @@ import com.vortx.android.sync.AccountLibrarySync
 import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.GlassDropdownMenu
+import com.vortx.android.ui.theme.NavigationIcon
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxMenuChoice
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
@@ -2637,14 +2645,14 @@ internal fun CinemaCompactTopBar(title: String, partyRoom: WatchPartyRoom?, onSw
         actions = {
             WatchPartyToolbarIcon(partyRoom)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
-                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
+                NavigationIcon(VortXIcons.profiles, contentDescription = "Switch Profile")
             }
         },
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = Color.Transparent,
             scrolledContainerColor = Color.Transparent,
         ),
-        modifier = Modifier.vortxGlassStrip(),
+        modifier = Modifier.vortxGlassStrip(VortXGlass.navigationFillAlpha),
     )
 }
 
@@ -2662,7 +2670,7 @@ private fun CinemaWideNavigation(
         if (index >= 0) tabsState.scrollToItem(index)
     }
     Box(
-        modifier = Modifier.fillMaxWidth().vortxGlassStrip().statusBarsPadding(),
+        modifier = Modifier.fillMaxWidth().vortxGlassStrip(VortXGlass.navigationFillAlpha).statusBarsPadding(),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -2690,7 +2698,7 @@ private fun CinemaWideNavigation(
             }
             WatchPartyToolbarIcon(partyRoom)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
-                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
+                NavigationIcon(VortXIcons.profiles, contentDescription = "Switch Profile")
             }
         }
     }
@@ -2704,17 +2712,19 @@ private fun CinemaCompactNavigation(
 ) {
     var moreExpanded by remember { mutableStateOf(false) }
     val colors = VortXTheme.colors
+    val selection = colors.glassAction(VortXGlass.chipSelectedAlpha,
+        backdrop = colors.glassFill(VortXGlass.navigationFillAlpha).compositeOver(colors.canvas))
     val itemColors = NavigationBarItemDefaults.colors(
-        selectedIconColor = colors.accentBright,
-        selectedTextColor = colors.accentBright,
-        indicatorColor = Color.Transparent,
+        selectedIconColor = selection.ink,
+        selectedTextColor = colors.textPrimary,
+        indicatorColor = selection.fill,
         unselectedIconColor = colors.textSecondary,
         unselectedTextColor = colors.textSecondary,
     )
     NavigationBar(
         containerColor = Color.Transparent,
         tonalElevation = 0.dp,
-        modifier = Modifier.vortxGlassStrip(),
+        modifier = Modifier.vortxGlassStrip(VortXGlass.navigationFillAlpha),
     ) {
         navigation.primary.forEach { slot ->
             val destination = Tab.entries.first { it.slot == slot }
@@ -2738,26 +2748,29 @@ private fun CinemaCompactNavigation(
                     icon = {
                         Box {
                             Icon(if (overflowSelected) selected.icon else VortXIcons.moreHoriz, contentDescription = null)
-                            DropdownMenu(
+                            GlassDropdownMenu(
                                 expanded = moreExpanded,
                                 onDismissRequest = { moreExpanded = false },
-                                containerColor = Color.Transparent,
-                                modifier = Modifier.heightIn(max = 480.dp).vortxGlassPanel(RoundedCornerShape(20.dp)),
+                                fillAlpha = VortXGlass.navigationFillAlpha,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.heightIn(max = 480.dp),
                             ) {
                                 navigation.overflow.forEach { slot ->
                                     val destination = Tab.entries.first { it.slot == slot }
                                     key(destination.name) {
+                                        // The popup can float above artwork, outside the bar's known canvas.
+                                        val choice = if (destination == selected) colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                                         DropdownMenuItem(
-                                            text = { Text(destination.label, color = colors.textPrimary) },
+                                            text = { Text(destination.label, color = choice?.ink ?: colors.textPrimary) },
                                             leadingIcon = {
                                                 Icon(destination.icon, contentDescription = null,
-                                                    tint = if (destination == selected) colors.accentBright else colors.textSecondary)
+                                                    tint = choice?.ink ?: colors.textPrimary)
                                             },
                                             trailingIcon = {
-                                                if (destination == selected) Icon(VortXIcons.checkmarkCircle, contentDescription = "Selected", tint = colors.accentBright)
+                                                if (choice != null) Icon(VortXIcons.checkmarkCircle, contentDescription = "Selected", tint = choice.ink)
                                             },
                                             onClick = { moreExpanded = false; onSelect(destination) },
-                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp).vortxMenuChoice(choice),
                                         )
                                     }
                                 }
@@ -2811,13 +2824,15 @@ private fun UpNextOverlay(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(24.dp)
-                .vortxGlassPanel(RoundedCornerShape(14.dp))
+                .vortxGlass(RoundedCornerShape(14.dp), fillAlpha = VortXGlass.playerControlFillAlpha,
+                    highlight = 0.36f, shadow = VortXGlass.Shadow.panel)
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = "Up Next",
-                color = Color.White.copy(alpha = 0.7f),
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+                color = Color.White,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
             )
@@ -2826,6 +2841,7 @@ private fun UpNextOverlay(
                     append("S${episode.season} E${episode.episode}")
                     if (episode.title.isNotBlank()) append(" · ${episode.title}")
                 },
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2836,7 +2852,7 @@ private fun UpNextOverlay(
             ) {
                 Text(
                     text = if (resolving || fired) "Starting…" else "Play now · ${secondsLeft}s",
-                    color = Color.White,
+                    color = VortXTheme.colors.glassAction().ink,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
                     modifier = Modifier
@@ -2847,11 +2863,14 @@ private fun UpNextOverlay(
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 )
+                val secondary = VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha)
                 Text(
                     text = "Cancel",
-                    color = Color.White.copy(alpha = 0.85f),
+                    color = secondary.ink,
                     fontSize = 14.sp,
                     modifier = Modifier
+                        .vortxGlass(RoundedCornerShape(8.dp), fill = secondary.fill,
+                            highlight = .36f, shadow = VortXGlass.Shadow.disc)
                         .clickable(onClick = onCancel)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
@@ -2958,7 +2977,8 @@ internal fun ManualSourcePickOverlay(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = VortXTheme.colors.accent)
+                                .vortxGlass(RoundedCornerShape(10.dp), fillAlpha = VortXGlass.sourceFillAlpha,
+                                    highlight = 0.28f, shadow = VortXGlass.Shadow.card)
                                 .then(manualSourceControlFocus(if (source.id == sources.firstOrNull()?.id) firstSourceFocus else null))
                                 .clickable(enabled = !resolving) { onPick(source) }
                                 .padding(horizontal = 14.dp, vertical = 10.dp),

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -17,7 +16,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.ErrorState
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.LibraryLandingViewModel
 
@@ -44,7 +43,7 @@ fun PreviouslyWatchedScreen(
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         ) {
             IconButton(onClick = onBack) {
-                Icon(VortXIcons.back, contentDescription = "Back to Library")
+                NavigationBackIcon(contentDescription = "Back to Library")
             }
             Column {
                 Text("Previously Watched", style = VortXTheme.type.screenTitle)

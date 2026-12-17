@@ -63,7 +63,10 @@ import com.vortx.android.usenet.UsenetProviderCredentials
 import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxControlLift
 
 @Composable
 internal fun TvDebridKeysScreen(
@@ -598,6 +601,7 @@ private fun TvDebridAction(
     icon: ImageVector? = null,
 ) {
     val colors = VortXTheme.colors
+    val fill = if (icon == VortXIcons.back) colors.glassFill(VortXGlass.navigationFillAlpha) else colors.control
     val contentColor = when {
         !enabled -> colors.textTertiary
         danger -> colors.textPrimary
@@ -606,7 +610,7 @@ private fun TvDebridAction(
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier
+        modifier = modifier.vortxControlLift(VortXShapes.control)
             .semantics { contentDescription = accessibilityLabel }
             .then(
                 if (focusRequester != null) {
@@ -617,9 +621,9 @@ private fun TvDebridAction(
             ),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
+            containerColor = fill,
             contentColor = contentColor,
-            focusedContainerColor = colors.control,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
             disabledContainerColor = colors.control,
         ),

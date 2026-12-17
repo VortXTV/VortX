@@ -13,7 +13,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -38,7 +37,7 @@ import com.vortx.android.ui.foryou.SmartCollectionEditor
 import com.vortx.android.ui.foryou.SmartResult
 import com.vortx.android.ui.foryou.phoneForYouChip
 import com.vortx.android.ui.foryou.rememberSmartCollectionsState
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 
 /** Which collection the builder is open on: [collection] null is a new one. */
@@ -67,7 +66,7 @@ fun SmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit, modif
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text(stringResource(R.string.smart_collections_title), style = VortXTheme.type.screenTitle) },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(VortXIcons.back, "Back") } },
+            navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
         LazyColumn(
             contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl),

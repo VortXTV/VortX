@@ -31,8 +31,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
-import com.vortx.android.ui.theme.vortxGlassRow
+import com.vortx.android.ui.theme.vortxGlass
 
 // One observer per list. Resume re-reads the monotonic sample age even if a delayed
 // expiry task did not run while the device was asleep. No search is issued here.
@@ -91,7 +93,8 @@ fun SourceRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .vortxGlassRow()
+            .vortxGlass(VortXShapes.card, fillAlpha = VortXGlass.sourceFillAlpha,
+                highlight = 0.28f, shadow = VortXGlass.Shadow.card)
             .semantics {
                 contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)
                 stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) + route?.let { ", " + it }.orEmpty()
@@ -109,7 +112,7 @@ fun SourceRow(
         Icon(
             imageVector = if (isTorrent) VortXIcons.arrowDownCircle else VortXIcons.playCircle,
             contentDescription = null,
-            tint = if (enabled) colors.accent else colors.textTertiary,
+            tint = if (enabled) colors.textPrimary else colors.textTertiary,
         )
         Column(
             modifier = Modifier.weight(1f),
@@ -138,7 +141,7 @@ fun SourceRow(
                 if (art == null) {
                     Text(
                         text = facts.joinToString(" · "),
-                        style = VortXTheme.type.label.copy(color = colors.textTertiary),
+                        style = VortXTheme.type.label.copy(color = if (enabled) colors.textPrimary else colors.textTertiary),
                     )
                 } else {
                     FlowRow(
