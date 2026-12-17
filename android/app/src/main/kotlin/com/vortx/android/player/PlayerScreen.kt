@@ -271,6 +271,7 @@ fun PlayerScreen(
     episodeHandoffRequest: PlayerEpisodeHandoffRequest? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
+    onSourcePresented: (Playable, String) -> Unit = { _, _ -> },
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
     onEpisodeSources: (String) -> Unit = {},
@@ -307,6 +308,7 @@ fun PlayerScreen(
     val hostActivity = remember(context) { context.findActivity() }
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
     val currentOnBack by rememberUpdatedState(onBack)
+    val currentOnSourcePresented by rememberUpdatedState(onSourcePresented)
     val currentOnProgress by rememberUpdatedState(onProgress)
     val currentOnError by rememberUpdatedState(onError)
     val currentOnEnded by rememberUpdatedState(onEnded)
@@ -3427,6 +3429,25 @@ fun PlayerScreen(
         builtEngine === engine && engineHolder.get() === engine &&
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
+    if (!isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive && currentPlayable.mountIdentity != null &&
+        !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
+        !isJunkDuration(playerState.durationMs, currentPlayable) &&
+        admission.canRemember(engine, playerState.audioTracks, trackSelectionPhases.audio)) {
+        LaunchedEffect(playbackSessionKey, engine, castOwner) {
+            withCurrentSubtitleOwnerState {
+                val state = engine.state.value
+                if (!evidenceActive() || admission.pending.value || sourceSwitchState.playable !== currentPlayable ||
+                    !sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) || partyFollower() ||
+                    castManager.state.value.let { it.isConnected && it.owner == castOwner } ||
+                    !state.hasPlaybackReceipt() || isJunkDuration(state.durationMs, currentPlayable) ||
+                    !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
+                ) return@withCurrentSubtitleOwnerState false
+                currentOnSourcePresented(currentPlayable, castOwner)
+                true
+            }
+        }
+    }
+
     if (liveChannels != null && playerState.hasPlaybackReceipt() && evidenceActive()) {
         LaunchedEffect(liveChannels.visit, playbackSessionKey, engine) {
             if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
@@ -5266,7 +5287,7 @@ internal object ServerSwitchHistory {
 }
 
 /** Per mounted revision, shared by live, cast, exit and end-of-file consumers. */
-private class PlayerMountAdmission(
+internal class PlayerMountAdmission(
     playable: Playable,
     localSession: Boolean,
     private val sessionAudio: MutableState<PlaybackAudioIntent?>,
@@ -5279,6 +5300,14 @@ private class PlayerMountAdmission(
         private set
     var pendingPicture by mutableStateOf(!localSession && playable.needsDecodedAdmission())
     var audio by mutableStateOf(if (intent == null) MountedAudioVerdict.ACCEPTED else MountedAudioVerdict.PENDING)
+    // With no inherited track, playback starts immediately while the default-language check settles.
+    private var checked by mutableStateOf<Pair<Any, List<PlayerTrack>>?>(null)
+    fun mayCheckAudio(tracks: List<PlayerTrack>, started: Boolean) = tracks.isNotEmpty() || started
+    fun checkedAudio(engine: Any, tracks: List<PlayerTrack>) { checked = engine to tracks }
+    fun canRemember(engine: Any, tracks: List<PlayerTrack>, phase: DefaultTrackPhase) =
+        !automatic || phase == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
+            checked?.let { it.first === engine && it.second == tracks } == true
+
     val pending = derivedStateOf { pendingPicture || audio != MountedAudioVerdict.ACCEPTED }
     val audioFailure = derivedStateOf { audio == MountedAudioVerdict.WRONG || audio == MountedAudioVerdict.UNVERIFIED }
 
@@ -5323,12 +5352,13 @@ private fun MountedAudioEffect(
             if (target != null && tracks.none { it.id == target && it.selected }) engine.selectAudioTrack(target)
             if (!admission.automatic) return@LaunchedEffect
             if (decision.verdict == MountedAudioVerdict.ACCEPTED) {
+                admission.checkedAudio(engine, tracks)
                 admission.audio = MountedAudioVerdict.ACCEPTED
                 return@LaunchedEffect
             }
             admission.audio = MountedAudioVerdict.PENDING
-            if (tracks.isEmpty() && !started) return@LaunchedEffect
         } else if (!admission.automatic) return@LaunchedEffect
+        if (!admission.mayCheckAudio(tracks, started)) return@LaunchedEffect
 
         // Both engines may first publish the container default, then add rows or confirm the selection.
         delay(2_000L)
@@ -5340,6 +5370,7 @@ private fun MountedAudioEffect(
             knownWrongAutomaticAudio(tracks, preferences, matchAudioSub) -> MountedAudioVerdict.WRONG
             else -> MountedAudioVerdict.ACCEPTED
         }
+        if (admission.audio == MountedAudioVerdict.ACCEPTED) admission.checkedAudio(engine, tracks)
     }
 }
 

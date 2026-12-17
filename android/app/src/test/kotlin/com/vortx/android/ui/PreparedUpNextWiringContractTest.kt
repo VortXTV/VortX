@@ -80,7 +80,7 @@ class PreparedUpNextWiringContractTest {
         assertTrue(start.contains("preparedAdmission ="))
         val resolve = model.substringAfter("val resolveLease = playbackResolveFence.begin(request) {")
             .substringBefore("val nextPlayback = result.fold(")
-        assertTrue(resolve.contains("preparedAdmission?.invoke(publishedClass) != false"))
+        assertTrue(resolve.contains("preparedAdmission?.invoke() != false"))
         assertTrue(resolve.substringAfter("withBingeTransport(instantOnly)").contains("!canPublishPlaybackResolve(resolveLease)"))
     }
 

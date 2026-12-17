@@ -694,6 +694,9 @@ fun TvApp(
                 // closed instead of retargeting the session.
                 TvPlaybackHistorySession(historyIdentity, playbackSessions, historyOwnerToken)
             }
+            DisposableEffect(historyIdentity, playerVm) {
+                onDispose { playerVm?.recordLastStreamProgress(playbackHistory.lastProgress, force = true) }
+            }
             val playerSourceState = if (playerVm != null) {
                 playerVm.streams.collectAsStateWithLifecycle().value
             } else {
@@ -926,6 +929,9 @@ fun TvApp(
                         acceptedRevision = acceptedRevision,
                     )
                 },
+                onSourcePresented = { video, progressOwner ->
+                    if (ownsReplacement()) playerVm?.confirmPresentedSource(video, progressOwner)
+                },
                 onBingeDimensions = { video, width, height ->
                     if (playing === playable && launchedPlayerViewModel === playerVm && launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken) {
                         playerVm?.recordBingeDimensions(video, width, height)
@@ -1006,6 +1012,7 @@ fun TvApp(
                 },
                 onProgress = { point ->
                     playbackHistory.report(point)
+                    if (ownsReplacement()) playerVm?.recordPlaybackProgress(point)
                 },
                 // TV player additions: the per-stream Share QR (a magnet for a torrent, else the raw URL) and
                 // the 10-foot audio/subtitle language + forced-policy sheets and hidden-chrome D-pad skip pill.

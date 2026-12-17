@@ -71,8 +71,12 @@ internal class LastStreamStore(
         source: StreamSource?,
         ref: DebridCoordinator.DebridPlaybackRef?,
         linkSavedAtMs: Long?,
+        progressOwner: String,
     ) {
         source ?: return
+        if (progressOwner.isBlank()) return
+        val receipt = PositionReceipt(owner() ?: return, activeProfileId(), progressOwner)
+        latestPosition = null
         // A server lease is deliberately process-local. Continuing this title needs a fresh
         // authorised lookup. Never let subsequent progress rewrite a prior source for this title.
         if (source.isMediaServer || playable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback) {
@@ -97,12 +101,16 @@ internal class LastStreamStore(
                 fileIdx = ref?.fileIdx,
             ),
         )
+        latestPosition = receipt
     }
 
-    fun saveProgress(mediaId: String, positionMs: Long, force: Boolean = false) {
+    fun saveProgress(mediaId: String, progressOwner: String, positionMs: Long, force: Boolean = false) {
+        val receipt = latestPosition ?: return
+        if (progressOwner != receipt.mount || receipt.account != owner() || receipt.profile != activeProfileId()) return
         val now = System.currentTimeMillis()
         if (!force && now - lastWriteAtMs < WRITE_THROTTLE_MS) return
         val current = load()?.takeIf { it.mediaId == mediaId } ?: return
+        if (receipt !== latestPosition) return
         write(current.copy(positionMs = positionMs.coerceAtLeast(0L), timestampMs = now))
     }
 
@@ -208,7 +216,13 @@ internal class LastStreamStore(
     private fun JSONObject.optIntOrNull(name: String): Int? = if (has(name) && !isNull(name)) optInt(name) else null
     private fun JSONObject.optLongOrNull(name: String): Long? = if (has(name) && !isNull(name)) optLong(name) else null
 
+    // An episode and its replacement can share a title, URL and profile, even across detail screens.
+    // Only the last player that showed it may update its position. The receipt never goes to disk.
+    private class PositionReceipt(val account: String, val profile: String, val mount: String)
+
     companion object {
+        @Volatile private var latestPosition: PositionReceipt? = null
+
         private const val KEY_PREFIX = "stremiox.profiles.lastStream."
         private const val WRITE_THROTTLE_MS = 15_000L
 
@@ -224,11 +238,13 @@ internal class LastStreamStore(
          */
         fun activateAccount(accountId: String?, confirmed: Boolean = true) {
             val owner = if (confirmed) accountId?.takeIf { it.isNotBlank() } ?: SIGNED_OUT_OWNER else null
+            if (owner != activeOwner) latestPosition = null
             activeOwner = owner
         }
 
         /** The saved session cannot be read: nobody's record is read or written until an owner is confirmed. */
         fun ownerUnknown() {
+            latestPosition = null
             activeOwner = null
         }
 
@@ -243,11 +259,12 @@ internal class LastStreamStore(
 
         /** A new process, as far as ownership goes. */
         internal fun resetOwnerForTest() {
-            activeOwner = null
+            ownerUnknown()
         }
 
         /** A removed profile's saved source goes with the profile. */
         fun forget(prefs: SharedPreferences, profileId: String) {
+            if (latestPosition?.profile == profileId) latestPosition = null
             prefs.edit().remove("$KEY_PREFIX$profileId").apply()
         }
     }

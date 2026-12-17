@@ -84,6 +84,7 @@ import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlayerProgressSnapshot
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlaybackAudioIntent
@@ -1197,6 +1198,7 @@ class DetailViewModel(
         var decodedClass: Int = 0,
     )
     private var acceptedMount: AcceptedMount? = null
+    private var sourcePresentation: SourcePresentation? = null
     private var pendingMount: AcceptedMount? = null
     private val failedRows = FailedReleaseRows()
 
@@ -1350,7 +1352,7 @@ class DetailViewModel(
     // [label] caps how far an automatic picture may lift the floor; [reanchored] marks a fresh automatic start
     // on another add-on or release, whose label floor the picture actually watched replaces.
     private class BingeAnchor(
-        val request: SourceRequestFence.Token,
+        var request: SourceRequestFence.Token,
         val token: SeriesSourceSticky.WriteToken,
         val url: String,
         val explicit: Boolean,
@@ -1497,25 +1499,6 @@ class DetailViewModel(
                     if ((_meta.value as? UiState.Success)?.data === shown)
                         _meta.value = UiState.Success(shown.refreshingLibrary(fresh))
                 }
-            }
-        }
-        viewModelScope.launch {
-            // WHY audit R01: persist every successfully resolved source before the player can outlive this process.
-            playback.collect { state ->
-                val ready = state as? Playback.Ready ?: return@collect
-                if (!ready.isAdmitted()) return@collect
-                val playable = ready.playable.takeUnless { it.isTrailer } ?: return@collect
-                val source = lastPlayedSource
-                val targetId = _selectedEpisodeId.value ?: id
-                val stored = resumeRef?.takeIf { it.targetId == targetId && it.source.id == source?.id }
-                lastStreamStore.saveReady(
-                    mediaId = id,
-                    mediaType = type,
-                    playable = playable,
-                    source = source,
-                    ref = stored?.ref,
-                    linkSavedAtMs = stored?.savedAtMs,
-                )
             }
         }
         // Start the assembly pipeline and bridge its ranked output to [_streams]. The bridge is gated by
@@ -1938,6 +1921,7 @@ class DetailViewModel(
     internal fun abandonPlaybackRoute(preserveRandomEpisodePick: Boolean) {
         bingeAnchor = null
         acceptedMount = null
+        sourcePresentation = null
         pendingMount = null
         val abandonedReady = _playback.value as? Playback.Ready
         if (preserveRandomEpisodePick) retireRandomEpisodePlayback() else clearRandomEpisodePick()
@@ -2045,6 +2029,7 @@ class DetailViewModel(
         lastPlayedSource = null
         lastProviderRenewal = null
         acceptedMount = null
+        sourcePresentation = null
         pendingMount = null
         bingeAnchor = null
         pendingAutoPick = false
@@ -2381,11 +2366,61 @@ class DetailViewModel(
         pin = currentPin(), sticky = sticky, providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
         prefs = prefs, keepInstantSource = true, automaticBinge = true)
 
+    private fun stageSourcePresentation(
+        source: StreamSource,
+        playable: Playable,
+        stickyWrite: SeriesSourceSticky.WriteToken?,
+        explicit: Boolean,
+        continuation: Boolean,
+    ) {
+        sourcePresentation = null
+        if (playable.isLive || playable.isTrailer || playable.mountIdentity == null) return
+        val request = sourceRequestFence.currentToken() ?: return
+        val epoch = seriesOwner ?: return
+        val viewer = repo.continueWatchingOwner()
+        val account = LastStreamStore.confirmedOwner() ?: return
+        val actionOwner = debridKeys.ownerToken()
+        val revision = debridKeys.currentCredentialRevision()
+        val stored = resumeRef?.takeIf {
+            it.targetId == playable.watchPartyVideoId && it.url == playable.url &&
+                it.source === source && it.ref.owner == actionOwner
+        }
+        sourcePresentation = SourcePresentation(source, playable, stickyWrite, explicit, continuation, stored, request) { activeRequest ->
+            lastPlayedSource === source && sourceSwitchCommitGate.isValid() && PlaybackOwnerEpoch.isCurrent(epoch) &&
+                viewer == repo.continueWatchingOwner() && account == LastStreamStore.confirmedOwner() &&
+                (_selectedEpisodeId.value ?: id) == playable.watchPartyVideoId && isActionOwnerCurrent(actionOwner) &&
+                revision == debridKeys.currentCredentialRevision() &&
+                sourceRequestFence.accepts(activeRequest, sourceSticky.currentProfileId())
+        }
+    }
+
+    private fun restorePresentation(previous: SourcePresentation?) {
+        if (previous == null || sourcePresentation !== previous) return
+        val restored = sourceRequestFence.currentToken() ?: return
+        val original = previous.request
+        if (previous.restore(restored)) bingeAnchor?.takeIf { it.request === original }?.request = restored
+    }
+
+    fun confirmPresentedSource(video: Playable, progressOwner: String) {
+        val presentation = sourcePresentation ?: return
+        if (!presentation.confirms(video, progressOwner)) return
+        val source = presentation.source
+        val stored = presentation.resume
+        lastStreamStore.saveReady(id, type, video, source, stored?.ref, stored?.savedAtMs, progressOwner)
+        if (presentation.explicit) presentation.stickyWrite?.let {
+            sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))
+        }
+        rememberWatchedClass(presentation.stickyWrite, video, presentation.explicit, presentation.continuation)
+        invalidateWarmNextSource()
+        presentation.pendingSize?.let { (width, height) -> recordBingeDimensions(video, width, height) }
+    }
+
     /**
      * The anchored playback's decoded picture moves the floor ([SeriesSourceSticky.decodedFloor]): a rejected
      * automatic pick never lowers it, and an automatic picture never lifts it above the anchored label.
      */
     fun recordBingeDimensions(playable: Playable, width: Int, height: Int) {
+        if (sourcePresentation?.dimensions(playable, width, height) != true) return
         val lines = BingeQualityAdmission.decodedResolutionClass(width, height)
         acceptedMount?.takeIf {
             it.playable.mountIdentity === playable.mountIdentity && it.playable.watchPartyVideoId == playable.watchPartyVideoId &&
@@ -2757,7 +2792,7 @@ class DetailViewModel(
                                   providerRetry: ProviderRenewal? = null,
                                   automaticChoice: AutomaticChoice? = null,
                                   randomPlay: (() -> Boolean)? = null,
-                                  preparedAdmission: ((SeriesSourceSticky.WatchedClass?) -> Boolean)? = null) {
+                                  preparedAdmission: (() -> Boolean)? = null) {
         val randomLease = randomEpisodePlayLease
         if (randomLease != null && !acceptsRandomEpisodePlayback(randomLease)) {
             retireRandomEpisodePlayback()
@@ -2780,7 +2815,7 @@ class DetailViewModel(
         providerRetry: ProviderRenewal? = null,
         automaticChoice: AutomaticChoice? = null,
         randomPlay: (() -> Boolean)? = null,
-        preparedAdmission: ((SeriesSourceSticky.WatchedClass?) -> Boolean)? = null,
+        preparedAdmission: (() -> Boolean)? = null,
     ) {
         if (!isRouteAdmissionCurrent()) {
             _playback.value = Playback.Failed("This Continue Watching request expired. Open the title again from Home.")
@@ -2800,8 +2835,7 @@ class DetailViewModel(
             failedHandlesByTarget.remove(_selectedEpisodeId.value ?: id)
             sameSourceReresolved = false
         }
-        val stickyWrite = if (manualPick && type == MediaType.SERIES) sourceSticky.capture(id) else null
-        val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
+        val stickyWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         if (lastPlayedSource != null && handleOf(lastPlayedSource!!) != handleOf(source)) {
             sameSourceReresolved = false   // a different mount gets its own one re-resolve
         }
@@ -2819,7 +2853,6 @@ class DetailViewModel(
         // Capture, rather than re-read a nullable guard: retiring a random intent must never turn
         // a late resolver into an ordinary, unguarded one.
         val randomAdmission = randomEpisodePlayLease?.takeIf { it.request === request }
-        var publishedClass: SeriesSourceSticky.WatchedClass? = null
         val selection = automaticChoice ?: if (!manualPick && !freshPlayback) {
             automaticChoiceForAdvance(request.targetId) ?: run {
                 _playback.value = Playback.Failed("Choose a source to continue this episode.")
@@ -2832,7 +2865,7 @@ class DetailViewModel(
             tappedRoutes?.invoke() != false &&
                 (manualDetail == null || manualDetail.supplementalEpisodes.any { it == manualEpisode }) &&
                 selection?.accepts(source) != false && (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
-                preparedAdmission?.invoke(publishedClass) != false
+                preparedAdmission?.invoke() != false
         }
         val playAdmission = providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }
             ?: randomPlay?.takeIf { randomAdmission != null }?.let { grant ->
@@ -2900,17 +2933,10 @@ class DetailViewModel(
                 onFailure = { if (it is TorBoxWaitShownOnRow) Playback.Idle else Playback.Failed(it) },
             )
             if (!publishPlaybackResolve(resolveLease, nextPlayback, chosen)) return@launch
-            // Persistence follows successful publication. A failed resolve, blank URL, superseded target, or
-            // profile switch leaves the previous preference untouched.
-            if (nextPlayback is Playback.Ready && stickyWrite != null) {
+            if (nextPlayback is Playback.Ready) {
                 invalidateWarmNextSource()
-                sourceSticky.record(stickyWrite, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))
-            }
-            // A class change retires a warm ranked under the old class (phone or TV re-admits a fresh one).
-            if (nextPlayback is Playback.Ready && rememberWatchedClass(classWrite, nextPlayback.playable, explicit = manualPick,
-                    continuation = !manualPick && bingeQualityFloor != null)) {
-                publishedClass = SeriesSourceSticky.watchedClass(servedPeerToPeer = nextPlayback.playable.isTorrent)
-                invalidateWarmNextSource()
+                stageSourcePresentation(chosen, nextPlayback.playable, stickyWrite, explicit = manualPick,
+                    continuation = !manualPick && bingeQualityFloor != null)
             }
         }
     }
@@ -2985,19 +3011,17 @@ class DetailViewModel(
                         sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 },
                 commitAccepted = {
-                    // The player's own admission hop (wrong audio, decoded size) is not the viewer's choice:
-                    // it may not downgrade the remembered source class.
-                    val automaticPick = automatic || resolution.automaticSelection
-                    // An accepted manual choice teaches a new release family. A previously
-                    // published next-episode warm must not override that choice (phone or TV).
                     invalidateWarmNextSource()
                     lastPlayedSource = source
                     lastProviderRenewal = resolved.providerRenewal
-                    if (!automaticPick) stickyWrite?.let { sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source)) }
-                    rememberWatchedClass(stickyWrite, resolved, explicit = !automaticPick,
+                    resumeRef = null
+                },
+                commitPublished = {
+                    acceptedMount = mounted(source, resolution.playable)
+                    val automaticPick = automatic || resolution.automaticSelection
+                    stageSourcePresentation(source, resolution.playable, stickyWrite, explicit = !automaticPick,
                         continuation = automaticPick && bingeAnchor?.continuation == true)
                 },
-                commitPublished = { acceptedMount = mounted(source, resolution.playable) },
             )
             resolution
         }
@@ -3035,6 +3059,7 @@ class DetailViewModel(
         val previousSource = lastPlayedSource
         val previousRenewal = lastProviderRenewal
         val previousBingeAnchor = bingeAnchor
+        val previousPresentation = sourcePresentation
         val previousAcceptedEpisode = lastAcceptedEpisodeId
         val previousManualEpisode = explicitManualEpisodeId
         val previousResume = resumeRef
@@ -3075,6 +3100,7 @@ class DetailViewModel(
                 _selectedEpisodeId.value = restoreEpisodeId
                 _selectedSeason.value = restoreSeason
                 startSourceLoad(restoreEpisodeId)
+                restorePresentation(previousPresentation)
             }
         }
         val budget = episodeBudget()
@@ -3181,10 +3207,12 @@ class DetailViewModel(
                         resumeRef = null
                         explicitManualEpisodeId = target.id
                         lastAcceptedEpisodeId = target.id
-                        rememberWatchedClass(sourceSticky.capture(id), resolved, explicit = false, continuation = true)
                     },
                     commitRejected = ::restorePreviousTargetIfCurrent,
-                    commitPublished = { acceptedMount = mounted(source, incoming) },
+                    commitPublished = {
+                        acceptedMount = mounted(source, incoming)
+                        stageSourcePresentation(source, incoming, sourceSticky.capture(id), explicit = false, continuation = true)
+                    },
                 )
             }
             if (resolution.isFailure) restorePreviousTargetIfCurrent()
@@ -3216,6 +3244,7 @@ class DetailViewModel(
         val previousSource = lastPlayedSource
         val previousRenewal = lastProviderRenewal
         val previousBingeAnchor = bingeAnchor
+        val previousPresentation = sourcePresentation
         val previousAcceptedEpisode = lastAcceptedEpisodeId
         val previousManualEpisode = explicitManualEpisodeId
         val previousResume = resumeRef
@@ -3246,7 +3275,10 @@ class DetailViewModel(
                 preparedEpisodeSlot.accepts(claimed.ticket) &&
                     selection?.accepts(prepared.source, prepared.preparation.groups) != false
             },
-            onPublished = { acceptedMount = mounted(prepared.source, incoming) },
+            onPublished = {
+                acceptedMount = mounted(prepared.source, incoming)
+                stageSourcePresentation(prepared.source, incoming, sourceSticky.capture(id), explicit = false, continuation = true)
+            },
             install = {
                 // adopt() has succeeded. Read the preparation's current scalar-filtered publication here:
                 // cached handoff rows may predate synchronous pool retirement while IO cleanup is queued.
@@ -3270,7 +3302,6 @@ class DetailViewModel(
                 resumeRef = null
                 explicitManualEpisodeId = target.id
                 lastAcceptedEpisodeId = target.id
-                rememberWatchedClass(sourceSticky.capture(id), prepared.playable, explicit = false, continuation = true)
             },
             rollback = {
                 installedRequest?.takeIf { sourceRequestFence.currentToken() === it }?.let {
@@ -3282,11 +3313,12 @@ class DetailViewModel(
                         previousPublicationId)
                     if (previousStreams !is UiState.Success) _streams.value = previousStreams
                     lastPlayedSource = previousSource
-                lastProviderRenewal = previousRenewal
+                    lastProviderRenewal = previousRenewal
                     bingeAnchor = previousBingeAnchor
                     lastAcceptedEpisodeId = previousAcceptedEpisode
                     explicitManualEpisodeId = previousManualEpisode
                     resumeRef = previousResume
+                    restorePresentation(previousPresentation)
                 }
             },
         ))
@@ -3578,9 +3610,9 @@ class DetailViewModel(
                 onFailure = { Playback.Failed(it) },
             )
             if (!publishPlaybackResolve(resolveLease, nextPlayback, best)) return@launch
-            if (nextPlayback is Playback.Ready &&
-                rememberWatchedClass(classWrite, nextPlayback.playable, explicit = false, continuation = false)) {
+            if (nextPlayback is Playback.Ready) {
                 invalidateWarmNextSource()
+                stageSourcePresentation(best, nextPlayback.playable, classWrite, explicit = false, continuation = false)
             }
         }
     }
@@ -4013,8 +4045,8 @@ class DetailViewModel(
     internal fun playPreparedUpNext(pick: PreparedEpisodePick): Boolean {
         if (type != MediaType.SERIES || pick.seriesId != id || !isRouteAdmissionCurrent()) return false
         val access = pick.access ?: return false
-        fun choiceIsCurrent(publishedClass: SeriesSourceSticky.WatchedClass? = null): Boolean =
-            access.accepts(PreparedEpisodeAccess.capture(app) { sourceSticky.preference(id) }, publishedClass) &&
+        fun choiceIsCurrent(): Boolean =
+            access.accepts(PreparedEpisodeAccess.capture(app) { sourceSticky.preference(id) }) &&
                 PreparedEpisodePickPolicy.upNextDecision(pick, id, pick.originVideoId, access.sticky,
                     access.directOnly, access.kids, System.currentTimeMillis()).start
         if (!choiceIsCurrent() || _playback.value is Playback.Resolving || _playback.value is Playback.Ready) return false
@@ -4062,10 +4094,10 @@ class DetailViewModel(
             DiagnosticsLog.log("binge", "upNextPrepared target=$target")
             playAutomatically(source, preserveAudioIntent = true, bingeQualityFloor = access.sticky?.resolution,
                 automaticChoice = selection,
-                preparedAdmission = { publishedClass ->
+                preparedAdmission = {
                     val rows = (streams.value as? UiState.Success)?.data
                     _selectedEpisodeId.value == pick.videoId && request === sourceRequestFence.currentToken() &&
-                        choiceIsCurrent(publishedClass) && rows != null &&
+                        choiceIsCurrent() && rows != null &&
                         PreparedEpisodePickPolicy.sourceToStart(rows, pick, access.sticky) == source
                 })
         }
@@ -4073,8 +4105,9 @@ class DetailViewModel(
     }
 
     /** Saves where the last stream stopped. The player's close calls this too, so it never judges the release. */
-    fun recordLastStreamProgress(positionMs: Long, force: Boolean = false) {
-        lastStreamStore.saveProgress(id, positionMs, force)
+    fun recordLastStreamProgress(point: PlayerProgressSnapshot?, force: Boolean = false) {
+        if (point == null || seriesOwner == null || !PlaybackOwnerEpoch.isCurrent(seriesOwner)) return
+        lastStreamStore.saveProgress(id, point.owner, point.positionMs, force)
     }
 
     /** Proves, per playing source, that a usenet release really played (see [UsenetPlayedLatch]). */
@@ -4084,9 +4117,11 @@ class DetailViewModel(
      * Only the legacy release memory observes progress. In scoped mode the player must render a frame
      * for an admitted native create. Close flushes still save progress only.
      */
-    fun recordPlaybackProgress(positionMs: Long) {
-        recordLastStreamProgress(positionMs)
-        val source = lastPlayedSource?.takeIf { it.isUsenet } ?: return
+    fun recordPlaybackProgress(point: PlayerProgressSnapshot) {
+        recordLastStreamProgress(point)
+        val active = sourcePresentation?.takeIf { it.progressOwner == point.owner } ?: return
+        val positionMs = point.positionMs
+        val source = active.source.takeIf { it.isUsenet && it === lastPlayedSource } ?: return
         val memory = UsenetReleaseMemory.installed() ?: return
         if (!memory.releaseOutcomes && releasePlayed.progress(source, positionMs)) {
             memory.recordPlayed(source.usenetUrls, null)
@@ -4678,6 +4713,7 @@ class DetailViewModel(
     /// stops the coalescer (it runs on [viewModelScope], which is cancelled anyway, but the contributors own
     /// their OWN scopes and must be closed explicitly to cancel any in-flight TorBox / Singularity fetch).
     override fun onCleared() {
+        sourcePresentation = null
         dismissServerDownload()
         abandonPlaybackResolve()
         _playback.discardUntransferredReady()

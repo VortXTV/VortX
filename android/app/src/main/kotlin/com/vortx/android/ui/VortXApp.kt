@@ -1195,7 +1195,7 @@ fun VortXApp(
                 playing = null
             }
             DisposableEffect(historyIdentity, advanceVm) {
-                onDispose { advanceVm?.recordLastStreamProgress(lastProgress.positionMs, force = true) }
+                onDispose { advanceVm?.recordLastStreamProgress(lastProgress.snapshot, force = true) }
             }
             // Keep the in-player Sources/Quality sheets live as late add-ons settle. The options themselves
             // come from the ViewModel's unified, filtered, ranked assembly, never from an ad-hoc UI sort.
@@ -1407,6 +1407,9 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
+                    onSourcePresented = { video, progressOwner ->
+                        if (ownsReplacement()) advanceVm?.confirmPresentedSource(video, progressOwner)
+                    },
                     onBingeDimensions = { video, width, height ->
                         if (ownsReplacement()) {
                             advanceVm?.recordBingeDimensions(video, width, height)
@@ -1496,7 +1499,7 @@ fun VortXApp(
                         val pos = point.positionMs
                         // A trailer reports no progress and never auto-adds to the library (it is not the feature).
                         if (playable.isTrailer) return@PlayerScreen
-                        advanceVm?.recordPlaybackProgress(pos)
+                        advanceVm?.recordPlaybackProgress(point)
                         // ~60s in -> the viewer is really watching this: auto-add it to the Library (D8), once
                         // per playback. This is the Android seam for Apple's block at PlayerScreen.swift:972-978
                         // and TVPlayerView.swift:810-816, which hangs the same call off the same progress tick:

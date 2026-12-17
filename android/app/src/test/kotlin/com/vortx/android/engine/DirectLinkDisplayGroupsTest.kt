@@ -121,16 +121,19 @@ class DirectLinkDisplayGroupsTest {
         val accepted = play.indexOf("if (!canPublishPlaybackResolve(resolveLease)) {")
         val staleLeaseClosed = play.indexOf("result.getOrNull()?.playbackLease?.close()")
         val published = play.indexOf("publishPlaybackResolve(resolveLease, nextPlayback, chosen)")
-        val readyGate = play.indexOf("if (nextPlayback is Playback.Ready && stickyWrite != null)")
-        val persisted = play.indexOf(
-            "sourceSticky.record(stickyWrite, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))",
-        )
+        val readyGate = play.indexOf("if (nextPlayback is Playback.Ready)", published)
+        val staged = play.indexOf("stageSourcePresentation(chosen, nextPlayback.playable, stickyWrite, explicit = manualPick,")
+        val confirming = source.substringAfter("fun confirmPresentedSource(").substringBefore("fun recordBingeDimensions(")
+        val acceptedMount = confirming.indexOf("if (!presentation.confirms(video, progressOwner)) return")
+        val persisted = confirming.indexOf("sourceSticky.record(")
 
         assertTrue(accepted >= 0)
         assertTrue(staleLeaseClosed > accepted)
         assertTrue(published > accepted)
         assertTrue(readyGate > published)
-        assertTrue(persisted > readyGate)
+        assertTrue(staged > readyGate)
+        assertTrue(!play.contains("sourceSticky.record("))
+        assertTrue(acceptedMount >= 0 && persisted > acceptedMount)
     }
 
     @Test

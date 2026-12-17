@@ -1,0 +1,53 @@
+package com.vortx.android.ui.viewmodel
+
+import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SeriesSourceSticky
+import com.vortx.android.sources.SourceRequestFence
+
+/** One main-thread receipt. A resolved row or a preloaded next file has no viewing authority. */
+internal class SourcePresentation(
+    val source: StreamSource,
+    private val expected: Playable,
+    val stickyWrite: SeriesSourceSticky.WriteToken?,
+    val explicit: Boolean,
+    val continuation: Boolean,
+    val resume: NativeDebridResumeRef?,
+    request: SourceRequestFence.Token,
+    private val current: (SourceRequestFence.Token) -> Boolean,
+) {
+    var request = request
+        private set
+
+    /** Only a still-owned rollback may transfer the same decoder to a fresh source request. */
+    fun restore(restored: SourceRequestFence.Token): Boolean {
+        if (restored.profileId != request.profileId || restored.targetId != request.targetId ||
+            !current(restored) || !expected.providerIsCurrent()) return false
+        request = restored
+        return true
+    }
+
+    var progressOwner: String? = null
+        private set
+    var pendingSize: Pair<Int, Int>? = null
+        private set
+
+    private fun accepts(video: Playable): Boolean =
+        video.mountIdentity != null && video.mountIdentity === expected.mountIdentity &&
+            video.watchPartyVideoId == expected.watchPartyVideoId && video.url == expected.url &&
+            !video.isTrailer && !video.isLive && current(request) && video.providerIsCurrent()
+
+    fun confirms(video: Playable, owner: String): Boolean {
+        if (owner.isBlank() || progressOwner != null || !accepts(video)) return false
+        progressOwner = owner
+        return true
+    }
+
+    fun dimensions(video: Playable, width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0 || !accepts(video)) return false
+        if (progressOwner != null) return true
+        // Picture admission can finish before audio. Hold its evidence for this mount only.
+        pendingSize = width to height
+        return false
+    }
+}
