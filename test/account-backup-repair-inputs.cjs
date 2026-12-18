@@ -273,7 +273,7 @@ const recipe = {
         {
           "source": "app/SourcesShared/VortxNativeSession.swift",
           "kind": "body",
-          "header": "    private static func apply(_ runtime: VortxNativeRuntime, action: String) throws {"
+          "header": "    @discardableResult private static func apply(_ runtime: VortxNativeRuntime, action: String) throws -> VortxJSON {"
         },
         {
           "source": "app/SourcesShared/VortxNativeSession.swift",
