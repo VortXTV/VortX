@@ -247,7 +247,7 @@ enum EpisodeSourceCollection {
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
                         defaultVideoID: String? = nil, sources: [StreamSource], wantedAddon: String?,
                         deadline: TimeInterval, isSignedIn: Bool,
-                        fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) },
+                        fetch: Fetch? = nil,
                         isCurrent: () -> Bool) async -> [CoreStreamSourceGroup]? {
         await collect(seriesID: seriesID, videoID: videoID, season: season, episode: episode, title: title,
             defaultVideoID: defaultVideoID,
@@ -259,9 +259,9 @@ enum EpisodeSourceCollection {
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
                         indexSeasonFallback: Int? = nil, defaultVideoID: String? = nil,
                         providers: [EpisodeSourceProvider], wantedAddon: String?,
-                        deadline: TimeInterval, isSignedIn: Bool,
-                        fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) },
-                        fetchMetadata: @escaping MetadataFetch = { await fetchMetadataStreams($0, titleID: $1, episodeID: $2, timeout: $3) },
+                        deadline: TimeInterval, isSignedIn: Bool, refind: Bool = false,
+                        fetch: Fetch? = nil,
+                        fetchMetadata: MetadataFetch? = nil,
                         isCurrent: () -> Bool) async -> [CoreStreamSourceGroup]? {
         guard !Task.isCancelled, isCurrent(), deadline > ProcessInfo.processInfo.systemUptime else { return nil }
         let torbox = TorBoxSearchSource(), sourceIndex = SourceIndexServeSource(), mediaServers = MediaServerSource()
@@ -281,7 +281,7 @@ enum EpisodeSourceCollection {
         // auxiliary sources retain their ordinary settlement window.
         let auxiliaryDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait)
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
-                                 deadline: deadline, fetchBudget: SourceSettlementPolicy.maximumWait,
+                                 deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
                                  wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
@@ -329,7 +329,7 @@ enum EpisodeSourceCollection {
                           attemptSequence: Int = 1,
                           fetchBudget: TimeInterval = NextEpisodePreparationBudget.addonFetchBudget,
                           wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
-                          fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) }) async -> [CoreStreamSourceGroup] {
+                          fetch: Fetch? = nil) async -> [CoreStreamSourceGroup] {
         await rawGroups(providers: sources.map { EpisodeSourceProvider(source: $0, videoID: episodeID, streamID: episodeID, metadataID: nil) },
                         episodeID: episodeID, wantedAddon: wantedAddon, deadline: deadline,
                         attemptSequence: attemptSequence, fetchBudget: fetchBudget,
@@ -348,8 +348,8 @@ enum EpisodeSourceCollection {
                           attemptSequence: Int = 1,
                           fetchBudget: TimeInterval = NextEpisodePreparationBudget.addonFetchBudget,
                           wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
-                          fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) },
-                          fetchMetadata: @escaping MetadataFetch = { await fetchMetadataStreams($0, titleID: $1, episodeID: $2, timeout: $3) }) async -> [CoreStreamSourceGroup] {
+                          fetch: Fetch? = nil,
+                          fetchMetadata: MetadataFetch? = nil) async -> [CoreStreamSourceGroup] {
         let started = ProcessInfo.processInfo.systemUptime
         let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
         let remaining = max(0, min(fetchBudget, untilDeadline))
@@ -386,8 +386,14 @@ enum EpisodeSourceCollection {
             if window != nil && request.providerIndex == wantedIndex { windowWork.append(request) } else { batchWork.append(request) }
         }
         let perform: @Sendable (ResourceWork, TimeInterval) async -> Reply = { (request: ResourceWork, timeout: TimeInterval) async -> Reply in
-            if let titleID = request.metadataID { return await fetchMetadata(request.source, titleID, episodeID, timeout) }
-            return await fetch(request.source, episodeID, timeout)
+            let refind = attemptSequence > 1
+            if let titleID = request.metadataID {
+                if let fetchMetadata { return await fetchMetadata(request.source, titleID, episodeID, timeout) }
+                return await fetchMetadataStreams(request.source, titleID: titleID, episodeID: episodeID,
+                                                  timeout: timeout, refind: refind)
+            }
+            if let fetch { return await fetch(request.source, episodeID, timeout) }
+            return await fetchStreams(request.source, episodeID: episodeID, timeout: timeout, refind: refind)
         }
         let ownWindow = window ?? 0
         async let windowReplies: [Reply?] = BoundedPreloadWorkPool.map(windowWork,
@@ -448,9 +454,9 @@ enum EpisodeSourceCollection {
         return url.url
     }
 
-    private static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval) async -> Reply {
+    private static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval, refind: Bool) async -> Reply {
         struct Response: Decodable { let streams: [CoreStream]? }
-        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout)
+        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout, refind: refind)
         guard case .answered(let statusCode, let data?) = fetched else { return fetched.reply }
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
               let streams = decoded.streams, !streams.isEmpty else { return .answered(statusCode: statusCode, group: nil) }
@@ -458,7 +464,7 @@ enum EpisodeSourceCollection {
     }
 
     private static func fetchMetadataStreams(_ source: StreamSource, titleID: String, episodeID: String,
-                                            timeout: TimeInterval) async -> Reply {
+                                            timeout: TimeInterval, refind: Bool) async -> Reply {
         struct Response: Decodable {
             struct Meta: Decodable {
                 struct Video: Decodable { let id: String; let streams: [CoreStream]? }
@@ -472,7 +478,7 @@ enum EpisodeSourceCollection {
             }
             let meta: Meta?
         }
-        let fetched = await fetchResource(source, resource: "meta", id: titleID, timeout: timeout)
+        let fetched = await fetchResource(source, resource: "meta", id: titleID, timeout: timeout, refind: refind)
         guard case .answered(let statusCode, let data?) = fetched else { return fetched.reply }
         guard let meta = (try? JSONDecoder().decode(Response.self, from: data))?.meta,
               meta.id == titleID, meta.type == nil || meta.type == "series",
@@ -497,9 +503,14 @@ enum EpisodeSourceCollection {
         }
     }
 
-    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval) async -> ResourceFetch {
+    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval, refind: Bool) async -> ResourceFetch {
         guard let url = resourceURL(base: source.base, resource: resource, id: id) else { return .failed }
         var request = URLRequest(url: url)
+        if refind {
+            // A retry must reach the provider, including after a long pause. Do not alter signed URLs.
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        }
         request.timeoutInterval = timeout
         // Match AddonClient's CDN-compatible request identity; configured credentials remain in the
         // captured source base, and playback-specific headers remain on the decoded CoreStream.

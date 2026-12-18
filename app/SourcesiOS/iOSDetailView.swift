@@ -180,33 +180,44 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
             && (requiredChoice == nil || SeriesSourceSticky.admits(requiredChoice))
     }
-    guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
-        season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
-        providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: wantedAddon,
-        deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
-        isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
-    let groups = preserveChosenRelease
-        ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                      cachedHashes: providers?.hashes ?? [], directOnly: false)
-        : settledGroups
-    let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
-    // The SAME sticky (read above) + provider-health terms the player and the preload rank with (diag-21). This
-    // is the lane a viewer actually hits by tapping an episode (and the one a Continue-Watching resume uses), so
-    // ranking it without them would hand that tap to whichever provider answers fastest while the player, one
-    // episode later, ranked by the remembered pick - the exact "it switched my source again" report. `seriesId`
-    // is the show id, the same key `pin` above uses, and this whole function is series-only by construction
-    // (`loadMeta(type: "series", …)`). @MainActor, so reading the main-actor store here needs no snapshot.
-    // The resume player's automatic successor follows the same source constraints as its warm pick.
-    let candidates = StreamRanking.rankedCandidates(groups, continuity: continuity, binge: binge, pin: pin,
-                                        sticky: sticky, stickyAuthoritative: false,
-                                        preserveChosenRelease: preserveChosenRelease,
-                                        desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
-                                        qualityFloor: choice.resolution,
-                                        keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
-                                        strictEpisode: preserveChosenRelease,
-                                        providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
-                                        debridCachedHashes: providers?.hashes ?? [])
-        .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+    let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+    @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
+        -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+        if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
+        guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
+            season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
+            providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: wantedAddon,
+            deadline: deadline,
+            isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
+        let groups = preserveChosenRelease
+            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
+                                          cachedHashes: providers?.hashes ?? [], directOnly: false)
+            : settledGroups
+        let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
+        // The SAME sticky (read above) + provider-health terms the player and the preload rank with (diag-21). This
+        // is the lane a viewer actually hits by tapping an episode (and the one a Continue-Watching resume uses), so
+        // ranking it without them would hand that tap to whichever provider answers fastest while the player, one
+        // episode later, ranked by the remembered pick - the exact "it switched my source again" report. `seriesId`
+        // is the show id, the same key `pin` above uses, and this whole function is series-only by construction
+        // (`loadMeta(type: "series", …)`). @MainActor, so reading the main-actor store here needs no snapshot.
+        // The resume player's automatic successor follows the same source constraints as its warm pick.
+        let candidates = StreamRanking.rankedCandidates(groups, continuity: continuity, binge: binge, pin: pin,
+                                            sticky: sticky, stickyAuthoritative: false,
+                                            preserveChosenRelease: preserveChosenRelease,
+                                            desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
+                                            qualityFloor: choice.resolution,
+                                            keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
+                                            strictEpisode: preserveChosenRelease,
+                                            providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
+                                            debridCachedHashes: providers?.hashes ?? [])
+            .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+        return (groups, candidates)
+    }
+    guard let (groups, candidates) = await resolutionBudget.collectRanked(
+        firstDeadline: firstDeadline,
+        refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
+        isCurrent: admitted, collect: rankedSources
+    ) else { return nil }
     DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
     let targetSeason = v.season ?? defaultSeason
     // PRESENCE, not truthiness: `episodeNumber` is the DISPLAY helper (`episode ?? 0`), so using it here
@@ -7423,24 +7434,35 @@ struct iOSEpisodeStreams: View {
         func admitted() -> Bool {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
-        guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
-            season: v.season, episode: v.episode, title: meta.name, indexSeasonFallback: season,
-            defaultVideoID: meta.behaviorHints?.defaultVideoId,
-            providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id), wantedAddon: wantedAddon,
-            deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
-            isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
-        // A source selected automatically for a different episode must still match the watched release.
-        let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                                cachedHashes: providers.hashes, directOnly: false)
-        let candidates = StreamRanking.rankedCandidates(groups, continuity: rememberedQuality, binge: lastBinge, pin: sourcePin,
-                                            sticky: sticky, stickyAuthoritative: false,
-                                            preserveChosenRelease: true,
-                                            desiredAudioLanguage: choice.audioLanguage,
-                                            qualityFloor: choice.resolution,
-                                            keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
-                                            providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
-                                            debridCachedHashes: providers.hashes)
-            .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+        let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+        @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
+            -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+            if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
+            guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
+                season: v.season, episode: v.episode, title: meta.name, indexSeasonFallback: season,
+                defaultVideoID: meta.behaviorHints?.defaultVideoId,
+                providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id), wantedAddon: wantedAddon,
+                deadline: deadline,
+                isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
+            // A source selected automatically for a different episode must still match the watched release.
+            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
+                                                    cachedHashes: providers.hashes, directOnly: false)
+            let candidates = StreamRanking.rankedCandidates(groups, continuity: rememberedQuality, binge: lastBinge, pin: sourcePin,
+                                                sticky: sticky, stickyAuthoritative: false,
+                                                preserveChosenRelease: true,
+                                                desiredAudioLanguage: choice.audioLanguage,
+                                                qualityFloor: choice.resolution,
+                                                keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
+                                                providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
+                                                debridCachedHashes: providers.hashes)
+                .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+            return (groups, candidates)
+        }
+        guard let (groups, candidates) = await resolutionBudget.collectRanked(
+            firstDeadline: firstDeadline,
+            refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
+            isCurrent: admitted, collect: rankedSources
+        ) else { return nil }
         DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
         let targetSeason = v.season ?? season
         // PRESENCE, not truthiness: the display helper cannot tell absence from an explicit E0.

@@ -2441,6 +2441,7 @@ function showError(host: HTMLElement, message: string): void {
   }
   const note = document.createElement("p");
   note.className = "player-error";
+  note.role = "alert";
   note.textContent = message;
   host.appendChild(note);
 }

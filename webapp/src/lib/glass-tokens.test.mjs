@@ -150,6 +150,13 @@ test('glass tint follows the role, with ordinary panels and fields staying light
   }
 });
 
+test('playback errors use a dark profile-tinted backing over even a white frame', () => {
+  const panel = rule('.player-error:not(:empty), .pl-source-note, .stream-note.playback-failure');
+  assert.match(panel, /background: linear-gradient\(rgba\(0, 0, 0, 0\.86\), rgba\(0, 0, 0, 0\.86\)\), var\(--glass-fill\)/);
+  assert.match(panel, /color: #fff;/);
+  assert.ok(contrast(scrimOver(0.86), [255, 255, 255]) >= 4.5);
+});
+
 test('the subtitle repair checkbox gets selected ink on both lines without an active class', () => {
   const repair = readFileSync(new URL('./playerControls.ts', import.meta.url), 'utf8');
   assert.match(repair, /class="pl-menu-item" data-action="player-legacy-rtl"\s+role="menuitemcheckbox" aria-checked=[^>]+>[^<]+<span class="pl-menu-detail">/);

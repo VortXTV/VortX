@@ -7170,15 +7170,16 @@ struct TVPlayerView: View {
 
     private var loadErrorOverlay: some View {
         ZStack {
-            Theme.Palette.canvas.opacity(0.94).ignoresSafeArea()
+            VortXModalShield().background(Color.black.opacity(0.42)).ignoresSafeArea()
             VStack(spacing: Theme.Space.md) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 60)).foregroundStyle(Theme.Palette.danger)
-                Text(sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
-                    .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
+                Text(failedEpisodeResolutionTarget != nil ? "This episode didn't load"
+                     : sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
+                    .font(Theme.Typography.sectionTitle).foregroundStyle(.white)
                 Text(loadErrorMsg.isEmpty
                      ? "It may still be downloading on your source, offline, or an unsupported link."
                      : "It may be unavailable, offline, or unsupported.  (\(loadErrorMsg))")
-                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                    .font(Theme.Typography.body).foregroundStyle(.white)
                     .multilineTextAlignment(.center).frame(maxWidth: 900)
                 // When every known source has been tried, Select re-queries the add-ons for fresh links
                 // instead of reopening a panel of dead sources; otherwise it opens the source picker.
@@ -7187,8 +7188,10 @@ struct TVPlayerView: View {
                     : sourcesExhausted
                      ? "Select = re-find sources    ·    Play/Pause = retry    ·    Menu = back"
                      : "Select = choose another source    ·    Play/Pause = retry    ·    Menu = back")
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary).padding(.top, Theme.Space.xs)
+                    .font(Theme.Typography.label).foregroundStyle(.white).padding(.top, Theme.Space.xs)
             }
+            .padding(40)
+            .vortxPlaybackFailurePanel(radius: 32)
             .padding(Theme.Space.screenEdge)
         }
         .transition(.opacity)
@@ -13229,32 +13232,43 @@ struct TVPlayerView: View {
                 )
             }
             let wantedAddon = choice?.addon
-            guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
-                season: v.season, episode: v.episode, title: m.name,
-                providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: wantedAddon,
-                deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
-                isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
-            retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
-            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
-                                                     season: v.season, episode: v.episode,
-                                                     cachedHashes: debridCachedHashes, directOnly: false)
+            let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+            @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
+                -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+                if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
+                guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
+                    season: v.season, episode: v.episode, title: m.name,
+                    providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: wantedAddon,
+                    deadline: deadline,
+                    isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
+                retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
+                let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
+                                                         season: v.season, episode: v.episode,
+                                                         cachedHashes: debridCachedHashes, directOnly: false)
+                // Same sticky + provider-health terms the preload ranks with, so the fallback lane cannot
+                // quietly pick a different provider than the preload would have for the same episode. This
+                // is an ADVANCE: preserve the manually chosen release before generic quality scoring,
+                // retaining alternate sources after it for failure/missing-release fallback.
+                // Keep this in lockstep with resolvePreloadedEpisode.
+                let candidates = StreamRanking.rankedCandidates(
+                    groups, continuity: curHint, binge: curBinge, pin: sourcePin,
+                    sticky: choice?.source, stickyAuthoritative: false,
+                    preserveChosenRelease: true,
+                    desiredAudioLanguage: choice?.audioLanguage,
+                    qualityFloor: choice?.resolution,
+                    keepInstantSource: choice?.keepsInstantSource == true,
+                    strictEpisode: true,
+                    providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
+                    debridCachedHashes: debridCachedHashes
+                ).filter { !rejectedStreams.contains($0.id) }
+                return (groups, candidates)
+            }
+            guard let (groups, candidates) = await resolutionBudget.collectRanked(
+                firstDeadline: firstDeadline,
+                refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
+                isCurrent: admitted, collect: rankedSources
+            ) else { return }
             resolution: do {
-                    // Same sticky + provider-health terms the preload ranks with, so the fallback lane cannot
-                    // quietly pick a different provider than the preload would have for the same episode. This
-                    // is an ADVANCE: preserve the manually chosen release before generic quality scoring,
-                    // retaining alternate sources after it for failure/missing-release fallback.
-                    // Keep this in lockstep with resolvePreloadedEpisode.
-                    let candidates = StreamRanking.rankedCandidates(
-                        groups, continuity: curHint, binge: curBinge, pin: sourcePin,
-                        sticky: choice?.source, stickyAuthoritative: false,
-                        preserveChosenRelease: true,
-                        desiredAudioLanguage: choice?.audioLanguage,
-                        qualityFloor: choice?.resolution,
-                        keepInstantSource: choice?.keepsInstantSource == true,
-                        strictEpisode: true,
-                        providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
-                        debridCachedHashes: debridCachedHashes
-                    ).filter { !rejectedStreams.contains($0.id) }
                     let hint = episodeHint(for: newMeta)
                     var selected: (stream: CoreStream, url: URL, ref: DebridPlaybackRef?)?
                     for (index, candidate) in candidates.enumerated() {

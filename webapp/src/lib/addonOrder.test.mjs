@@ -684,7 +684,9 @@ for (const mode of ["matching","wrong episode","provider change","no measurement
     const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
     assert.deepEqual(streamHosts(),expected);
     play.onNextEpisode();await tick();await tick();
-    assert.deepEqual(streamHosts(),expected);
+    const relisted = mode === "provider change";
+    assert.deepEqual(streamHosts(), relisted ? [...expected, ...expected] : expected);
+    if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the release requirement");
     if (mode==="matching") {
       assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
       assert.ok(allBackups());
@@ -714,6 +716,24 @@ test("losing a backup preference during the first wave cannot hide enabled resul
   assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
   await handleDetailClick(find('[data-action="toggle-sources"]'));
   assert.equal(host.querySelectorAll(".stream").length,3);
+});
+
+test("a fresh stream listing bypasses cached replies without changing the provider URL", async t => {
+  const { fetchStreams } = await import("./addon.ts");
+  const original = globalThis.fetch;
+  const reads = [];
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    reads.push([url, init.cache]);
+    return Response.json({ streams: [direct("alpha")] });
+  };
+  for (const refind of [false, true]) {
+    await fetchStreams([base[0]], "movie", "tt123", { current: () => true, refind });
+  }
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0][0], reads[1][0]);
+  assert.equal(reads[0][1] ?? "default", "default");
+  assert.equal(reads[1][1], "reload");
 });
 
 test("real stream parsing rejects malformed shapes, retaining mixed direct and non-URL rows and extension fields", async () => {

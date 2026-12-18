@@ -33,6 +33,28 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         !exited && deadlineScheduled && owner != nil && owner == currentOwner && !admitted
     }
 
+    /// Re-list once when automatic Next has no eligible rows. The same owner, ranking closure
+    /// and monotonic budget cover both attempts. No file is opened by this step.
+    @MainActor
+    func collectRanked<Groups, Candidate>(
+        firstDeadline: TimeInterval,
+        refindEnabled: () -> Bool,
+        isCurrent: () -> Bool,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
+    ) async -> (groups: Groups, candidates: [Candidate])? {
+        guard !Task.isCancelled, isCurrent(),
+              let first = await collect(firstDeadline, false),
+              !Task.isCancelled, isCurrent() else { return nil }
+        guard origin == .automatic, first.candidates.isEmpty, refindEnabled() else { return first }
+        let current = now()
+        let deadline = min(current + (firstDeadline - startedAt), candidateDeadline - Self.fallbackSeconds)
+        guard deadline > current else { return first }
+        guard let fresh = await collect(deadline, true),
+              !Task.isCancelled, isCurrent() else { return nil }
+        return fresh
+    }
+
     /// Preserve the real 35s first local NNTP phase after 20s contributor settlement. When
     /// another candidate exists, reserve fallback time; every later leg uses only what remains.
     static func candidateLegDeadline(overallDeadline: TimeInterval, now: TimeInterval,

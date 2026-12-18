@@ -1,10 +1,55 @@
 import Foundation
 
 @main enum EpisodeResolutionBudgetTests {
+    @MainActor
     static func main() async {
         let auto = EpisodeResolutionBudget(episodeID: "episode2", origin: .automatic, now: 100)
         let manual = EpisodeResolutionBudget(episodeID: "episode2", origin: .manual, now: 100)
         precondition(auto.deadline == 165 && auto.deadline == manual.deadline)
+        let detailRoutes = try! String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
+        let tvRoutes = try! String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
+        for (source, expected) in [(detailRoutes, 2), (tvRoutes, 1)] {
+            precondition(source.components(separatedBy: "resolutionBudget.collectRanked(").count - 1 == expected)
+            precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
+        }
+        // A provider returned 129 raw rows and zero acceptable releases after a pause.
+        // A second list must replace the first, and must not start another playback budget.
+        var deadlines: [TimeInterval] = []
+        var active = true
+        typealias Pick = (groups: Int, candidates: [String])
+        func attempt(_ budget: EpisodeResolutionBudget, now: TimeInterval = 120, enabled: Bool = true,
+                     first: [String] = [], fresh: [String] = ["match"], retireAt: Int? = nil) async -> Pick? {
+            deadlines = []
+            active = true
+            return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
+                isCurrent: { active }, now: { now }) { deadline, refind in
+                deadlines.append(deadline)
+                precondition(refind == (deadlines.count == 2))
+                if deadlines.count == retireAt { active = false }
+                return (refind ? 131 : 129, refind ? fresh : first)
+            }
+        }
+        let recovered = await attempt(auto)
+        precondition(deadlines == [125, 145] && recovered?.groups == 131 && recovered?.candidates == ["match"])
+        let none = await attempt(auto, fresh: [])
+        precondition(deadlines.count == 2 && none?.candidates.isEmpty == true)
+        let existing = await attempt(auto, first: ["chosen"])
+        precondition(deadlines == [125] && existing?.candidates == ["chosen"])
+        for origin in [EpisodeResolutionBudget.Origin.manual, .languageRecovery, .retry] {
+            _ = await attempt(.init(episodeID: "episode2", origin: origin, now: 100))
+            precondition(deadlines == [125])
+        }
+        _ = await attempt(auto, enabled: false)
+        precondition(deadlines == [125])
+        _ = await attempt(auto, now: 140)
+        precondition(deadlines == [125, 155], "retain time to open a candidate")
+        _ = await attempt(auto, now: 155)
+        precondition(deadlines == [125])
+        for stage in 1...2 {
+            let stale = await attempt(auto, retireAt: stage)
+            precondition(stale == nil && deadlines.count == stage)
+        }
+
         // Exact observed ordering: contributors take their full20s, then the preferred local
         // NNTP leg can use35s without losing a race to the old30s surface timer.
         let preferred = EpisodeResolutionBudget.candidateLegDeadline(
