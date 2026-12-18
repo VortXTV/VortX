@@ -1,21 +1,20 @@
 name: Discord release announcements
 
 on:
-  # Run on main after the release checks. Never execute code from the triggering build.
   workflow_run:
-    workflows: ["Release apps (iOS + tvOS + macOS)"]
+    workflows: ["Release apps (iOS + tvOS + macOS)", "Recover published release feed"]
     types: [completed]
   workflow_dispatch:
     inputs:
       tag:
-        description: Public VortX release tag to announce
+        description: Current public release tag to announce
         required: true
         type: string
 
 permissions: {}
 
 jobs:
-  announce:
+  release:
     if: >-
       github.repository == 'VortXTV/VortX' &&
       github.repository_id == '1261501126' &&
@@ -24,86 +23,92 @@ jobs:
       github.run_attempt == '1' &&
       ((github.event_name == 'workflow_dispatch' && github.actor_id == '50227842' &&
         github.triggering_actor == 'mamaclapper') ||
-       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'release' &&
-        github.event.workflow_run.workflow_id == 293211344 &&
-        github.event.workflow_run.run_attempt == 1 &&
+       (github.event_name == 'workflow_run' && github.event.workflow_run.run_attempt == 1 &&
         github.event.workflow_run.head_repository.id == 1261501126 &&
         github.event.workflow_run.conclusion == 'success' &&
-        startsWith(github.event.workflow_run.head_branch, 'v')))
-    runs-on: ubuntu-latest
+        startsWith(github.event.workflow_run.head_branch, 'v') &&
+        ((github.event.workflow_run.workflow_id == 293211344 &&
+          github.event.workflow_run.path == '.github/workflows/release-tvos.yml' &&
+          (github.event.workflow_run.event == 'release' ||
+           (github.event.workflow_run.event == 'workflow_dispatch' &&
+            github.event.workflow_run.actor.id == 50227842 &&
+            !startsWith(github.event.workflow_run.display_title, 'VortX prerelease ') &&
+            !contains(github.event.workflow_run.head_branch, '-candidate.')))) ||
+         (github.event.workflow_run.workflow_id == 345603253 &&
+          github.event.workflow_run.path == '.github/workflows/recover-release-feed.yml' &&
+          github.event.workflow_run.event == 'workflow_dispatch' &&
+          github.event.workflow_run.actor.id == 50227842 &&
+          github.event.workflow_run.triggering_actor.id == 50227842))))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 3
-    environment: discord-public-releases
+    outputs:
+      id: ${{ steps.release.outputs.id }}
     steps:
-      - name: Announce a verified public version in the release channel
+      # Both jobs use the workflow's main SHA. Never run code from the upstream tag or its artifacts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/discord_release.py
+          sparse-checkout-cone-mode: false
+      - id: release
         env:
-          RELEASE_TAG: ${{ github.event.workflow_run.head_branch || inputs.tag }}
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
-        shell: bash
-        run: |
-          python3 -I - <<'PY'
-          import http.client
-          import json
-          import os
-          import re
+          SOURCE_REF: ${{ github.event.workflow_run.head_branch || inputs.tag }}
+          FEED_PROMOTION: ${{ github.event.workflow_run.workflow_id == 345603253 }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/discord_release.py resolve
 
-          def check(condition):
-              if not condition:
-                  raise SystemExit("Release or channel verification failed.")
-
-          def request(host, path, message=None):
-              conn = http.client.HTTPSConnection(host, timeout=20)
-              try:
-                  data = json.dumps(message).encode() if message else None
-                  conn.request("POST" if message else "GET", path, data, {
-                      "User-Agent": "VortX-Release-Notices",
-                      "Content-Type": "application/json",
-                  })
-                  result = conn.getresponse()
-                  check(result.status == 200)
-                  return json.loads(result.read(2_000_000))
-              except Exception:
-                  # The request path is a channel credential. Never print exceptions or retry a POST.
-                  raise SystemExit("Could not verify delivery. Check the channel before retrying.") from None
-              finally:
-                  conn.close()
-
-          tag = os.environ["RELEASE_TAG"]
-          check(re.fullmatch(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-(?:alpha|beta|rc)\.[0-9]{1,4})?", tag))
-          repo = "VortXTV/VortX"
-          link = f"https://github.com/{repo}/releases/tag/{tag}"
-          release = request("api.github.com", f"/repos/{repo}/releases/tags/{tag}")
-          check(release.get("tag_name") == tag and release.get("draft") is False)
-          check(release.get("html_url") == link and release.get("published_at"))
-          check(os.environ["GITHUB_EVENT_NAME"] in ("workflow_run", "workflow_dispatch"))
-          check(os.environ["GITHUB_REF"] == "refs/heads/main")
-
-          host = "discord.com"
-          hook = os.environ.pop("DISCORD_WEBHOOK")
-          check(re.fullmatch(r"https://discord\.com/api/webhooks/[0-9]{17,20}/[a-zA-Z0-9_.-]{50,160}", hook))
-          path = hook.removeprefix("https://discord.com")
-          dest = request(host, path)
-          channel = "1582171545982472192"
-          check(dest.get("id") == path.split("/")[3] and dest.get("application_id") is None)
-          check(dest.get("type") == 1 and dest.get("guild_id") == "1349583288917950494")
-          check(dest.get("channel_id") == channel and dest.get("name") == "VortX Releases")
-          # No release body, user text, draft or unverified download URL is forwarded.
-          version = tag[1:].replace("-beta.", " Beta ").replace("-alpha.", " Alpha ").replace("-rc.", " RC ")
-          # Only the default Users role in VortX. Never parse release text for mentions.
-          users_role = "1582394603678605402"
-          message = {
-              "content": f"<@&{users_role}>",
-              "allowed_mentions": {"parse": [], "roles": [users_role]},
-              "embeds": [{
-                  "title": "VortX " + version,
-                  "url": link,
-                  "color": 0xF59E0B,
-                  "description": f"[Read the release notes and get the official downloads]({link})",
-              }],
-          }
-          sent = request(host, path + "?wait=true", message)
-          check(sent.get("channel_id") == channel and sent.get("webhook_id") == dest["id"])
-          check(sent.get("mention_everyone") is False and sent.get("mentions") == [])
-          check(sent.get("content") == message["content"] and sent.get("mention_roles") == [users_role])
-          check(not sent.get("flags", 0) & (1 << 12))  # SUPPRESS_NOTIFICATIONS
-          print("Verified delivery of", tag)
-          PY
+  announce:
+    needs: release
+    if: github.run_attempt == '1' && needs.release.outputs.id != ''
+    name: Discord release ${{ needs.release.outputs.id }}
+    concurrency:
+      group: discord-public-release-${{ needs.release.outputs.id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: discord-public-releases
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_ID: ${{ needs.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/discord_release.py
+          sparse-checkout-cone-mode: false
+      - name: Check release, channels and prior deliveries
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_APP_UPDATES_WEBHOOK: ${{ secrets.DISCORD_APP_UPDATES_WEBHOOK }}
+          DISCORD_NEW_FEATURES_WEBHOOK: ${{ secrets.DISCORD_NEW_FEATURES_WEBHOOK }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK }}
+          DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+        run: python3 -IB scripts/discord_release.py plan
+      # The job and Post step names are used as delivery receipts. Never replay an attempted POST.
+      - name: Post APP_UPDATES
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.APP_UPDATES == 'yes' }}
+        env:
+          DISCORD_APP_UPDATES_WEBHOOK: ${{ secrets.DISCORD_APP_UPDATES_WEBHOOK }}
+        run: python3 -IB scripts/discord_release.py APP_UPDATES
+      - name: Post NEW_FEATURES
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.NEW_FEATURES == 'yes' }}
+        env:
+          DISCORD_NEW_FEATURES_WEBHOOK: ${{ secrets.DISCORD_NEW_FEATURES_WEBHOOK }}
+        run: python3 -IB scripts/discord_release.py NEW_FEATURES
+      - name: Post ANNOUNCEMENTS
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.ANNOUNCEMENTS == 'yes' }}
+        env:
+          DISCORD_ANNOUNCEMENTS_WEBHOOK: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK }}
+        run: python3 -IB scripts/discord_release.py ANNOUNCEMENTS
+      - name: Post RELEASES
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.RELEASES == 'yes' }}
+        env:
+          DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+        run: python3 -IB scripts/discord_release.py RELEASES

@@ -17,9 +17,9 @@ Both build tools use Python 3.11 or later and a macOS sandbox. Prepare the platf
 
 ## From invitation to local build
 
-1. Read the [engine binary licence](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/ENGINE-BINARY-LICENSE.md). Keep the archive, its licence and third-party notices in a private directory outside the repository.
+1. Read the [engine binary licence](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.3/ENGINE-BINARY-LICENSE.md). Keep the archive, its licence and third-party notices in a private directory outside the repository.
 2. Check out the **app revision** in your invitation. The tools take a separate **engine revision** as `--revision`. Check the archive and compatibility record against the SHA-256 values supplied separately by a maintainer. Stop if a value differs.
-3. Follow the unpacking instructions in the invitation. Run the [kit verifier](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/scripts/verify-local-engine-kit.py) and the [Apple](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/scripts/check-local-apple-engine-link.py) or [Android](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/scripts/link-local-android-engine.py) link check. These confirm that your tools can use the engine.
+3. Follow the unpacking instructions in the invitation. Run the [kit verifier](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.3/scripts/verify-local-engine-kit.py) and the [Apple](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.3/scripts/check-local-apple-engine-link.py) or [Android](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.3/scripts/link-local-android-engine.py) link check. These confirm that your tools can use the engine.
 4. Use a fresh private build directory for the full Debug build. The commands below list the required inputs. Your invitation explains where to find each one.
 
 ```sh
@@ -27,7 +27,7 @@ python3 -IB scripts/build-local-apple-app.py --help
 python3 -IB scripts/build-local-android-app.py --help
 ```
 
-Use the scripts from your invited revision. The links above show the [Build 306 public source](https://github.com/VortXTV/VortX/tree/v0.5.8-beta.2) for reference.
+Use the scripts from your invited revision. The links above show the [Build 307 public source](https://github.com/VortXTV/VortX/tree/v0.5.8-beta.3) for reference.
 
 The local tools keep release signing off. The Apple linker can add an ad hoc signature. Android APKs use a separate application ID and need local signing before installation. A successful build checks that the app links to the matching engine. Test the behaviour you changed separately, and say which devices you used.
 

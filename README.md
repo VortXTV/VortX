@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="#downloads"><img src="https://img.shields.io/badge/Download-Beta%202-d66a0b?style=for-the-badge&amp;logo=github&amp;logoColor=white&amp;labelColor=28212e" alt="Download VortX Beta 2"></a>
+  <a href="#downloads"><img src="https://img.shields.io/badge/Download-Beta%203-d66a0b?style=for-the-badge&amp;logo=github&amp;logoColor=white&amp;labelColor=28212e" alt="Download VortX Beta 3"></a>
   <a href="https://vortx.tv/docs/"><img src="https://img.shields.io/badge/VortX-Guide-007e83?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white&amp;labelColor=182c39" alt="Search the VortX guide"></a>
   <a href="https://discord.gg/p4cyzFYfNm"><img src="https://img.shields.io/badge/Discord-Join%20VortX-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white&amp;labelColor=25212a" alt="Join the VortX Discord"></a>
 </p>
@@ -26,29 +26,31 @@
 </p>
 
 <p align="center">
-  <a href="#downloads">Downloads</a> · <a href="#whats-new-in-beta-2">What’s new</a> · <a href="#watch-party">Watch Party</a> · <a href="https://web.vortx.tv/">Web player</a> · <a href="#contributor-engine">Contributor Engine</a> · <a href="LICENSE">License</a>
+  <a href="#downloads">Downloads</a> · <a href="#whats-new-in-beta-3">What’s new</a> · <a href="#watch-party">Watch Party</a> · <a href="https://web.vortx.tv/">Web player</a> · <a href="#contributor-engine">Contributor Engine</a> · <a href="LICENSE">License</a>
 </p>
 
 ## Downloads
 
-**[0.5.8 Beta 2 · Build 306](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2)** · [Full release notes](docs/releases/0.5.8-beta.2.md) · [Checksums](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/SHA256SUMS.txt) · [Build provenance](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-Hosted-Direct-Beta-Provenance.json)
+**[0.5.8 Beta 3 · Build 307](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.3)** · [Full release notes](docs/releases/0.5.8-beta.3.md) · [Checksums](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/SHA256SUMS.txt) · [Apple CI](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-apple-CI.json) · [Android CI](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-android-CI.json) · [Known issues on Discord](https://discord.com/channels/1349583288917950494/1582443026368827573)
 
-| Device | Build 306 | Setup |
+| Device | Build 307 | Setup |
 | --- | --- | --- |
-| Apple TV · tvOS 18+ | [Full IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-v0.5.8-beta.2-ci.ipa) · [Lite IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-lite-v0.5.8-beta.2-ci.ipa) | [Which edition?](https://vortx.tv/docs/apple-tv) |
-| iPhone & iPad · iOS or iPadOS 16+ | [IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-iOS-v0.5.8-beta.2-ci.ipa) · [AltStore source](https://vortx.tv/altstore.json) | [Install or refresh](https://vortx.tv/docs/iphone-ipad) |
-| Apple silicon Mac · macOS 14+ | [DMG](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-macOS-v0.5.8-beta.2-ci.dmg) | [Install on Mac](https://vortx.tv/docs/mac) |
-| Android phones, tablets & TV · Android 8+ · Preview | [Full APK with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-full-mpv-universal.apk) · [Play APK with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-play-media3-universal.apk) | [Choose a player](https://vortx.tv/docs/android) |
+| Apple TV · tvOS 18+ | [Full IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-tvOS-v0.5.8-beta.3-ci.ipa) · [Lite IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-tvOS-lite-v0.5.8-beta.3-ci.ipa) | [Which edition?](https://vortx.tv/docs/apple-tv) |
+| iPhone & iPad · iOS or iPadOS 16+ | [IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-iOS-v0.5.8-beta.3-ci.ipa) · [AltStore source](https://vortx.tv/altstore.json) | [Install or refresh](https://vortx.tv/docs/iphone-ipad) |
+| Apple silicon Mac · macOS 14+ | [DMG](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-macOS-v0.5.8-beta.3-ci.dmg) | [Install on Mac](https://vortx.tv/docs/mac) |
+| Android phones, tablets & TV · Android 8+ · Preview | [Full APK with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-0.5.8-full-mpv-universal.apk) · [Play APK with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.3/VortX-0.5.8-play-media3-universal.apk) | [Choose a player](https://vortx.tv/docs/android) |
 | Browser | [Open the web player](https://web.vortx.tv/) | [Direct streams](https://vortx.tv/docs/web) |
 
-On Android TV, enter **[dl.vortx.tv](https://dl.vortx.tv)** for the Build 306 Full APK. For AltStore or SideStore, add `https://vortx.tv/altstore.json` under **Browse → Sources → +**. The [installation guide](docs/INSTALLING.md) covers signing and updates.
+On Android TV, enter **[dl.vortx.tv](https://dl.vortx.tv)** for the Build 307 Full APK. For AltStore or SideStore, add `https://vortx.tv/altstore.json` under **Browse → Sources → +**. The [installation guide](docs/INSTALLING.md) covers signing and updates.
 
-## What’s new in Beta 2
+## What’s new in Beta 3
 
-- **Watch Party** lets you browse together, chat and follow the host’s playback. Each viewer chooses their own stream.
-- **Next** looks for the add-on, release, quality and audio you last chose, including changes you made during an episode.
-- **Sources** lets you search release names, customise badges and expand results from one add-on.
-- **Playback controls** fit smaller screens. Apple devices process large account updates in the background, and Android reuses sorted results when the list stays the same.
+- **Next episode** can start loading the video with six minutes left. Press **Play Next** or let the countdown finish to use the same prepared episode.
+- **Watch Party** lets an approved phone switch TV audio and subtitle tracks. On a private phone, opt in when pairing to recover chat once within an hour while the room and your approval remain active.
+- **Playback** fixes a crash when starting a video on Apple TV and missed Skip Intro presses. The controls have more space and stronger contrast.
+- **Android** can resume a peer download from a saved checkpoint. Choose the same episode and source, then select **Check and resume**.
+
+[Full changes and installation instructions](docs/releases/0.5.8-beta.3.md) · [Mac and Apple TV workarounds](https://discord.com/channels/1349583288917950494/1582443026368827573)
 
 ### Contributor Engine
 
@@ -147,7 +149,7 @@ Please do not delete the app, your account data or saved passwords to make an er
 
 ## A look at VortX on Apple TV
 
-These screenshots are from an earlier version of the Apple TV app. Controls and layouts in Beta 2 and on other devices look different in places.
+These screenshots are from an earlier version of the Apple TV app. Controls and layouts in Beta 3 and on other devices look different in places.
 
 ### Home and details
 

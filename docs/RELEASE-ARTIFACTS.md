@@ -41,6 +41,8 @@ There are no current phone-only or TV-only release APKs. Old filenames using tho
 
 ## Checksums, signing and provenance
 
+For [0.5.8 Beta 3, Build 307](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.3), use `SHA256SUMS.txt` for all seven packages. `SHA256SUMS-apple.txt` and `SHA256SUMS-android.txt` list the four Apple and three Android files separately. The corresponding CI records are `VortX-apple-CI.json` and `VortX-android-CI.json`.
+
 Release layouts have changed over time. For **0.5.7, Build 302**, the release has seven packages (four Apple, three Android) and these files:
 
 - `SHA256SUMS.txt`, the SHA-256 of all seven packages.
