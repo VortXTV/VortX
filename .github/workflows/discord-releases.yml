@@ -10,6 +10,11 @@ on:
         description: Current public release tag to announce
         required: true
         type: string
+      refresh_messages:
+        description: Edit the existing Beta 3 embeds only, without posting or pinging
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -80,10 +85,22 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: scripts/discord_release.py
+          sparse-checkout: |
+            /scripts/discord_release.py
+            /docs/releases/*.md
           sparse-checkout-cone-mode: false
+      - name: Refresh verified Build 307 embeds in place
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_messages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_APP_UPDATES_WEBHOOK: ${{ secrets.DISCORD_APP_UPDATES_WEBHOOK }}
+          DISCORD_NEW_FEATURES_WEBHOOK: ${{ secrets.DISCORD_NEW_FEATURES_WEBHOOK }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK }}
+          DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+        run: python3 -IB scripts/discord_release.py refresh
       - name: Check release, channels and prior deliveries
         id: plan
+        if: ${{ !inputs.refresh_messages }}
         env:
           GH_TOKEN: ${{ github.token }}
           DISCORD_APP_UPDATES_WEBHOOK: ${{ secrets.DISCORD_APP_UPDATES_WEBHOOK }}
@@ -93,22 +110,22 @@ jobs:
         run: python3 -IB scripts/discord_release.py plan
       # The job and Post step names are used as delivery receipts. Never replay an attempted POST.
       - name: Post APP_UPDATES
-        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.APP_UPDATES == 'yes' }}
+        if: ${{ !cancelled() && !inputs.refresh_messages && steps.plan.outcome == 'success' && steps.plan.outputs.APP_UPDATES == 'yes' }}
         env:
           DISCORD_APP_UPDATES_WEBHOOK: ${{ secrets.DISCORD_APP_UPDATES_WEBHOOK }}
         run: python3 -IB scripts/discord_release.py APP_UPDATES
       - name: Post NEW_FEATURES
-        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.NEW_FEATURES == 'yes' }}
+        if: ${{ !cancelled() && !inputs.refresh_messages && steps.plan.outcome == 'success' && steps.plan.outputs.NEW_FEATURES == 'yes' }}
         env:
           DISCORD_NEW_FEATURES_WEBHOOK: ${{ secrets.DISCORD_NEW_FEATURES_WEBHOOK }}
         run: python3 -IB scripts/discord_release.py NEW_FEATURES
       - name: Post ANNOUNCEMENTS
-        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.ANNOUNCEMENTS == 'yes' }}
+        if: ${{ !cancelled() && !inputs.refresh_messages && steps.plan.outcome == 'success' && steps.plan.outputs.ANNOUNCEMENTS == 'yes' }}
         env:
           DISCORD_ANNOUNCEMENTS_WEBHOOK: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK }}
         run: python3 -IB scripts/discord_release.py ANNOUNCEMENTS
       - name: Post RELEASES
-        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.RELEASES == 'yes' }}
+        if: ${{ !cancelled() && !inputs.refresh_messages && steps.plan.outcome == 'success' && steps.plan.outputs.RELEASES == 'yes' }}
         env:
           DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
         run: python3 -IB scripts/discord_release.py RELEASES

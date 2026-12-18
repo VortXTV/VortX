@@ -108,6 +108,89 @@ class ReleaseNoticeTests(unittest.TestCase):
                 self.assertRaises(SystemExit, notice.send, key, TAG, 307)
                 self.assertEqual(req.call_count, 2)
 
+    def test_grouped_notes_use_matching_reviewed_markdown_and_safe_links(self):
+        text = """<!-- vortx-build: 308 -->
+## New
+- **Two tracks.** Keep your first language on screen.
+- Ignore @everyone
+- [Untrusted](https://example.org/)
+- Open <@&123>
+## Changed
+- Phone controls use larger labels.
+## Fixed
+- Retrying keeps the current episode.
+## Performance
+- The list reuses cached titles.
+## Install
+- Leave this out.
+"""
+        notes = notice.reviewed_sections(text, 308)
+        self.assertFalse(notice.reviewed_sections(text, 307))
+        self.assertEqual(set(notes), {"New", "Changed", "Fixed", "Performance"})
+        with patch.object(notice, "release_sections", return_value=notes):
+            msg = notice.payload("APP_UPDATES", "v0.5.9", 308)["embeds"][0]["description"]
+        for part in ("Two tracks", "Phone controls", "Retrying", "cached titles", "v0.5.9"):
+            self.assertIn(part, msg)
+        for part in ("@", "example.org", "Leave this", "six minutes"):
+            self.assertNotIn(part, msg)
+
+    def test_release_guidance_and_limits(self):
+        for key in notice.CHANNELS:
+            embed = notice.payload(key, TAG, 307)["embeds"][0]
+            text = embed["description"]
+            self.assertNotIn("crash", text.lower())
+            self.assertNotIn("@", text)
+            self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+            self.assertGreater(len(text), 550)
+        app = notice.payload("APP_UPDATES", TAG, 307)["embeds"][0]["description"]
+        for part in ("Apple TV", "iPhone", "Mac", "Android", "Play Next", "Skip Intro", "Known issues"):
+            self.assertIn(part, app)
+        repo = notice.payload("RELEASES", TAG, 307)["embeds"][0]["description"]
+        for ext in (".ipa", ".dmg", ".apk", "SHA256SUMS.txt", "/commit/"):
+            self.assertIn(ext, repo)
+
+    def test_refresh_only_mutates_pinned_embeds_and_can_resume(self):
+        messages = {}
+        for k, mid in notice.RECEIPTS.items():
+            messages[mid] = dict(id=mid, webhook_id="hook", channel_id=notice.CHANNELS[k][0],
+                                 **notice.payload(k, TAG, 307))
+        sample = messages[notice.RECEIPTS["APP_UPDATES"]]
+        sample["embeds"][0]["description"] = "Previous release description"
+        def exchange(host, path, message=None, *, method=None):
+            self.assertEqual(host, "discord.com")
+            mid = path.split("/")[-1]
+            self.assertEqual(path, "/verified/messages/" + mid)
+            if message is not None:
+                self.assertEqual(method, "PATCH")
+                self.assertEqual(set(message), {"embeds"})
+                messages[mid].update(message)
+            return messages[mid]
+        with patch.object(notice, "destination", return_value=("/verified", "hook")), \
+             patch.object(notice, "request", side_effect=exchange) as req, patch("builtins.print"):
+            for attr in ("id", "channel_id", "webhook_id", "content"):
+                with patch.dict(sample, {attr: "wrong"}):
+                    self.assertRaises(SystemExit, notice.refresh, 487223362, TAG, 307)
+            with patch.dict(sample["embeds"][0], url="https://example.org"):
+                self.assertRaises(SystemExit, notice.refresh, 487223362, TAG, 307)
+            self.assertRaises(SystemExit, notice.refresh, 123, TAG, 307)
+            self.assertRaises(SystemExit, notice.refresh, 487223362, TAG, 308)
+            self.assertFalse(any(c.kwargs for c in req.call_args_list))
+            notice.refresh(487223362, TAG, 307)
+            notice.refresh(487223362, TAG, 307)
+            self.assertEqual(sum(c.kwargs.get("method") == "PATCH" for c in req.call_args_list), 1)
+            self.assertEqual(sample["content"], "@here")
+
+    def test_refresh_cannot_fall_through_to_post(self):
+        text = (SCRIPT.parents[1] / ".github/workflows/discord-releases.yml").read_text()
+        self.assertEqual(text.count("!inputs.refresh_messages"), 5)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.refresh_messages", text)
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1", GITHUB_REF="refs/heads/main",
+                        GITHUB_REPOSITORY="VortXTV/VortX", GITHUB_EVENT_NAME="workflow_run"), \
+                patch.object(notice, "public_release", return_value=(487223362, TAG, 307)), \
+                patch.object(notice, "refresh") as edit:
+            self.assertRaises(SystemExit, notice.main, "refresh")
+            edit.assert_not_called()
+
     def test_redirects_and_unapproved_hosts_are_refused(self):
         handler = notice.NoRedirect()
         for code in (301, 302, 303, 307, 308):

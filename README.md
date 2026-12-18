@@ -47,7 +47,7 @@ On Android TV, enter **[dl.vortx.tv](https://dl.vortx.tv)** for the Build 307 Fu
 
 - **Next episode** can start loading the video with six minutes left. Press **Play Next** or let the countdown finish to use the same prepared episode.
 - **Watch Party** lets an approved phone switch TV audio and subtitle tracks. On a private phone, opt in when pairing to recover chat once within an hour while the room and your approval remain active.
-- **Playback** fixes a crash when starting a video on Apple TV and missed Skip Intro presses. The controls have more space and stronger contrast.
+- **Skip Intro** responds across the whole button. Player controls have more space and stronger contrast.
 - **Android** can resume a peer download from a saved checkpoint. Choose the same episode and source, then select **Check and resume**.
 
 [Full changes and installation instructions](docs/releases/0.5.8-beta.3.md) · [Mac and Apple TV workarounds](https://discord.com/channels/1349583288917950494/1582443026368827573)
