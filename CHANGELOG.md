@@ -4,6 +4,14 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
+## 0.5.8 Beta 3 (Build 307)
+
+[Download the Apple and Android packages](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.3) · [Full release notes](docs/releases/0.5.8-beta.3.md) · [Known issues on Discord](https://discord.com/channels/1349583288917950494/1582443026368827573)
+
+- **New** — Eligible episodes can preload with six minutes left. Watch Party adds phone chat recovery and TV track selection from an approved phone.
+- **Changed** — Play Next and the countdown share a prepared video. Player controls have more room and stronger contrast.
+- **Fixed** — Starting playback could crash on Apple TV. A visible Skip Intro button could miss a press.
+
 ## 0.5.8 Beta 2 (Build 306)
 
 [Read the full release notes](docs/releases/0.5.8-beta.2.md) for pairing instructions, platform differences, performance measurements and [contributor engine access](docs/CONTRIBUTOR-ENGINE.md).
