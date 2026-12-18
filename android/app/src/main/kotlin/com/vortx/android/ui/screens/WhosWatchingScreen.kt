@@ -2,7 +2,6 @@ package com.vortx.android.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,7 +25,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,6 +45,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -210,7 +212,30 @@ internal fun WhosWatchingScreen(
     val artworkVisible = lifecycleActive && pinTarget == null
     val movie = rememberProfilePickerMovie(visible = artworkVisible, reducedMotion = reducedMotion)
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    val rosterScroll = rememberScrollState()
+    BoxWithConstraints(modifier = modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
+        pinTarget?.let { target ->
+            PinGate(
+                profile = target.profile,
+                onUnlock = {
+                    pinTarget = null
+                    if (target.purpose == PickerPinPurpose.Edit) {
+                        val current = ContinueWatchingOwnerGate.serialized { revision ->
+                            if (revision != target.ownerRevision || store.profiles !== target.roster ||
+                                store.activeID != target.profile.id) null
+                            else store.profiles.firstOrNull { it.id == target.profile.id }
+                                ?.takeIf { it === target.profile && it == target.profile }
+                        }
+                        if (current == null) {
+                            pickerError = "The profile changed. Open it again before editing."
+                        }
+                        else openEditor(current, isNew = false)
+                    } else choose(target.profile, target)
+                },
+                onCancel = { pinTarget = null },
+            )
+            return@BoxWithConstraints
+        }
         val isPhone = LocalConfiguration.current.smallestScreenWidthDp < 600
         val largeText = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.25f
         val layout = remember(maxWidth, largeText, isPhone) {
@@ -223,9 +248,9 @@ internal fun WhosWatchingScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(rosterScroll)
                 .padding(horizontal = layout.horizontalInsetDp.dp)
-                .height(maxHeight),
+                .heightIn(min = pickerHeight),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Top,
         ) {
@@ -320,28 +345,6 @@ internal fun WhosWatchingScreen(
             accountControl?.let { control ->
                 TextButton(onClick = { if (pinTarget == null && editorRequest == null) control.onClick() }, modifier = Modifier.testTag("profile-picker-account")) { Text(control.label) }
             }
-        }
-
-        pinTarget?.let { target ->
-            PinGate(
-                profile = target.profile,
-                onUnlock = {
-                    pinTarget = null
-                    if (target.purpose == PickerPinPurpose.Edit) {
-                        val current = ContinueWatchingOwnerGate.serialized { revision ->
-                            if (revision != target.ownerRevision || store.profiles !== target.roster ||
-                                store.activeID != target.profile.id) null
-                            else store.profiles.firstOrNull { it.id == target.profile.id }
-                                ?.takeIf { it === target.profile && it == target.profile }
-                        }
-                        if (current == null) {
-                            pickerError = "The profile changed. Open it again before editing."
-                        }
-                        else openEditor(current, isNew = false)
-                    } else choose(target.profile, target)
-                },
-                onCancel = { pinTarget = null },
-            )
         }
     }
 }
@@ -501,24 +504,27 @@ private fun PickerBadge(
     }
 }
 
-/// The 4-digit gate for switching into a locked profile from the launch picker. The salted hash stays in
-/// [UserProfile]; this overlay only owns transient input and never persists a PIN.
+/// The launch picker and profile management both use the same transient PIN input.
 @Composable
-private fun PinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> Unit) {
+internal fun PinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> Unit) {
     val colors = VortXTheme.colors
-    var input by remember { mutableStateOf("") }
-    var wrong by remember { mutableStateOf(false) }
+    var input by remember(profile) { mutableStateOf("") }
+    var wrong by remember(profile) { mutableStateOf(false) }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.78f))
+            .background(colors.canvas)
+            .imePadding()
             .clickable(role = Role.Button, onClick = onCancel),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier
+                .widthIn(max = 440.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(20.dp))
-                .background(colors.control)
+                .background(colors.canvas)
                 .clickable(onClick = {}) // consume panel taps so they cannot bubble to the outside cancel scrim
                 .padding(VortXTheme.spacing.xl),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -530,57 +536,26 @@ private fun PinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> 
                 onValueChange = { input = it.filter(Char::isDigit).take(4); wrong = false },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("PIN", style = VortXTheme.type.body) },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = colors.accent,
-                    unfocusedBorderColor = colors.hairline,
-                    cursorColor = colors.accent,
-                ),
+                colors = profileFieldColors(),
             )
             if (wrong) Text("Wrong PIN", style = VortXTheme.type.label.copy(color = colors.danger))
-            Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                GateButton(
+            Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                EditorButton(
                     label = "Unlock",
                     enabled = input.length == 4,
                     prominent = true,
                     onClick = { if (profile.pinMatches(input)) onUnlock() else wrong = true },
-                    modifier = Modifier.weight(1f),
                 )
-                GateButton(
+                EditorButton(
                     label = "Cancel",
                     enabled = true,
                     prominent = false,
                     onClick = onCancel,
-                    modifier = Modifier.weight(1f),
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun GateButton(
-    label: String,
-    enabled: Boolean,
-    prominent: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = VortXTheme.colors
-    val labelColor = when {
-        !enabled -> colors.textTertiary
-        prominent -> colors.accentBright
-        else -> colors.textPrimary
-    }
-    Box(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(colors.control)
-            .then(if (enabled && prominent) Modifier.border(1.dp, colors.accentBright, CircleShape) else Modifier)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(vertical = VortXTheme.spacing.sm, horizontal = VortXTheme.spacing.lg),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, style = VortXTheme.type.body.copy(color = labelColor, fontWeight = FontWeight.SemiBold))
     }
 }

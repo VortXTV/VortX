@@ -357,6 +357,31 @@ enum ProfileGlassControlRenderingTests {
                 check(delta(idle, selected) > 0.13, "Selection stays distinct from an idle item")
                 check(1.05 / (luminance(idle) + 0.05) >= 4.5, "White dialog label contrast for \(option.id) on \(oled) \(idle)")
                 checkActionInk(selected, rgb(dark, 158, 48), "Selected dialog item \(option.id)")
+                // A selected chip's rim must follow the curve, including at its sides.
+                for x in [118, 197] {
+                    check(delta(rgb(light, x, 37), canvas) < 0.22, "Selection must stay inside the capsule for \(option.id), OLED \(oled)")
+                }
+
+                // The TV path normally shades bright posters. In an editor, match the
+                // profile tint even when a chip is inside another tinted card.
+                let tv = render(HStack(spacing: 16) {
+                    Theme.Palette.accent.opacity(VortXGlass.dialogItemTint).frame(width: 80, height: 44)
+                    Color.clear.frame(width: 80, height: 44)
+                        .vortxTVChip(selected: false, tint: Theme.Palette.accent)
+                    Color.clear.frame(width: 80, height: 44)
+                        .vortxTVChip(selected: false, tint: Theme.Palette.accent)
+                        .vortxCinemaCard()
+                    Color.clear.frame(width: 80, height: 44)
+                        .vortxTVChip(selected: true, tint: Theme.Palette.accent)
+                }.frame(width: 408, height: 88).vortxDialogSurface(), width: 408, height: 88)
+                let reference = rgb(tv, 60, 44), tvSelected = rgb(tv, 348, 44)
+                for x in [156, 252] {
+                    let tvIdle = rgb(tv, x, 44)
+                    check(delta(tvIdle, reference) < 0.05, "TV dialog tint must match one profile wash for \(option.id), OLED \(oled)")
+                    check(1.05 / (luminance(tvIdle) + 0.05) >= 4.5, "TV dialog text contrast for \(option.id)")
+                    check(delta(tvIdle, tvSelected) > 0.13, "TV selection must be distinct from an idle chip")
+                }
+                checkActionInk(tvSelected, selected, "Selected TV and standard dialog items \(option.id)")
             }
         }
     }

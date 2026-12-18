@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -21,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.screens.SettingsSection
+import com.vortx.android.ui.screens.profileFieldColors
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.BreakIterator
@@ -97,11 +97,7 @@ internal fun ProfileCustomAvatarField(
             },
             singleLine = true,
             placeholder = { Text("Or type your own: any emoji or a letter", style = VortXTheme.type.body) },
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = colors.accent,
-                unfocusedBorderColor = colors.hairline,
-                cursorColor = colors.accent,
-            ),
+            colors = profileFieldColors(),
             modifier = Modifier.weight(1f),
         )
         Box(
@@ -137,6 +133,7 @@ internal fun ProfileAccentSection(selectedId: String, onSelect: (String) -> Unit
         ) {
             VortXAccents.curated.forEach { accent ->
                 Chip(
+                    dialog = true,
                     label = accent.label,
                     selected = selectedId == accent.id,
                     onClick = { onSelect(accent.id) },
@@ -160,12 +157,13 @@ internal fun ProfileBackgroundSection(oled: Boolean, onOled: (Boolean) -> Unit) 
         title = "Background",
         footer = "OLED Black uses true black for the canvas and neutral dark surfaces.",
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         ) {
-            Chip(label = "Warm", selected = !oled, onClick = { onOled(false) }, modifier = Modifier.heightIn(min = 48.dp))
-            Chip(label = "OLED Black", selected = oled, onClick = { onOled(true) }, modifier = Modifier.heightIn(min = 48.dp))
+            Chip(dialog = true, label = "Warm", selected = !oled, onClick = { onOled(false) }, modifier = Modifier.heightIn(min = 48.dp))
+            Chip(dialog = true, label = "OLED Black", selected = oled, onClick = { onOled(true) }, modifier = Modifier.heightIn(min = 48.dp))
         }
     }
 }

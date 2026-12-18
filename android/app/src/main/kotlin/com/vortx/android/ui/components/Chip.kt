@@ -28,6 +28,7 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.dialogControl
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlassChip
 
@@ -53,8 +54,10 @@ fun Chip(
     onLongClick: (() -> Unit)? = null,
     stateDescription: String? = null,
     idleAlpha: Float = VortXGlass.pillFillAlpha,
+    dialog: Boolean = false,
 ) {
     val colors = VortXTheme.colors
+    val idle = if (dialog && enabled && !selected) colors.dialogControl() else null
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val reduced = VortXTheme.reducedMotion
@@ -66,14 +69,14 @@ fun Chip(
     val textColor = when {
         !enabled -> colors.artworkDetail
         selected -> colors.glassAction(VortXGlass.chipSelectedAlpha, accent).ink
-        else -> colors.textPrimary
+        else -> idle?.ink ?: colors.textPrimary
     }
     val accessibilityStateDescription = stateDescription
 
     Row(
         modifier = modifier
             .scale(scale)
-            .vortxGlassChip(selected = selected && enabled, tint = accent, edge = accentText, idleAlpha = idleAlpha)
+            .vortxGlassChip(selected = selected && enabled, tint = accent, edge = accentText, idleAlpha = idleAlpha, idleFill = idle?.fill)
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(

@@ -181,6 +181,7 @@ enum Theme {
         @MainActor static var surface3: Color { PlayerThemeFixture.surface3 }
         @MainActor static var glassVeil: Color { PlayerThemeFixture.glassVeil }
         @MainActor static var hairline: Color { PlayerThemeFixture.hairline }
+        static let textPrimary = Color(.sRGB, red: 0.965, green: 0.945, blue: 0.914, opacity: 1)
         static let textTertiary = Color(.sRGB, red: 0.620, green: 0.580, blue: 0.520, opacity: 1)
     }
 }

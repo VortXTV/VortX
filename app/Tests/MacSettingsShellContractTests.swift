@@ -125,8 +125,11 @@ require(settings.contains("macSettingsCategory == category ? Theme.Palette.onAcc
 let interests = source("app/SourcesShared/ForYouInterestsView.swift", root: root) ?? ""
 require(interests.contains(".vortxDialogSurface()") &&
         interests.contains(".safeAreaInset(edge: .bottom, spacing: 0)") &&
-        interests.contains("actionButtons"),
-        "interests keep the underlying page hidden and the Mac actions visible as the list scrolls")
+        interests.contains("Divider()\n                if let errorMessage") &&
+        interests.contains("ViewThatFits(in: .horizontal)") &&
+        interests.contains("VStack(spacing: Theme.Space.xs) { actionButtons }") &&
+        !interests.contains("#if !os(macOS)\n                actionButtons"),
+        "the shared interests footer stays visible and can stack long actions")
 require(settings.contains("private func settingsSection(_ section: SettingsSearchSection) -> AnyView") &&
         settings.components(separatedBy: "settingsSection(section)").count == 3 &&
         settings.contains("ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \\.self)") &&

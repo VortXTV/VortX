@@ -1237,7 +1237,7 @@ struct PinGateOverlay: View {
                             .font(Theme.Typography.sectionTitle)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(Theme.Palette.textPrimary)
-                        SecureField("PIN", text: $input)
+                        VortXDialogField(title: "PIN", text: $input, secure: true)
                             .font(Theme.Typography.body)
                             .numberPadKeyboard()
                             .profileEditorField()
@@ -1340,11 +1340,7 @@ struct ProfileEditorView: View {
 
     var body: some View {
         ZStack {
-            #if os(tvOS)
-            VortXPageCanvas()
-            #else
             Theme.Palette.canvas.ignoresSafeArea()
-            #endif
             editorSurface
         }
         .confirmationDialog("Delete \(original.name)? Its settings and sign-in are removed.",
@@ -1388,7 +1384,7 @@ struct ProfileEditorView: View {
                         .foregroundStyle(Theme.Palette.textPrimary)
 
                     row("Name", layout: .field) {
-                        TextField("Name", text: $draft.name)
+                        VortXDialogField(title: "Name", text: $draft.name)
                             .font(Theme.Typography.body)
                             .profileEditorField()
                     }
@@ -1397,10 +1393,11 @@ struct ProfileEditorView: View {
                         ForEach(Self.avatars, id: \.self) { emoji in
                             Button(emoji) { draft.avatar = emoji; customAvatar = "" }
                                 .buttonStyle(ChipButtonStyle(selected: draft.avatar == emoji))
+                                .accessibilityAddTraits(draft.avatar == emoji ? .isSelected : [])
                         }
                     }
                     HStack(spacing: Theme.Space.md) {
-                        TextField("Or type your own: any emoji or a letter", text: $customAvatar)
+                        VortXDialogField(title: "Or type your own: any emoji or a letter", text: $customAvatar)
                             .font(Theme.Typography.body)
                             .profileEditorField()
                             .onValueChange(of: customAvatar) { _ in
@@ -1479,8 +1476,8 @@ struct ProfileEditorView: View {
                     }
 
                     row("PIN", layout: .field) {
-                        SecureField(draft.hasPin ? "PIN set. Enter a new one to change it" : "4 digits, empty for none",
-                                    text: $pinText)
+                        let hint: LocalizedStringKey = draft.hasPin ? "PIN set. Enter a new one to change it" : "4 digits, empty for none"
+                        VortXDialogField(title: hint, text: $pinText, secure: true)
                             .font(Theme.Typography.body)
                             .numberPadKeyboard()
                             .profileEditorField()
@@ -1646,9 +1643,15 @@ struct ProfileEditorView: View {
                 .font(Theme.Typography.eyebrow)
                 .foregroundStyle(Theme.Palette.textPrimary)
             #if os(tvOS)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Theme.Space.sm) { content() }
-                    .padding(.vertical, Theme.Space.xs / 2)
+            if layout == .field {
+                // A horizontal scroller proposes an unbounded width to a text field.
+                VStack(alignment: .leading, spacing: Theme.Space.xs) { content() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Space.sm) { content() }
+                        .padding(.vertical, Theme.Space.xs / 2)
+                }
             }
             #else
             switch layout {
@@ -1684,10 +1687,9 @@ private extension View {
     @ViewBuilder func profileEditorField() -> some View {
         #if os(tvOS)
         self.frame(maxWidth: 600)
+            .vortxGlassField(in: Capsule(style: .continuous))
         #else
-        self.textFieldStyle(.plain)
-            .foregroundStyle(.white)
-            .padding(.horizontal, Theme.Space.sm)
+        self.padding(.horizontal, Theme.Space.sm)
             .frame(maxWidth: .infinity, minHeight: 44)
             .vortxGlassField(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         #endif
@@ -1737,8 +1739,10 @@ private struct ProfileBackgroundPicker: View {
             HStack(spacing: Theme.Space.sm) {
                 Button("Warm") { oled = false }
                     .buttonStyle(ChipButtonStyle(selected: !oled))
+                    .accessibilityAddTraits(!oled ? .isSelected : [])
                 Button("OLED Black") { oled = true }
                     .buttonStyle(ChipButtonStyle(selected: oled))
+                    .accessibilityAddTraits(oled ? .isSelected : [])
             }
         }
     }

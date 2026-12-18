@@ -404,6 +404,13 @@ export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent"
   root.style.setProperty("--accent-navigation", hexToRgba(accent.base, 0.24));
   root.style.setProperty("--accent-source", hexToRgba(accent.base, 0.24));
   const base = parseHexColor(accent.base)!;
+  // These controls sit directly on the current settings canvas, including
+  // OLED and imported palettes. Keep the half-tint exact and adapt only the ink.
+  const canvas = parseHexColor(surfaces?.bg ?? "#15120e")!;
+  const channel = (i: number) => Math.floor((base[i] + canvas[i]) / 2);
+  const choice: Rgb = [channel(0), channel(1), channel(2)];
+  root.style.setProperty("--accent-choice", hexToRgba(accent.base, 0.5));
+  root.style.setProperty("--on-choice", contrastRatio(choice, [0, 0, 0]) >= TEXT_CONTRAST_FLOOR ? "#000000" : "#ffffff");
   const preferred = parseHexColor(accent.onAccent)!;
   for (const [role, alpha] of [["selected", 0.84], ["primary", 0.94], ["segment", 0.90]] as const) {
     const { fill, ink } = actionColours(base, preferred, alpha);

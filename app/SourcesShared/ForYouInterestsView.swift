@@ -52,12 +52,6 @@ struct ForYouInterestsView: View {
                     }
                 }
                 peopleSection
-                if let errorMessage {
-                    Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
-                }
-                #if !os(macOS)
-                actionButtons
-                #endif
             }
             .padding(.horizontal, Theme.Space.screenInset)
             #if os(macOS)
@@ -68,17 +62,33 @@ struct ForYouInterestsView: View {
             .frame(maxWidth: Theme.Space.readableColumn + 200, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        #if os(macOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
-                actionButtons
-                    .padding(.vertical, Theme.Space.xs)
-                    .padding(.horizontal, Theme.Space.md)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.circle.fill")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, Theme.Space.md)
+                        .padding(.top, Theme.Space.xs)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.sm) { actionButtons }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(spacing: Theme.Space.xs) { actionButtons }
+                }
+                .disabled(saving)
+                .padding(.vertical, Theme.Space.xs)
+                .padding(.horizontal, Theme.Space.md)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .background(Theme.Palette.canvas)
+            #if os(tvOS)
+            .focusSection()
+            #endif
         }
+        #if os(macOS)
         .frame(minWidth: 420, idealWidth: 540, minHeight: 360, idealHeight: 570)
         #endif
         .vortxDialogSurface()
@@ -89,24 +99,21 @@ struct ForYouInterestsView: View {
     }
 
     private var sectionSpacing: CGFloat {
-        #if os(macOS)
-        Theme.Space.md
-        #else
+        #if os(tvOS)
         Theme.Space.lg
+        #else
+        Theme.Space.md
         #endif
     }
 
-    private var actionButtons: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Button(firstRun ? LocalizedStringKey("Done") : LocalizedStringKey("Save")) { save(decided: draft) }
-                .buttonStyle(ChipButtonStyle(selected: true))
-            Button(firstRun ? LocalizedStringKey("Skip for now") : LocalizedStringKey("Cancel")) {
-                if firstRun { save(decided: ForYouInterests(decided: true)) } else { onFinish() }
-            }
-            .buttonStyle(ChipButtonStyle(selected: false))
-            if saving { ProgressView() }
+    @ViewBuilder private var actionButtons: some View {
+        Button(firstRun ? LocalizedStringKey("Done") : LocalizedStringKey("Save")) { save(decided: draft) }
+            .buttonStyle(ChipButtonStyle(selected: true))
+        Button(firstRun ? LocalizedStringKey("Skip for now") : LocalizedStringKey("Cancel")) {
+            if firstRun { save(decided: ForYouInterests(decided: true)) } else { onFinish() }
         }
-        .disabled(saving)
+        .buttonStyle(ChipButtonStyle(selected: false))
+        if saving { ProgressView() }
     }
 
     private var peopleSection: some View {
@@ -165,7 +172,7 @@ struct ForYouPeoplePicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             if !people.isEmpty {
-                FlowLayout(spacing: Theme.Space.sm) {
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
                     ForEach(people) { person in
                         Button { people.removeAll { $0.id == person.id } } label: {
                             Label(person.name, systemImage: "xmark")
@@ -176,8 +183,7 @@ struct ForYouPeoplePicker: View {
                 }
             }
             if people.count < maxPeople {
-                TextField("Add a person", text: $query)
-                    .textFieldStyle(.plain)
+                VortXDialogField(title: "Add a person", text: $query)
                     .font(Theme.Typography.body)
                     .padding(Theme.Space.sm)
                     .vortxSettingsCard()
@@ -185,7 +191,7 @@ struct ForYouPeoplePicker: View {
                     .onValueChange(of: query) { value in search(value) }
             }
             if !results.isEmpty {
-                FlowLayout(spacing: Theme.Space.sm) {
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
                     ForEach(results) { person in
                         Button { follow(person) } label: { Label(person.name, systemImage: "plus") }
                             .buttonStyle(ChipButtonStyle(selected: false))

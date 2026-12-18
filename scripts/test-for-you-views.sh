@@ -15,6 +15,7 @@ shasum -a 256 "$0" scripts/extract-subtitle-proof-hosts.cjs app/SourcesShared/Co
   "$proof_dir/native-subtitle-proof-hosts.json" > "$proof_dir/subtitle-proof-inputs.sha256"
 {
   printf '%s\n' 'import SwiftUI' 'extension View { func vortxDialogSurface() -> some View { self } }'
+  sed -n '/^struct VortXDialogField: View {/,/^}/p' app/SourcesShared/GlassStyle.swift
   sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
   printf '%s\n' 'enum VortxNativeHostPreferences {'

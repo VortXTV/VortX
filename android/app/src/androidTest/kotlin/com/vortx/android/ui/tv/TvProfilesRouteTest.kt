@@ -113,6 +113,8 @@ class TvProfilesRouteTest {
         management(gateway, other.id)
         enter("tv-profile-${other.id}")
         enter("tv-profile-delete")
+        compose.onNodeWithTag("tv-profile-editor-list").assertDoesNotExist()
+        compose.onNodeWithText("Keep profile").assertIsFocused()
         // Back from the confirmation restores the actual invoking Delete control.
         back()
         compose.onNodeWithTag("tv-profile-delete").assertIsFocused()
@@ -147,6 +149,7 @@ class TvProfilesRouteTest {
         val gateway = FixtureGateway(listOf(owner, locked))
         management(gateway)
         enter("tv-profile-${locked.id}")
+        compose.onNodeWithTag("tv-profile-list").assertDoesNotExist()
         assertEquals(owner.id, gateway.active)
         compose.onNodeWithText("0").performSemanticsAction(SemanticsActions.RequestFocus).performKeyInput {
             repeat(4) { pressKey(Key.Enter) }

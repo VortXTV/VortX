@@ -289,7 +289,7 @@ struct SettingsView: View {
                     HStack(spacing: Theme.Space.md) {
                         Image(systemName: category.systemImage)
                             .font(Theme.Typography.cardTitle)
-                            .foregroundStyle(Theme.Palette.accent)
+                            .foregroundStyle(Theme.Palette.textPrimary)
                             .frame(width: 46)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -431,10 +431,8 @@ struct SettingsView: View {
             Image(systemName: "magnifyingglass")
                 .font(Theme.Typography.body)
                 .foregroundStyle(Theme.Palette.textTertiary)
-            TextField("Search settings", text: $settingsQuery)
-                .textFieldStyle(.plain)
+            VortXDialogField(title: "Search settings", text: $settingsQuery)
                 .font(Theme.Typography.body)
-                .foregroundStyle(Theme.Palette.textPrimary)
                 .autocorrectionDisabled(true)
                 .accessibilityLabel("Search all settings")
             if !settingsQuery.isEmpty {
@@ -2013,6 +2011,8 @@ struct ThemeAccentPicker: View {
                             AccentCircle(color: opt.base, selected: selection == opt.id)
                         }
                         .buttonStyle(CardFocusStyle())
+                        .accessibilityLabel(Text(opt.label))
+                        .accessibilityAddTraits(selection == opt.id ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, Theme.Space.sm)
@@ -2031,8 +2031,10 @@ struct ThemeBackgroundPicker: View {
             HStack(spacing: Theme.Space.sm) {
                 Button("Warm") { oled = false }
                     .buttonStyle(ChipButtonStyle(selected: !oled))
+                    .accessibilityAddTraits(!oled ? .isSelected : [])
                 Button("OLED Black") { oled = true }
                     .buttonStyle(ChipButtonStyle(selected: oled))
+                    .accessibilityAddTraits(oled ? .isSelected : [])
             }
         }
     }
@@ -2048,6 +2050,15 @@ private struct AccentCircle: View {
             .fill(color)
             .frame(width: 58, height: 58)
             .overlay(Circle().strokeBorder(ringColor, lineWidth: ringWidth))
+            .overlay {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 26, weight: .bold))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.black, .white)
+                        .accessibilityHidden(true)
+                }
+            }
     }
 
     private var ringColor: Color {

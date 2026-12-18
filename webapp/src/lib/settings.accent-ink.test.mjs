@@ -75,6 +75,16 @@ test("profile changes keep glass accents and legible ink over both extremes of m
   for (const accent of [...ACCENTS, ...custom, ACCENTS[0]]) {
     applyColours(accent);
     const profile = parseHexColor(accent.base);
+    for (const canvas of [undefined, "#000000", "#23283d"]) {
+      applyColours(accent, canvas && { bg: canvas, surface1: canvas, surface2: canvas, surface3: canvas, hairline: canvas });
+      const bg = parseHexColor(canvas ?? "#15120e");
+      assert.deepEqual(rgba("choice"), [...profile, 0.5]);
+      const ink = parseHexColor(colours.get("--on-choice"));
+      for (const round of [Math.floor, Math.ceil]) {
+        const fill = profile.map((n, i) => round((n + bg[i]) / 2));
+        assert.ok(contrastRatio(ink, fill) >= 4.5, accent.label + " on " + (canvas ?? "Warm"));
+      }
+    }
     for (const [role, alpha] of Object.entries({ glass: 0.10, navigation: 0.24, source: 0.24, tint: 0.22 })) {
       assert.deepEqual(rgba(role), [...profile, alpha], accent.label + " " + role);
     }

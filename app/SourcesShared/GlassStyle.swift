@@ -887,7 +887,10 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     @ViewBuilder private func face(_ tier: VortXGlassTier) -> some View {
-        if tvArtwork {
+        // Idle TV chips use the artwork face outside dialogs. On a solid editor
+        // canvas they need the same single tint as touch and Mac controls.
+        let dialogChip = inDialog && role == .chrome && !onPartyChat && !partyChat
+        if tvArtwork && !dialogChip {
             // Even nested rows can cross a white poster. Shade the ink area before adding
             // the profile wash. No material or backdrop sample is needed while scrolling.
             shape.fill(LinearGradient(colors: [.black.opacity(0.80), .black.opacity(0.87)],
@@ -1051,6 +1054,41 @@ struct VortXPageCanvas: View {
     }
 }
 
+/// tvOS supplies a light focus plate even for plain text fields. Keep the
+/// prompt and the value together when moving focus with the remote.
+struct VortXDialogField: View {
+    let title: LocalizedStringKey
+    @Binding var text: String
+    var secure = false
+    #if os(tvOS)
+    @FocusState private var focused: Bool
+    #endif
+
+    private var ink: Color {
+        #if os(tvOS)
+        focused ? .black : .white
+        #else
+        .white
+        #endif
+    }
+
+    var body: some View {
+        let prompt = Text(title).foregroundColor(ink)
+        Group {
+            if secure {
+                SecureField(title, text: $text, prompt: prompt)
+            } else {
+                TextField(title, text: $text, prompt: prompt)
+            }
+        }
+        .textFieldStyle(.plain)
+        .foregroundStyle(ink)
+        #if os(tvOS)
+        .focused($focused)
+        #endif
+    }
+}
+
 /// A sheet owns its background. Keep the current profile's canvas through the
 /// safe areas even on systems without presentationBackground, and tint controls locally.
 private struct VortXDialogSurface: ViewModifier {
@@ -1098,6 +1136,7 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
             .overlay {
                 if active {
                     shape.strokeBorder(tint ?? Theme.Palette.accent, lineWidth: 2)
+                        .clipShape(shape)
                         .allowsHitTesting(false)
                 }
             }

@@ -28,6 +28,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
@@ -80,35 +83,45 @@ fun ForYouInterestsPicker(opening: ForYouEditSession, firstRun: Boolean, chip: F
             }
         }
     }
-    Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = edge, vertical = VortXTheme.spacing.xl),
-        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-            Text(stringResource(R.string.for_you_picker_title), style = VortXTheme.type.screenTitle)
-            Text(stringResource(R.string.for_you_picker_subtitle), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
-        }
-        ChipGroup(stringResource(R.string.for_you_genres)) {
-            ForYouGenre.PICKER.forEach { genre ->
-                chip(text.genre(genre), genre.key in draft.genres, { draft = draft.copy(genres = draft.genres.toggle(genre.key)) }, null)
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = edge)) {
+        Column(
+            modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(vertical = VortXTheme.spacing.md),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+                Text(stringResource(R.string.for_you_picker_title), style = VortXTheme.type.screenTitle)
+                Text(stringResource(R.string.for_you_picker_subtitle), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
+            }
+            ChipGroup(stringResource(R.string.for_you_genres)) {
+                ForYouGenre.PICKER.forEach { genre ->
+                    chip(text.genre(genre), genre.key in draft.genres, { draft = draft.copy(genres = draft.genres.toggle(genre.key)) }, null)
+                }
+            }
+            ChipGroup(stringResource(R.string.for_you_also_into)) {
+                ForYouExtra.entries.forEach { extra ->
+                    chip(text.extra(extra), extra.key in draft.extras, { draft = draft.copy(extras = draft.extras.toggle(extra.key)) }, null)
+                }
+            }
+            ChipGroup(stringResource(R.string.for_you_eras)) {
+                ForYouEra.entries.forEach { era ->
+                    chip(text.era(era), era.key in draft.eras, { draft = draft.copy(eras = draft.eras.toggle(era.key)) }, null)
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                Eyebrow(stringResource(R.string.for_you_people))
+                ForYouPeoplePicker(draft.people, { draft = draft.copy(people = it) }, chip)
             }
         }
-        ChipGroup(stringResource(R.string.for_you_also_into)) {
-            ForYouExtra.entries.forEach { extra ->
-                chip(text.extra(extra), extra.key in draft.extras, { draft = draft.copy(extras = draft.extras.toggle(extra.key)) }, null)
-            }
+        error?.let {
+            Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
-        ChipGroup(stringResource(R.string.for_you_eras)) {
-            ForYouEra.entries.forEach { era ->
-                chip(text.era(era), era.key in draft.eras, { draft = draft.copy(eras = draft.eras.toggle(era.key)) }, null)
-            }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-            Eyebrow(stringResource(R.string.for_you_people))
-            ForYouPeoplePicker(draft.people, { draft = draft.copy(people = it) }, chip)
-        }
-        error?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
-        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(vertical = VortXTheme.spacing.sm),
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+        ) {
             chip(stringResource(if (firstRun) R.string.for_you_done else R.string.for_you_save), true, { save(draft) }, null)
             chip(stringResource(if (firstRun) R.string.for_you_skip else R.string.for_you_cancel), false,
                 { if (firstRun) save(ForYouInterests()) else opening.finishIfActive(onFinish) }, null)

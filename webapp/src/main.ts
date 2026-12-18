@@ -68,8 +68,9 @@ function mainHost(): HTMLElement {
   return el("main") as HTMLElement;
 }
 
-/** Highlight the active top-nav link for the current route. */
+/** Update the shell background and active top-nav link for the current route. */
 function markActiveNav(route: Route): void {
+  el("app")?.classList.toggle("settings-open", route.name === "settings");
   const active =
     route.name === "discover"
       ? "discover"

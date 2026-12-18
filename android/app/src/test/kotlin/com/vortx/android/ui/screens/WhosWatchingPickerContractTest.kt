@@ -100,6 +100,22 @@ class WhosWatchingPickerContractTest {
         assertTrue(source.contains("if (admittedRoster.profiles.size <= 1 && !admittedRoster.selectionPending)"))
     }
 
+    @Test
+    fun pinAndDeletePromptsReplaceTheInteractiveRosterAndEditor() {
+        for (screen in listOf(readSource("WhosWatchingScreen.kt"), readTvSource())) {
+            val picker = screen.substringAfter("BoxWithConstraints(modifier = modifier.fillMaxSize()", "")
+                .substringBefore("ProfilePickerCinematicBackdrop(")
+            assertTrue(".background(VortXTheme.colors.canvas)" in picker)
+            assertTrue("return@BoxWithConstraints" in picker.substringAfter("pinTarget?.let", ""))
+        }
+        val settings = readSource("ProfilesScreen.kt")
+        assertTrue(settings.split("if (pinTarget == null) Scaffold(").size == 3)
+        val confirmation = settings.substringAfter("if (confirmDelete && canDelete) {", "").substringBefore("Scaffold(")
+        assertTrue("BackHandler { confirmDelete = false }" in confirmation)
+        assertTrue("nativeCommit?.invoke { store.remove(original) }" in confirmation)
+        assertTrue(".verticalScroll(" in confirmation && "return" in confirmation)
+    }
+
     private fun readSource(fileName: String): String {
         val candidates = listOf(
             File("src/main/kotlin/com/vortx/android/ui/screens/$fileName"),

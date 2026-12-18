@@ -49,6 +49,10 @@ enum ProfilePickerLayoutTests {
                      "TV polish must not change the established phone metrics")
         let source = try String(contentsOfFile: "app/SourcesShared/ProfilesView.swift", encoding: .utf8)
         let editor = source.components(separatedBy: "struct ProfileEditorView: View {").last!
+        precondition(editor.contains("if isLocked {\n            lockedPanel\n        } else {\n            ScrollView {"),
+                     "A locked profile must replace the form instead of covering live fields")
+        precondition(editor.contains("if layout == .field {") && editor.contains("row(\"PIN\", layout: .field)"),
+                     "TV Name and PIN fields need a bounded width outside the horizontal action row")
         precondition(editor.contains("Theme.Palette.canvas.ignoresSafeArea()"),
                      "The editor must cover the presenting page, including safe areas")
         precondition(editor.contains("row(\"Name\", layout: .field)")
@@ -113,6 +117,14 @@ enum ProfilePickerLayoutTests {
                      && editor.contains(".vortxGlassField(in:")
                      && editor.contains("VStack(alignment: .leading, spacing: Theme.Space.xs) { editorActions }"),
                      "PIN, name and avatar need readable fields and room for actions on narrow screens")
+        let glass = try String(contentsOfFile: "app/SourcesShared/GlassStyle.swift", encoding: .utf8)
+        let field = glass.components(separatedBy: "struct VortXDialogField: View {").last!
+            .components(separatedBy: "\n}")[0]
+        precondition(pinGate.contains("text: $input, secure: true") && editor.contains("text: $pinText, secure: true")
+                     && field.contains("SecureField(title, text: $text, prompt: prompt)")
+                     && field.contains(".focused($focused)") && field.contains("focused ? .black : .white")
+                     && field.contains("Text(title).foregroundColor(ink)") && field.contains(".foregroundStyle(ink)"),
+                     "TV keyboard focus brightens the field. Give its prompt and value dark ink and keep both PINs secure")
         let gate = editor.components(separatedBy: "private var editorSurface: some View {").last!
             .components(separatedBy: "private var canDeleteProfile: Bool")[0]
         precondition(gate.contains("if isLocked {\n            lockedPanel\n        } else {\n            ScrollView {")
