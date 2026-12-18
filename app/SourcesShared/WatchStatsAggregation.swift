@@ -13,7 +13,7 @@ import os
 
 // MARK: - Value types
 
-/// One title's normalized, read-only watch record. Pure value type.
+/// A normalized watch contribution. The native history supplies one per finished unit.
 struct WatchRecord {
     let id: String
     let type: String          // "movie" | "series"
@@ -47,7 +47,9 @@ struct BingeStat {
 }
 
 /// One row of the "most watched" list.
-struct TitleStat: Identifiable {
+struct TitleStat {
+    // A film and a series may have the same provider ID.
+    var rowID: String { type + ":" + id }
     let id: String
     let name: String
     let type: String
@@ -73,17 +75,61 @@ struct WatchStats {
     /// True when there is anything at all to show.
     var hasData: Bool { titlesCount > 0 }
 
+    /// Native history contains finished units. The title-wide badge index also includes
+    /// alternate ID spellings and undated flags, so it is not an episode counter.
+    struct HistoryUnit {
+        let id: String
+        let type: String
+        let videoID: String?
+        let name: String
+        let poster: String?
+        let durationMs: UInt64
+        let offsetMs: UInt64
+        let timesWatched: UInt64
+        let updatedAt: UInt64
+    }
+
+    /// Deduplicate before filtering by year, then preserve each unit's own date and runtime.
+    static func historyRecords(_ history: [HistoryUnit]) -> [WatchRecord] {
+        struct Key: Hashable {
+            let type: String
+            let id: String
+            let episode: String?
+        }
+        var latest: [Key: HistoryUnit] = [:]
+        for row in history where isVODType(row.type) && !row.id.isEmpty && !isInternalID(row.id) {
+            let episode = row.type == "series" ? row.videoID.flatMap { $0.isEmpty || $0 == row.id ? nil : $0 } : nil
+            let key = Key(type: row.type, id: row.id, episode: episode)
+            if let previous = latest[key], previous.updatedAt >= row.updatedAt { continue }
+            latest[key] = row
+        }
+        return latest.map { key, row in
+            // Episode counts are unique. A title-only mark cannot establish an episode.
+            let plays = row.type == "series" ? (key.episode == nil ? 0 : 1)
+                : max(1, clampPlayCount(Int(clamping: row.timesWatched)))
+            let seconds = max(Double(row.offsetMs), Double(row.durationMs) * Double(plays)) / 1000
+            return WatchRecord(id: row.id, type: row.type, name: row.name, poster: row.poster,
+                               watchSeconds: clampSeconds(seconds), plays: plays,
+                               lastWatched: row.updatedAt > 0 ? Date(timeIntervalSince1970: Double(row.updatedAt)) : nil)
+        }
+    }
+
     /// Compute the stats over already-scoped records. Pure and deterministic (no I/O), so it is trivially
     /// testable and cheap enough to run on every scope change.
     static func compute(records: [WatchRecord], genresByID: [String: [String]],
                         scopeLabel: String, topTitles: Int, topGenres: Int) -> WatchStats {
-        // Every producer normally supplies small, non-negative play counts, but this pure boundary is also
-        // fed by persisted JSON and overlay models. Normalize here so a hostile or corrupt Int.max cannot
-        // escape through another constructor, dominate ranking, or trap the aggregate with overflowing `+`.
-        let safeRecords = records.map {
-            WatchRecord(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster,
-                        watchSeconds: $0.watchSeconds, plays: clampPlayCount($0.plays),
-                        lastWatched: $0.lastWatched)
+        // Group only after scoping. A series spanning two years must contribute only
+        // the episodes watched in the selected year, including its genre and ranking time.
+        let titles = Dictionary(grouping: records) { $0.type + ":" + $0.id }
+        let safeRecords = titles.keys.sorted().compactMap { key -> WatchRecord? in
+            guard let rows = titles[key],
+                  let latest = rows.max(by: { ($0.lastWatched ?? .distantPast) < ($1.lastWatched ?? .distantPast) })
+            else { return nil }
+            return WatchRecord(id: latest.id, type: latest.type, name: latest.name,
+                               poster: latest.poster ?? rows.compactMap(\.poster).first,
+                               watchSeconds: clampSeconds(rows.reduce(0) { $0 + clampSeconds($1.watchSeconds) }),
+                               plays: rows.reduce(0) { boundedPlayTotal($0, $1.plays) },
+                               lastWatched: latest.lastWatched)
         }
         let movies = safeRecords.filter(\.isMovie)
         let series = safeRecords.filter(\.isSeries)
@@ -103,7 +149,10 @@ struct WatchStats {
         let genres = genreSeconds
             .map { GenreStat(name: $0.key, seconds: $0.value) }
             .filter { $0.seconds > 0 }
-            .sorted { $0.seconds > $1.seconds }
+            .sorted { (a: GenreStat, b: GenreStat) in
+                if a.seconds == b.seconds { return a.name < b.name }
+                return a.seconds > b.seconds
+            }
             .prefix(topGenres)
 
         // Longest binge: the series with the most watched episodes (tiebreak on time). With no series, the

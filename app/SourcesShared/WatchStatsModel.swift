@@ -10,24 +10,9 @@ import Combine
 /// and the small helpers). This type owns only the ENGINE-COUPLED orchestration: which sources to read and
 /// how to keep the screen from going empty for a user who has real history.
 ///
-/// Sources, honoring the per-profile history invariant (the same split `WatchedIndex` uses):
-///  - OWNER profile (`ProfileStore.activeUsesEngineHistory`): the engine's OWN current-account history. The
-///    precise time comes from the engine's persisted library buckets (`library_recent.json` / `library.json`
-///    in `CoreBridge.storageDirURL`), which carry the whole library plus each title's
-///    `state.overallTimeWatched` (the engine's authoritative total watch time in ms), `timesWatched`, and
-///    `lastWatched`. A bucket is consumed when its `uid` matches the live ctx uid (`CoreBridge.currentUID()`)
-///    -- mirroring the engine's own `LibraryBucket::merge_bucket` uid refusal so a PREVIOUS account's bucket
-///    never leaks into a DIFFERENT signed-in account's numbers -- OR when signed OUT (no live uid), where the
-///    on-disk history is the user's own with no other account to leak from. On TOP of the buckets, the engine's
-///    LIVE `library` model (loaded on demand, always the current account) and the Continue-Watching preview are
-///    unioned in. That live union is what keeps the screen from going empty when the persisted bucket file is
-///    skipped by the uid gate or simply has not been written to disk yet on this device (the engine persists
-///    the bucket as an async effect AFTER the library lands in memory) -- it is the SAME engine-owned history
-///    that already powers Continue Watching and the watched badges. Watch time for a live-only title is
-///    estimated from its live state, since the published `CoreCWItem` carries no `overallTimeWatched`.
-///  - OVERLAY profile: only that profile's private overlay (`ProfileStore.watch`), NEVER the account/engine
-///    set. The overlay carries a per-title `durationMs` + watched-episode list, from which watch time is
-///    estimated.
+/// The active profile's native playback history contains one row per watched video. It does
+/// not contain an accumulated viewing clock. Keep each completion date for the year picker,
+/// then group by title. Library membership and title-wide badge flags are not watch events.
 ///
 /// Genres are not stored in the library (a Stremio `LibraryItem` has no genres), so the genre breakdown is a
 /// best-effort join against whatever `CoreMeta` the app already holds in memory (Home rows, Discover, search,
@@ -35,8 +20,8 @@ import Combine
 /// screen labels the card accordingly. Everything is fail-soft: a missing / unreadable bucket contributes
 /// nothing rather than crashing.
 ///
-/// The main actor owns requests, cached records and a serialized presentation mailbox. Bucket parsing
-/// remains on a utility queue. A request retains its original profile/account authority through every
+/// The main actor owns requests, cached records and a serialized presentation mailbox.
+/// A request retains its original profile/account authority through every
 /// asynchronous hop; observation can enqueue newer intent but cannot enter a nested Published setter.
 @MainActor
 final class WatchStatsModel: ObservableObject {
@@ -181,7 +166,7 @@ final class WatchStatsModel: ObservableObject {
     // MARK: Load
 
     /// Read the active profile's watch history (read only) and compute stats. Safe to call repeatedly;
-    /// it fully rebuilds. The owner path parses the bucket JSON on a utility queue and republishes on main.
+    /// it fully rebuilds from the current snapshot.
     func load() {
         // Retire the previous generation before any observer can run. Capture the ORIGINAL authority
         // now, including UID and same-owner epoch, rather than borrowing it after the library wait.
@@ -218,23 +203,20 @@ final class WatchStatsModel: ObservableObject {
             publish()
             return
         }
-        let loaded = (playback["history"]?.array ?? []).compactMap { row -> WatchRecord? in
-            guard case .string(let id) = row["metaId"], case .string(let type) = row["type"],
-                  WatchStats.isVODType(type), !WatchStats.isInternalID(id) else { return nil }
-            let duration = (try? row["durationMs"]?.decode(Double.self)) ?? 0
-            let offset = (try? row["offsetMs"]?.decode(Double.self)) ?? 0
-            let played = (try? row["timesWatched"]?.decode(Int.self)) ?? 0
-            let episodes = playback["watchedVideoIdsByTitle"]?[id]?.array?.count ?? 0
-            let plays = type == "series" ? episodes : played
-            let timestamp = (try? row["updatedAt"]?.decode(Double.self)) ?? 0
-            // Same estimate as the existing live-state reader; the native query does not claim
-            // an accumulated watch-time counter. Saved membership never enters this history.
-            let seconds = max(offset, duration * Double(plays)) / 1000
-            return WatchRecord(id: id, type: type, name: (try? row["name"]?.decode(String.self)) ?? id,
-                               poster: try? row["poster"]?.decode(String.self), watchSeconds: WatchStats.clampSeconds(seconds),
-                               plays: plays, lastWatched: timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil)
+        let history = (playback["history"]?.array ?? []).compactMap { row -> WatchStats.HistoryUnit? in
+            guard case .string(let id) = row["metaId"], case .string(let type) = row["type"] else { return nil }
+            func text(_ field: String) -> String? {
+                guard case .string(let value) = row[field], !value.isEmpty else { return nil }
+                return value
+            }
+            return WatchStats.HistoryUnit(id: id, type: type, videoID: text("videoId"),
+                                          name: text("name") ?? id, poster: text("poster"),
+                                          durationMs: row["durationMs"]?.projectedUInt64 ?? 0,
+                                          offsetMs: row["offsetMs"]?.projectedUInt64 ?? 0,
+                                          timesWatched: row["timesWatched"]?.projectedUInt64 ?? 0,
+                                          updatedAt: row["updatedAt"]?.projectedUInt64 ?? 0)
         }
-        finishLoad(loaded, request: request)
+        finishLoad(WatchStats.historyRecords(history), request: request)
     }
 
     private func abandon(_ request: LoadRequest) {
