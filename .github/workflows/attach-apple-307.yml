@@ -1,0 +1,80 @@
+name: Verify and attach the existing Build 307 Apple archive
+
+# One specific successful run. No checkout of candidate code and no new build.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'VortXTV/VortX' && github.repository_id == '1261501126' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.actor == 'mamaclapper' && github.actor_id == '50227842' &&
+      github.triggering_actor == 'mamaclapper' && github.run_attempt == '1'
+    runs-on: macos-26
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 40
+    outputs:
+      plan: ${{ steps.verify.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the original hosted job, test receipts and native files
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/attach_apple_307.py verify
+
+  validate-output:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Require the entire reviewed plan before requesting release approval
+        env:
+          PLAN: ${{ needs.verify.outputs.plan }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN" | sha256sum | grep -Fx '48a7f0b2eda0d1014bb88367af89cd057e1fd8e4c8668f16ac0d22365fd3c98d  -'
+
+  attach:
+    needs: [verify, validate-output]
+    concurrency:
+      group: vortx-release-v0.5.8-beta.3
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    environment: release-approval
+    permissions:
+      actions: read
+      contents: write
+    timeout-minutes: 35
+    steps:
+      - name: Fetch only the pinned adapter and writer from the verified main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/verified-apple"
+          cd "$RUNNER_TEMP/verified-apple"
+          for file in attach_apple_307.py prerelease_assets.py; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/VortXTV/VortX/contents/scripts/$file?ref=$GITHUB_SHA" > "$file"
+          done
+          sha256sum --check <<'PINS'
+          ac4c05db67e43d06e437a7052195f11ca363f7294840dfef1c654a76826549cb  attach_apple_307.py
+          69694e606e9d8920cdda3b332874adb007c09bfcf414c0348444d3c6bb3bf4ff  prerelease_assets.py
+          PINS
+      - name: Add only missing Apple files and check the public downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_PLAN: ${{ needs.verify.outputs.plan }}
+        run: python3 -I -B "$RUNNER_TEMP/verified-apple/attach_apple_307.py" attach
