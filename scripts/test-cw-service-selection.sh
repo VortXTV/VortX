@@ -35,7 +35,7 @@ writeFileSync(`${dir}/BaselineServiceSelection.swift`, renamedBaseline
 const shelf = read('app/SourcesTV/TopShelfSnapshotWriter.swift');
 writeFileSync(`${dir}/FixtureTopShelfMapper.swift`, 'import Foundation\nenum FixtureTopShelfMapper {\n' +
   ['struct PublicationKey:', 'static func publicationKey(', 'static func items(\n',
-   'private static func shelfCandidates(', 'private static func snapshotItems(',
+   '@MainActor static func publicationRows(', 'private static func shelfCandidates(', 'private static func snapshotItems(',
    'private static func shelfProgress(', 'private static func shelfPoster('].map(marker => block(shelf, marker)).join('\n') + '\n}\n');
 // Source wiring only; the Swift cases below execute the actual key/mapper, not a second policy.
 const home = read('app/SourcesTV/HomeView.swift');

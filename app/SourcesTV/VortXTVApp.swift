@@ -208,6 +208,7 @@ struct VortXTVApp: App {
                     // TV Home does not close the mounted player, so RootTabView's playback-exit
                     // callback may not run. Publish the latest acknowledged queue before suspension;
                     // this does not invent a final progress ACK or bypass the writer's owner gates.
+                    TopShelfSnapshotWriter.prepareForHome()
                     TopShelfSnapshotWriter.publishCurrent()
                     // Drop the memoized YouTube-trailer range-proxy listener: tvOS can reclaim its bound
                     // loopback port across a suspension, and the proxy caches the port once, so every Home

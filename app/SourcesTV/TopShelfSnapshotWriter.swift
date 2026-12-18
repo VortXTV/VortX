@@ -85,6 +85,7 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var lastPublicationID: TopShelfSnapshot.PublicationID?
     @MainActor private static var verifiedLocalSettings: ShelfSettings?
     static let statusDidChange = Notification.Name("TopShelfSnapshotWriter.statusDidChange")
+    @MainActor private static var needsProfileRefresh = false
     @MainActor private static var syncRefresh: UUID? {
         didSet {
             if syncRefresh != nil { NotificationCenter.default.post(name: statusDidChange, object: nil) }
@@ -441,7 +442,7 @@ enum TopShelfSnapshotWriter {
         guard result.publicationID == lastPublicationID, !currentEmpty || result.status == .empty else {
             return "This shelf has changed. Choose Refresh to update it for this profile."
         }
-        let status: TopShelfSnapshot.ReadStatus = result.items.isEmpty && result.recommended.isEmpty ? .empty : .ready
+        let status = result.status
         let last = TopShelfSnapshot.lastProviderReceipt()
         if publish {
             DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.output.rawValue ?? "unknown")")
@@ -453,7 +454,7 @@ enum TopShelfSnapshotWriter {
     ///
     /// Main-actor because it reads `@Published` state off `CoreBridge` / `ProfileStore`. Cheap and
     /// idempotent: each part is capped at 8 items, and unchanged Home refreshes keep the retained bytes.
-    /// Only the first publication may ask tvOS to reload those bytes. Safe on every Home re-seed.
+    /// The first publication and a return to Home after a missed read may request a reload of those bytes.
     @MainActor
     static func publishCurrent() {
         installAuthBoundaryObserver()
@@ -484,6 +485,7 @@ enum TopShelfSnapshotWriter {
         }
         guard !CoreBridge.shared.hasUnappliedTopShelfProfile else { publishEmpty(.staleIntent); return }
         syncRefresh = nil
+        needsProfileRefresh = false
         lastEmptyIntent = nil
         selectedIntent = snapshot.intent
         verifiedLocalSettings = nil
@@ -500,7 +502,11 @@ enum TopShelfSnapshotWriter {
             composeAndPublish(continueWatching: [], source: nil, rows: [])
             return
         }
-        let selectedRows = shelfCandidates(from: selection.items, source: selection.source)
+        guard let rows = publicationRows(for: snapshot, acknowledged: CoreBridge.shared.acknowledgedShelfItems(for:)) else {
+            publishEmpty(.historyUnavailable)
+            return
+        }
+        let selectedRows = shelfCandidates(from: rows, source: selection.source)
         let pending = snapshotItems(from: selectedRows, source: selection.source, displayProgress: selection.displayProgress)
         // Warm artwork for exactly the rows that qualified for publication.
         let sourceItems = selectedRows.map { WarmCandidate(id: $0.id, type: $0.type, poster: $0.poster) }
@@ -585,6 +591,21 @@ enum TopShelfSnapshotWriter {
         }
     }
 
+    /// On the way back to Apple TV Home, let the next successful write retry an unconfirmed update.
+    @MainActor
+    static func prepareForHome() {
+        contentNotification.prepareForHome(publicationID: lastPublicationID, last: TopShelfSnapshot.lastProviderReceipt())
+    }
+
+    /// A merge can change the account generation before the app can register its callback.
+    /// Re-enter the full privacy and ownership checks while the app still has execution time.
+    /// A newer publication or an explicit clear has already invalidated the pending request.
+    @MainActor
+    static func refreshPendingPublication() {
+        guard needsProfileRefresh || syncRefresh != nil, !CoreBridge.shared.hasUnappliedTopShelfProfile else { return }
+        publishCurrent()
+    }
+
     /// The app became active again. The parts last composed are written once more, so files a suspended pass
     /// stored are picked up, and undecided slots are tried again without waiting for the cooldown. Nothing is
     /// selected here, so this can neither widen nor clear the shelf: it runs only while the same profile is
@@ -648,6 +669,25 @@ enum TopShelfSnapshotWriter {
             return renderedHome
         }
         return HomeContinueWatchingSelection.current(core: core, profiles: profiles, localOnly: localOnly)
+    }
+
+    /// Use the ordinary Home window and ordering with the accepted native rows. Do not
+    /// substitute visible rows while the history worker still belongs to an earlier account.
+    @MainActor static func publicationRows(
+        for snapshot: HomeContinueWatchingSelection.Snapshot,
+        acknowledged: (PlaybackMutationTarget) -> [CoreCWItem]?
+    ) -> [CoreCWItem]? {
+        // A service waiting for its producer also uses an empty local placeholder.
+        guard !snapshot.awaitsProducer else { return nil }
+        guard snapshot.context.usesNativeProfileState, snapshot.selection.source == .local else {
+            return snapshot.selection.items
+        }
+        guard let target = snapshot.context.nativeTarget, snapshot.intent.isCurrent(),
+              let items = acknowledged(target) else { return nil }
+        let current = HomeContinueWatchingSelection.current(core: .shared, profiles: .shared,
+            localItemsOverride: items, localOnly: true)
+        guard !current.awaitsProducer, current.intent == snapshot.intent, current.intent.isCurrent() else { return nil }
+        return current.selection.items
     }
 
     static func publicationKey(for snapshot: HomeContinueWatchingSelection.Snapshot) -> PublicationKey {
@@ -1810,6 +1850,9 @@ enum TopShelfSnapshotWriter {
     @MainActor
     private static func publishEmpty(_ reason: TopShelfPlan.EmptyReason) {
         syncRefresh = nil
+        // A new account generation can prevent registration on the retiring one. Keep a request
+        // for fresh data separately from a confirmed sync, never the retiring profile's titles.
+        needsProfileRefresh = reason == .staleIntent || reason == .historyUnavailable
         if reason == .staleIntent && retainDuringLocalSync() { return }
         // A valid empty selection is distinct from clearing on lock, sign-out or stale data.
         lastEmptyIntent = reason == .nothingToShow ? selectedIntent : nil

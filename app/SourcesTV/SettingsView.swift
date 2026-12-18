@@ -1334,7 +1334,7 @@ struct SettingsView: View {
     private static let isLite = TopShelfSnapshot.urlScheme == "vortx-lite"
 
     private var missingShelfExtension: some View {
-        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing, and give VortX and its extension the same App Group before reinstalling.")
+        Text("This installation is missing the Top Shelf extension. It comes inside the Full Apple TV app. Top Shelf needs an installer that preserves the extension and shared storage.")
             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
     }
 

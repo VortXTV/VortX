@@ -92,6 +92,19 @@ check(TopShelfPlan.settingsPublication(.ready, last: oldReader, written: current
       "an older extension response remains unattributed")
 check(TopShelfPlan.settingsPublication(.ready, last: nil, written: currentID, read: currentID).contains("No recent"),
       "writing a snapshot cannot prove an extension response")
+for (output, message) in [(TopShelfSnapshot.ProviderOutput.fileUnavailable, "open"),
+                          (.invalidSnapshot, "invalid"), (.unavailable, "unavailable")] {
+    let last = TopShelfSnapshot.ProviderReceipt(output: output, publicationID: nil)
+    let explanation = TopShelfPlan.settingsPublication(.ready, last: last, written: currentID, read: currentID)
+    check(explanation.contains(message) && !explanation.contains("read this update"),
+          "a failed extension read explains its last result without confirming the new update")
+}
+check(settingsIssue(decision: "noCandidate")?.contains("Enable") == false,
+      "the status explains the missing group without assuming a signing tool has a toggle")
+let rejectedTitles = TopShelfSnapshot.ProviderReceipt(output: .noUsableTitles, publicationID: currentID)
+check(TopShelfPlan.settingsPublication(.ready, last: rejectedTitles, written: currentID, read: currentID)
+        .contains("no usable titles"),
+      "a readable file with no valid actions differs from a deliberately empty publication")
 check(TopShelfPlan.settingsPublication(.invalidPayload, last: oldReader).contains("read"),
       "a past response cannot cover a current read failure")
 

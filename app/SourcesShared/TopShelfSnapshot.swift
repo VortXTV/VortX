@@ -1045,7 +1045,20 @@ enum TopShelfSnapshot {
     // The extension runs in another process. Leave one bounded, best-effort
     // diagnostic for the next visit to Settings. It is advisory only and
     // carries no owner, URL, item, count, invitation or credential.
-    enum ProviderOutput: String, CaseIterable, Sendable { case rows, spotlight, empty, unavailable }
+    // Each word fits the receipt's 16-byte limit and has a distinct initial for tagged responses.
+    enum ProviderOutput: String, CaseIterable, Sendable {
+        case rows, spotlight, empty, unavailable, fileUnavailable, invalidSnapshot, noUsableTitles
+
+        static func noContent(for status: ReadStatus) -> Self {
+            switch status {
+            case .empty: return .empty
+            case .ready: return .noUsableTitles
+            case .noContainer: return .unavailable
+            case .unavailableFile: return .fileUnavailable
+            case .invalidFile, .oversized, .rejectedBytes, .invalidPayload, .unsupportedVersion: return .invalidSnapshot
+            }
+        }
+    }
 
     struct ProviderReceipt: Equatable, Sendable {
         let output: ProviderOutput
@@ -1381,6 +1394,16 @@ enum TopShelfSnapshot {
 
     struct ContentNotification {
         private var didNotify = false
+
+        /// An earlier request may have reached the extension before it could open the snapshot.
+        /// Retry once on the next usable publication when leaving the app, never on every progress tick.
+        mutating func prepareForHome(publicationID: PublicationID?, last: ProviderReceipt?) {
+            guard let publicationID, let last, last.publicationID == publicationID,
+                  last.output == .rows || last.output == .spotlight || last.output == .empty else {
+                didNotify = false
+                return
+            }
+        }
 
         mutating func shouldNotify(after result: WriteResult) -> Bool {
             // On the first usable publication, tvOS may still hold a display from before app launch

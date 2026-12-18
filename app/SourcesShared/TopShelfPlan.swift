@@ -19,13 +19,13 @@ enum TopShelfPlan {
     // Only closed diagnostic reasons reach Settings. Never include group names, paths or titles.
     static func settingsIssue(_ input: GateInput, source: String, decision: String) -> String? {
         if source == "signedMalformed" {
-            return "Couldn’t read the extension’s signing information. Sign the app and extension together with the same App Group."
+            return "Couldn’t read the extension’s signing information. Top Shelf needs the Full app with its extension intact."
         }
         if decision == "containerDenied" {
-            return "Shared storage is inaccessible. Check that the app and extension can use the same App Group."
+            return "Apple TV denied access to shared storage. This install can’t share titles with the extension."
         }
         guard decision == "selected", input.group != .none else {
-            return "No shared App Group found. Enable the same App Group when signing VortX and its Top Shelf extension."
+            return "This install has no shared App Group. Top Shelf needs the Full app and its extension to share storage."
         }
         guard gate(input).isClosed else { return nil }
         if input.profileHasPIN && !input.pinOptInOn {
@@ -42,7 +42,7 @@ enum TopShelfPlan {
                                     read: TopShelfSnapshot.PublicationID? = nil) -> String {
         switch status {
         case .noContainer:
-            return "Shared storage is unavailable. Sign the app and extension with the same App Group."
+            return "Shared storage is unavailable. This install can’t share titles with the Top Shelf extension."
         case .empty:
             if let last, last.output == .empty, last.matches(written: written, read: read) {
                 return "No eligible titles. The extension read this empty update."
@@ -54,7 +54,16 @@ enum TopShelfPlan {
             }
             guard let last else { return "VortX saved titles. No recent response from the extension." }
             guard last.publicationID != nil else {
-                return "VortX saved titles. The extension’s last response didn’t identify an update."
+                switch last.output {
+                case .fileUnavailable:
+                    return "VortX saved titles. The extension couldn’t open the file on its last attempt. Return to Apple TV Home to retry."
+                case .invalidSnapshot:
+                    return "VortX saved titles. The extension’s last read found invalid data. Choose Refresh and return to Apple TV Home."
+                case .unavailable:
+                    return "VortX saved titles. The shelf was unavailable on the extension’s last attempt. Return to Apple TV Home to retry."
+                default:
+                    return "VortX saved titles. The extension’s last response didn’t identify an update."
+                }
             }
             guard last.matches(written: written, read: read) else {
                 return "VortX saved titles. The last response was for a different update."
@@ -62,7 +71,7 @@ enum TopShelfPlan {
             switch last.output {
             case .rows, .spotlight:
                 return "The extension read this update and prepared titles. Check Apple TV Home to see the result."
-            case .empty, .unavailable:
+            case .empty, .unavailable, .fileUnavailable, .invalidSnapshot, .noUsableTitles:
                 return "The extension read this update but found no usable titles."
             }
         default:
@@ -197,7 +206,7 @@ enum TopShelfPlan {
     // MARK: Empty publications
 
     /// Why a publication carries no titles. A closed vocabulary, safe to print in a log line.
-    enum EmptyReason: String, Sendable { case gateClosed, staleIntent, nothingToShow, authBoundary, explicitClear }
+    enum EmptyReason: String, Sendable { case gateClosed, staleIntent, historyUnavailable, nothingToShow, authBoundary, explicitClear }
 
     /// Whether an empty publication also removes the stored wide art.
     ///
