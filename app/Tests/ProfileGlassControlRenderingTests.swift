@@ -326,6 +326,41 @@ enum ProfileGlassControlRenderingTests {
             .write(to: URL(fileURLWithPath: out + "/artwork-controls.png"))
     }
 
+    private static func checkDialogControls() {
+        check(VortXGlass.dialogItemTint == 0.50, "Only dialog items take the stronger profile tint")
+        let theme = ThemeManager.shared
+        let oldAccent = theme.accentID, oldOLED = theme.oled
+        defer { theme.accentID = oldAccent; theme.oled = oldOLED }
+        for oled in [true, false] {
+            theme.oled = oled
+            for option in ThemeManager.accents {
+                theme.accentID = option.id
+                func dialog(_ backdrop: Color) -> NSBitmapImageRep {
+                    render(ZStack {
+                        backdrop
+                        HStack(spacing: 16) {
+                            Color.clear.frame(width: 80, height: 44)
+                                .vortxGlassChip(selected: false, tint: Theme.Palette.accent)
+                            Color.clear.frame(width: 80, height: 44)
+                                .vortxGlassChip(selected: true, tint: Theme.Palette.accent)
+                        }
+                        .frame(width: 220, height: 96)
+                        .vortxDialogSurface()
+                    }, width: 220, height: 96)
+                }
+                let light = dialog(.white), dark = dialog(.black)
+                let canvas = NSColor(Theme.Palette.canvas).usingColorSpace(.sRGB)!
+                check(delta(rgb(light, 6, 6), canvas) < 0.05, "The form covers the presenting screen")
+                check(delta(rgb(light, 6, 6), rgb(dark, 6, 6)) < 0.03, "Background text must not bleed through")
+                let idle = rgb(light, 62, 48), selected = rgb(light, 158, 48)
+                check(delta(idle, canvas) > 0.14, "An unselected dialog item has a visible face")
+                check(delta(idle, selected) > 0.13, "Selection stays distinct from an idle item")
+                check(1.05 / (luminance(idle) + 0.05) >= 4.5, "White dialog label contrast for \(option.id) on \(oled) \(idle)")
+                checkActionInk(selected, rgb(dark, 158, 48), "Selected dialog item \(option.id)")
+            }
+        }
+    }
+
     static func main() throws {
         _ = NSApplication.shared
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -339,6 +374,7 @@ enum ProfileGlassControlRenderingTests {
             check(source.contains(".safeAreaInset(edge: .bottom, spacing: 0) { bottomTabBarRow }"),
                   "shipping compact branch contains the intended inset")
         }
+        checkDialogControls()
         checkArtwork()
         try renderSourceControls(in: out)
         checkMacPresses()

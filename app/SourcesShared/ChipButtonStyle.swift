@@ -136,6 +136,7 @@ struct ChipButtonStyle: ButtonStyle {
         @Environment(\.isFocused) private var focused: Bool
         @ReducedMotion private var reduceMotion
         @ObservedObject private var theme = ThemeManager.shared
+        @Environment(\.onDialogSurface) private var inDialog
 
         var body: some View {
             let styled = configuration.label
@@ -170,7 +171,7 @@ struct ChipButtonStyle: ButtonStyle {
                 if !profileTinted && accent != Theme.Palette.accent { return accentText == accent ? .black : accentText }
                 return Theme.Palette.onAccent
             }
-            return overArtwork ? .white : Theme.Palette.textPrimary
+            return overArtwork || inDialog ? .white : Theme.Palette.textPrimary
         }
 
         @ViewBuilder private var chipSurface: some View {

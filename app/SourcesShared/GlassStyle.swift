@@ -131,6 +131,7 @@ private struct VortXPlayerTimeLabelProtectionModifier: ViewModifier {
 /// One layer of the current profile’s accent. Party chat needs extra contrast for reading.
 enum VortXGlass {
     static let normalTint = 0.10
+    static let dialogItemTint = 0.50
     static let navigationTint = 0.24
     static let sourceTint = 0.24
     static let playerControlTint = 0.22
@@ -762,11 +763,20 @@ private struct GlassAncestorKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct DialogSurfaceKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 private struct PartyChatSurfaceKey: EnvironmentKey {
     static let defaultValue = false
 }
 
 extension EnvironmentValues {
+    var onDialogSurface: Bool {
+        get { self[DialogSurfaceKey.self] }
+        set { self[DialogSurfaceKey.self] = newValue }
+    }
+
     fileprivate var onPartyChatSurface: Bool {
         get { self[PartyChatSurfaceKey.self] }
         set { self[PartyChatSurfaceKey.self] = newValue }
@@ -793,6 +803,7 @@ private struct PanelShadowBounds<Panel: Shape>: Shape {
 }
 
 private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.onDialogSurface) private var inDialog
     @Environment(\.onPartyChatSurface) private var onPartyChat
     @Environment(\.hasGlassAncestor) private var nested
     let shape: S
@@ -816,7 +827,10 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     var selectedFace = false
     var tvArtwork = false
     private var surfaceTint: Color? {
-        partyChat ? Theme.Palette.accent.opacity(VortXGlass.partyChatTint) : faceTint
+        if partyChat { return Theme.Palette.accent.opacity(VortXGlass.partyChatTint) }
+        if let faceTint { return faceTint }
+        guard inDialog, !onPartyChat, role == .chrome || role == .field || role == .content else { return nil }
+        return Theme.Palette.accent.opacity(VortXGlass.dialogItemTint)
     }
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @GlassDeviceTier private var deviceTier
@@ -884,8 +898,13 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
                 shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyChatTint))
             } else if onPartyChat && role == .chrome {
                 shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyControlTint))
-            } else if let faceTint {
-                shape.fill(faceTint)
+            } else if let surfaceTint {
+                // A field in a card must not accumulate two half-strength tints.
+                if inDialog && !onPartyChat && faceTint == nil {
+                    shape.fill(Theme.Palette.canvas).overlay { shape.fill(surfaceTint) }
+                } else {
+                    shape.fill(surfaceTint)
+                }
             } else {
                 Color.clear
             }
@@ -1023,8 +1042,8 @@ struct VortXModalShield: View {
     }
 }
 
-/// A standalone page supplies its own canvas. A page presented in glass keeps
-/// the window content visible through its presentation background.
+/// Standalone pages and modal forms use the profile canvas. A nested panel
+/// can instead rely on its existing glass ancestor.
 struct VortXPageCanvas: View {
     @Environment(\.hasGlassAncestor) private var onGlass
     var body: some View {
@@ -1032,30 +1051,23 @@ struct VortXPageCanvas: View {
     }
 }
 
+/// A sheet owns its background. Keep the current profile's canvas through the
+/// safe areas even on systems without presentationBackground, and tint controls locally.
 private struct VortXDialogSurface: ViewModifier {
     @ObservedObject private var theme = ThemeManager.shared
-    @GlassDeviceTier private var tier
-
-    @ViewBuilder private var surface: some View {
-        switch tier {
-        case .solid: Theme.Palette.canvas
-        case .tint: VortXGlass.fill()
-        case .frost:
-            Rectangle().fill(.ultraThinMaterial).opacity(VortXGlass.frostOpacity)
-                .overlay { VortXGlass.fill() }
-        case .liquid: VortXGlass.liquidGlass(Color.clear, in: Rectangle())
-        }
-    }
-
     func body(content: Content) -> some View {
-        let pane = content.environment(\.hasGlassAncestor, tier != .solid)
+        let pane = content
+            .environment(\.hasGlassAncestor, false)
+            .environment(\.onDialogSurface, true)
+            .foregroundStyle(Theme.Palette.textPrimary)
             #if !os(tvOS)
             .scrollContentBackground(.hidden)
             #endif
+            .background(Theme.Palette.canvas.ignoresSafeArea())
         if #available(iOS 16.4, macOS 13.3, tvOS 16.4, *) {
-            pane.presentationBackground { surface.ignoresSafeArea() }
+            pane.presentationBackground(Theme.Palette.canvas)
         } else {
-            pane.background { surface.ignoresSafeArea() }
+            pane
         }
     }
 }

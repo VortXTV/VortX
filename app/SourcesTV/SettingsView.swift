@@ -498,7 +498,7 @@ struct SettingsView: View {
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
         }
         .fullScreenCover(item: $editingProfile) { profile in
-            ProfileEditorView(original: profile)
+            ProfileEditorView(original: profile).vortxDialogSurface()
         }
     }
 

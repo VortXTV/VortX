@@ -26,9 +26,13 @@ struct ForYouInterestsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
+            VStack(alignment: .leading, spacing: sectionSpacing) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    #if os(macOS)
+                    Text("What do you like to watch?").sectionTitleStyle()
+                    #else
                     Text("What do you like to watch?").screenTitleStyle()
+                    #endif
                     Text("Pick a few. For You also learns from what you watch.")
                         .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                 }
@@ -51,22 +55,32 @@ struct ForYouInterestsView: View {
                 if let errorMessage {
                     Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
                 }
-                HStack(spacing: Theme.Space.sm) {
-                    Button(firstRun ? LocalizedStringKey("Done") : LocalizedStringKey("Save")) { save(decided: draft) }
-                        .buttonStyle(ChipButtonStyle(selected: true))
-                    Button(firstRun ? LocalizedStringKey("Skip for now") : LocalizedStringKey("Cancel")) {
-                        if firstRun { save(decided: ForYouInterests(decided: true)) } else { onFinish() }
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: false))
-                    if saving { ProgressView() }
-                }
-                .disabled(saving)
+                #if !os(macOS)
+                actionButtons
+                #endif
             }
             .padding(.horizontal, Theme.Space.screenInset)
+            #if os(macOS)
+            .padding(.vertical, Theme.Space.md)
+            #else
             .padding(.vertical, Theme.Space.xl)
+            #endif
             .frame(maxWidth: Theme.Space.readableColumn + 200, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        #if os(macOS)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                actionButtons
+                    .padding(.vertical, Theme.Space.xs)
+                    .padding(.horizontal, Theme.Space.md)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .background(Theme.Palette.canvas)
+        }
+        .frame(minWidth: 420, idealWidth: 540, minHeight: 360, idealHeight: 570)
+        #endif
         .vortxDialogSurface()
         // A profile, sign-in or credential change retires the session: close rather than keep another
         // profile's draft on screen.
@@ -74,17 +88,38 @@ struct ForYouInterestsView: View {
         .onDisappear { ForYouStore.shared.retireInterestsEdit(session) }
     }
 
+    private var sectionSpacing: CGFloat {
+        #if os(macOS)
+        Theme.Space.md
+        #else
+        Theme.Space.lg
+        #endif
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: Theme.Space.sm) {
+            Button(firstRun ? LocalizedStringKey("Done") : LocalizedStringKey("Save")) { save(decided: draft) }
+                .buttonStyle(ChipButtonStyle(selected: true))
+            Button(firstRun ? LocalizedStringKey("Skip for now") : LocalizedStringKey("Cancel")) {
+                if firstRun { save(decided: ForYouInterests(decided: true)) } else { onFinish() }
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            if saving { ProgressView() }
+        }
+        .disabled(saving)
+    }
+
     private var peopleSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("People you follow").eyebrowStyle()
+            Text("People you follow").eyebrowStyle(Theme.Palette.textSecondary)
             ForYouPeoplePicker(people: $draft.people)
         }
     }
 
     private func section<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(title).eyebrowStyle()
-            FlowLayout(spacing: Theme.Space.sm) { content() }
+            Text(title).eyebrowStyle(Theme.Palette.textSecondary)
+            FlowLayout(spacing: Theme.Space.xs, constrainOversizedItems: true) { content() }
         }
     }
 

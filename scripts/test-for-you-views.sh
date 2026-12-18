@@ -14,13 +14,15 @@ shasum -a 256 "$0" scripts/extract-subtitle-proof-hosts.cjs app/SourcesShared/Co
   app/SourcesShared/VortxNativeCoreFacade.swift "$proof_dir/NativeSubtitleProofHosts.swift" \
   "$proof_dir/native-subtitle-proof-hosts.json" > "$proof_dir/subtitle-proof-inputs.sha256"
 {
-  printf '%s\n' 'import Foundation'
+  printf '%s\n' 'import SwiftUI' 'extension View { func vortxDialogSurface() -> some View { self } }'
   sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
   printf '%s\n' 'enum VortxNativeHostPreferences {'
-  sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
+  awk '/^    static let forYouPrefix = /{on=1} on{print} on&&/^    static func validateForYouField/{tail=1} tail&&/^    }$/{exit}' \
+    app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
 } > "$dir/support.swift"
+grep -q 'static func validateForYouField' "$dir/support.swift"
 # The collection editors now build on the Xperience/curation UI and are compiled by the app targets;
 # this check covers the store, models, interests picker and the For You Home sections.
 shared=(

@@ -48,6 +48,17 @@ enum ProfilePickerLayoutTests {
         precondition(phone.nameTextSize == 18 && phone.headingTextSize == 25 && phone.contentMaxWidth == 1100,
                      "TV polish must not change the established phone metrics")
         let source = try String(contentsOfFile: "app/SourcesShared/ProfilesView.swift", encoding: .utf8)
+        let editor = source.components(separatedBy: "struct ProfileEditorView: View {").last!
+        precondition(editor.contains("Theme.Palette.canvas.ignoresSafeArea()"),
+                     "The editor must cover the presenting page, including safe areas")
+        precondition(editor.contains("row(\"Name\", layout: .field)")
+                     && editor.contains("case .field:")
+                     && editor.contains(".frame(maxWidth: .infinity, minHeight: 44)"),
+                     "Name must receive the form width outside the horizontal scroller")
+        precondition(editor.contains("row(\"Avatar\", layout: .avatars)")
+                     && editor.components(separatedBy: "LazyVGrid(columns:").count >= 3
+                     && editor.contains("ProfileAccentPicker(selection: $draft.accentID)"),
+                     "Avatar and accent choices must wrap and remain bound to the draft")
         let picker = source.components(separatedBy: "/// Centered 4-digit gate")[0]
         precondition(picker.contains("LazyVGrid(columns:"))
         precondition(picker.contains("layout.rows(itemCount:"), "Large devices center actual populated avatar rows")
@@ -94,6 +105,24 @@ enum ProfilePickerLayoutTests {
         precondition(lockedEditor.contains("ViewThatFits(in: .horizontal)"))
         precondition(lockedEditor.contains(".accessibilityHidden(switchPinPrompt)"))
         precondition(lockedEditor.contains("admission: admission, finishPicker: false"))
+        let pinGate = source.components(separatedBy: "struct PinGateOverlay: View {").last!
+            .components(separatedBy: "/// Create or edit a profile:")[0]
+        precondition(pinGate.contains("Theme.Palette.canvas.ignoresSafeArea()")
+                     && pinGate.contains(".profileEditorField()")
+                     && editor.components(separatedBy: ".profileEditorField()").count == 4
+                     && editor.contains(".vortxGlassField(in:")
+                     && editor.contains("VStack(alignment: .leading, spacing: Theme.Space.xs) { editorActions }"),
+                     "PIN, name and avatar need readable fields and room for actions on narrow screens")
+        let gate = editor.components(separatedBy: "private var editorSurface: some View {").last!
+            .components(separatedBy: "private var canDeleteProfile: Bool")[0]
+        precondition(gate.contains("if isLocked {\n            lockedPanel\n        } else {\n            ScrollView {")
+                     && !gate.contains("if isLocked { lockedPanel }"),
+                     "The lock must replace the form so its controls cannot show or receive focus")
+        precondition(lockedEditor.contains("Theme.Palette.canvas.ignoresSafeArea()")
+                     && !lockedEditor.contains(".vortxGlassPanel(")
+                     && lockedEditor.contains("if original.hasPin { switchPinPrompt = true } else { commitSwitch() }")
+                     && lockedEditor.contains(".disabled(switchPinPrompt || profileAction.isRunning)"),
+                     "Keep PIN and switch controls isolated over the active theme")
         precondition(source.contains(".accessibilityHidden(isLocked)"))
         let artwork = picker.components(separatedBy: "private final class ProfilePickerArtwork")[1]
             .components(separatedBy: "private struct ProfileAvatarTile")[0]
