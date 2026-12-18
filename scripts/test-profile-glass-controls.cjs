@@ -25,6 +25,21 @@ function block(source, marker) {
   }
   throw new Error(`Unterminated declaration ${marker}`);
 }
+// Failure text must read over a white frame even with the lightest possible profile.
+const failureSurface = block(read('app/SourcesShared/GlassStyle.swift'), 'func vortxPlaybackFailurePanel(');
+const shade = Number(failureSurface.match(/Color\.black\.opacity\(([\d.]+)\)/)?.[1]);
+const wash = Number(read('app/SourcesShared/GlassStyle.swift').match(/static let normalTint = ([\d.]+)/)?.[1]);
+const backdrop = 1 - shade * (1 - wash);
+const minContrast = 1.05 / (((backdrop + 0.055) / 1.055) ** 2.4 + 0.05);
+if (!(minContrast >= 4.5) || !failureSurface.includes('Theme.Palette.accent.opacity(VortXGlass.normalTint)')) {
+  throw Error('The failure panel needs a readable profile-tinted backing');
+}
+for (const file of ['app/Sources/PlayerScreen.swift', 'app/SourcesTV/TVPlayerView.swift']) {
+  const modal = block(read(file), 'private var loadErrorOverlay: some View');
+  if (!modal.includes('.vortxPlaybackFailurePanel(') || !modal.includes('.foregroundStyle(.white)')) {
+    throw Error('Missing player failure panel in ' + file);
+  }
+}
 const manager = read('app/SourcesShared/ThemeManager.swift');
 const root = read('app/SourcesiOS/iOSRootView.swift');
 const accents = manager.slice(manager.indexOf('nonisolated static let accents: [AccentOption] = ['), manager.indexOf('\n    private var option:'));

@@ -1116,6 +1116,17 @@ extension View {
             .contentShape(Circle())
     }
 
+    /// Keep recovery instructions readable even when playback stops on a white frame.
+    func vortxPlaybackFailurePanel(radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background {
+            shape.fill(Color.black.opacity(0.86))
+                .overlay { shape.fill(Theme.Palette.accent.opacity(VortXGlass.normalTint)) }
+                .allowsHitTesting(false)
+        }
+        .vortxGlassPanel(in: shape)
+    }
+
     /// Give the countdown and title their own frosted face over bright credit sequences.
     func vortxUpNextPanel(radius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)

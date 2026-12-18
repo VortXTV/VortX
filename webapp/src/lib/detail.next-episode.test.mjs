@@ -11,7 +11,7 @@ import { createFakeDom } from "./fixtures/fakeDom.mjs";
 // ranking and actions; only transport, storage and the video sink are fixtures.
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
-    export const fetchStreams=(a,t,id)=>globalThis.detailFixture.fetchStreams(id);
+    export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
   "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
@@ -80,7 +80,9 @@ function fixture(streamsOf) {
   const calls = new Map();
   globalThis.detailFixture = {
     meta: async () => series,
-    fetchStreams: (id) => {
+    refreshes: [],
+    fetchStreams: (id, listing) => {
+      if (listing?.refind) globalThis.detailFixture.refreshes.push(id);
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return Promise.resolve(streamsOf(id));
     },
@@ -242,6 +244,64 @@ test("a lookup that found nothing, or one older than thirty minutes, is done aga
   } finally {
     mock.timers.reset();
     closeDetail();
+  }
+});
+
+test("cold Next re-finds only the missed episode and keeps the quality floor", async () => {
+  let reads = 0;
+  const next = "tt7:1:2";
+  const f = fixture(id => [addon("a", row(id, id === next && ++reads === 1 ? "A 720p WEB-DL" : "A 1080p WEB-DL"))]);
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    f.played[0].options.onNextEpisode(); await flush(); await flush();
+    assert.deepEqual(f.refreshes, [next]);
+    assert.equal(f.calls(next), 2);
+    assert.equal(f.played.length, 2);
+    assert.equal(f.played[1].url, row(next, "A 1080p WEB-DL").url);
+  } finally { closeDetail(); }
+});
+
+test("after a long pause a stale prepare and an empty cold lookup get one fresh discovery", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 4_000_000 });
+  let reads = 0;
+  const next = "tt7:1:2";
+  const f = fixture(id => id === next && ++reads === 2 ? [] :
+    [addon("a", row(id, reads === 1 ? "A 1080p WEB-DL old" : "A 1080p WEB-DL"))]);
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const { onPrepareNextEpisode, onNextEpisode } = f.played[0].options;
+    onPrepareNextEpisode(); await flush();
+    t.mock.timers.tick(45 * 60_000);
+    onNextEpisode(); await flush(); await flush();
+    assert.equal(f.calls(next), 3);
+    assert.deepEqual(f.refreshes, [next]);
+    assert.equal(f.played.length, 2);
+    assert.equal(f.played[1].url, row(next, "A 1080p WEB-DL").url);
+  } finally { closeDetail(); }
+});
+
+test("an empty Next never loops, and leaving during the fresh query cannot start playback", async () => {
+  for (const leave of [false, true]) {
+    let reads = 0;
+    const pending = deferred();
+    const next = "tt7:1:2";
+    const f = fixture(id => id !== next ? [addon("a", row(id, "A 1080p WEB-DL"))] :
+      (++reads === 2 && leave ? pending.promise : []));
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 1920, 1080);
+      f.played[0].options.onNextEpisode(); await flush(); await flush();
+      assert.deepEqual(f.refreshes, [next]);
+      if (leave) {
+        f.account++;
+        pending.resolve([addon("a", row(next, "A 1080p WEB-DL"))]);
+        await flush();
+      }
+      assert.equal(f.calls(next), 2);
+      assert.equal(f.played.length, 1);
+    } finally { closeDetail(); }
   }
 });
 
@@ -474,8 +534,10 @@ test("100 orders keep the exact installation, cut, instant tier, language and re
     assert.equal(f.played.length, 1);
     f.played[0].options.onNextEpisode();
     await flush();
-    assert.equal(f.calls("tt7:1:2"), 1);
-    if (run % 2 === 0) {
+    const hasMatch = run % 2 === 0;
+    assert.equal(f.calls("tt7:1:2"), hasMatch ? 1 : 2);
+    assert.deepEqual(f.refreshes, hasMatch ? [] : ["tt7:1:2"]);
+    if (hasMatch) {
       if (f.played.length !== 2 || f.played[1]?.url !== match.url ||
         f.played[1]?.options.continuity?.minimumHeight !== 1080) failures.push(run);
     } else if (f.played.length !== 1 || !host.querySelector('[data-action="play-stream"]')) failures.push(run);

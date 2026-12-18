@@ -3078,7 +3078,7 @@ class DetailViewModel(
         pendingAutoPick = false
         pendingAdvanceHint = null
         startSourceLoad(target.id, switchAddon = if (selection != null) null else bingePreference()?.addon)
-        val request = sourceRequestFence.currentToken()
+        var request = sourceRequestFence.currentToken()
             ?: return Result.failure(IllegalStateException())
         val actionOwner = debridKeys.ownerToken()
         val playAdmission = providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner) {
@@ -3086,7 +3086,7 @@ class DetailViewModel(
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                 playbackAudioPreference.revision == audioRevision
         }
-        val selectionLease = EpisodeSwitchSelectionLease(
+        var selectionLease = EpisodeSwitchSelectionLease(
             request = request,
             targetEpisodeId = target.id,
             previousEpisodeId = previousTarget.episodeId,
@@ -3113,38 +3113,53 @@ class DetailViewModel(
         }
         val budget = episodeBudget()
         return budget.outer(discard = { it.getOrNull()?.discard() }) { withEpisodeSwitchCancellationRollback(::restorePreviousTargetIfCurrent) {
-            budget.source { awaitEpisodeSourceSettlement(sourceSettlement, request) }
-            if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) {
-                return@withEpisodeSwitchCancellationRollback Result.failure(IllegalStateException(OWNER_CHANGED_MESSAGE))
-            }
-            val settled = sourceModel.awaitSettledTarget(
-                requestGeneration = request.generation,
-                streamId = target.id,
-                deadlineMs = minOf(EPISODE_SWITCH_ASSEMBLY_DEADLINE_MS, budget.sourceRemainingMs()),
-            )
-            if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) {
-                return@withEpisodeSwitchCancellationRollback Result.failure(IllegalStateException())
-            }
-            if (audioRevision != playbackAudioPreference.revision) {
-                restorePreviousTargetIfCurrent()
-                return@withEpisodeSwitchCancellationRollback Result.failure(IllegalStateException("Playback audio selection changed. Try this episode again."))
-            }
-            // The assembly's cached best may predate a rank-only audio refresh. Re-rank its actual
-            // settled groups with this request's captured preferences, without loading providers again.
-            val groups = settled?.groups ?: (_streams.value as? UiState.Success)?.data.orEmpty()
             val preference = bingePreference()
             val instantOnly = preference?.keepsInstantSource == true
-            val ranked = StreamRanking.rankedCandidates(
-                groups = selection?.eligible(groups) ?: groups,
-                continuity = lastPlayedSource?.let(StreamRanking::signature),
-                binge = lastPlayedSource?.bingeGroup,
-                pin = currentPin(),
-                sticky = preference,
-                providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
-                prefs = prefs,
-                keepInstantSource = instantOnly,
-                automaticBinge = true,
-            )
+            fun ownsTarget() = sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                _selectedEpisodeId.value == target.id && sourceSwitchCommitGate.isValid() &&
+                isActionOwnerCurrent(actionOwner) && audioRevision == playbackAudioPreference.revision &&
+                selection?.current() != false
+            val ranked = budget.collectRanked(
+                advance = selection != null,
+                isCurrent = ::ownsTarget,
+                refresh = {
+                    // The refresh owns a new generation. Transfer only this switch's rollback lease.
+                    val previous = request
+                    startSourceLoad(target.id, forceRefresh = true)
+                    val token = sourceRequestFence.currentToken()
+                    if (token == null || token === previous || token.targetId != target.id ||
+                        token.profileId != previous.profileId) false else {
+                        request = token
+                        selectionLease = selectionLease.copy(request = token)
+                        true
+                    }
+                },
+            ) { remaining ->
+                withTimeoutOrNull(remaining()) { awaitEpisodeSourceSettlement(sourceSettlement, request) }
+                if (!ownsTarget()) return@collectRanked emptyList()
+                val settled = sourceModel.awaitSettledTarget(
+                    requestGeneration = request.generation,
+                    streamId = target.id,
+                    deadlineMs = minOf(EPISODE_SWITCH_ASSEMBLY_DEADLINE_MS, remaining()),
+                )
+                if (!ownsTarget()) return@collectRanked emptyList()
+                // Re-rank both publications with this switch's captured quality and audio preferences.
+                val groups = settled?.groups ?: (_streams.value as? UiState.Success)?.data.orEmpty()
+                StreamRanking.rankedCandidates(
+                    groups = selection?.eligible(groups) ?: groups,
+                    continuity = lastPlayedSource?.let(StreamRanking::signature),
+                    binge = lastPlayedSource?.bingeGroup,
+                    pin = currentPin(),
+                    sticky = preference,
+                    providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
+                    prefs = prefs,
+                    keepInstantSource = instantOnly,
+                    automaticBinge = true,
+                )
+            } ?: run {
+                restorePreviousTargetIfCurrent()
+                return@withEpisodeSwitchCancellationRollback Result.failure(IllegalStateException(OWNER_CHANGED_MESSAGE))
+            }
             if (ranked.isEmpty()) {
                 restorePreviousTargetIfCurrent()
                 return@withEpisodeSwitchCancellationRollback Result.failure(

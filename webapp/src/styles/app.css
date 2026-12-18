@@ -1292,8 +1292,10 @@ input:focus-visible {
   left: 0;
   right: 0;
   text-align: center;
-  color: var(--text);
-  padding: 0 1rem;
+  width: fit-content;
+  max-width: min(36rem, calc(100% - 2rem));
+  margin-inline: auto;
+  pointer-events: none;
 }
 
 /* ---- Add-ons ---- */
@@ -2898,6 +2900,17 @@ video::cue {
   text-align: center;
   pointer-events: none;
   color: var(--text);
+}
+
+/* Keep recovery instructions readable when playback stops on a bright frame. */
+.player-error:not(:empty), .pl-source-note, .stream-note.playback-failure {
+  background: linear-gradient(rgba(0, 0, 0, 0.86), rgba(0, 0, 0, 0.86)), var(--glass-fill);
+  color: #fff;
+  font-weight: 600;
+  padding: 0.75rem 1rem;
+  border-radius: 1rem;
+  box-shadow: var(--glass-rim), var(--glass-lift);
+  overflow-wrap: anywhere;
 }
 
 /* Bottom control row */

@@ -559,7 +559,7 @@ function rememberSourceOutcome(stream: Stream | undefined, outcome: SourceOutcom
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
 async function loadStreams(type: string, id: string, current: () => boolean = () => true,
-  watched?: () => WatchedSource | null): Promise<boolean> {
+  watched?: () => WatchedSource | null, refind = false): Promise<boolean> {
   if (!state || (isSeries(type) && !state.openEpisode) || (state.episodeChoice && !state.episodeChoice.current())) return false;
   const owner = state;
   const token = ++streamReqToken;
@@ -572,7 +572,10 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   const episode = owner.openEpisode;
   const active = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
     current() && !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current());
-  const request = streamLookup(addonOrder(addons, "stream"), fetchStreams, type, id, owner.meta, episode,
+  const read: typeof fetchStreams = refind
+    ? (providers, kind, target, listing) => fetchStreams(providers, kind, target, { current: listing?.current ?? active, refind })
+    : fetchStreams;
+  const request = streamLookup(addonOrder(addons, "stream"), read, type, id, owner.meta, episode,
     !!episode && owner.liveEpisodes.has(episode), active, watched);
   const groups = await request.promise;
   if (state !== owner || token !== streamReqToken || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
@@ -688,7 +691,7 @@ async function refreshStreams(): Promise<boolean> {
   state.torrentRejected = false;
   state.protectionHeld = false;
   const targetId = state.openEpisode?.id ?? state.id;
-  await loadStreams(state.type, targetId);
+  await loadStreams(state.type, targetId, undefined, undefined, true);
   return true;
 }
 
@@ -1353,7 +1356,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
   if (state.protectionHeld) return `<p class="stream-note" role="status">${PROTECTED_SOURCE_NOTE}</p>`;
   if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
   if (state.bingeHeld && !state.streamsLoading && !qualityHeld(groups)) {
-    return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
+    return `<p class="stream-note playback-failure">${BINGE_HELD_NOTE}</p>`;
   }
   if (!groups.length && !state.streamsLoading) {
     if (state.groups.length && state.groups.every(group => group.issue || group.streams.every(hasArchive))) return "";
@@ -2231,7 +2234,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
           }
         : undefined,
       onNextEpisode: native && owner ? (current) => {
-        if (ownsSelection()) void playEpisodeById(native, owner, token, () => current() && ownsProfile(), () => null);
+        if (ownsSelection()) void playEpisodeById(native, owner, token, () => current() && ownsProfile(), null);
       } : undefined,
     });
     return;
@@ -2688,10 +2691,22 @@ function nextStream(groups: StreamGroup[], watched: WatchedSource | null): Strea
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
  *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
-async function playNextPick(owner: DetailState, watched: WatchedSource | null): Promise<void> {
-  if (state !== owner) return;
-  const top = nextStream(owner.groups, watched);
-  if (top && watched) return playStream(top, "binge", watched);
+async function playNextPick(owner: DetailState, watched: (() => WatchedSource | null) | null, current: () => boolean): Promise<void> {
+  if (state !== owner || !current()) return;
+  const episode = owner.openEpisode;
+  let anchor = watched?.() ?? null;
+  let top = nextStream(owner.groups, anchor);
+  // Skip the extra await on a warm hit. A miss gets one complete provider re-list for this viewer.
+  // Native desktop has no measured picture. It can refresh an empty picker but cannot start a file.
+  const emptyNativePicker = !watched && streamCount(rankedFiltered()) === 0;
+  if (!top && (anchor || emptyNativePicker) && episode && allowAutomaticPlayback() &&
+      owner.listingCurrent?.() && owner.sourcesCurrent?.()) {
+    if (!await loadStreams(owner.type, episode.id, current, watched ?? undefined, true)) return;
+    if (!current() || owner.openEpisode !== episode || !owner.listingCurrent?.() || !owner.sourcesCurrent?.()) return;
+    anchor = watched?.() ?? null;
+    top = nextStream(owner.groups, anchor);
+  }
+  if (top && anchor) return playStream(top, "binge", anchor);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
   if (!unresolved && !qualityHeld(rankedFiltered())) useLinkOffer(owner.openEpisode?.id);
@@ -2794,7 +2809,7 @@ function removePageStatus(): void {
 /** Open the next episode (the player's Next Episode action and its end of episode). Mirrors
  *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
 async function playEpisodeById(episode: Video | "choose", owner: DetailState, token: number, admitted: () => boolean,
-  watched: () => WatchedSource | null): Promise<void> {
+  watched: (() => WatchedSource | null) | null): Promise<void> {
   const current = () => state === owner && token === currentPlayToken() && admitted();
   if (!owner.meta || !current()) return;
   if (episode === "choose") {
@@ -2815,11 +2830,11 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   resetListSession(owner);
   if (!usePreparedStreams(owner, episode.id)) {
     render();
-    if (!await loadEpisodeStreams(owner, episode.id, current, watched)) return;
+    if (!await loadEpisodeStreams(owner, episode.id, current, watched ?? (() => null))) return;
   }
   // Closing or replacing the player cancels autoplay even when the episode page stayed open.
   if (owner.openEpisode !== episode || !current()) return;
-  await playNextPick(owner, watched());
+  await playNextPick(owner, watched, current);
 }
 
 async function playBest(): Promise<boolean> {

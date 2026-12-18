@@ -267,6 +267,22 @@ test("the shell must confirm this file before a near-end report can finish it", 
   assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
 });
 
+test("native Next refreshes an empty listing once and still requires a viewer pick", async () => {
+  const f = await setup();
+  await press();
+  let reads = 0;
+  f.rows = async id => id === "tt9:1:2" && ++reads === 1 ? [] : rows(direct);
+  f.progress({ payload: { sessionId: "1", positionMs: 99500, durationMs: 100000 } });
+  f.readStatus = () => eof();
+  await pollStatus();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2", "tt9:1:2"]);
+  assert.equal(f.web.length, 0);
+  assert.equal(f.creates.length, 1);
+  await press();
+  assert.equal(f.web.length, 1);
+});
+
 test("a pre-seek end response cannot close the new playback position", async () => {
   const f = await setup();
   await press();

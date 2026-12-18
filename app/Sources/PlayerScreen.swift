@@ -11544,13 +11544,13 @@ struct PlayerScreen: View {
 
     private var loadErrorOverlay: some View {
         ZStack {
-            VortXModalShield().ignoresSafeArea()
+            VortXModalShield().background(Color.black.opacity(0.28)).ignoresSafeArea()
             VStack(spacing: 18) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 46)).foregroundStyle(.yellow)
                 Text(failedEpisodeResolutionID != nil ? "This episode didn't load"
                      : sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
                     .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                Text(loadErrorHint).font(.callout).foregroundStyle(.white.opacity(0.75))
+                Text(loadErrorHint).font(.callout.weight(.medium)).foregroundStyle(.white)
                     .multilineTextAlignment(.center).frame(maxWidth: 480).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 16) {
                     if failedEpisodeResolutionID == nil, hasAlternateSources {
@@ -11562,7 +11562,7 @@ struct PlayerScreen: View {
                 .buttonStyle(PrimaryActionStyle()).padding(.top, 6)
             }
             .padding(32)
-            .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .vortxPlaybackFailurePanel(radius: 24)
             .padding(8)
         }
         .transition(.opacity)

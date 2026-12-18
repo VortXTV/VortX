@@ -753,6 +753,7 @@ internal fun PlayerChrome(
                                 false,
                                 enabled = false,
                                 isStatus = true,
+                                isFailure = true,
                             ),
                         )
                     }
@@ -831,6 +832,7 @@ internal fun PlayerChrome(
                                 false,
                                 enabled = false,
                                 isStatus = true,
+                                isFailure = true,
                             ),
                         )
                     }
@@ -857,7 +859,7 @@ internal fun PlayerChrome(
                     if (sourceSwitching) {
                         add(SheetOption(stringResource(R.string.player_episode_switching), false, enabled = false, isStatus = true))
                     } else if (sourceSwitchError != null) {
-                        add(SheetOption(stringResource(R.string.player_episode_failed), false, enabled = false, isStatus = true))
+                        add(SheetOption(stringResource(R.string.player_episode_failed), false, enabled = false, isStatus = true, isFailure = true))
                     }
                     failedEpisode?.let { failed ->
                         add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
@@ -1999,6 +2001,7 @@ private data class SheetOption(
     val enabled: Boolean = true,
     val isHeader: Boolean = false,
     val isStatus: Boolean = false,
+    val isFailure: Boolean = false,
     val isChoice: Boolean = false,
     val dismissOnPick: Boolean = true,
     val sourceFacts: (() -> SourceRowFacts)? = null,
@@ -2762,6 +2765,10 @@ private fun ControlSelectionSheet(
     BackHandler { onDismiss() }
     val firstEnabledIndex = options.indexOfFirst(SheetOption::enabled)
     val styledSources = options.any { it.sourceFacts != null }
+    val sheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+    val errorBacking = if (options.any { it.isFailure }) {
+        Modifier.background(VortXGlass.scrimColor.copy(alpha = .86f), sheetShape)
+    } else Modifier
     val firstOptionFocus = remember(title) { FocusRequester() }
     LaunchedEffect(title, firstEnabledIndex, options.size) {
         withFrameNanos { }
@@ -2778,8 +2785,9 @@ private fun ControlSelectionSheet(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
+                .then(errorBacking)
                 .then(if (styledSources) Modifier else Modifier.verticalScroll(rememberScrollState()))
-                .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                .vortxGlassPanel(sheetShape)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
                 // Sheets are modal D-pad regions: their rows must exhaust locally before focus can
@@ -2860,11 +2868,11 @@ private fun ControlSelectionSheet(
                             style = labelStyle,
                             color = when {
                                 selection != null -> selection.ink
-                                option.enabled || option.isHeader -> Color.White
+                                option.enabled || option.isHeader || option.isFailure -> Color.White
                                 else -> Color.White.copy(alpha = 0.65f)
                             },
                             fontWeight = when {
-                                option.selected || option.isHeader -> FontWeight.SemiBold
+                                option.selected || option.isHeader || option.isFailure -> FontWeight.SemiBold
                                 else -> FontWeight.Normal
                             },
                             fontSize = if (option.isHeader) 13.sp else 15.sp,

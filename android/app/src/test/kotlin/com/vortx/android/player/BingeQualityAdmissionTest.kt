@@ -313,7 +313,13 @@ class BingeQualityAdmissionTest {
         assertTrue(play.contains("withBingeTransport(instantOnly)"))
         // In-player Next.
         val next = vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
-        assertTrue(next.contains("keepInstantSource = instantOnly,\n                automaticBinge = true,"))
+        val discovery = next.substringAfter("val ranked = budget.collectRanked(").substringBefore("if (ranked.isEmpty())")
+        assertTrue(discovery.contains("advance = selection != null"))
+        assertTrue(discovery.contains("startSourceLoad(target.id, forceRefresh = true)"))
+        assertTrue(discovery.contains("selectionLease = selectionLease.copy(request = token)"))
+        assertTrue(discovery.contains("groups = selection?.eligible(groups) ?: groups"))
+        assertTrue(discovery.lines().joinToString("\n") { it.trim() }
+            .contains("keepInstantSource = instantOnly,\nautomaticBinge = true,"))
         assertTrue(next.contains("BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly)"))
         // Preload.
         val warm = vm.substringAfter("suspend fun warmNextEpisode(").substringBefore("fun playNextEpisode(")

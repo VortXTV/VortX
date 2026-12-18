@@ -702,6 +702,15 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(!wire.requests.contains(where: { $0.url?.path == "/stream/meta/series/TITLE.json" || $0.url?.path == "/config/meta/stream/series/E2.json" }),
               "collector never invents metadata or stream capability for source-only peers")
         fixture.configure(payloads)
+        let reloaded = await EpisodeSourceCollection.rawGroups(providers: providers, episodeID: "E2", wantedAddon: "mixed",
+            deadline: ProcessInfo.processInfo.systemUptime + 2, attemptSequence: 2)
+        let updatedWire = fixture.snapshot
+        check(reloaded.map(\.addon) == preload.map(\.addon) && updatedWire.requests.count == wire.requests.count
+              && updatedWire.requests.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData
+                  && $0.value(forHTTPHeaderField: "Cache-Control") == "no-cache" }
+              && Set(updatedWire.requests.compactMap(\.url)) == Set(wire.requests.compactMap(\.url)),
+              "fresh episode lookup revalidates metadata and stream URLs without modifying signed queries")
+        fixture.configure(payloads)
         let wrongSnapshot = await EpisodeSourceCollection.rawGroups(providers: providers, episodeID: "E1", wantedAddon: nil,
             deadline: ProcessInfo.processInfo.systemUptime + 1)
         check(wrongSnapshot.isEmpty && fixture.snapshot.requests.isEmpty, "an E2 capability snapshot cannot fetch or publish a different episode")

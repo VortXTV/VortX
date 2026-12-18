@@ -52,7 +52,7 @@ function providerIssue(error: unknown): string {
   return "Could not reach this add-on";
 }
 
-async function resourceJson<T>(url: string, current: () => boolean): Promise<T> {
+async function resourceJson<T>(url: string, current: () => boolean, refind = false): Promise<T> {
   const controller = new AbortController();
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
   const deadline = performance.now() + REQUEST_TIMEOUT_MS;
@@ -79,7 +79,9 @@ async function resourceJson<T>(url: string, current: () => boolean): Promise<T> 
     });
     admitted = true;
     check();
-    const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+    const response = await fetch(url, {
+      signal: controller.signal, headers: { Accept: "application/json" }, cache: refind ? "reload" : "default",
+    });
     check();
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
@@ -646,7 +648,7 @@ function isStreamRow(row: Stream): boolean {
 /** Keep the success-only projection for standalone callers. A mounted listing also receives
  *  empty and failed installations, in the original order, for explicit single-provider retry. */
 export async function fetchStreams(addons: Addon[], type: string, id: string,
-  listing?: { current: () => boolean }): Promise<StreamGroup[]> {
+  listing?: { current: () => boolean; refind?: boolean }): Promise<StreamGroup[]> {
   const current = listing?.current ?? (() => true);
   const seen = new Set<string>();
   const candidates = addons.filter(a => {
@@ -660,7 +662,7 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
       const active = () => current() && addon.transportUrl === transportUrl && supportsResource(addon, "stream", type, id);
       try {
         const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
-        const data = await resourceJson<StreamResponse>(url, active);
+        const data = await resourceJson<StreamResponse>(url, active, listing?.refind);
         if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
         const streams = data.streams.map(displayStream).filter(isStreamRow);
         if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");

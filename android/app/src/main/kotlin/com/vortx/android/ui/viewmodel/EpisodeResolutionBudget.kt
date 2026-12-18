@@ -1,5 +1,7 @@
 package com.vortx.android.ui.viewmodel
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -35,6 +37,28 @@ internal class EpisodeResolutionBudget(
         ownedTimeout(minOf(candidateMs, remainingMs()), discard, block)
     suspend fun <T> outer(discard: (T) -> Unit = {}, block: suspend () -> T): T? =
         ownedTimeout(remainingMs(), discard, block)
+
+    /** Re-find only after filtering a cold advance. Keep the same outer clock and admission reserve. */
+    suspend fun <T> collectRanked(
+        advance: Boolean,
+        isCurrent: () -> Boolean,
+        refresh: () -> Boolean,
+        collect: suspend (remaining: () -> Long) -> List<T>,
+    ): List<T>? {
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent()) return null
+        val first = collect(::sourceRemainingMs)
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent()) return null
+        if (!advance || first.isNotEmpty()) return first
+        val window = minOf(sourceMs, remainingMs() - 10_000L) // 8 s fallback plus 2 s admission
+        if (window <= 0) return first
+        val refreshedAt = nowMs()
+        if (!refresh() || !isCurrent()) return null
+        val fresh = collect { minOf(remainingMs(), (window - (nowMs() - refreshedAt).coerceAtLeast(0L)).coerceAtLeast(0L)) }
+        currentCoroutineContext().ensureActive()
+        return fresh.takeIf { isCurrent() }
+    }
 
     private class Produced<T>(val value: T)
     /** Timeout may win after a non-cooperative producer succeeds but before its value is delivered. */
