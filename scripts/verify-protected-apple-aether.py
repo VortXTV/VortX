@@ -61,6 +61,7 @@ TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
 # The pins used by app/project.yml.
 CURRENT_PACKAGES = AETHER_7_82
 BETA3_REF = "refs/tags/v0.5.8-beta.3"
+BETA3_RECOVERY = BETA3_REF + "-candidate.1"
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
     "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,
@@ -79,6 +80,7 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.8-beta.2-candidate.5": AETHER_7_82,
     "refs/tags/v0.5.8-beta.2-candidate.6": AETHER_7_82,
     BETA3_REF: AETHER_7_82,
+    BETA3_RECOVERY: AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
 RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")
@@ -150,6 +152,7 @@ def checked_release_tag(ref):
     # Beta 3 builds from its own tag. Later verification steps may omit the dispatch input.
     tag = os.environ.get("RELEASE_TAG", "")
     supplied = "refs/tags/" + tag
+    require(not tag or BETA3_RECOVERY not in (ref, supplied), "Apple recovery is artifact-only")
     if tag and BETA3_REF in (ref, supplied):
         require(ref == supplied, "Beta 3 release tag does not match the build ref")
     return tag

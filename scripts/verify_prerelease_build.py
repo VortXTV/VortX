@@ -1,6 +1,7 @@
 """Admit and authenticate a single platform build for an incremental GitHub beta."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -79,10 +80,63 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args])
 
 
-def source_contract(tag, source):
+# Every Git entry except these seven release controls is frozen at the reviewed test commit.
+# Include object type, mode and path. The dispatch checkout is deliberately shallow.
+RECOVERY_CONTROLS = {
+    ".github/workflows/prerelease-assets.yml", "scripts/prerelease_assets.py",
+    "scripts/verify_prerelease_build.py", "scripts/verify-protected-apple-aether.py",
+    "scripts/tests/test_prerelease_assets.py", "scripts/tests/test_protected_apple_aether.py",
+    "scripts/tests/test_ci_direct_beta.py",
+}
+RECOVERY_TREE = "a4da28197b588cd4f222e15da78ab6974a6597f3bb0892654f33de848694e173"
+RECOVERY_PIN = "scripts/apple-307-recovery.commit"
+
+
+def recovery_source(source):
+    recovery = assets.RECOVERY
+    require(aether.PACKAGES_BY_REF.get("refs/tags/" + recovery["build_tag"]) == aether.AETHER_7_82,
+            "unreviewed recovery package map")
+    headers = git("cat-file", "commit", source).split(b"\n\n", 1)[0].splitlines()
+    require([line for line in headers if line.startswith(b"parent ")] == [b"parent " + recovery["test_source"].encode()],
+            "Apple recovery must directly follow the reviewed fixture")
+    controls = {path.encode() for path in RECOVERY_CONTROLS}
+    tree = hashlib.sha256()
+    for row in git("ls-tree", "-r", "-z", source).split(b"\0"):
+        if not row:
+            continue
+        entry, path = row.split(b"\t", 1)
+        if path in controls:
+            require(entry.startswith(b"100644 blob "), "unexpected release control mode")
+            controls.remove(path)
+        else:
+            tree.update(row + b"\0")
+    require(not controls and tree.hexdigest() == RECOVERY_TREE, "Apple recovery changed protected source")
+    if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+        pin = (ROOT / RECOVERY_PIN).read_bytes()
+        fixture, public = recovery["test_source"], recovery["release_source"]
+        require(git("rev-list", "-1", "--parents", fixture).split() == [fixture.encode(), public.encode()] and
+                git("diff", "--name-only", public, fixture) == b"test/account-backup-repair-inputs.cjs\n",
+                "expected only the approved test fixture")
+        changed = git("diff", "--no-renames", "--name-only", "-z", fixture, source).decode().split("\0")
+        require(set(changed) == RECOVERY_CONTROLS | {""}, "unexpected recovery diff")
+    else:
+        pin = base64.b64decode(assets.api(f"contents/{RECOVERY_PIN}?ref=main")["content"])
+    require(pin == (source + "\n").encode(), "unregistered Apple recovery commit")
+
+
+def bind_recovery(plan):
+    if plan["tag"] == assets.RECOVERY["build_tag"]:
+        plan.update(tag=assets.RECOVERY_RELEASE, recovery=assets.RECOVERY)
+        assets.build_tag(plan)  # Also binds lane, release ID and attempt.
+
+
+def source_contract(tag, source, *, recovery=False):
     reviewed_tag(tag)
     direct.sha(source, 40)
     require(git("rev-parse", "HEAD").decode().strip() == os.environ["GITHUB_SHA"], "unexpected verifier checkout")
+    if recovery:
+        require(tag == assets.RECOVERY_RELEASE, "wrong recovery release")
+        recovery_source(source)
     # When the reviewed Android contract includes the resolver, bind its implementation too.
     resolver = ("scripts/prepare-android-compose-ci.sh",) if COMPOSE_SETUP in required_steps("android")[0] else ()
     if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
@@ -101,8 +155,9 @@ def source_contract(tag, source):
             require(git("show", f"{source}:{path}") == (ROOT / path).read_bytes(),
                     f"tag differs from trusted release tooling at {path}")
     else:
-        require(os.environ["GITHUB_REF"] == "refs/tags/" + tag and source == os.environ["GITHUB_SHA"],
-                "expected the exact public tag and checkout")
+        ref = assets.RECOVERY["build_tag"] if recovery else tag
+        require(os.environ["GITHUB_REF"] == "refs/tags/" + ref and source == os.environ["GITHUB_SHA"],
+                "expected the exact reviewed build tag and checkout")
     apple, android = [(ROOT / path).read_text() for path in assets.WORKFLOWS.values()]
     require(bool(resolver) == (COMPOSE_SETUP in android) == ("bash scripts/prepare-android-compose-ci.sh" in android),
             "Compose resolver differs from the reviewed Android job contract")
@@ -126,10 +181,12 @@ def admit(lane):
     inputs = json.loads(env["DISPATCH_INPUTS_JSON"])
     rid = positive(int(inputs["prerelease_id"]))
     validate_inputs(lane, tag, rid, inputs)
-    build = source_contract(tag, source)
-    require(assets.release_build(assets.release(rid, tag, source)) == build, "wrong release build marker")
-    print(admission_marker({"tag": tag, "source": source, "build": build, "lane": lane, "release_id": rid,
-                            "run": positive(int(env["GITHUB_RUN_ID"])), "attempt": positive(int(env["GITHUB_RUN_ATTEMPT"]))}))
+    plan = {"tag": tag, "source": source, "lane": lane, "release_id": rid,
+            "run": positive(int(env["GITHUB_RUN_ID"])), "attempt": positive(int(env["GITHUB_RUN_ATTEMPT"]))}
+    bind_recovery(plan)
+    plan["build"] = source_contract(plan["tag"], source, recovery="recovery" in plan)
+    assets.checked_release(plan)
+    print(admission_marker(plan))
 
 
 def required_steps(lane):
@@ -171,7 +228,7 @@ def authenticate(run, plan, work):
     pointer = artifact["workflow_run"]
     require(artifact["id"] == artifact_id and artifact["name"] == artifact_name and artifact["expired"] is False and
             positive(artifact["size_in_bytes"]) <= assets.MAX_ARCHIVE and re.fullmatch("sha256:[0-9a-f]{64}", artifact["digest"]) and
-            pointer["id"] == plan["run"] and pointer["head_sha"] == source and pointer["head_branch"] == tag and
+            pointer["id"] == plan["run"] and pointer["head_sha"] == source and pointer["head_branch"] == assets.build_tag(plan) and
             pointer["repository_id"] == pointer["head_repository_id"] == run["repository"]["id"],
             "invalid or stale handoff metadata")
     log = work / "job.log"
@@ -303,7 +360,8 @@ def verify_apple(plan, files, directory, gate, steps, log):
     pointer = {"runId": plan["run"], "attempt": plan["attempt"]}
     source, tag = plan["source"], plan["tag"]
     identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": source, **pointer}
-    dispatch = {**identity, "event": "workflow_dispatch", "ref": "refs/tags/" + tag,
+    build_ref = "refs/tags/" + assets.build_tag(plan)
+    dispatch = {**identity, "event": "workflow_dispatch", "ref": build_ref,
                 "inputs": expected_inputs("apple", tag, plan["release_id"])}
     require(direct.canonical(direct.read_json(directory / "native-ci-dispatch.json")) == direct.canonical(dispatch),
             "unexpected Apple dispatch receipt")
@@ -330,7 +388,7 @@ def verify_apple(plan, files, directory, gate, steps, log):
     aether_reports = gate("VortX-Apple-Aether-release-evidence", names, direct.BETA12_AETHER_EVIDENCE)
     resolved = json.loads(aether_reports["aether-resolved.json"])
     resolution_sha = hashlib.sha256(aether_reports["aether-resolved.json"]).hexdigest()
-    identity["ref"] = "refs/tags/" + tag
+    identity["ref"] = build_ref
     expected_resolution = {**identity, "packageResolvedSha256": direct.sha(resolved["packageResolvedSha256"]),
                            "packages": direct.BETA058_2_AETHER_PACKAGES, "traitGatedPackages": direct.BETA058_AETHER_TRAIT_GATED}
     require(direct.canonical(resolved) == direct.canonical(expected_resolution),
@@ -379,15 +437,16 @@ def verify(event):
     plan = {"tag": run["head_branch"], "source": direct.sha(run["head_sha"], 40), "release_id": positive(int(title[1])),
             "lane": next(key for key, value in assets.WORKFLOWS.items() if run["path"] == value),
             "run": positive(run["id"]), "attempt": positive(run["run_attempt"]), "workflow_id": positive(run["workflow_id"])}
+    bind_recovery(plan)
     assets.validate_run(run, plan)
-    plan["build"] = source_contract(plan["tag"], plan["source"])
+    plan["build"] = source_contract(plan["tag"], plan["source"], recovery="recovery" in plan)
     assets.current(plan)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         work = Path(directory)
         steps, log = authenticate(run, plan, work)
 
         def gate(name, roster, step):
-            return direct.protected_gate_zip(name, roster, plan["run"], run["repository"]["id"], plan["tag"],
+            return direct.protected_gate_zip(name, roster, plan["run"], run["repository"]["id"], assets.build_tag(plan),
                                              plan["source"], steps[step], log, work, plan["lane"])[0]
 
         lane = plan["lane"]

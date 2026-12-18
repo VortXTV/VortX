@@ -327,6 +327,81 @@ class Transport(unittest.TestCase):
             send.assert_not_called()
 
 
+def apple_recovery():
+    return {**plan(), "release_id": assets.RECOVERY_ID, "attempt": 1, "workflow_id": 293211344,
+            "recovery": dict(assets.RECOVERY)}
+
+
+class AppleRecovery(unittest.TestCase):
+    def test_recovery_only_binds_one_hosted_apple_dispatch(self):
+        p = apple_recovery()
+        repo = {**REPO, "id": 1261501126}
+        ref = "v0.5.8-beta.3-candidate.1"
+        job = run("apple", head_branch=ref, repository=repo, head_repository=repo,
+                  run_attempt=1, workflow_id=293211344, display_title="VortX prerelease 487223362")
+        unbound = {k: v for k, v in p.items() if k != "recovery"}
+        with self.assertRaises(ValueError):
+            assets.validate_run(job, unbound)
+        unbound["tag"] = ref
+        verify.bind_recovery(unbound)
+        self.assertEqual(unbound, p)
+        assets.validate_plan(p)
+        assets.validate_run(job, p)
+        for change in (dict(tag=ref), dict(lane="android"), dict(attempt=2), dict(release_id=RID),
+                       dict(source=assets.RECOVERY["release_source"]), dict(build="308"),
+                       dict(workflow_id=31), dict(recovery={**p["recovery"], "test_source": SOURCE})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                assets.validate_plan({**p, **change})
+        for change in (dict(head_branch=TAG), dict(head_branch=ref[:-1]+"2"), dict(head_sha="a"*40),
+                       dict(repository=REPO, head_repository=REPO), dict(path=assets.WORKFLOWS["android"])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                assets.validate_run({**job, **change}, p)
+        with self.assertRaises(ValueError):
+            verify.reviewed_tag(ref)
+
+    def test_recovery_rechecks_both_refs_and_all_android_assets(self):
+        p = apple_recovery()
+        android = sorted([*assets.packages(TAG, "android").values(), *assets.metadata("android")])
+        entries = [[name, i, 123, "sha256:" + "5"*64] for i, name in enumerate(android, 1)]
+        inventory = hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+        rows = [dict(name=name, id=i, size=size, digest=d, state="uploaded") for name, i, size, d in entries]
+        original = p["recovery"]["release_source"]
+        row = release(id=p["release_id"], target_commitish=original, assets=rows)
+        refs = {"git/ref/tags/" + TAG: {"object": {"type": "commit", "sha": original}},
+                "git/ref/tags/" + assets.build_tag(p): {"object": {"type": "commit", "sha": SOURCE}},
+                "releases/" + str(p["release_id"]): row}
+        with patch.object(assets, "api", side_effect=refs.__getitem__), patch.object(assets, "ANDROID_INVENTORY", inventory):
+            assets.checked_release(p)
+            for tag in (TAG, assets.build_tag(p)):
+                with patch.dict(refs["git/ref/tags/" + tag]["object"], sha="0"*40), self.assertRaises(ValueError):
+                    assets.checked_release(p)
+            for entry in rows:
+                for key, value in (("id", 999), ("size", 1), ("digest", "sha256:"+"6"*64)):
+                    with patch.dict(entry, {key: value}), self.assertRaises(ValueError):
+                        assets.checked_release(p)
+            with patch.dict(row, assets=rows[1:]), self.assertRaises(ValueError):
+                assets.checked_release(p)
+
+    def test_dispatch_fails_on_different_parent_app_tool_mode_or_pin(self):
+        parent = assets.RECOVERY["test_source"]
+        head = ("parent " + parent + "\n\nmessage").encode()
+        controls = b"".join(b"100644 blob " + b"1"*40 + b"\t" + path.encode() + b"\0"
+                            for path in sorted(verify.RECOVERY_CONTROLS))
+        app = b"100644 blob " + b"2"*40 + b"\tapp/project.yml\0"
+        tree = app + controls
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"), \
+             patch.object(verify, "RECOVERY_TREE", hashlib.sha256(app).hexdigest()), \
+             patch.object(assets, "api", return_value={"content": verify.base64.b64encode((SOURCE+"\n").encode())}):
+            with patch.object(verify, "git", side_effect=[head, tree]):
+                verify.recovery_source(SOURCE)
+            for commit, files, sha in ((head, tree, "0"*40), (b"parent bad", tree, SOURCE),
+                                       (b"parent bad\n"+head, tree, SOURCE), (head, controls, SOURCE),
+                                       (head, tree.replace(b"project.yml", b"player.yml"), SOURCE),
+                                       (head, tree.replace(b"100644", b"100755"), SOURCE), (head, app, SOURCE)):
+                with patch.object(verify, "git", side_effect=[commit, files]), self.assertRaises(ValueError):
+                    verify.recovery_source(sha)
+
+
 class Workflow(unittest.TestCase):
     def test_completion_does_not_run_untrusted_code_or_modify_release_state(self):
         text = (ROOT / ".github/workflows/prerelease-assets.yml").read_text()
@@ -361,6 +436,18 @@ class Workflow(unittest.TestCase):
                 result = subprocess.run(["bash", "-euc", command], capture_output=True,
                                         env=dict(os.environ, TAG=tag, PLAN=payload, RUN_TAG=TAG))
                 self.assertEqual(result.returncode == 0, tag == TAG and payload == json.dumps(plan()), result.stderr)
+
+    def test_recovery_outputs_must_match_the_public_and_hosted_identities(self):
+        text = (ROOT / ".github/workflows/prerelease-assets.yml").read_text()
+        validator = text.split("\n  validate-output:\n")[1].split("\n  attach:\n")[0]
+        command = textwrap.dedent(validator.split("        run: |\n")[1])
+        p = apple_recovery()
+        env = dict(os.environ, TAG=TAG, RUN_TAG=assets.build_tag(p), RUN_SHA=SOURCE, PLAN=json.dumps(p))
+        for override in ({}, dict(TAG=""), dict(RUN_TAG=TAG), dict(RUN_SHA="0"*40), dict(PLAN=""),
+                         dict(PLAN=json.dumps(plan())), dict(PLAN=json.dumps({**p, "lane": "android"})),
+                         dict(PLAN=json.dumps({**p, "release_id": RID})), dict(RUN_TAG=assets.build_tag(p)[:-1]+"2")):
+            result = subprocess.run(["bash", "-euc", command], capture_output=True, env={**env, **override})
+            self.assertEqual(result.returncode == 0, not override, result.stderr)
 
     def test_legacy_drafts_are_exclusive_and_regressions_run(self):
         for lane, filename in assets.WORKFLOWS.items():
