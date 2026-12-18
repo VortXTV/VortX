@@ -51,6 +51,10 @@ const fire = (ms) => {
 /** Fire every waiting timer of no more than a second, as a second of wall time passing does. */
 const tick = () => { for (const [id, t] of pending()) if (t.ms <= 1000) { timers.delete(id); t.fn(); } };
 
+globalThis.sessionStorage = { getItem: () => null };
+store.set("vortx.web.profiles.v1", JSON.stringify([{ id: "viewer", name: "Viewer", look: {} }]));
+store.set("vortx.web.activeProfile.v1", "viewer");
+(await import("./vault.ts")).startSessionAuthority();
 const { mountControls } = await import("./playerControls.ts");
 const { getSettings, updateSettings } = await import("./settings.ts");
 const label = await import("./playerTimeLabel.ts");
@@ -65,13 +69,13 @@ class FakeVideo extends EventTarget {
   pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new Event("pause")); }
 }
 
-function mount({ segments = [], paused = false, duration = 3000, context = {} } = {}) {
+function mount({ segments = [], paused = false, duration = 3000, media = {}, context = {} } = {}) {
   timers = new Map();
   now = NOW;
   store.delete("vortx.web.player.volume.v2");
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
-  const video = new FakeVideo();
+  const video = Object.assign(new FakeVideo(), media);
   video.paused = paused;
   video.duration = duration;
   const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {}, ...context });
@@ -802,4 +806,418 @@ test("a browser that fixes media volume leaves mute alone and directs viewers to
     updateSettings({ verticalSwipes: false });
     ui.dispose();
   }
+});
+
+test("only a receiver for the mounted source can be invoked and disposal retires its chooser", async () => {
+  let current = true, calls = 0, notify;
+  const src = "https://media.example.com/watch.mp4";
+  const remote = Object.assign(new EventTarget(), {
+    state: "disconnected",
+    async watchAvailability(callback) { notify = callback; return 2; },
+    async cancelWatchAvailability(id) { assert.equal(id, 2); },
+    async prompt() { ++calls; },
+  });
+  const ui = mount({ media: { remote, currentSrc: src, src, readyState: 3, videoWidth: 700, isConnected: true },
+    context: { receiverSource: { url: src, current: () => current } } });
+  const button = ui.host.querySelector("#pl-cast");
+  assert.equal(button.hidden, true);
+  notify(true);
+  assert.equal(button.hidden, false);
+  button.click();
+  assert.equal(calls, 1);
+  await Promise.resolve();
+  current = false;
+  button.click();
+  assert.equal(calls, 1);
+  assert.equal(button.hidden, true);
+  ui.dispose();
+  notify(true);
+  assert.equal(button.hidden, true);
+});
+
+test("unsupported display controls stay hidden and programmatic clicks cannot invoke missing methods", () => {
+  const ui = mount();
+  for (const selector of ["#pl-cast", "#pl-fs", "#pl-pip"]) {
+    const button = ui.host.querySelector(selector);
+    assert.equal(button.hidden, true);
+    button.click();
+  }
+  ui.dispose();
+});
+
+function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}) {
+  const create = dom.document.createElement.bind(dom.document);
+  const draws = [], atlases = [], writes = [];
+  let current = true, position = 600;
+  const src = "https://media.example.com/film.mp4";
+  const fakeCanvas = canvas => {
+    canvas.getContext = kind => {
+      assert.equal(kind, "2d");
+      return { drawImage: (...args) => draws.push(args), clearRect() {} };
+    };
+    return canvas;
+  };
+  dom.document.createElement = tag => {
+    if (tag === "video" || tag === "img") throw Error("no extra media");
+    if (tag !== "canvas") return create(tag);
+    const sheet = fakeCanvas(create(tag));
+    atlases.push(sheet);
+    return sheet;
+  };
+  const ui = mount({
+    media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, ...media },
+    context: { live, momentSource: admitted ? { url: src, identity: ["item"], current: () => current } : undefined,
+      canPreviewFrame: () => admitted && current },
+  });
+  const frame = ui.host.querySelector("#pl-frame");
+  if (frame) fakeCanvas(frame);
+  const seek = ui.host.querySelector("#pl-seek");
+  seek.getBoundingClientRect = () => ({ left: 0, width: 3000 });
+  const scrub = (type, clientX) => ui.pointer(type, { target: seek, clientX });
+  Object.defineProperty(ui.video, "currentTime", { get: () => position, set: t => writes.push(t) });
+  const sample = t => { position = t; ui.video.dispatchEvent(new Event("timeupdate")); };
+  try {
+    run({ ui, frame, draws, atlases, writes, sample, scrub, revoke() { current = false; } });
+  } finally { ui.dispose(); dom.document.createElement = create; }
+}
+
+test("a scrub paints only already decoded frames within one fixed sheet and commits one seek on release", () => {
+  withScrubFrames(({ ui, frame, draws, atlases, writes, sample, scrub, revoke }) => {
+    for (const t of [600, 601, 602]) sample(t);
+    assert.equal(draws.length, 1, "one draw in each time bucket");
+    assert.equal(draws[0][0], ui.video);
+    scrub("pointerdown", 607);
+    assert.equal(frame.hidden, false);
+    assert.equal(draws.at(-1)[0], atlases[0]);
+    scrub("pointermove", 2000);
+    assert.equal(frame.hidden, true, "unseen video has only a time preview");
+    assert.match(ui.host.querySelector("#pl-tip").textContent, /33:20/);
+    scrub("pointermove", 598);
+    assert.equal(frame.hidden, true, "do not show a frame from after the preview time");
+    scrub("pointermove", 609);
+    assert.equal(frame.hidden, false);
+    assert.deepEqual(writes, []);
+    scrub("pointerup", 609);
+    scrub("pointerup", 612);
+    assert.deepEqual(writes, [609]);
+    assert.equal(frame.hidden, true);
+    for (let t = 0; t < 3000; t += 5) sample(t);
+    assert.equal(atlases.length, 1);
+    assert.ok(atlases[0].width * atlases[0].height <= 1024 * 1024);
+    assert.ok(draws.filter(([from]) => from === ui.video).length <= 64);
+    scrub("pointermove", 609);
+    assert.equal(frame.hidden, false);
+    revoke();
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.equal(frame.hidden, true);
+    assert.equal(atlases[0].width, 0, "the retired viewer's sheet has been erased");
+    scrub("pointermove", 609);
+    assert.equal(frame.hidden, true);
+  });
+});
+
+test("scrub thumbnails stay off for unavailable, encrypted, external, live or unowned pictures", () => {
+  for (const options of [{ live: true }, { admitted: false }, { media: { mediaKeys: {} } },
+    { media: { currentSrc: "blob:another" } }, { media: { remote: { state: "connected" } } },
+    { media: { webkitKeys: {} } }, { media: { webkitCurrentPlaybackTargetIsWireless: true } }]) {
+    withScrubFrames(({ sample, scrub, draws, frame }) => {
+      sample(600);
+      scrub("pointermove", 605);
+      assert.equal(frame?.hidden ?? true, true);
+      assert.equal(draws.length, 0);
+    }, options);
+  }
+  for (const event of ["encrypted", "waitingforkey", "webkitneedkey", "vortx:profile-changed"]) {
+    withScrubFrames(({ ui, sample, scrub, frame, atlases }) => {
+      sample(600);
+      scrub("pointermove", 605);
+      assert.equal(frame.hidden, false);
+      (event === "vortx:profile-changed" ? window : ui.video).dispatchEvent(new Event(event));
+      sample(660);
+      scrub("pointermove", 660);
+      assert.equal(frame.hidden, true, event);
+      assert.equal(atlases[0].width, 0);
+    });
+  }
+});
+
+test("no frame extraction when the browser requests reduced data, and no thumbnail can trigger a network request", () => {
+  const original = Object.getOwnPropertyDescriptor(navigator, "connection");
+  const fetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = (...args) => { requests.push(args); throw Error(); };
+  try {
+    Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+    withScrubFrames(({ draws, sample, scrub }) => {
+      sample(600);
+      scrub("pointermove", 608);
+      assert.equal(draws.length, 0);
+      navigator.connection.saveData = false;
+      sample(600);
+      scrub("pointermove", 608);
+      assert.equal(draws.length, 2);
+    });
+    assert.deepEqual(requests, []);
+  } finally {
+    globalThis.fetch = fetch;
+    if (original) Object.defineProperty(navigator, "connection", original);
+    else delete navigator.connection;
+  }
+});
+
+test("denied receiver inspection and partial event surfaces leave ordinary web playback usable", () => {
+  Object.defineProperty(FakeVideo.prototype, "remote", { configurable: true, get() { throw new DOMException("Denied", "SecurityError"); } });
+  try {
+    withScrubFrames(({ ui, sample, scrub, draws }) => {
+      sample(600);
+      scrub("pointermove", 602);
+      assert.deepEqual(draws, []);
+      ui.host.querySelector("#pl-play").click();
+      assert.equal(ui.video.paused, true);
+    });
+  } finally { delete FakeVideo.prototype.remote; }
+  withScrubFrames(({ sample, draws }) => {
+    sample(600);
+    assert.deepEqual(draws, []);
+  }, { media: { remote: { state: "disconnected", addEventListener: "unavailable" } } });
+});
+
+test("foreign storage updates preserve a frame while a receiver replacement retires the observed output", () => {
+  const remote = new EventTarget();
+  remote.state = "disconnected";
+  const removed = [];
+  remote.removeEventListener = (name, fn) => {
+    removed.push(name);
+    EventTarget.prototype.removeEventListener.call(remote,name,fn);
+  };
+  withScrubFrames(({ ui, frame, sample, scrub }) => {
+    sample(600);
+    const storage = Object.assign(new Event("storage"), {key:"vortx.web.progress.v1"});
+    window.dispatchEvent(storage);
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, false);
+    ui.video.remote = Object.assign(new EventTarget(), { state:"disconnected" });
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, true);
+  }, { media: { remote } });
+  assert.ok(removed.filter(name => name === "connecting").length >= 2);
+});
+
+test("a horizontal picture swipe previews relative to the press, reverses and commits exactly once", () => {
+  const ui = mount({paused:true,media:{readyState:4,src:"play-1"}});
+  try {
+    ui.stage.getBoundingClientRect=()=>({left:0,width:1000,height:500});
+    const target=ui.host.querySelector("#pl-touch-seek");
+    assert.ok(target);
+    const move=(type,clientX)=>ui.pointer(type,{target,pointerType:"touch",clientX,clientY:200});
+    const writes=[];
+    Object.defineProperty(ui.video,"currentTime",{get:()=>600,set:t=>writes.push(t)});
+    move("pointerdown",500);
+    move("pointermove",700);
+    assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"620");
+    move("pointermove",300);
+    assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"580");
+    assert.equal(ui.controller.gamepadTarget(),null);
+    assert.deepEqual(writes,[]);
+    move("pointerup",300);
+    move("pointerup",300);
+    target.dispatchEvent(new FakeEvent("click",{bubbles:true,detail:1}));
+    assert.equal(ui.video.paused,true);
+    assert.deepEqual(writes,[580]);
+  } finally {ui.dispose();}
+});
+
+test("source, owner, modal, pinch, capture and visibility changes discard a pending picture swipe", () => {
+  let admitted=true;
+  const ui=mount({media:{readyState:4,src:"play-1"},context:{canSeek:()=>admitted}});
+  try {
+    ui.stage.getBoundingClientRect=()=>({left:0,width:1000,height:500});
+    const target=ui.host.querySelector("#pl-touch-seek");
+    assert.ok(target);
+    const move=(type,extra={})=>ui.pointer(type,{target,pointerType:"touch",clientX:400,clientY:200,...extra});
+    for (const cancel of [
+      ()=>move("pointercancel"),
+      ()=>move("lostpointercapture"),
+      ()=>move("pointerdown",{isPrimary:false,pointerId:2}),
+      ()=>{ui.video.src="play-2";},
+      ()=>{admitted=false;},
+      ()=>ui.controller.dismissSurface(),
+      ()=>window.dispatchEvent(new Event("blur")),
+      ()=>ui.video.dispatchEvent(new Event("durationchange")),
+      ()=>ui.host.querySelector("#pl-settings-btn").click(),
+    ]) {
+      admitted=true;
+      ui.video.src="play-1";
+      move("pointerdown");
+      move("pointermove",{clientX:600});
+      assert.equal(pending(450).length,0);
+      assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"620");
+      cancel();
+      move("pointerup",{clientX:600});
+      assert.equal(ui.video.currentTime,600);
+      assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"600");
+    }
+  } finally {ui.dispose();}
+});
+
+test("picture swipes never take a live timeline, vertical drag, speed hold or mouse pointer", () => {
+  for (const live of [false,true]) {
+    const ui=mount({context:{live}});
+    try {
+      ui.stage.getBoundingClientRect=()=>({width:1000,height:500});
+      const target=ui.host.querySelector("#pl-touch-seek");
+      assert.ok(target);
+      assert.equal(target.hidden,live);
+      const move=(type,extra={})=>ui.pointer(type,{target,pointerType:"touch",clientX:400,clientY:200,...extra});
+      move("pointerdown");
+      move("pointermove",{clientY:350});
+      move("pointerup",{clientX:600});
+      move("pointerdown",{pointerType:"mouse"});
+      move("pointermove",{pointerType:"mouse",clientX:600});
+      move("pointerup",{pointerType:"mouse",clientX:600});
+      move("pointerdown");
+      if(!live)fire(450);
+      move("pointermove",{clientX:600});
+      move("pointerup",{clientX:600});
+      assert.equal(ui.video.currentTime,600);
+      assert.equal(ui.video.playbackRate,1);
+    } finally {ui.dispose();}
+  }
+});
+
+function pinchPicture(ui) {
+  const target = ui.host.querySelector("#pl-touch-seek");
+  ui.stage.getBoundingClientRect = () => ({ left: 0, width: 1000, height: 500 });
+  const send = (type, pointerId, clientX) => ui.pointer(type, {
+    pointerType: "touch", target, pointerId, isPrimary: pointerId === 1, clientX, clientY: 200,
+  });
+  return {
+    start() { send("pointerdown", 1, 100); send("pointerdown", 2, 200); },
+    move(x) { send("pointermove", 2, x); },
+    end() { send("pointerup", 2, 200); send("pointerup", 1, 100); },
+    send,
+  };
+}
+
+test("pinching adjusts only the picture continuously, clamps, and starts the next pinch at that zoom", () => {
+  const ui = mount({ media:{ readyState:4, src:"source" } });
+  try {
+    const gesture = pinchPicture(ui);
+    gesture.start();
+    gesture.move(225);
+    assert.equal(ui.video.style.scale, "1.25");
+    assert.equal(ui.pill().textContent, "125%");
+    assert.equal(ui.controller.gamepadTarget(), null);
+    assert.equal(pending(450).length, 0);
+    gesture.move(275);
+    assert.equal(ui.video.style.scale, "1.75");
+    gesture.move(560);
+    assert.equal(ui.video.style.scale, "3");
+    gesture.end();
+    assert.equal(ui.video.style.scale, "3");
+    gesture.start();
+    gesture.move(150);
+    assert.equal(ui.video.style.scale, "1.5");
+    gesture.end();
+    gesture.start();
+    gesture.move(125);
+    gesture.end();
+    assert.ok(!ui.video.style.scale);
+    assert.ok(!ui.stage.style.scale);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.playbackRate, 1);
+    assert.equal(ui.video.volume, 0.5);
+    assert.ok(ui.pill().hidden);
+  } finally { ui.dispose(); }
+});
+
+test("a pinch rolls back on cancellation and never survives owner, media, or aspect replacement", () => {
+  let admitted = true;
+  const ui = mount({ paused:true, media:{ readyState:4, src:"source" }, context:{ canSeek:()=>admitted } });
+  try {
+    const gesture = pinchPicture(ui);
+    for (const cancel of [
+      () => gesture.send("pointercancel", 1, 100),
+      () => gesture.send("lostpointercapture", 2, 300),
+      () => gesture.send("pointerdown", 3, 150),
+      () => window.dispatchEvent(new Event("blur")),
+      () => ui.controller.dismissSurface(),
+      () => { admitted = false; },
+      () => { ui.video.src = "new"; },
+      () => ui.video.dispatchEvent(new Event("loadstart")),
+    ]) {
+      admitted = true;
+      ui.video.src = "source";
+      gesture.start(); gesture.move(300);
+      assert.equal(ui.video.style.scale, "2");
+      cancel(); gesture.end();
+      assert.ok(!ui.video.style.scale);
+    }
+    admitted = true;
+    gesture.start(); gesture.move(300); gesture.end();
+    ui.host.querySelector("#pl-settings-btn").click();
+    ui.host.querySelector('[data-action="player-aspect"]').click();
+    assert.ok(!ui.video.style.scale);
+    ui.controller.dismissSurface();
+    gesture.start(); gesture.move(300); gesture.end();
+    ui.video.dispatchEvent(new Event("emptied"));
+    assert.ok(!ui.video.style.scale);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused,true);
+  } finally { ui.dispose(); }
+});
+
+test("two contacts cannot zoom a live or cast picture or a disabled timeline", () => {
+  for (const options of [{ context:{live:true} }, { media:{remote:{state:"connected"}} }, { context:{canSeek:()=>false} }]) {
+    const ui = mount({ ...options, media:{ readyState:4, src:"source", ...options.media } });
+    try {
+      const gesture = pinchPicture(ui);
+      gesture.start(); gesture.move(350); gesture.end();
+      assert.ok(!ui.video.style.scale);
+      assert.equal(ui.video.currentTime,600);
+    } finally { ui.dispose(); }
+  }
+});
+
+test("the browser keeps its own caption plane at native size, including forced and late tracks", () => {
+  for (const kind of ["captions", "subtitles", "forced"]) {
+    const row = { kind, mode:"showing", default:true };
+    const tracks = Object.assign(new EventTarget(), { 0:row, length:1 });
+    const ui = mount({ media:{ readyState:4, src:"source", textTracks:tracks } });
+    try {
+      const gesture = pinchPicture(ui);
+      gesture.start(); gesture.move(350); gesture.end();
+      assert.ok(!ui.video.style.scale);
+      row.mode = "disabled";
+      tracks.dispatchEvent(new Event("change"));
+      gesture.start(); gesture.move(300); gesture.end();
+      assert.equal(ui.video.style.scale, "2");
+      row.mode = "showing";
+      tracks.dispatchEvent(new Event("change"));
+      assert.ok(!ui.video.style.scale);
+      row.mode = "disabled";
+      gesture.start(); gesture.move(300);
+      assert.equal(ui.video.style.scale, "2");
+      row.mode = "showing";
+      tracks.dispatchEvent(new Event("addtrack"));
+      gesture.end();
+      assert.ok(!ui.video.style.scale);
+    } finally { ui.dispose(); }
+  }
+});
+
+test("keyboard speed cannot interrupt pinch and a connected receiver clears committed zoom", () => {
+  const remote = Object.assign(new EventTarget(), { state:"disconnected" });
+  const ui = mount({ media:{ readyState:4, src:"source", remote } });
+  try {
+    const gesture = pinchPicture(ui);
+    gesture.start(); gesture.move(300);
+    assert.equal(ui.controller.holdKey({key:"h",code:"KeyH"}),false);
+    assert.equal(ui.video.playbackRate,1);
+    gesture.end();
+    assert.equal(ui.video.style.scale,"2");
+    remote.state = "connected";
+    remote.dispatchEvent(new Event("connect"));
+    assert.ok(!ui.video.style.scale);
+  } finally { ui.dispose(); }
 });

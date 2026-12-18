@@ -1046,7 +1046,7 @@ def rendering_contract(provider: str) -> None:
 
     Nothing that plays or claims a fact the shelf cannot vouch for is set: no video, media option, named
     attribute, duration or date. The provider reads no preference and opens no connection. A spotlight item
-    shows the wide image and never the poster, and a poster in rows never the wide image.
+    shows only wide images. Rows keep posters first and fit validated fallback art to its own shape.
     """
     code = scan(provider, keep_literals=False)
     for name in NEVER_SET + NEVER_USED:
@@ -1060,8 +1060,17 @@ def rendering_contract(provider: str) -> None:
     poster = block(code, SECTIONED_ITEM)
     if not mentions(slot, "setImageURL") or not mentions(slot, "wide") or mentions(slot, "poster"):
         raise ValueError("a spotlight item does not take its image from the wide file alone")
-    if not mentions(poster, "setImageURL") or not mentions(poster, "poster") or mentions(poster, "wide"):
-        raise ValueError("a poster in rows does not take its image from the poster alone")
+    for mapping in ("switch item.rowArtwork",
+                    "case let .poster(url): shelf.imageShape = .poster image = url",
+                    "case let .landscape(url): shelf.imageShape = .hdtv image = url",
+                    "case nil: image = nil"):
+        if squeeze(poster).count(mapping) != 1:
+            raise ValueError("sectioned rows must use the validated artwork and its matching shape")
+    for scale in ("screenScale1x", "screenScale2x"):
+        if squeeze(poster).count(f"shelf.setImageURL(url, for: .{scale})") != 1:
+            raise ValueError("each scale uses the selected row image")
+    if "item.wide" in poster or "item.poster" in poster:
+        raise ValueError("an unchecked row image bypassed the artwork decision")
 
 
 def actions_contract(provider: str) -> None:
@@ -1230,6 +1239,26 @@ def _() -> None:
     rejects(rendering_contract, changed(provider, STYLE, STYLE.replace(".details", ".actions")))
     second = "        _ = TVTopShelfCarouselContent(style: .actions, items: [])\n"
     rejects(rendering_contract, changed(provider, LOAD_START, LOAD_START + second))
+
+
+@check("landscape fallback must use row artwork and cannot masquerade as a poster")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(rendering_contract, changed(provider, "shelf.imageShape = .hdtv", "shelf.imageShape = .poster"))
+    rejects(rendering_contract, changed(provider, "switch item.rowArtwork", "switch item.wide"))
+
+
+@check("a swap between poster and landscape shapes is refused")
+def _() -> None:
+    provider = changed(read(PROVIDER), "shelf.imageShape = .poster", "shelf.imageShape = .replacement")
+    provider = changed(provider, "shelf.imageShape = .hdtv", "shelf.imageShape = .poster")
+    rejects(rendering_contract, changed(provider, "shelf.imageShape = .replacement", "shelf.imageShape = .hdtv"))
+
+
+@check("a landscape branch that loses the chosen image is refused")
+def _() -> None:
+    assignment = "shelf.imageShape = .hdtv\n            image = url"
+    rejects(rendering_contract, changed(read(PROVIDER), assignment, assignment.replace("image = url", "image = nil")))
 
 
 @check("a spotlight item that shows a poster, or falls back to one, is refused")
@@ -2785,7 +2814,8 @@ SETTINGS_OBSERVER = ("guard !settingsObserverInstalled else { return } settingsO
                      "{ return } settingsCheckPending = true let check: @Sendable () -> Void = { () -> Void in "
                      "MainActor.assumeIsolated { () -> Void in settingsCheckPending = false forgetStalePinOptIns() "
                      "guard let used = "
-                     "lastSettings, used != currentSettings() else { return } publishCurrent() } } "
+                     "lastSettings, used != currentSettings() || lastComposition?.catalogAccess?.isCurrent == false "
+                     "else { return } publishCurrent() } } "
                      "DispatchQueue.main.async(execute: check) } }")
 GATE_INPUT = "let input = gateInput(profiles: profiles)"
 RECORD_SETTINGS = "lastSettings = ShelfSettings(gate: input, style: requestedLayout)"
@@ -2925,8 +2955,12 @@ def settings_rows_contract(settings: str, catalog: str) -> None:
         raise ValueError("the settings screen does not decide the shelf rows by whether the app ships the extension")
     if len(calls(code, "topShelfBundle")) != 1:
         raise ValueError("the settings screen asks for the extension's bundle more than once")
-    if block(code, APPEARANCE).count("topShelfSettings") != 1 or code.count("topShelfSettings") != 2:
-        raise ValueError("the shelf settings are not shown once, in the Appearance section")
+    search = block(text, "private func settingsSearchPage(")
+    admitted = block(search, "if isSearching, settingsSearch?.admits(destination) == true")
+    shortcut = 'case .topShelf: searchControl { section("Appearance") { topShelfSettings } }'
+    if (block(code, APPEARANCE).count("topShelfSettings") != 1 or code.count("topShelfSettings") != 3
+            or squeeze(admitted).count(shortcut) != 1):
+        raise ValueError("one Appearance row and its admitted search shortcut must share the shelf settings")
     body = block(text, TOP_SHELF_SETTINGS)
     shipped, lite = branches(body)
     if LITERAL.findall(lite) != [LITE_LINE] or mentions(lite, "choiceRow") or mentions(lite, "Binding"):
@@ -2975,10 +3009,10 @@ def settings_observer_contract(writer: str) -> None:
 
     The observer is delivered on the main queue and compares once per burst: the first write of a turn schedules
     one comparison for the next turn of the main queue, and every other write until then adds nothing. It compares
-    the whole gate input and the requested layout with what the last publication recorded, before that publication
-    decided anything, and publishes only on a difference. A write a publication makes itself, such as the one store
-    of a derived Hide, is therefore compared after that publication recorded what it used, and cannot publish
-    again, nested inside it or after it.
+    the whole gate input and the requested layout with what the last publication recorded. A previously used
+    catalog whose access has been revoked also needs a fresh publication. A write a publication makes itself,
+    such as the one store of a derived Hide, is compared after that publication recorded what it used and
+    cannot publish again, nested inside it or after it.
     """
     code = scan(writer, keep_literals=False)
     if not main_actor_function(code, "installSettingsObserver"):
@@ -3101,6 +3135,10 @@ def _() -> None:
     rejects(settings_rows_contract, changed(settings, 'choice == "1", profileID: profiles.activeID)',
                                             'choice == "1", profileID: pinProfile)'), catalog)
     rejects(settings_rows_contract, changed(settings, "            " + PIN_BRANCH + "\n", "            if true {\n"), catalog)
+    rejects(settings_rows_contract, changed(settings, 'searchControl { section("Appearance") { topShelfSettings } }',
+                                              'EmptyView()'), catalog)
+    rejects(settings_rows_contract, changed(settings, "if isSearching, settingsSearch?.admits(destination) == true",
+                                              "if isSearching"), catalog)
     rejects(settings_rows_contract, changed(settings, "            topShelfSettings\n",
                                             "            topShelfSettings\n"
                                             "                .onChange(of: topShelfStyle) { TopShelfSnapshotWriter.publishCurrent() }\n"),
@@ -3127,8 +3165,8 @@ def _() -> None:
 @check("an observer that republishes on every write, off the delivery turn, or against a partial record is refused")
 def _() -> None:
     writer = read(WRITER)
-    rejects(settings_observer_contract, changed(writer, "                    guard let used = lastSettings, used != "
-                                                        "currentSettings() else { return }\n", ""))
+    rejects(settings_observer_contract, changed(writer, "used != currentSettings() || ", ""))
+    rejects(settings_observer_contract, changed(writer, " || lastComposition?.catalogAccess?.isCurrent == false", ""))
     rejects(settings_observer_contract, changed(writer, "                DispatchQueue.main.async(execute: check)\n",
                                                 "                check()\n"))
     rejects(settings_observer_contract, changed(writer, "                guard !settingsCheckPending else { return }\n", ""))
@@ -3215,7 +3253,7 @@ KIDS_BODY = ("let snapshot = TopShelfSnapshotWriter.publicationSnapshot(core: co
              "item.type == target.type && item.id == target.id } return (loaded: true, contains: contains)")
 LINK_COVER_ARM = "case .deepLink(let target, let action):"
 LINK_COVER = ("NavigationStack { DetailView(type: target.type, id: target.id, "
-              "initialResumeSeconds: target.startSeconds.map(Double.init), linkEpisode: target.episode, "
+              "initialResumeSeconds: target.startSeconds.map(Double.init), initialResumeFromLink: true, linkEpisode: target.episode, "
               "shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action)) }")
 QUEUE_COVER_ARM = "case .queueDetail(let route):"
 CLAIM_HELPER_BODY = ("guard action == .trailer else { return nil } let claim: @MainActor () -> Bool = { () -> Bool in "
@@ -3454,7 +3492,7 @@ def _() -> None:
             sources)
     rejects(link_claim_contract, root, router, changed(detail, "        return fencedMeta?.id\n", "        return id\n"),
             sources)
-    for old in ("initialResumeSeconds: target.startSeconds.map(Double.init),\n", "linkEpisode: target.episode,\n"):
+    for old in ("initialResumeSeconds: target.startSeconds.map(Double.init),\n", "initialResumeFromLink: true,\n", "linkEpisode: target.episode,\n"):
         rejects(link_claim_contract, changed(root, old, ""), router, detail, sources)
     rejects(link_claim_contract, root, changed(router, "    var startSeconds: Int? = nil\n", ""), detail, sources)
     rejects(link_claim_contract, root, router, detail, {**sources, "app/SourcesTV/HomeView.swift": read(HOME)
@@ -4092,7 +4130,8 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
             "source: profile.discovery?.continueWatchingSource,", "window: profile.discovery?.continueWatchingWindow)",
             "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
             "parts.profileID == profile.id", "parts.continueWatchingIsLocal",
-            "!parts.gate.isClosed", "parts.gate == currentGate()", "return target")
+            "!parts.gate.isClosed", "parts.gate == currentGate()", "parts.catalogAccess?.isCurrent != false",
+            "return target")
     ordered(writer, "func retainDuringLocalSync(", "core.hasUnappliedTopShelfProfile ? nil : previousLocalTarget()",
             "deferTopShelfRefresh(profileID: profile.id, matching: target", "guard syncRefresh == token",
             "publishCurrent()", "guard !core.hasUnappliedTopShelfProfile",
@@ -4120,8 +4159,17 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
         ordered(bridge, "func " + entry + "(", "defer { protectTopShelfAfterMerge(", "try refreshNativeProfiles()")
     ordered(writer, PUBLISH_CURRENT, "guard snapshot.intent.isCurrent()", "guard !CoreBridge.shared.hasUnappliedTopShelfProfile",
             "selectedIntent = snapshot.intent")
-    ordered(writer, OWNS_COMPOSITION, "selectedIntent?.isCurrent() == true", "!CoreBridge.shared.hasUnappliedTopShelfProfile")
-    ordered(writer, COMPOSE_PARTS, "guard !CoreBridge.shared.hasUnappliedTopShelfProfile", "queueFreshPublication()",
+    ordered(bridge, "func scheduleNativeLegacyBoard(", "self.shelfCatalogBoard = nil", "self.boardRows = sample.rows",
+            'field: "board"', 'field: "ctx"', 'field: "addon_management"', "self.shelfCatalogBoard = sample.shelf")
+    ordered(bridge, "func prepareNativeLegacyBoard(", 'receipt.values["board"]',
+            "NativeShelfCatalogBoard(receipt: receipt, board: board)")
+    ordered(writer, COMPOSE_ROWS, "CatalogAccess()", "recommendedCandidates(gate:",
+            "catalogAccess: picked.source == .catalogs ? catalogAccess : nil", "lastComposition = parts")
+    ordered(writer, OWNS_WIDE, "lastWideSlots == slots", "lastComposition?.catalogAccess?.isCurrent != false")
+    ordered(writer, OWNS_COMPOSITION, "selectedIntent?.isCurrent() == true", "!CoreBridge.shared.hasUnappliedTopShelfProfile",
+            "parts.catalogAccess?.isCurrent != false")
+    ordered(writer, COMPOSE_PARTS, "guard !CoreBridge.shared.hasUnappliedTopShelfProfile",
+            "parts.catalogAccess?.isCurrent != false", "queueFreshPublication()",
             "return", "publish(composed.content")
     ordered(writer, "func queueFreshPublication(", "syncRefresh = token", "DispatchQueue.main.async",
             "guard syncRefresh == token", "syncRefresh = nil", "publishCurrent()")
@@ -4148,6 +4196,10 @@ def _() -> None:
                   "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
                   "guard lastAttemptResult != nil", "lastAttemptResult = result"):
         rejects(sync_refresh_contract, changed(writer, guard, "true"), bridge, facade)
+    rejects(sync_refresh_contract, writer, changed(bridge, "self.shelfCatalogBoard = nil", ""), facade)
+    rejects(sync_refresh_contract, writer, changed(bridge, "self.shelfCatalogBoard = sample.shelf", ""), facade)
+    rejects(sync_refresh_contract, changed(writer, "picked.source == .catalogs ? catalogAccess : nil", "nil"), bridge, facade)
+    rejects(sync_refresh_contract, changed(writer, "lastComposition?.catalogAccess?.isCurrent != false", "true"), bridge, facade)
     rejects(sync_refresh_contract, writer, changed(bridge, "facade.didApplyShelfProjection(shelfProjection)", ""), facade)
     rejects(sync_refresh_contract, writer, bridge, changed(facade, "revision == pendingShelfProjection", "true"))
     rejects(sync_refresh_contract, writer, bridge, changed(facade, "pendingSyncMerges == 0, pendingShelfProjection == nil", "true"))

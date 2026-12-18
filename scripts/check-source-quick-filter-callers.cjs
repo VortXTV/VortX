@@ -21,8 +21,9 @@ function has(text, tokens, message) { for (const token of tokens) need(text.incl
 function contract(s) {
   const rebuild = between(s.model, 'private func rebuild()', 'func sourceIndexLifecycleDidClose(');
   has(rebuild, ['let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,',
-    'reportedTags: StreamRanking.flavorTags', 'searchLabel: StreamRanking.qualityLabel', 'quickFilterSession.index : .empty',
-    'let quickFilterSearchTyped = quickFilterSession.selection.search.isActive',
+    'let includeReportedTags = retainsQuickFilters && quickFilterSession.selection.requiresReportedTags',
+    'includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags', 'searchLabel: StreamRanking.qualityLabel', 'quickFilterSession.index : .empty',
+    'let quickFilterSearchTyped = retainsQuickFilters && quickFilterSession.selection.search.isActive',
     'if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }',
     'publicationOwner.installQuickFilterIndex(quickFilterIndex)', 'publicationOwner.publishedGroups = ranked', 'publicationOwner.publishedBest = rankedBest'], 'real ranked/display split');
   need(rebuild.indexOf('let quickFilterIndex =') < rebuild.indexOf('await MainActor.run'), 'tag parsing stays detached');
@@ -49,6 +50,13 @@ function contract(s) {
     'quickFilterIdentity != identity || quickFilterProfileID != profileID',
     'quickFilterSession.displayed(', 'scopeIsCurrent: publishedIdentity == outputIdentity(for: context) && quickFilterIdentity == publishedIdentity',
     'cacheIsCurrent: quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true'], 'actual shared display lifecycle and cache-only gate');
+  has(display, ['guard preparingQuickFilters, !quickFilterSession.awaitingRefresh else {', 'quickFilterWork = Task.detached(priority: .userInitiated)',
+    'input.prepared(for: selection, reportedTags: StreamRanking.flavorTags)', 'guard !Task.isCancelled, input.matches(quickFilterSession.index)',
+    'quickFilterProfileID == ProfileStore.shared.activeID', 'capture == quickFilterCacheCapture, capture == snapshot?.capture else {',
+    'quickFilterSession.install(prepared, resetSelection: false,'], 'first chip/search uses one detached, owner-bound scan with current cache proof');
+  need((s.ios.match(/preparingQuickFilters: sourceList.preparingQuickFilters/g) || []).length === 3, 'three phone loading states');
+  has(s.ios, ['if preparingQuickFilters {', 'lhs.preparingQuickFilters == rhs.preparingQuickFilters'], 'phone loading visibility');
+  has(s.tv, ['if sourceList.preparingQuickFilters {'], 'TV loading visibility');
   // Remember filters: the display region persists only through SourceQuickFilterMemory, writes on a viewer's
   // choice, and restores only when the scope resets (new title, profile or account), never mid-title.
   has(selection, ['SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID)'], 'remembered chips follow the viewer choice');
@@ -78,8 +86,18 @@ function contract(s) {
       'Remember filters row on every Apple settings screen');
   }
   need(!/NativeAccepted|nativeAccepted|registryGeneration|quickFilterOwner/.test(display + rebuild), 'optional facets cannot add a native registry availability gate');
+  has(between(s.model, 'func beginRefresh()', 'private func resetSettlementDeadline('),
+    ['quickFilterWork?.cancel()', 'quickFilterSession.beginRefresh()'], 'same-title refresh retires displayed results');
   const retired = s.model.slice(s.model.indexOf('func sourceIndexLifecycleDidClose('));
-  has(retired, ['quickFilterSession.invalidate()', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
+  has(retired, ['retireQuickFilters()'], 'index closure retires the filter scan');
+  const deadlineOwner = s.model.includes('private func pageIdentity(') ? 'pageIdentity' : 'outputIdentity';
+  has(between(s.model, 'if identityChanged {', 'resetSettlementDeadline(for: ' + deadlineOwner + '(for: next))'),
+    ['retireQuickFilters()'], 'title change retires the filter scan');
+  const cleanup = between(display, 'deinit {', '}');
+  has(cleanup, ['quickFilterWork?.cancel()'], 'dismissal cancels the filter scan');
+  if (display.includes('private var waitingExpiryTask:'))
+    has(cleanup, ['waitingExpiryTask?.cancel()'], 'dismissal cancels the pending expiry');
+  has(display, ['quickFilterSession.invalidate()', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
     'quickFilterCacheCapture = nil'], 'retired source projection cannot be repopulated by a late cache event');
   const cache = between(s.model, 'Publishers.CombineLatest(debridCache.$cachedHashes', '        var events:');
   has(cache, ['debridCache.$cachedUsenetURLs', '.removeDuplicates', '.receive(on: DispatchQueue.main)',
@@ -87,8 +105,8 @@ function contract(s) {
   need(!/trigger\.send|\.refresh\(/.test(cache), 'cache facts do not trigger providers');
   const receipt = between(s.cache, 'var confirmedCacheSnapshot:', '    /// Collect the RAW-torrent');
   has(receipt, ['CredentialScopeRegistry.shared.capture()', 'CredentialScopeRegistry.shared.isCurrent(capture)',
-    'lastQueriedCapture == capture ? cachedHashes : []',
-    'lastUsenetQueriedCapture == capture ? cachedUsenetURLs : []'], 'actual cache-owner receipt');
+    'lastQueriedCapture == capture && lastTorrentAccess.isCurrent ? cachedHashes : []',
+    'lastUsenetQueriedCapture == capture && lastUsenetAccess.isCurrent ? cachedUsenetURLs : []'], 'actual cache-owner receipt');
   const producer = between(s.cache, 'final class DebridCacheAwareness:', '// MARK: - Browsable cloud library');
   has(producer, ['self.cacheGeneration == generation', 'self.usenetGeneration == generation',
     'CredentialScopeRegistry.shared.isCurrent(capture)', 'self.lastQueriedCapture = capture',
@@ -146,7 +164,9 @@ function contract(s) {
   has(s.tvSearch, ['next.search = SourceSearch.Query(text)', 'next.search = .empty',
     'let change: @MainActor (SourceQuickFilterPolicy.Selection) -> Void', 'Search sources'], 'TV search field is a list filter');
   const tags = between(s.ranking, 'static func flavorTags(', '    /// The parsed file size');
-  has(tags, ['let t = qualityText(s)', 'tags.append("DV")', 'tags.append("HDR10+")',
+  has(s.ranking, ['static func hdrTag(_ text: String) -> String?', 'let text = positiveRangeEvidence(text)',
+    'if boundedMatch(text, #"hdr10(?:\\+|plus|p)"#) { return "HDR10+" }'], 'HDR evidence is bounded');
+  has(tags, ['let t = qualityText(s)', 'tags.append("DV")', 'if let hdr = hdrTag(t) { tags.append(hdr) }',
     'tags.append("HEVC")', 'tags.append("H.264")', 'tags.append("AV1")'], 'actual provider-text tag origin');
   for (const target of ['VortXiOSNative', 'VortXMac', 'VortXTV', 'VortXTVLite']) {
     const start = s.project.indexOf('  ' + target + ':\n');
@@ -160,6 +180,15 @@ function contract(s) {
 contract(sources);
 const mutations = [
   ['model', 'reportedTags: StreamRanking.flavorTags', 'reportedTags: { _ in [] }'],
+  ['model', 'quickFilterSession.beginRefresh()', ''],
+  ['model', 'deinit {', 'func deferredCleanup() {'],
+  ['model', 'resetSettlementDeadline(for:', 'ignoreDeadline(for:'],
+  ['model', 'includeReportedTags: includeReportedTags,', 'includeReportedTags: true,'],
+  ['model', 'retainsQuickFilters && quickFilterSession.selection.requiresReportedTags', 'true'],
+  ['model', 'guard !Task.isCancelled, input.matches(quickFilterSession.index)', 'guard true'],
+  ['model', 'capture == quickFilterCacheCapture, capture == snapshot?.capture', 'true'],
+  ['ios', 'preparingQuickFilters: sourceList.preparingQuickFilters', 'preparingQuickFilters: false'],
+  ['tv', 'if sourceList.preparingQuickFilters {', 'if false {'],
   ['model', 'publicationOwner.installQuickFilterIndex(quickFilterIndex)', ''],
   ['model', 'guard let publicationOwner = owner else { return }', 'let publicationOwner = owner!'],
   ['model', 'guard gen == publicationOwner.generation, let core = publicationOwner.core,', 'guard let core = publicationOwner.core,'],
@@ -173,8 +202,8 @@ const mutations = [
   ['model', 'quickFilterSession.invalidate()', ''],
   ['model', 'quickFilterSession.displayed(', 'quickFilterOwner.map { _ in [] } ?? quickFilterSession.displayed('],
   ['model', 'previous: previousQuickFilterIndex', 'previous: nil'],
-  ['cache', 'lastQueriedCapture == capture ? cachedHashes : []', 'cachedHashes'],
-  ['cache', 'lastUsenetQueriedCapture == capture ? cachedUsenetURLs : []', 'cachedUsenetURLs'],
+  ['cache', 'lastQueriedCapture == capture && lastTorrentAccess.isCurrent ? cachedHashes : []', 'cachedHashes'],
+  ['cache', 'lastUsenetQueriedCapture == capture && lastUsenetAccess.isCurrent ? cachedUsenetURLs : []', 'cachedUsenetURLs'],
   ['policy', 'row.cacheHash.map(cachedHashes.contains) == true', 'true'],
   ['policy', 'row.cacheURLs.contains(where: cachedUsenetURLs.contains)', 'false'],
   ['policy', 'if ranges.isEmpty { ranges.insert(.unknown) }', ''],

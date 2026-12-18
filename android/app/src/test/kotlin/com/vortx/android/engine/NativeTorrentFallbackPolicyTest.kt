@@ -9,8 +9,8 @@ class NativeTorrentFallbackPolicyTest {
         assertNull(nativeTorrentFallbackFileIndex(fileIdx = null, isEpisode = true))
     }
 
-    @Test fun hashOnlyMovieKeepsExistingFileZeroFallback() {
-        assertEquals(0, nativeTorrentFallbackFileIndex(fileIdx = null, isEpisode = false))
+    @Test fun hashOnlyMovieRequiresAFileProof() {
+        assertNull(nativeTorrentFallbackFileIndex(fileIdx = null, isEpisode = false))
     }
 
     @Test fun explicitEpisodeAndMovieSelectorsArePreserved() {

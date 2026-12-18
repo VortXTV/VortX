@@ -1,10 +1,9 @@
 import SwiftUI
-import Combine
 
 /// Pre-download quality / language / size picker (#30 follow-up). Before a download starts, the user sees
 /// the SAME ranked candidate sources the play path would choose from - each with its resolution, advertised
 /// audio language(s), and estimated file size - and taps the exact one to save. Tapping a source starts its
-/// download with AUTOMATIC fallback to the next-best source if the chosen one cannot be downloaded.
+/// download only. A different source requires a new tap.
 ///
 /// iOS + macOS only (this file lives in SourcesiOS); Apple TV uses its own detail-page "Download best" path.
 /// Self-contained: it takes a `DownloadPickerRequest` (the same ranking inputs the manual download path
@@ -22,10 +21,12 @@ import Combine
 struct DownloadQualityPickerView: View {
     let request: DownloadPickerRequest
     @Environment(\.dismiss) private var dismiss
+    @State private var selection: CoreStream?
+    @State private var startFailed = false
 
     /// The ranked candidate sources, best-first + de-duplicated by playable URL, computed EXACTLY as the
     /// play path's `StreamRanking.best` picks its winner (score + continuity + pin), so row 0 is the source
-    /// "Download best" would pick and the list order is the fallback order.
+    /// "Download best" would pick.
     private var candidates: [CoreStream] {
         StreamRanking.rankedCandidates(request.groups, continuity: request.continuity,
                                        pin: request.pin, debridCachedHashes: request.providers.hashes)
@@ -45,16 +46,31 @@ struct DownloadQualityPickerView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                        ForEach(Array(candidates.enumerated()), id: \.element.id) { index, stream in
+                        ForEach(Array(candidates.enumerated()), id: \.offset) { index, stream in
                             sourceRow(stream, isRecommended: index == 0)
                         }
                         footnote
                     }
+                    .disabled(selection != nil)
                     .padding(Theme.Space.md)
                 }
             }
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        .task(id: selection) {
+            guard let chosen = selection else { return }
+            let started = await DownloadPickCoordinator.startDownload(
+                chosen: chosen, providers: request.providers,
+                meta: request.meta, episode: request.episode, owner: request.owner)
+            guard !Task.isCancelled else { return }
+            selection = nil
+            if started { dismiss() } else { startFailed = true }
+        }
+        .alert("Couldn't start this download", isPresented: $startFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Check Downloads for an existing transfer or choose another source here.")
+        }
     }
 
     // MARK: Header
@@ -71,6 +87,7 @@ struct DownloadQualityPickerView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: Theme.Space.md)
+            if selection != nil { ProgressView() }
             Button("Done") { dismiss() }
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.accent)
@@ -82,14 +99,11 @@ struct DownloadQualityPickerView: View {
     // MARK: Source row
 
     /// One tappable candidate: source name, its quality tags, and a meta line with the advertised audio
-    /// language(s) and the estimated file size. Tapping it starts THAT download and arms the ranked tail as
-    /// automatic next-best swaps, then dismisses. The first (best) row is badged "Recommended".
+    /// language(s) and the estimated file size. The first (best) row is badged "Recommended".
     private func sourceRow(_ stream: CoreStream, isRecommended: Bool) -> some View {
         Button {
-            DownloadPickCoordinator.shared.startDownload(chosen: stream, rankedCandidates: candidates,
-                                                         providers: request.providers,
-                                                         meta: request.meta, episode: request.episode, owner: request.owner)
-            dismiss()
+            guard selection == nil else { return }
+            selection = stream
         } label: {
             HStack(alignment: .top, spacing: Theme.Space.md) {
                 Image(systemName: "arrow.down.circle")
@@ -134,7 +148,7 @@ struct DownloadQualityPickerView: View {
             .foregroundStyle(Theme.Palette.onAccent)
             .padding(.horizontal, Theme.Space.xs)
             .padding(.vertical, 2)
-            .background(Capsule(style: .continuous).fill(Theme.Palette.accent))
+            .vortxGlassControl(in: Capsule(style: .continuous), active: true)
     }
 
     /// The audio-language + estimated-size line. Languages are the codes the source text advertises (via the
@@ -171,7 +185,7 @@ struct DownloadQualityPickerView: View {
     }
 
     private var footnote: some View {
-        Text("If a source can't be downloaded, VortX automatically tries the next best one.")
+        Text("Only the source you choose will download. You can pick another if it fails.")
             .font(Theme.Typography.label)
             .foregroundStyle(Theme.Palette.textTertiary)
             .padding(.top, Theme.Space.xs)
@@ -223,163 +237,44 @@ extension View {
     }
 }
 
-/// Drives a picked download's start + its automatic next-best fallback chain. Persistent (@MainActor
-/// singleton) because the fallback must outlive the ephemeral picker sheet: the chosen source's byte
-/// transfer can fail long after the sheet is dismissed, and the swap to the next-best source has to happen
-/// then. It reuses the proven pattern from `BatchDownloadCoordinator` (observe `DownloadStore`, swap once
-/// per failure, queue-before-cancel) but generalized to a single title's ranked candidate chain.
-///
-/// LAYERING: resolution (`DebridCoordinator` + `prepareTorrentStream`) and orchestration stay OUT of
-/// `DownloadManager` (which is transfer-only and shared with tvOS, where `prepareTorrentStream` does not
-/// exist); this coordinator lives in SourcesiOS beside the picker, exactly where those helpers are visible.
+/// The user picked one source, even if it was also recommended. Never give this
+/// path another ranked row or keep an observer that can replace a failed transfer.
 @MainActor
-final class DownloadPickCoordinator: ObservableObject {
-    static let shared = DownloadPickCoordinator()
-
-    /// The remaining ranked fallbacks for an in-flight download, keyed by its record id, plus the context to
-    /// re-queue one. Present only while a chain has untried alternates; consumed as it drains.
-    private struct Chain {
-        let remaining: [CoreStream]
-        let providers: DebridProviderSnapshot
-        let meta: PlaybackMeta
-        let episode: DebridEpisode?
-        let owner: NativeDownloadOwner
-        let requiresNativeOwner: Bool
-    }
-    private var chains: [UUID: Chain] = [:]
-    private var observer: AnyCancellable?
-
-    private init() {
-        // Watch the store for a tracked download flipping to `.failed` (the byte transfer failing, which can
-        // happen well after the picker is gone) so the swap can fire independently. Cheap: a no-op whenever no
-        // chain is armed. Same main-actor hop idiom the batch coordinator uses.
-        observer = DownloadStore.shared.$records
-            .sink { [weak self] _ in Task { @MainActor in self?.handleFailures() } }
-    }
-
-    // MARK: Public API
-
-    /// Start downloading `chosen`, arming the ranked tail (the candidates AFTER the chosen one, best-first) as
-    /// automatic next-best swaps if the transfer fails. `rankedCandidates` is the full best-first list from
-    /// the picker; the chosen source is filtered out of the fallback tail by playable URL so it is never
-    /// retried against itself. `owner` is the account owner the candidates were listed for; once another
-    /// owner took the device the tap starts nothing.
-    func startDownload(chosen: CoreStream, rankedCandidates: [CoreStream],
-                       providers: DebridProviderSnapshot,
-                       meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner) {
-        guard owner.ownsDevice else { return }
-        guard chosen.mediaServerPlaybackURL == nil else { return }
-        let fallbacks = rankedCandidates.filter { $0.mediaServerPlaybackURL == nil && !sameSource($0, chosen) }
-        Task { @MainActor [weak self] in
-            await self?.launch([chosen] + fallbacks, providers: providers, meta: meta, episode: episode, replacing: nil, owner: owner)
+enum DownloadPickCoordinator {
+    static func startDownload(chosen: CoreStream, providers: DebridProviderSnapshot,
+                              meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner) async -> Bool {
+        func current() -> Bool {
+            !Task.isCancelled && owner.allows(chosen) && !DownloadStore.shared.hasDownload(videoId: meta.videoId)
         }
-    }
-
-    private func sameSource(_ lhs: CoreStream, _ rhs: CoreStream) -> Bool {
-        if let left = lhs.url, let right = rhs.url { return left == right }
-        if let left = lhs.infoHash, let right = rhs.infoHash {
-            return left.caseInsensitiveCompare(right) == .orderedSame && lhs.fileIdx == rhs.fileIdx
+        guard current() else { return false }
+        let isEpisode = episode != nil || EpisodePlaybackIdentity.isEpisodicContext(
+            type: meta.type, season: meta.season, episode: meta.episode, videoID: meta.videoId
+        )
+        let evidence = providers.evidence(for: chosen)
+        let ref: DebridPlaybackRef?
+        if isEpisode, chosen.url == nil, episode == nil {
+            ref = nil
+        } else {
+            ref = await DebridCoordinator.shared.resolvedPlaybackRef(
+                for: chosen, episode: episode, providerEvidence: evidence, permitsProviderCreate: true)
         }
-        if let left = lhs.nzbUrl, let right = rhs.nzbUrl { return left == right }
-        return false
-    }
-
-    // MARK: Launch + fallback
-
-    /// Launch the head of `candidates`; register the tail as automatic next-best swaps. `replacing`, when set,
-    /// is a `.failed` record to drop AFTER a live replacement is queued (queue-before-cancel, so an app kill in
-    /// the window leaves the failed row to retry from rather than orphaning the title). Fully fail-soft: an
-    /// unplayable head, a synchronous refusal (an HLS source a device can't save, a storage shortfall), or a
-    /// later byte-transfer failure all advance to the next candidate; if nothing can be queued the original
-    /// `.failed` row (if any) stands as the honest outcome.
-    private func launch(_ candidates: [CoreStream], providers: DebridProviderSnapshot, meta: PlaybackMeta,
-                        episode: DebridEpisode?, replacing failedID: UUID?, owner: NativeDownloadOwner,
-                        requiresNativeOwner: Bool = false) async {
-        var queue = candidates
-        var nativeOrigin = requiresNativeOwner
-        while let head = queue.first {
-            queue.removeFirst()
-            guard (!nativeOrigin || owner.isCurrent), owner.allows(head) else { return }
-            // Resolve a cached-debrid direct link when possible; a raw torrent must have its loopback stream
-            // /created first, exactly as the manual + batch download paths do (#21).
-            let isEpisode = episode != nil || EpisodePlaybackIdentity.isEpisodicContext(
-                type: meta.type, season: meta.season, episode: meta.episode,
-                videoID: meta.videoId
-            )
-            let evidence = providers.evidence(for: head)
-            let ref: DebridPlaybackRef?
-            if isEpisode, head.url == nil, episode == nil {
-                ref = nil
-            } else {
-                ref = await DebridCoordinator.shared.resolvedPlaybackRef(
-                    for: head, episode: episode, providerEvidence: evidence,
-                    permitsProviderCreate: failedID == nil && queue.count == candidates.count - 1)
-            }
-            guard ref != nil || evidence == nil else { continue }
-            nativeOrigin = nativeOrigin || ref?.nativeUsenetLease != nil
-            guard (!nativeOrigin || owner.isCurrent), owner.allows(head) else { ref?.nativeUsenetLease?.close(); return }
-            let resolved = ref?.url
-            guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
-                isUsenet: head.isUsenet, resolvedURL: resolved,
-                fallbackURL: head.playableURL(isEpisode: isEpisode)
-            ) else { continue }
-            if resolved == nil, head.isTorrent { _ = prepareTorrentStream(head) }
-            let record = await DownloadManager.shared.download(stream: head, meta: meta, resolvedURL: url,
-                                                         sourceName: head.name,
-                                                         qualityText: StreamRanking.signature(head),
-                                                         nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,
-                                                         requiresNativeOwner: nativeOrigin, replacingDownloadID: failedID)
-            guard !nativeOrigin || owner.isCurrent else { return }
-            // download() can refuse synchronously (an HLS source on a device that can't save HLS, or a storage
-            // shortfall): that record is born `.failed`. Discard it and try the next candidate. A request whose
-            // account no longer owns the device gets a failed row that was never saved, and stops here.
-            if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed {
-                guard owner.allows(head) else { return }
-                DownloadManager.shared.cancel(id: record.id)
-                continue
-            }
-            // A live replacement is queued: NOW drop the prior failed original and note the swap on the new row.
-            if let failedID {
-                DownloadManager.shared.cancel(id: failedID)
-                DownloadStore.shared.update(id: record.id) {
-                    $0.retryNote = String(localized: "Switched to next-best source (previous source failed)")
-                }
-            }
-            // Arm whatever ranked candidates remain as this download's automatic next-best swaps.
-            if !queue.isEmpty {
-                chains[record.id] = Chain(remaining: queue, providers: providers, meta: meta, episode: episode, owner: owner,
-                                         requiresNativeOwner: nativeOrigin)
-            }
-            return
+        guard ref != nil || evidence == nil else { return false }
+        guard current(), let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
+            isUsenet: chosen.isUsenet, resolvedURL: ref?.url,
+            fallbackURL: chosen.playableURL(isEpisode: isEpisode)
+        ) else {
+            ref?.nativeUsenetLease?.close()
+            return false
         }
-        // Nothing in the list could be queued. A prior `.failed` row (`failedID`) is left in place as the
-        // honest failure, never cancelled, so the user sees it rather than a vanished download.
-    }
-
-    /// React to store changes for the downloads we armed a chain for: a tracked record that flipped to
-    /// `.failed` gets ONE swap to its next-best source; one that completed drops its chain. Cheap - a no-op
-    /// unless a chain is armed - and each chain fires at most once per record (consumed before swapping), so a
-    /// still-failing series of alternates drains the chain and stops rather than looping.
-    private func handleFailures() {
-        guard !chains.isEmpty else { return }
-        let records = DownloadStore.shared.records
-        for (id, chain) in chains {
-            guard let record = records.first(where: { $0.id == id }) else { chains[id] = nil; continue }
-            switch record.state {
-            case .failed:
-                chains[id] = nil   // consume BEFORE swapping so a still-failing alternate can never re-arm
-                let remaining = chain.remaining, meta = chain.meta, episode = chain.episode
-                Task { @MainActor [weak self] in
-                    // An owner-retired native row must stay visible; no automatic successor-profile retry.
-                    guard !chain.requiresNativeOwner || chain.owner.isCurrent else { return }
-                    await self?.launch(remaining, providers: chain.providers, meta: meta, episode: episode, replacing: id, owner: chain.owner,
-                                       requiresNativeOwner: chain.requiresNativeOwner)
-                }
-            case .completed:
-                chains[id] = nil   // succeeded: the armed swaps are no longer needed
-            default:
-                break
-            }
+        if ref == nil, chosen.isTorrent, StremioServer.isCustom,
+           !NativeDownloadOwner.isLocalPeer(url.absoluteString, isTorrent: true) {
+            _ = prepareTorrentStream(chosen)
         }
+        let record = await DownloadManager.shared.download(
+            stream: chosen, meta: meta, resolvedURL: url, sourceName: chosen.name,
+            qualityText: StreamRanking.signature(chosen), nativeUsenetLease: ref?.nativeUsenetLease,
+            nativeOwner: owner, requiresNativeOwner: ref?.nativeUsenetLease != nil)
+        guard record.state != .failed, let saved = DownloadStore.shared.record(id: record.id) else { return false }
+        return saved.state != .failed && saved.matchesPlayback(meta)
     }
 }

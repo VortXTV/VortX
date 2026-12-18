@@ -29,13 +29,13 @@ func hasAccessibleCompactDiscover(_ block: String) -> Bool {
         && block.contains("Label(\"Discover\", systemImage: \"safari\")")
         && block.contains(".labelStyle(.iconOnly)")
         && block.contains(".frame(width: 44, height: 44)")
-        && block.contains(".vortxGlassControl(in: Circle(), shadow: .disc)")
+        && block.contains(".vortxNavigationDisc()")
         && block.contains(".accessibilityLabel(\"Discover\")")
         && block.contains(".accessibilityHint(\"Browse genres and catalogs\")")
 }
 expect(hasAccessibleCompactDiscover(discoverToolbar),
        "compact Discover uses an accessible fixed-size icon instead of wrapping its name vertically")
-for removed in [".labelStyle(.iconOnly)", ".frame(width: 44, height: 44)",
+for removed in [".vortxNavigationDisc()", ".labelStyle(.iconOnly)", ".frame(width: 44, height: 44)",
                 ".accessibilityLabel(\"Discover\")", "Button(action: onBrowse)"] {
     expect(!hasAccessibleCompactDiscover(discoverToolbar.replacingOccurrences(of: removed, with: "")),
            "compact Discover contract rejects removal of " + removed)
@@ -61,7 +61,7 @@ expect(sourceText.contains("if !usesPhoneToolbar {") && !sourceText.contains("if
        "all iPhone tabs use the toolbar instead of a separate action row")
 let action = lobby.components(separatedBy: "struct WatchPartyBrowseButton: View {").last?
     .components(separatedBy: "struct WatchPartyBrowseStatus: View {").first ?? ""
-expect(action.contains("if lobby.eligible, let activation") && action.contains("person.2.fill")
+expect(action.contains(".vortxNavigationDisc()") && action.contains("if lobby.eligible, let activation") && action.contains("person.2.fill")
     && action.contains(".frame(width: 44, height: 44)") && action.contains(".accessibilityLabel(\"Watch Party\")"),
     "the people icon has a 44 point target and spoken label")
 expect(sourceText.contains("WatchPartyEntry(activation: partyActivation)")
@@ -77,12 +77,21 @@ expect(sourceText.contains("UIDevice.current.userInterfaceIdiom == .phone")
        && sourceText.contains("UIDevice.current.userInterfaceIdiom == .pad && geometry.size.width >= 760"),
        "phone actions stay in the toolbar across rotation and remain distinct from iPad navigation")
 
+expect(home.contains("@StateObject private var heroOwner = HomeHeroOwner()")
+       && home.contains("private var hero: FeaturedHeroModel { heroOwner.model }")
+       && !home.contains("@StateObject private var hero = FeaturedHeroModel()")
+       && home.contains("HomeHeroBackdrop(model: hero, tint: heroOwner.tint,")
+       && home.contains("@ObservedObject var model: FeaturedHeroModel")
+       && home.contains("@ObservedObject var tint: HomeHeroOwner.Tint"),
+       "only the banner and backdrop observe hero output, while Home retains the model")
 expect(home.contains("private var homeAmbientCanvas: some View")
-       && home.contains("HomeCinemaAtmosphere(tint: homeHeroTint?.value(for: homeHeroTintKey) ?? Theme.Palette.accent")
+       && home.contains("let key = HomeHeroOwner.key(for: model)")
+       && home.contains("canvas: theme.canvas, fallbackAccent: theme.accent,")
+       && home.contains("HomeCinemaAtmosphere(canvas: canvas, tint: tint.snapshot?.value(for: key) ?? fallbackAccent")
        && home.contains("reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased"),
        "Home reuses its current hero tint with a profile-accent and accessibility fallback")
 expect(home.contains("FeaturedHeroView(model: hero, onOpen: { path.append($0) }")
-       && home.contains("onTintChange: acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)"),
+       && home.contains("onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)"),
        "Home uses the shared hero's contained card geometry and owned tint callback")
 let sharedHero = home.components(separatedBy: "private var homeFeaturedHero: some View {")[1]
     .components(separatedBy: "private var homeNavigation: some View {")[0]

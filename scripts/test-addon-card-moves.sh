@@ -12,6 +12,11 @@ facade=app/SourcesShared/VortxNativeCoreFacade.swift
   echo 'import Foundation'
   echo 'import CryptoKit'
   sed -n '/^@MainActor private struct AddonCardOrder {/,/^}$/p' "$view"
+  sed -n '/^@MainActor private enum IPTVPlaylistAdmission {/,/^}$/p' app/SourcesShared/IPTVSettingsView.swift
+  sed -n '/^enum AddonInstallOutcome:/,/^}$/p' app/SourcesShared/AddonPairingReducer.swift
+  sed -n '/^func canonicalAddonIdentity(/,/^}$/p' app/SourcesShared/AddonPairingReducer.swift
+  sed -n '/^@MainActor struct AddonManifestBatch {/,/^}$/p' app/SourcesShared/StremioImportView.swift
+  sed -n '/^enum IPTVKind:/,/^}$/p; /^struct IPTVPlaylist:/,/^}$/p' app/SourcesShared/IPTVPlaylistStore.swift
   sed -n '/^indirect enum VortxJSON:/,/^}$/p' app/SourcesShared/VortxResourceBridge.swift
   echo 'enum VortxNativeProfiles {'
   for member in 'struct ExpectedAccountBinding:' 'static func expectedBinding(' 'private static func validUID(' \
@@ -24,12 +29,14 @@ facade=app/SourcesShared/VortxNativeCoreFacade.swift
   echo '}'
   echo 'extension VortxNativeCoreFacade {'
   for member in 'var registryBinding:' 'func addonOrderIsCurrent(' 'func reorderAddonURLs(' 'private func addonOwner(' \
-                'private func installedAddonURLs(' 'private func addonMemberKey('; do
+                'private func installedAddonURLs(' 'private func addonMemberKey(' 'private func addonDescriptor(' \
+                'private func dispatchAddonMutation(' 'private struct AddonConfirmation {' 'func confirmsRemovedAddon('; do
     sed -n "/^    ${member}/,/^    }/p" "$facade"
   done
   echo '}'
   echo 'extension CoreBridge {'
   sed -n '/^    @MainActor func nativeAddonOrderGeneration(/,/^    }/p' "$bridge"
+  sed -n '/^    struct NativeAddonEditTarget {/,/^    @MainActor @discardableResult/{ /^    @MainActor @discardableResult/!p; }' "$bridge"
   echo '@discardableResult'
   sed -n '/^    func reorderAddonsForActiveProfile(/,/^    }/p' "$bridge"
   echo '}'
@@ -46,4 +53,8 @@ grep -q '^@MainActor private struct AddonCardOrder {' "$work/Cards.swift" || {
 xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/AddonReorderMove.swift \
   app/SourcesShared/ProfileAddonPreferences.swift "$work/Cards.swift" -o "$work/cards"
 "$work/cards"
-xcrun swiftc -frontend -parse "$view" "$bridge" "$facade" app/SourcesShared/Profiles.swift
+xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/IPTVConverterClient.swift \
+  app/Tests/IPTVConverterClientTests.swift -o "$work/converter"
+"$work/converter"
+xcrun swiftc -frontend -parse "$view" "$bridge" "$facade" app/SourcesShared/Profiles.swift app/SourcesShared/IPTVSettingsView.swift \
+  app/SourcesShared/StremioImportView.swift app/SourcesShared/NuvioImportView.swift

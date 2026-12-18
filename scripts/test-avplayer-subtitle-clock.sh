@@ -69,6 +69,9 @@ if (supportsAlignment) {
     '    func addExternalSubtitle(', '    private func disableExternalSubtitle(', '    func setSubDelay('];
   const statementLines = marker => body(marker).split(/\n/).map(line => line.trim()).filter(Boolean);
   const contributionLoadExists = source.includes('    private func retireSubtitleContributionLoad()');
+  if (ref === 'current' && statementLines('    private func advanceContributionItemGeneration()')[0] !== 'retireSubtitleContributionLoad()') {
+    throw Error('A physical remount must retire caption contributions before resetting zoom');
+  }
   for (let index = 0; index < entryMarkers.length; index++) {
     const marker = entryMarkers[index], lines = statementLines(marker);
     let expected;
@@ -103,7 +106,13 @@ if (supportsAlignment) {
   const notification = method(source, source.includes('    private func handleMediaSelectionDidChange(')
     ? '    private func handleMediaSelectionDidChange(' : '    @objc private func mediaSelectionDidChange(');
   const admission = '              owns(changedItem, loadToken: loadToken) else { return }';
-  const afterGuard = withoutComments(notification.slice(once(notification, admission) + admission.length));
+  const admitted = withoutComments(notification.slice(once(notification, admission) + admission.length));
+  // On a phone the production handler first clears a zoom that hides the selected captions.
+  // Allow only that exact platform block between the item guard and the owned request check.
+  const zoom = '#if os(iOS)\n        if !pictureZoomAllowed { retireZoomForCaptionSelection() }\n        #endif';
+  const hasZoom = source.includes('    private func retireZoomForCaptionSelection()');
+  if (hasZoom && once(admitted, zoom) !== 0) throw Error('Selection zoom must follow item admission');
+  const afterGuard = hasZoom ? withoutComments(admitted.slice(zoom.length)) : admitted;
   if (automaticRequests) {
     const expectedStart = 'if let original = automaticSubtitleRequest, ownsAutomaticSubtitle(original),';
     if (!afterGuard.startsWith(expectedStart)) throw Error('Selection notification lost its owned-request exemption');

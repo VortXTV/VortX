@@ -8,9 +8,18 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 
 internal const val CONTINUE_WATCHING_SOURCE_KEY = "vortx.home.continueWatching.source"
 internal const val CONTINUE_WATCHING_WINDOW_KEY = "vortx.home.continueWatching.window"
@@ -70,10 +79,37 @@ internal data class ContinueWatchingPermit(
     val sessionEpoch: Long?,
 )
 
+/** Home and foreground events share one read until the viewer or selection changes. Main thread only. */
+internal class ContinueWatchingRefreshJob {
+    private var job: Job? = null
+    var permit: ContinueWatchingPermit? = null
+        private set
+
+    fun start(scope: CoroutineScope, next: ContinueWatchingPermit, renderedOwner: ContinueWatchingOwner?, read: suspend () -> Unit) {
+        if (next.owner != renderedOwner) {
+            clear()
+            return
+        }
+        if (permit == next && job?.isActive == true) return
+        job?.cancel()
+        permit = next
+        val request = scope.launch(start = CoroutineStart.LAZY) { read() }
+        job = request
+        request.start()
+    }
+
+    fun clear() {
+        job?.cancel()
+        job = null
+        permit = null
+    }
+}
+
 /** Process-only capability. Never serialized; its immutable capture cannot adopt a newer route owner. */
 class ContinueWatchingAdmission internal constructor(
     internal val downloadedResumeOwner: PlaybackOwnerToken? = null,
     internal val renderedDownloadId: String? = null,
+    internal val peerTarget: com.vortx.android.downloads.PeerReselection? = null,
     private val acceptsCapture: () -> Boolean,
 ) {
     fun isCurrent(): Boolean = downloadedResumeOwner?.let(PlaybackOwnerEpoch::isCurrent) != false &&
@@ -127,12 +163,40 @@ internal fun continueWatchingOwnerIsKnown(owner: ContinueWatchingOwner, profileI
         !owner.principal.contains("unknown", ignoreCase = true)
 
 /** Unknown activity clocks survive capped views but cannot claim to be within the last 90 days. */
-internal fun boundContinueWatching(items: List<MetaItem>, window: ContinueWatchingWindow, nowMillis: Long): List<MetaItem> {
-    val ordered = items.sortedWith(compareByDescending<MetaItem> { it.continueWatchingActivityAtMillis }.thenBy { "${it.type.id}|${it.id}" })
-    return if (window.cap != null) ordered.take(window.cap) else {
+private fun continueWatchingIndices(items: List<MetaItem>, window: ContinueWatchingWindow, nowMillis: Long): List<Int> {
+    val cap = window.cap
+    val candidates = if (cap != null) items.indices else {
         val boundary = nowMillis - 90L * 24 * 60 * 60 * 1000
-        ordered.filter { it.continueWatchingActivityAtMillis?.let { at -> at in boundary..nowMillis } == true }
+        items.indices.filter { items[it].continueWatchingActivityAtMillis?.let { at -> at in boundary..nowMillis } == true }
     }
+    val ordered = candidates.sortedWith(compareByDescending<Int> { items[it].continueWatchingActivityAtMillis }
+        .thenBy { items[it].type.id }.thenBy { items[it].id })
+    return if (cap == null) ordered else ordered.take(cap)
+}
+
+internal fun boundContinueWatching(items: List<MetaItem>, window: ContinueWatchingWindow, nowMillis: Long): List<MetaItem> =
+    continueWatchingIndices(items, window, nowMillis).map(items::get)
+
+/** Keep the whole pause snapshot, but only spend network requests on visible titles. */
+internal suspend fun <T> continueWatchingArtwork(
+    seeds: List<T>, window: ContinueWatchingWindow, nowMillis: Long,
+    fallback: (T) -> MetaItem, resolve: suspend (T) -> MetaItem,
+): List<MetaItem> {
+    val cards = Array(seeds.size) { fallback(seeds[it]) }
+    val visible = continueWatchingIndices(cards.asList(), window, nowMillis)
+    val next = AtomicInteger()
+    coroutineScope {
+        List(minOf(6, visible.size)) {
+            async {
+                while (true) {
+                    ensureActive()
+                    val index = visible.getOrNull(next.getAndIncrement()) ?: break
+                    cards[index] = resolve(seeds[index])
+                }
+            }
+        }.awaitAll()
+    }
+    return cards.asList()
 }
 
 internal fun parseContinueWatchingActivity(raw: String?): Long? = raw?.let {
@@ -141,17 +205,31 @@ internal fun parseContinueWatchingActivity(raw: String?): Long? = raw?.let {
 
 /** Union aliases transitively before choosing a winner, including rows bridging IMDB and TMDB ids. */
 internal fun <T> dedupeContinueWatchingSeeds(seeds: List<T>, aliases: (T) -> Set<String>, comparator: Comparator<T>): List<T> {
-    val groups = mutableListOf<Pair<MutableSet<String>, MutableList<T>>>()
-    seeds.forEach { seed ->
-        val keys = aliases(seed)
-        val matches = groups.filter { (known, _) -> known.any(keys::contains) }
-        if (matches.isEmpty()) groups += keys.toMutableSet() to mutableListOf(seed) else {
-            val target = matches.first()
-            target.first.addAll(keys); target.second.add(seed)
-            matches.drop(1).forEach { target.first.addAll(it.first); target.second.addAll(it.second); groups.remove(it) }
+    val owners = HashMap<String, Int>()
+    val parent = IntArray(seeds.size) { it }
+    val winner = IntArray(seeds.size) { it }
+    fun root(start: Int): Int {
+        var i = start
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]]
+            i = parent[i]
         }
+        return i
     }
-    return groups.map { it.second.sortedWith(comparator).first() }.sortedWith(comparator)
+    fun join(first: Int, other: Int) {
+        parent[other] = first
+        if (comparator.compare(seeds[winner[other]], seeds[winner[first]]) < 0) winner[first] = winner[other]
+    }
+    seeds.forEachIndexed { index, seed ->
+        val matches = aliases(seed).mapNotNullTo(mutableSetOf()) { key ->
+            owners.putIfAbsent(key, index)?.let(::root)
+        }
+        val first = matches.minOrNull() ?: return@forEachIndexed
+        // Preserve the original stable tie order: first group, bridge, then later groups.
+        join(first, index)
+        if (matches.size > 1) matches.sorted().drop(1).forEach { join(first, it) }
+    }
+    return seeds.indices.filter { parent[it] == it }.map { seeds[winner[it]] }.sortedWith(comparator)
 }
 
 /** Exactly one primary row; selecting a disconnected remote never publishes local progress as that service. */

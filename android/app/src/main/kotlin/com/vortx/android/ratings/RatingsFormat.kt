@@ -27,7 +27,7 @@ object RatingsFormat {
     /// A score on a small native scale (Letterboxd 0-5, MyAnimeList 0-10), one decimal. A value above the
     /// scale is read as the 0-100 form of the same score. Mirrors Apple `RatingsFormat.scaled`.
     fun scaled(value: Double, max: Double): Double? {
-        if (!value.isFinite() || value <= 0) return null
+        if (value !in 0.0..100.0) return null
         val native = if (value > max) value * max / 100 else value
         return Math.round(native * 10) / 10.0
     }

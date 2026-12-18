@@ -21,9 +21,10 @@ internal class Media3ReferenceTrackOutput(
     private val originalTrack: Media3EmbeddedReferenceCapture.Track,
 ) : TrackOutput {
     private var previousFormat: Format? = null
-    private var pending = ByteArray(0)
+    private var pending = EMPTY
     private var pendingSize = 0
-    private val decoder = CueDecoder()
+    private var decoder: CueDecoder? = null
+    private var disabled = false
 
     override fun durationUs(durationUs: Long) = delegate.durationUs(durationUs)
 
@@ -36,11 +37,16 @@ internal class Media3ReferenceTrackOutput(
             disable()
             return
         }
-        capture.format(originalTrack, format.id, format.language, format.codecs)
+        // Rejection is permanent for this track. Even unselected PGS streams arrive here
+        // before Media3 selection, so leave their bytes entirely to the playback delegate.
+        if (!capture.format(originalTrack, format.id, format.language, format.codecs)) {
+            disabled = true
+            clear()
+        }
     }
 
     override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
-        if (!capture.acceptsSamples(originalTrack)) return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
+        if (disabled || !capture.acceptsSamples(originalTrack)) return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
         if (sampleDataPart != TrackOutput.SAMPLE_DATA_PART_MAIN) {
             disable()
             return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
@@ -52,7 +58,7 @@ internal class Media3ReferenceTrackOutput(
     }
 
     override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
-        if (capture.acceptsSamples(originalTrack)) {
+        if (!disabled && capture.acceptsSamples(originalTrack)) {
             if (sampleDataPart != TrackOutput.SAMPLE_DATA_PART_MAIN) disable()
             else append(data.data, data.position, length)
         }
@@ -61,8 +67,9 @@ internal class Media3ReferenceTrackOutput(
 
     override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
         delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+        if (disabled) return
         if (!capture.acceptsSamples(originalTrack)) { clear(); return }
-        if (cryptoData != null || flags and C.BUFFER_FLAG_ENCRYPTED != 0 || size < 0 || offset < 0 ||
+        if (cryptoData != null || (flags and C.BUFFER_FLAG_ENCRYPTED) != 0 || size < 0 || offset < 0 ||
             offset > pendingSize || size > pendingSize - offset) {
             disable()
             return
@@ -70,7 +77,8 @@ internal class Media3ReferenceTrackOutput(
         val start = pendingSize - offset - size
         if (start != 0) { disable(); return } // Unaccounted preceding bytes cannot certify a lossless sample stream.
         try {
-            val decoded = decoder.decode(timeUs, pending, start, size)
+            val reader = decoder ?: CueDecoder().also { decoder = it }
+            val decoded = reader.decode(timeUs, pending, start, size)
             if (decoded.cues.size > 1) { disable(); return } // Do not count rendered overlap fragments as authored occurrences.
             var occurrences = 0
             for (cue in decoded.cues) {
@@ -108,10 +116,11 @@ internal class Media3ReferenceTrackOutput(
         pendingSize = required
     }
 
-    private fun disable() { capture.reject(originalTrack); clear() }
-    private fun clear() { pending = ByteArray(0); pendingSize = 0 }
+    private fun disable() { disabled = true; capture.reject(originalTrack); clear() }
+    private fun clear() { pending = EMPTY; pendingSize = 0; decoder = null }
 
     private companion object {
+        val EMPTY = ByteArray(0)
         const val MAX_PENDING_BYTES = 128 * 1024
         const val MAX_TEXT_CHARS = 128 * 1024
     }

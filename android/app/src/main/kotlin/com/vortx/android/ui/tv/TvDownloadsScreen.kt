@@ -47,6 +47,7 @@ import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.ui.screens.rememberDownloadRetryAction
 import com.vortx.android.ui.screens.DownloadReplacementAction
@@ -76,6 +77,7 @@ import kotlinx.coroutines.launch
 fun TvDownloadsScreen(
     onPlay: (Playable) -> Unit,
     modifier: Modifier = Modifier,
+    onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
     val records = com.vortx.android.downloads.visibleDownloads()
     // groupedDownloads() derives from the record list; re-derive only when it changes, not on every recomposition.
@@ -127,9 +129,9 @@ fun TvDownloadsScreen(
                     }
                     items(groups, key = { it.id }) { group ->
                         if (group.isShow) {
-                            TvDownloadShowFolder(group, onPlay)
+                            TvDownloadShowFolder(group, onPlay, onChooseSource)
                         } else {
-                            group.records.firstOrNull()?.let { TvDownloadRow(it, title = null, onPlay = onPlay) }
+                            group.records.firstOrNull()?.let { TvDownloadRow(it, null, onPlay, onChooseSource) }
                         }
                     }
                 }
@@ -179,7 +181,7 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
                 .fillMaxWidth()
                 .padding(TvDimens.edge)
                 .clip(VortXShapes.card)
-                .background(colors.surface1)
+                .background(colors.control)
                 .padding(VortXTheme.spacing.xl),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
@@ -219,7 +221,7 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
 /// its episodes listed beneath, already sorted by season then episode). Always expanded like the Apple TV
 /// view: a collapsed section on a remote would hide every per-episode action behind an extra focus stop.
 @Composable
-private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit) {
+private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, onChooseSource: ((MetaItem) -> Unit)?) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -253,7 +255,7 @@ private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Uni
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                TvDownloadRow(record, title = tvEpisodeTitle(record), onPlay = onPlay)
+                TvDownloadRow(record, tvEpisodeTitle(record), onPlay, onChooseSource)
             }
         }
     }
@@ -276,8 +278,9 @@ private fun tvEpisodeTitle(record: DownloadRecord): String {
 /// while active, and the per-state D-pad action pills. The info panel is a non-focusable card (like the phone
 /// `SurfaceCard`); focus lands only on the action pills, so the D-pad steps action -> action -> next row.
 @Composable
-private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit) {
-    val retry = rememberDownloadRetryAction(record)
+private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit,
+                          onChooseSource: ((MetaItem) -> Unit)?) {
+    val retry = rememberDownloadRetryAction(record, onChooseSource)
     val context = LocalContext.current
     val colors = VortXTheme.colors
     val scope = rememberCoroutineScope()
@@ -285,7 +288,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
         modifier = Modifier
             .fillMaxWidth()
             .clip(VortXShapes.card)
-            .background(colors.surface1)
+            .background(colors.control)
             .padding(VortXTheme.spacing.md),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {

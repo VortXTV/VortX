@@ -43,7 +43,7 @@ fun OfflineChip(modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .clip(VortXShapes.pill)
-            .background(colors.surface2)
+            .background(colors.control)
             .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         verticalAlignment = Alignment.CenterVertically,

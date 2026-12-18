@@ -112,12 +112,21 @@ private func runSourceRowBadgeContracts() throws {
     let neutral = section(badges, from: "case .neutral:", to: "case .status:")
     let status = section(badges, from: "case .status:", to: "case .quality:")
     let quality = section(badges, from: "case .quality:", to: "@ViewBuilder private var label")
-    expect(neutral.contains("Theme.Palette.textSecondary") && neutral.contains("VortXGlass.badgeFillAlpha"),
-           "add-on, TORRENT, range and audio pills keep the neutral glass pill")
-    expect(status.contains("Theme.Palette.textPrimary") && status.contains("Theme.Palette.accent.opacity(0.22)")
+    let glass = try source("app/SourcesShared/GlassStyle.swift")
+    let face = ".vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)"
+    expect(glass.contains("static let normalTint = 0.10") && glass.contains("static let badgeFillAlpha = normalTint")
+           && glass.contains("Theme.Palette.accent.opacity(min(normalTint, max(0, alpha)))")
+           && [neutral, status, quality].allSatisfy { $0.contains(face) && !$0.contains(".background(") },
+           "all three pills use a single flat profile glass badge at the standard ten percent tint")
+    expect(neutral.contains("Theme.Palette.textPrimary") && !neutral.contains("strokeBorder"),
+           "add-on, TORRENT, range and audio pills use light ink on the neutral glass pill")
+    expect(badges.contains(".background(SourceBadgeColours.colour(look.plate))")
+           && badges.contains("detail == (palette != nil) ? 0.88 : 1"),
+           "custom badge ink keeps its validated plate and locked details stay readable")
+    expect(status.contains("Theme.Palette.textPrimary")
            && !status.contains("strokeBorder"),
            "PLAYED and CACHED read cream on the accent tint, with no edge")
-    expect(quality.contains("Theme.Palette.textPrimary") && quality.contains("Theme.Palette.accent.opacity(0.22)")
+    expect(quality.contains("Theme.Palette.textPrimary")
            && quality.contains("strokeBorder(Theme.Palette.accent, lineWidth: Self.qualityEdgeWidth)"),
            "the quality pill adds a solid accent edge")
     expect(inOrder(badges, ["#if os(tvOS)", "static let qualityEdgeWidth: CGFloat = 1.5", "#else",
@@ -127,7 +136,7 @@ private func runSourceRowBadgeContracts() throws {
     // The production rows place these views with the parsed facts.
     let detail = try source("app/SourcesTV/DetailView.swift")
     let tvRow = section(detail, from: "private func streamLabel(", to: "/// Torrents: ask the embedded server")
-    expect(tvRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached)")
+    expect(tvRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)")
            && tvRow.contains("TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent")
            && tvRow.contains("compact: compactLabels)"),
            "the Apple TV row draws its badge line from the parsed facts and the Compact labels setting")
@@ -137,7 +146,7 @@ private func runSourceRowBadgeContracts() throws {
            "the Apple TV row pills the remembered release on normal rows; a compact row's parsed line leads with it")
     let iosDetail = try source("app/SourcesiOS/iOSDetailView.swift")
     let iosRow = section(iosDetail, from: "struct iOSStreamLabel: View {", to: "private struct iOSLoadingRow")
-    expect(iosRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached)")
+    expect(iosRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)")
            && iosRow.contains("iOSSourceRowBadges(addon: addon, stream: stream, facts: facts")
            && iosRow.contains("compactLabels: compactLabels)"),
            "the iPhone, iPad and Mac row draws its badges from the parsed facts and the Compact labels setting")

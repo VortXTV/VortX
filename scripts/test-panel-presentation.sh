@@ -41,7 +41,7 @@ if (!/Button\s*\{\s*showSignIn = true\s*\}\s*label:\s*\{\s*Label\("Sign In",/.te
 }
 // A successful sign-in replaces the hint before the recovery acknowledgement can be dismissed.
 const presentations = addonBody.slice(addonBody.indexOf('.background(Theme.Palette.canvas'));
-if (!/#if os\(tvOS\)\s*\.fullScreenCover\(isPresented: \$showSignIn\)\s*\{\s*LoginView\(account: account\)\s*\}\s*#else\s*\.sheet\(isPresented: \$showSignIn\)\s*\{\s*iOSSignInView\(\)\s*\}\s*#endif/.test(presentations)) {
+if (!/#if os\(tvOS\)\s*\.fullScreenCover\(isPresented: \$showSignIn\)\s*\{\s*LoginView\(account: account\)\.vortxDialogSurface\(\)\s*\}\s*#else\s*\.sheet\(isPresented: \$showSignIn\)\s*\{\s*iOSSignInView\(\)\.vortxDialogSurface\(\)\s*\}\s*#endif/.test(presentations)) {
   throw new Error('The shared panel must host the existing sign-in flow outside its signed-out content');
 }
 const settingsTypography = block(settings, 'private struct MacSettingsTypography:')
@@ -58,6 +58,7 @@ if ((macShell.match(/Form\s*\{/g) || []).length !== 1 ||
 writeFileSync(`${dir}/ProductionPanelPresentation.swift`, `import SwiftUI
 final class ThemeManager: ObservableObject, @unchecked Sendable {
   static let shared = ThemeManager()
+  let imported: Bool? = nil
   let textScale = 1.0
   var effectiveTextScale: Double { textScale }
   let accent = Color(.sRGB, red: 0.851, green: 0.467, blue: 0.024)

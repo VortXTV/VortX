@@ -8,6 +8,7 @@ import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.CatalogPreferencesStore
 import com.vortx.android.data.PreviewAuthRepository
+import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.model.MediaType
@@ -49,6 +50,7 @@ class StremioXViewModelFactory(
         val name: String? = null,
         val preferredEpisode: PreferredEpisode? = null,
         val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
+        val liveStation: com.vortx.android.iptv.LiveStationSelection? = null,
     )
 
     @Suppress("UNCHECKED_CAST")
@@ -97,7 +99,9 @@ class StremioXViewModelFactory(
         modelClass.isAssignableFrom(LiveViewModel::class.java) -> LiveViewModel(repo) as T
         modelClass.isAssignableFrom(SearchViewModel::class.java) -> {
             val context = requireNotNull(appContext) { "SearchViewModel requires an app Context (for SearchHistoryStore)" }
-            SearchViewModel(repo, SearchHistoryStore(context)) as T
+            val history = if (repo is PreviewCatalogRepository) SearchHistoryStore(context) { "preview" }
+                else SearchHistoryStore(context)
+            SearchViewModel(repo, history) as T
         }
         modelClass.isAssignableFrom(AddonsViewModel::class.java) -> AddonsViewModel(repo) as T
         modelClass.isAssignableFrom(AddonStoreViewModel::class.java) -> AddonStoreViewModel(repo) as T
@@ -116,7 +120,7 @@ class StremioXViewModelFactory(
             val context = requireNotNull(appContext) {
                 "DetailViewModel requires an app Context (debrid keys + source-list assembly)"
             }
-            DetailViewModel(repo, args.type, args.id, context, args.name, args.preferredEpisode, args.continueWatchingAdmission) as T
+            DetailViewModel(repo, args.type, args.id, context, args.name, args.preferredEpisode, args.continueWatchingAdmission, args.liveStation) as T
         }
         else -> throw IllegalArgumentException("Unknown ViewModel: ${modelClass.name}")
     }

@@ -147,6 +147,13 @@ begin
     target = spec.fetch('targets').fetch(name)
     settings = target.fetch('settings').fetch('base')
     conditions = settings.fetch('SWIFT_ACTIVE_COMPILATION_CONDITIONS', '').split
+    flags = settings.fetch('OTHER_LDFLAGS', '').split
+    mask = '-Wl,-unexported_symbol,_vortx_server_*'
+    if name == 'VortXTVLite'
+      abort 'Lite must hide the shared archive server exports' unless flags.include?(mask) && flags.include?('$(inherited)')
+    elsif flags.include?(mask)
+      abort "#{name} inherited the Lite server export mask"
+    end
     if %w[VortXiOSNative VortXTV].include?(name)
       abort "#{name} omitted the real in-process native server" unless conditions.include?('VORTX_ENGINE_SERVER')
       abort "#{name} native server provenance is absent" unless settings['INFOPLIST_KEY_VortXNativeTransport'] == 'in-process'

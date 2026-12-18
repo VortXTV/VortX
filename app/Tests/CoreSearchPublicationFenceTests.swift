@@ -23,6 +23,9 @@ import Foundation
         precondition(!page.acceptsSettlement(pageCount: 1, isLoading: false)) // queued old Ready board
         precondition(!page.acceptsSettlement(pageCount: 2, isLoading: true)) // appended pending page
         precondition(page.acceptsSettlement(pageCount: 2, isLoading: false)) // Ready or Err terminal page
+        let retry = CoreBoardPageRequest(itemCount: 20, pageCount: 1, previousGeneration: "failed")
+        precondition(!retry.acceptsSettlement(pageCount: 2, isLoading: false, generation: "failed"))
+        precondition(retry.acceptsSettlement(pageCount: 2, isLoading: false, generation: "retry"))
         let nextPage = CoreBoardPageRequest(itemCount: 40, pageCount: 2)
         precondition(!nextPage.acceptsSettlement(pageCount: 2, isLoading: false)) // previous completion cannot settle next
         precondition(nextPage.acceptsSettlement(pageCount: 3, isLoading: false)) // empty terminal page still settles

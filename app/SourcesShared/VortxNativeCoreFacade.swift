@@ -1,13 +1,22 @@
 import Foundation
+import CryptoKit
 import Darwin
 import os
 
 /// Detail membership is independent of the Library screen's type/sort/watched filters. Build this value
 /// once from the complete acknowledged projection, then overlay metadata without scanning history again.
 struct VortxLibraryMembership: Sendable {
+    struct EpisodePosition: Sendable {
+        let videoId: String
+        let timeOffsetMs: Double
+        let durationMs: Double
+        var progress: Double { durationMs > 0 ? min(max(timeOffsetMs / durationMs, 0), 1) : 0 }
+    }
+    private struct Title: Hashable, Sendable { let id: String; let type: String }
     private let savedByID: [String: VortxJSON]
+    private let positions: [Title: EpisodePosition]
 
-    init(_ projected: [VortxJSON] = []) {
+    init(_ projected: [VortxJSON] = [], playback: VortxJSON? = nil) {
         var saved: [String: VortxJSON] = [:]
         for row in projected {
             guard row["previouslyWatched"] != .bool(true), case .string(let id) = row["_id"],
@@ -15,9 +24,27 @@ struct VortxLibraryMembership: Sendable {
             saved[id] = row
         }
         savedByID = saved
+
+        // A started but unsaved series has a resume position, never saved membership.
+        // Keep the engine's first selected unit, independent of the visible Library filter.
+        var current: [Title: EpisodePosition] = [:]
+        for row in playback?["continueWatching"]?.array ?? [] {
+            guard case .string(let id)? = row["metaId"], !id.isEmpty,
+                  case .string(let type)? = row["type"], !type.isEmpty,
+                  case .string(let video)? = row["videoId"], !video.isEmpty,
+                  playback?["resumeById"]?[video] != .null,
+                  let offset = row["offsetMs"]?.projectedUInt64, offset > 0,
+                  let duration = row["durationMs"]?.projectedUInt64 else { continue }
+            let title = Title(id: id, type: type)
+            if current[title] == nil {
+                current[title] = EpisodePosition(videoId: video, timeOffsetMs: Double(offset), durationMs: Double(duration))
+            }
+        }
+        positions = current
     }
 
     func item(for id: String) -> VortxJSON? { savedByID[id] }
+    func episodePosition(id: String, type: String) -> EpisodePosition? { positions[Title(id: id, type: type)] }
 }
 
 /// One recursive transaction boundary for both the facade and its FIFO admission helper.
@@ -144,6 +171,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             case hostCarrierChanged(HostChangeReceipt)
             case mutationAccepted
             case progressAccepted
+            case progressSaveNoticeChanged
         }
         let producer: VortxNativeCoreFacade
         let sourceID: UUID
@@ -204,6 +232,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     // the returned delivery, never the client callback, is invoked after the outermost F.
     private var sourceChangedDelivery: (@Sendable ([String], ChangeReceipt?) -> (@Sendable () -> Void)?)?
     private var sourceHostChangeDelivery: (@Sendable (HostChangeReceipt) -> (@Sendable () -> Void)?)?
+    private var sourceProgressNoticeDelivery: (@Sendable () -> (@Sendable () -> Void)?)?
     private var sourceAcceptedDelivery: (@Sendable (Bool) -> (@Sendable () -> Void)?)?
     private let ownedChange: (@Sendable (ChangeReceipt) -> Void)?
     private let changed: @Sendable ([String]) -> Void
@@ -230,6 +259,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
     private var addonOperation = UUID()
     private var addonConfirmation: AddonConfirmation?
+    private var addonRemoval: (operation: UUID, account: UUID, profile: String, previous: UUID, registry: UUID, url: String)?
     /// FIFO tasks are unstructured, so cancellation belongs to the original import operation.
     /// The latch linearizes cancellation with the final checkpoint, not merely queue admission.
     private final class ImportCommitAuthority: VortxMutationAuthority, @unchecked Sendable {
@@ -300,9 +330,16 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private var ownerHistoryActive = false
     private var ownerHistoryACKGeneration = UUID()
     var hasOwnerHistorySession: Bool { lock.withLock { ownerHistoryActive && !closed } }
+    struct EditionProgress: Sendable {
+        let id: String
+        let acknowledged: @Sendable (VortxJSON?, VortxJSON?) -> Void
+    }
+
     private struct HeldOwnerProgress {
+        let sample: ProgressAdmission?
         let raw: String
         let binding: WatchlistBinding
+        let edition: EditionProgress?
     }
     private var heldOwnerProgress: HeldOwnerProgress?
     private var lastOwnerProgressCommit: TimeInterval?
@@ -350,27 +387,39 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var lastFailure: String? { lock.withLock { failure } }
     var isAvailable: Bool { lock.withLock { !closed && !checkpointReopenRequired } }
     var requiresCheckpointReopen: Bool { lock.withLock { !closed && checkpointReopenRequired } }
-    func cachedResumeSeconds(id: String) -> Double? {
+    func episodePosition(id: String, type: String, expected: WatchlistBinding) -> VortxLibraryMembership.EpisodePosition? {
         lock.withLock {
-            guard !closed, pendingProfileTransitions == 0, let value = playback?["resumeById"]?[id] else { return nil }
-            if value == .null { return 0 }
-            guard let offset = try? value["offsetMs"]?.decode(UInt64.self) else { return nil }
-            return Double(offset) / 1000
+            guard !checkpointReopenRequired, pendingProfileTransitions == 0, watchlistBinding == expected else { return nil }
+            return metadataLibraryMembership.episodePosition(id: id, type: type)
         }
     }
-    func resumeSeconds(id: String, profileID: String, expectedAccountGeneration: UUID) async throws -> Double {
-        let accepted = lock.withLock { !closed && accountEpoch == expectedAccountGeneration && pendingProfileTransitions == 0 && values["native_state"]?["activeProfileId"] == .string(profileID) }
-        guard accepted else { throw VortxNativeError.superseded }
-        let seconds = try await session.resumeSeconds(id: id, profileID: profileID)
-        guard lock.withLock({ !closed && accountEpoch == expectedAccountGeneration && pendingProfileTransitions == 0 && values["native_state"]?["activeProfileId"] == .string(profileID) }) else { throw VortxNativeError.superseded }
+    func cachedResumeSeconds(id: String, expected: WatchlistBinding) -> Double? {
+        guard let value = playbackSnapshot(expected: expected)?["resumeById"]?[id] else { return nil }
+        if value == .null { return 0 }
+        guard let offset = try? value["offsetMs"]?.decode(UInt64.self) else { return nil }
+        return Double(offset) / 1000
+    }
+    func resumeSeconds(id: String, expected: WatchlistBinding,
+                       edition: VortxNativeSession.ServerEdition? = nil) async throws -> Double {
+        func requireResumeOwner() throws {
+            try lock.withLock {
+                guard !checkpointReopenRequired else { throw VortxNativeError.checkpointUncertain }
+                guard pendingProfileTransitions == 0, watchlistBinding == expected else { throw VortxNativeError.superseded }
+            }
+        }
+        try requireResumeOwner()
+        let seconds = try await session.resumeSeconds(id: id, profileID: expected.profileID, edition: edition)
+        try requireResumeOwner()
         return seconds
     }
-    func dispatchForProfile(_ action: VortxJSON, profileID: String, expectedAccountGeneration: UUID) -> Bool {
+    func dispatchForProfile(_ action: VortxJSON, profileID: String, expectedAccountGeneration: UUID,
+                            edition: EditionProgress? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, values["native_state"]?["activeProfileId"] == .string(profileID),
               let type = string(action["type"]), ["report_progress", "mark_watched", "reset_watched", "remove_from_continue_watching"].contains(type),
               let bytes = try? JSONEncoder().encode(action) else { return fail("stale_profile_intent") }
-        return enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self))
+        return enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self),
+                               edition: type == "report_progress" ? edition : nil)
     }
     func dispatchCaptured(data: Data, field: String?, expectedAccountGeneration: UUID) -> Bool {
         lock.withLock {
@@ -378,20 +427,53 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return dispatch(data: data, field: field)
         }
     }
+    struct SearchPageOption: Equatable, Identifiable, Sendable {
+        let index: Int
+        let generation: String
+        let title: String
+        let retry: Bool
+
+        var id: Int { index }
+    }
+
+    /// Only offer the next page of an already requested source in this exact search.
+    func searchPageOptions(query: String, through end: Int) -> [SearchPageOption] {
+        lock.withLock {
+            guard !closed, resourceRegistryValid, pendingProfileTransitions == 0, !query.isEmpty,
+                  let selection = selections["search"], values["search"]?["selected"] == selection,
+                  selection["extra"] == .array([.array([.string("search"), .string(query)])]),
+                  let rows = values["search"]?["catalogs"]?.array,
+                  !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true })
+            else { return [] }
+            return rows.indices.compactMap { index -> SearchPageOption? in
+                guard index <= end, let pages = rows[index].array, let page = pages.last,
+                      let generation = string(page["pageGeneration"]),
+                      let (_, next) = catalogPagePlan(pages, field: "search", index: index) else { return nil }
+                let catalog = string(catalogDefinition(next.1, addon: next.0)?["name"]) ?? next.1.type
+                let provider = string(next.0.manifest?["name"])
+                let title = [provider, catalog].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                return SearchPageOption(index: index, generation: generation, title: title,
+                                        retry: page["content"]?["type"] == .string("Err"))
+            }
+        }
+    }
+
     enum CatalogPageAdmission: Equatable {
         case started(itemCount: Int, pageCount: Int)
         case busy, exhausted, rejected
     }
     /// Atomically distinguish a started page from an exhausted no-op. A Boolean dispatch result
     /// cannot tell the UI whether it should retain its latch, retry after settlement, or stop.
-    func dispatchCatalogPage(field: String, index: Int) -> CatalogPageAdmission {
+    func dispatchCatalogPage(field: String, index: Int, expectedGeneration: String? = nil) -> CatalogPageAdmission {
         lock.withLock {
             guard !closed, resourceRegistryValid, ["board", "search"].contains(field),
                   let rows = values[field]?["catalogs"]?.array, rows.indices.contains(index) else { return .rejected }
+            if let expectedGeneration, rows[index].array?.last?["pageGeneration"] != .string(expectedGeneration) {
+                return .rejected
+            }
             guard pendingProfileTransitions == 0,
                   !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true }) else { return .busy }
-            let pages = rows[index].array ?? []
-            guard nextCatalogPage(pages) != nil else { return .exhausted }
+            guard let (pages, _) = catalogPagePlan(rows[index].array ?? [], field: field, index: index) else { return .exhausted }
             let action: VortxJSON = .object(["action": .string("CatalogsWithExtra"), "args": .object([
                 "action": .string("LoadNextPage"), "args": .integer(Int64(index))])])
             guard let data = try? JSONEncoder().encode(action), dispatch(data: data, field: field) else { return .rejected }
@@ -410,12 +492,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let facade = VortxNativeCoreFacade(session: session, registry: registry, mutationAccepted: mutationAccepted,
                                            progressAccepted: progressAccepted, sourceEvent: sourceEvent,
                                            ownedChange: ownedChange, changed: changed)
-        let addonSnapshot = try await session.addonSnapshot()
+        let addonSnapshot = try await session.librarySnapshot()
         let state = addonSnapshot.state
         facade.addonInventories = addonSnapshot.inventories
         facade.ownerHistoryLibrary = addonSnapshot.ownerHistoryLibrary
-        if let ownerLibrary = addonSnapshot.ownerHistoryLibrary { facade.playback = ownerLibrary.playback }
-        else { facade.playback = try await session.playbackProjection() }
+        facade.playback = addonSnapshot.playback
         facade.values = try facade.stateFields(state)
         let host = try await session.hostPreferencesPublication()
         facade.values["native_host_preferences"] = host.presentation
@@ -443,6 +524,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             sourceHostChangeDelivery = { [weak self] receipt in
                 guard let self else { return nil }
                 let event = SourceEvent(producer: self, kind: .hostCarrierChanged(receipt))
+                return { sourceEvent(event) }
+            }
+            sourceProgressNoticeDelivery = { [weak self] in
+                guard let self else { return nil }
+                let event = SourceEvent(producer: self, kind: .progressSaveNoticeChanged)
                 return { sourceEvent(event) }
             }
             sourceAcceptedDelivery = { [weak self] progressOnly in
@@ -544,7 +630,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// serialize the whole projection, nor cross a queued transition or profile/account ABA.
     func playbackSnapshot(expected: WatchlistBinding) -> VortxJSON? {
         lock.withLock {
-            guard !closed, pendingProfileTransitions == 0, expected.scope == session.scope,
+            guard !closed, !checkpointReopenRequired, pendingProfileTransitions == 0, expected.scope == session.scope,
                   expected.accountGeneration == accountEpoch,
                   expected.profileGeneration == watchlistProfileGeneration,
                   values["native_state"]?["activeProfileId"] == .string(expected.profileID) else { return nil }
@@ -599,6 +685,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 generation: registryGeneration))
         }
     }
+    func websiteAddonStatus(for viewer: AcceptedNavigationReceipt) async -> VortxNativeWebsiteAddonEdits.Status? {
+        guard !Task.isCancelled, acceptedNavigationIsCurrent(viewer) else { return nil }
+        let status = try? await session.websiteAddonStatus(profileID: viewer.owner.profileID)
+        return !Task.isCancelled && acceptedNavigationIsCurrent(viewer) ? status : nil
+    }
+
     func acceptedNavigationIsCurrent(_ receipt: AcceptedNavigationReceipt) -> Bool {
         lock.withLock {
             guard isAvailable, resourceRegistryValid, let owner = watchlistBinding else { return false }
@@ -965,13 +1057,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                                  sourceAuthority: (any VortxMutationAuthority)? = nil, authenticatedSourceArchive: Data? = nil,
                                  fifoMember: VortxNativeFIFOAdmission.Member? = nil, forceProfileTransition: Bool = false,
                                  forceSubtitleOwnerTransition: Bool = false,
-                                 forceProgress: Bool = false,
+                                 flushing: HeldOwnerProgress? = nil, edition: EditionProgress? = nil,
                                  ownerOperation: (@Sendable () async throws -> Void)? = nil,
                                  completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil,
                                  hostRemoteRaw: Data? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }; guard !closed else { return false }
         guard !checkpointReopenRequired else { return fail("checkpoint_uncertain_reopen_required") }
-        if !forceProgress, !admitProgress(type: type, raw: raw), completion == nil { return true }
+        if flushing == nil, !admitProgress(type: type, raw: raw), completion == nil { return true }
+        let sample = flushing == nil ? lastProgressAdmission : flushing?.sample
         if type == "report_progress", let held = heldOwnerProgress {
             let old = try? JSONDecoder().decode(VortxJSON.self, from: Data(held.raw.utf8))
             let next = try? JSONDecoder().decode(VortxJSON.self, from: Data(raw.utf8))
@@ -979,11 +1072,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 guard flushHeldOwnerProgress() else { return false }
             }
         }
-        if ownerHistoryActive, type == "report_progress", !forceProgress,
+        if ownerHistoryActive, type == "report_progress", flushing == nil,
            completion == nil, fifoMember == nil, sourceAuthority == nil,
            let binding = watchlistBinding, let last = lastOwnerProgressCommit,
            ProcessInfo.processInfo.systemUptime - last < VortxNativeSession.progressCommitInterval {
-            heldOwnerProgress = HeldOwnerProgress(raw: raw, binding: binding)
+            heldOwnerProgress = HeldOwnerProgress(sample: sample, raw: raw, binding: binding, edition: edition)
             return true // retained intent only; no native mutation/publication/ACK
         }
         if type != "report_progress", !flushHeldOwnerProgress() { return false }
@@ -994,7 +1087,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 mutationAuthority = try mutationFIFO.capturedAuthority(for: fifoMember)
                 queueMember = fifoMember
             } else { queueMember = try mutationFIFO.admit(); mutationAuthority = sourceAuthority }
-        } catch { return fail("native_fifo_unavailable") }
+        } catch {
+            if let sample { recordProgressRejection(sample.binding, sample: sample, error: error) }
+            return fail("native_fifo_unavailable")
+        }
         if type == "report_progress" { heldOwnerProgress = nil }
         let predecessor = tasks["native_state"]
         let ticket = UUID(); generations["native_state"] = ticket
@@ -1041,6 +1137,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     completion?(.failure(VortxNativeError.superseded))
                     return
                 }
+                let priorPoint = edition.flatMap { callback in
+                    self.lock.withLock { self.playback?["resumeById"]?[callback.id] }
+                }
                 if let ownerOperation { try await ownerOperation() }
                 else {
                     _ = try await session.dispatch(actions ?? [raw], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: legacyMaterial,
@@ -1052,11 +1151,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         reportAccountMergeFailure: type == "merge_native_sync" || hostRemoteRaw != nil || hostRemote != nil)
                 }
                 durableCommitted = true
-                let addonSnapshot = try await session.addonSnapshot()
+                let addonSnapshot = try await session.librarySnapshot()
                 let state = addonSnapshot.state
-                let playback: VortxJSON
-                if let ownerLibrary = addonSnapshot.ownerHistoryLibrary { playback = ownerLibrary.playback }
-                else { playback = try await session.playbackProjection() }
+                let playback = addonSnapshot.playback
                 let hostPublication = try await session.hostPreferencesPublication()
                 let host = hostPublication.presentation
                 let website = try await session.websiteEditOutcome()
@@ -1131,11 +1228,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if profileTransition { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) }; transitionReleased = true }
                 if let publication { self.stageChanged(publication.changed, receipt: publication.receipt) }
                 guard publication != nil, let document = state["nativeSync"] else { throw VortxNativeError.closed }
+                if let edition { edition.acknowledged(priorPoint, playback["resumeById"]?[edition.id]) }
                 if ["report_progress", "mark_watched", "reset_watched"].contains(type) {
                     let count = playback["continueWatching"]?.array?.count ?? 0
                     let saved = publication?.fields["library"]?["catalog"]?.array?.count ?? 0
                     NSLog("[VortXNative] mutation=%@ result=acknowledged continueWatching=%ld savedLibrary=%ld", type, count, saved)
                 }
+                if let sample { self.clearRecoveredPosition(sample) }
                 if type == "report_progress", hostEdits.isEmpty, !websiteChanged, let progressAccepted = self.progressAccepted {
                     self.stageAccepted(progressOnly: true, legacy: progressAccepted)
                 } else if !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type) || !hostEdits.isEmpty || websiteChanged {
@@ -1154,6 +1253,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if let uncertainSubtitleRetirement {
                     await CredentialPublicationOutbox.waitForSubtitleRetirement(uncertainSubtitleRetirement)
                 }
+                if let sample { self.recordProgressRejection(sample.binding, sample: sample, error: VortxNativeError.checkpointUncertain) }
                 _ = self.fail("checkpoint_uncertain_reopen_required"); completion?(.failure(VortxNativeError.checkpointUncertain))
             } catch {
                 if ownerOperation != nil || self.lock.withLock({ self.ownerHistoryActive }) {
@@ -1171,6 +1271,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         await CredentialPublicationOutbox.waitForSubtitleRetirement(uncertainSubtitleRetirement)
                     }
                     if status.requiresAuthenticatedReopen {
+                        if let sample { self.recordProgressRejection(sample.binding, sample: sample, error: VortxNativeError.checkpointUncertain) }
                         _ = self.fail("checkpoint_uncertain_reopen_required")
                         completion?(.failure(VortxNativeError.checkpointUncertain))
                         return
@@ -1182,7 +1283,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     let closeSubtitleRetirement = self.close()
                     await CredentialPublicationOutbox.waitForSubtitleRetirement(closeSubtitleRetirement)
                     _ = self.fail("native_projection_unavailable_reopen_required")
-                } else { _ = self.fail("native_mutation_failed") }
+                } else {
+                    if let sample { self.recordProgressRejection(sample.binding, sample: sample, error: error) }
+                    _ = self.fail("native_mutation_failed")
+                }
                 completion?(.failure(error))
             }
         }
@@ -1193,8 +1297,48 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// checkpoint. The second is dropped: same active profile and title (a movie's videoId equal to its metaId
     /// counts as none), within 3 s and 1.5 s of position of the last admitted report. Any other mutation, a
     /// different title or episode, or a real move still goes through. Caller holds `lock`.
-    private struct ProgressAdmission {
-        let profile: String, metaId: String, videoId: String?, positionMs: UInt64, at: TimeInterval
+    private struct ProgressAdmission: Sendable {
+        let id = UUID()
+        let binding: WatchlistBinding, metaId: String, videoId: String?, positionMs: UInt64, at: TimeInterval
+    }
+    struct ProgressSaveNotice: Sendable {
+        let id = UUID()
+        let requiresReopen: Bool
+    }
+    private var progressIssue: (binding: WatchlistBinding, sample: ProgressAdmission?, notice: ProgressSaveNotice)?
+    var progressSaveNotice: ProgressSaveNotice? {
+        lock.withLock {
+            guard let issue = progressIssue, issue.binding == watchlistBinding else { return nil }
+            return issue.notice
+        }
+    }
+    private func recordProgressRejection(_ binding: WatchlistBinding, sample: ProgressAdmission?, error: Error) {
+        lock.withLock {
+            guard watchlistBinding == binding else { return }
+            // Never re-submit the rejected action. Only its own duplicate guard may be released.
+            if let sample, lastProgressAdmission?.id == sample.id { lastProgressAdmission = nil }
+            guard !(error is CancellationError), (error as? VortxNativeError) != .superseded,
+                  (error as? VortxNativeError) != .closed else { return }
+            let reopen = checkpointReopenRequired
+            if let issue = progressIssue, issue.binding == binding, issue.notice.requiresReopen == reopen,
+               issue.sample?.metaId == sample?.metaId, issue.sample?.videoId == sample?.videoId { return }
+            progressIssue = (binding, sample, ProgressSaveNotice(requiresReopen: reopen))
+            stageProgressNotice()
+        }
+    }
+    private func clearRecoveredPosition(_ sample: ProgressAdmission) {
+        lock.withLock {
+            guard let issue = progressIssue, !issue.notice.requiresReopen,
+                  issue.binding == sample.binding, let failed = issue.sample,
+                  failed.metaId == sample.metaId, failed.videoId == sample.videoId else { return }
+            progressIssue = nil
+            stageProgressNotice()
+        }
+    }
+    /// Only changes to the warning reach the UI. They never pass through an acknowledgement callback.
+    private func stageProgressNotice() {
+        guard let deliver = sourceProgressNoticeDelivery?() else { return }
+        lock.afterOutermostUnlock(deliver)
     }
     private var lastProgressAdmission: ProgressAdmission?
     private static let progressDuplicateWindow: TimeInterval = 3
@@ -1202,19 +1346,19 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func admitProgress(type: String, raw: String) -> Bool {
         guard type == "report_progress",
               let action = try? JSONDecoder().decode(VortxJSON.self, from: Data(raw.utf8)),
-              let metaId = string(action["metaId"]), let profile = string(values["native_state"]?["activeProfileId"]),
+              let metaId = string(action["metaId"]), let binding = watchlistBinding,
               let position = try? action["positionMs"]?.decode(UInt64.self) else {
             lastProgressAdmission = nil
             return true
         }
         let videoId = string(action["videoId"]).flatMap { $0 == metaId ? nil : $0 }
         let now = ProcessInfo.processInfo.systemUptime
-        if let last = lastProgressAdmission, last.profile == profile, last.metaId == metaId, last.videoId == videoId,
+        if let last = lastProgressAdmission, last.binding == binding, last.metaId == metaId, last.videoId == videoId,
            now - last.at < Self.progressDuplicateWindow,
            (position > last.positionMs ? position - last.positionMs : last.positionMs - position) <= Self.progressDuplicateDistanceMs {
             return false
         }
-        lastProgressAdmission = ProgressAdmission(profile: profile, metaId: metaId, videoId: videoId, positionMs: position, at: now)
+        lastProgressAdmission = ProgressAdmission(binding: binding, metaId: metaId, videoId: videoId, positionMs: position, at: now)
         return true
     }
     /// Caller owns the existing Facade lock. Install on the SAME native_state FIFO before
@@ -1226,7 +1370,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             admission: { [weak self] in
                 guard let self else { return false }
                 return self.lock.withLock { self.watchlistBinding == held.binding }
-            }, forceProgress: true)
+            }, flushing: held, edition: held.edition)
         if !accepted { heldOwnerProgress = held }
         return accepted
     }
@@ -1238,6 +1382,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         guard !closed, !checkpointReopenRequired else { completion?(); return }
         guard flushHeldOwnerProgress() else { completion?(); return }
         lastOwnerProgressCommit = nil
+        let binding = watchlistBinding
         guard let queueMember = try? mutationFIFO.admit() else { completion?(); return }
         let predecessor = tasks["native_state"]
         tasks["native_state"] = Task { [weak self] in
@@ -1257,8 +1402,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if let uncertainSubtitleRetirement {
                     await CredentialPublicationOutbox.waitForSubtitleRetirement(uncertainSubtitleRetirement)
                 }
+                if let binding { self.recordProgressRejection(binding, sample: nil, error: VortxNativeError.checkpointUncertain) }
                 _ = self.fail("checkpoint_uncertain_reopen_required")
             } catch {
+                if let binding { self.recordProgressRejection(binding, sample: nil, error: error) }
                 _ = self.fail("native_progress_flush_failed")
             }
             completion?()
@@ -1278,6 +1425,32 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             if !admitted { continuation.resume(returning: false) }
         }
     }
+    /// A remote watch must still match the reviewed local point at FIFO admission.
+    /// Reuse the cancellable import authority through the durable checkpoint as well.
+    func applyServerWatch(_ action: VortxJSON, expected: WatchlistBinding,
+                          source: any VortxMutationAuthority,
+                          matches: @escaping @Sendable (VortxJSON) -> Bool) async -> Bool {
+        guard case .string(let type) = action["type"], type == "mark_watched" || type == "reset_watched",
+              let bytes = try? JSONEncoder().encode(action), !Task.isCancelled else { return false }
+        let authority = ImportCommitAuthority(source: source)
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                let accepted = enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self), admission: { [weak self] in
+                    guard let self, self.watchlistBinding == expected,
+                          let state = self.playbackSnapshot(expected: expected) else { return false }
+                    try authority.withActive {}
+                    return matches(state)
+                }, sourceAuthority: authority, completion: { result in
+                    switch result {
+                    case .success: continuation.resume(returning: true)
+                    case .failure: continuation.resume(returning: false)
+                    }
+                })
+                if !accepted { continuation.resume(returning: false) }
+            }
+        }, onCancel: { authority.cancel() })
+    }
+
     /// Merge the fresh authenticated remote carrier and export only the accepted CRDT document.
     /// This shares the exact FIFO with profile/progress intents; a stale read cannot overwrite a
     /// concurrent local change, and a failed merge/checkpoint never becomes an outgoing snapshot.
@@ -1439,15 +1612,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let action: VortxJSON = .object(["type": .string("reorder_addons"), "profileId": .string(bucket), "transportUrls": .array(urls.map(VortxJSON.string))])
         guard let data = try? JSONEncoder().encode(action) else { return false }
         let raw = String(decoding: data, as: UTF8.self)
-        guard let expectedGeneration else { return enqueueMutation(type: "reorder_addons", raw: raw) }
-        // Shared profiles write personal rankings elsewhere. A card may only submit its own bucket.
-        guard bucket == profileID, resourceRegistryValid, registryGeneration == expectedGeneration else {
+        // Both a card and the full order editor may only submit their own bucket.
+        // Shared profiles save personal ranking overrides in ProfileStore.
+        let generation = expectedGeneration ?? registryGeneration
+        guard bucket == profileID, resourceRegistryValid, registryGeneration == generation,
+              values["native_state"]?["roster"]?["profiles"]?[profileID]?["parental"]?["kids"] != .bool(true) else {
             return fail("stale_or_invalid_addon_order")
         }
         return enqueueMutation(type: "reorder_addons", raw: raw, admission: { [weak self] in
             guard let self else { return false }
             return self.lock.withLock {
-                !self.closed && self.resourceRegistryValid && self.registryGeneration == expectedGeneration
+                !self.closed && self.resourceRegistryValid && self.registryGeneration == generation
                     && self.values["native_state"]?["activeProfileId"] == .string(profileID)
                     && self.values["native_state"].flatMap(self.addonOwner) == profileID
             }
@@ -1737,7 +1912,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         if name == "Ctx", let subaction = string(action["args"]?["action"]),
            ["InstallAddon", "InstallAddonLocal", "ReplaceAddon", "ReplaceAddonLocal", "UninstallAddon", "UninstallAddonLocal"].contains(subaction) {
-            return dispatchAddonMutation(subaction: subaction, args: action["args"]?["args"])
+            return dispatchAddonMutation(subaction: subaction, args: action["args"]?["args"],
+                                         expectedRegistry: action["args"]?["expectedRegistry"])
         }
         if name == "Ctx", let subaction = string(action["args"]?["action"]), ["AddToLibrary", "RemoveFromLibrary"].contains(subaction) {
             let state = lock.withLock { values["native_state"] }
@@ -1834,9 +2010,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             // still loading. CoreBridge queues that intent and retries it once the range settles.
             guard !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true })
             else { return fail("catalog_range_loading") }
-            guard let next = nextCatalogPage(rows[index].array ?? []) else { return true }
+            guard let (pages, next) = catalogPagePlan(rows[index].array ?? [], field: field, index: index) else { return true }
             guard let loading = try? loadingEntry(next.0, next.1) else { return fail("invalid_catalog_page") }
-            var pendingRows = rows; pendingRows[index] = .array((rows[index].array ?? []) + [loading])
+            var pendingRows = rows
+            pendingRows[index] = .array(pages + [loading])
             let pending: VortxJSON = .object(["selected": values[field]?["selected"] ?? .null, "catalogs": .array(pendingRows)])
             return enqueue(field, initial: pending, replacingSelection: false) { [self] in
                 [field: try await session.loadCatalog(screen, request: next.1, addons: [next.0], append: true)]
@@ -1847,7 +2024,19 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             let streamValue = action["args"]?["args"]?["streamPath"]
             let stream = streamValue == nil || streamValue == .null ? nil : try? path(streamValue)
             if streamValue != nil && streamValue != .null && stream == nil { return fail("invalid_stream_path") }
-            let addons = registrySnapshot
+            let liveProvider = action["args"]?["args"]?["liveProvider"]
+            let addons: [VortxResourceAddon]
+            if let liveProvider {
+                // A Live selection only narrows this acknowledged registry. It cannot supply a URL
+                // or silently turn a removed, malformed or ambiguous station into an open search.
+                guard case .string(let token) = liveProvider, token.utf8.count == 64,
+                      ["tv", "channel", "channels", "linear", "iptv", "live"].contains(request.type.lowercased()),
+                      stream?.type == request.type, stream?.id == request.id else { return fail("invalid_live_station") }
+                addons = registrySnapshot.filter { addon in
+                    SHA256.hash(data: Data(addon.transportUrl.utf8)).map { String(format: "%02x", $0) }.joined() == token
+                }
+                guard addons.count == 1 else { return fail("invalid_live_station") }
+            } else { addons = registrySnapshot }
             let loading: VortxJSON = .object([
                 "selected": .object(["metaPath": (try? VortxResourceProjection.path(request)) ?? .null, "streamPath": (try? stream.map(VortxResourceProjection.path)) ?? .null]),
                 "metaItems": .array(addons.compactMap { try? loadingEntry($0, request) }),
@@ -1865,8 +2054,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         && self.accountEpoch == account && self.watchlistProfileGeneration == profileGeneration
                         && self.registryGeneration == capturedRegistry
                         && self.values["native_state"]?["activeProfileId"] == .string(profile)
-                    return VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,
-                        incoming: incoming, ownerIsCurrent: current)
+                    let sameProvider = previous?["selected"]?["liveProvider"] == liveProvider
+                    let projected = VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,
+                        incoming: incoming, ownerIsCurrent: current && sameProvider)
+                    guard let liveProvider, case .object(var frame) = projected,
+                          case .object(var selected) = frame["selected"] else { return projected }
+                    selected["liveProvider"] = liveProvider
+                    frame["selected"] = .object(selected)
+                    return .object(frame)
                 }
             }
             return enqueue(field, initial: project(loading)) { [self] publish in
@@ -1877,6 +2072,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         if name == "Load", model == "CatalogWithFilters", field == "discover" {
             let supplied = action["args"]?["args"]?["request"]
+            if let generation = action["args"]?["args"]?["pageGeneration"] {
+                guard values[field]?["catalog"]?.array?.last?["pageGeneration"] == generation,
+                      supplied != nil, supplied == values[field]?["retryRequest"] else { return false }
+            }
             let requests = catalogRequests(extra: [], type: nil)
             let chosen: (VortxResourceAddon, VortxResourceRequest)?
             if let supplied, let request = try? path(supplied["path"]), let addon = registrySnapshot.first(where: { .string($0.transportUrl) == supplied["base"] }), validCatalogRequest(request, addon: addon) { chosen = (addon, request) }
@@ -1891,10 +2090,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             let retryPage = supplied != nil && supplied == values[field]?["retryRequest"]
                 && chosen.1.extra.contains { $0.first == "skip" }
                 && previous.first?["request"] != supplied
+            if !retryPage && chosen.1.extra.contains(where: { $0.first == "skip" }) { return false }
             return enqueueDiscover(chosen: chosen, requests: requests, append: retryPage)
         }
         if name == "CatalogWithFilters", string(action["args"]?["action"]) == "LoadNextPage", field == "discover" {
             guard let pages = values[field]?["catalog"]?.array else { return fail("missing_selection") }
+            if let generation = action["args"]?["pageGeneration"], pages.last?["pageGeneration"] != generation {
+                return false
+            }
             guard let next = nextCatalogPage(pages) else { return true }
             return enqueueDiscover(chosen: next, requests: catalogRequests(extra: [], type: nil), append: true)
         }
@@ -1962,26 +2165,57 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return true
         }
     }
-    private func dispatchAddonMutation(subaction: String, args: VortxJSON?) -> Bool {
+    /// Only a committed removal can authorise the converter to release an IPTV playlist.
+    /// A missing URL alone can also mean a profile change or a failed registry refresh.
+    func confirmsRemovedAddon(_ url: String, from previous: UUID) -> Bool {
+        lock.withLock {
+            guard !closed, !checkpointReopenRequired, resourceRegistryValid, pendingProfileTransitions == 0,
+                  let receipt = addonRemoval, receipt.operation == addonOperation, receipt.account == accountEpoch,
+                  receipt.previous == previous, receipt.registry == registryGeneration, receipt.url == url,
+                  let state = values["native_state"], state["activeProfileId"] == .string(receipt.profile),
+                  addonOwner(for: state) == receipt.profile, let key = addonMemberKey(url),
+                  let current = installedAddonURLs(state: state, owner: receipt.profile) else { return false }
+            return !current.contains { addonMemberKey($0) == key }
+        }
+    }
+    private func dispatchAddonMutation(subaction: String, args: VortxJSON?, expectedRegistry: VortxJSON? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         // A rejected or superseding call cannot borrow the previous operation's acknowledgement.
         addonConfirmation = nil; addonOperation = UUID()
-        let operation = addonOperation, account = accountEpoch
-        guard !closed, pendingProfileTransitions == 0, let state = values["native_state"], let owner = addonOwner(for: state),
-              let profile = string(state["activeProfileId"]) else {
+        addonRemoval = nil
+        let operation = addonOperation, account = accountEpoch, viewer = watchlistProfileGeneration
+        guard !closed, pendingProfileTransitions == 0,
+              expectedRegistry == nil || expectedRegistry == .string(registryGeneration.uuidString),
+              let state = values["native_state"], let owner = addonOwner(for: state),
+              let profile = string(state["activeProfileId"]), profile == owner,
+              let record = state["roster"]?["profiles"]?[profile],
+              record["deleted"] != .bool(true), record["parental"]?["kids"] != .bool(true) else {
             return fail("stale_or_invalid_addon_owner")
         }
         guard let current = installedAddonURLs(state: state, owner: owner) else { return fail("invalid_native_addon_inventory") }
+        // A queued removal must not catch a replacement at the same URL. Independent new
+        // installs can still follow each other without invalidating the next one in a batch.
+        let generation = registryGeneration
+        let newInstall = subaction == "InstallAddon" || subaction == "InstallAddonLocal"
+        let admission: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.lock.withLock {
+                guard !self.closed, self.accountEpoch == account, self.watchlistProfileGeneration == viewer,
+                      newInstall || self.registryGeneration == generation,
+                      let live = self.values["native_state"], live["activeProfileId"] == .string(profile),
+                      self.addonOwner(for: live) == owner,
+                      let active = live["roster"]?["profiles"]?[profile] else { return false }
+                return active["deleted"] != .bool(true) && active["parental"]?["kids"] != .bool(true)
+            }
+        }
+        func editable(_ url: String, reviewed: VortxJSON?) -> Bool {
+            guard let row = addonInventories[owner]?.first(where: { string($0["transportUrl"]) == url }),
+                  row["manifest"] == reviewed?["manifest"] else { return false }
+            return row["flags"]?["protected"] != .bool(true)
+        }
         func raw(_ action: VortxJSON) throws -> String { String(decoding: try JSONEncoder().encode(action), as: UTF8.self) }
         func enqueueInstall(type: String, actions: [String], descriptor: (url: String, addon: VortxJSON)) -> Bool {
-            enqueueMutation(type: type, raw: "", actions: actions, admission: { [weak self] in
-                guard let self else { return false }
-                return self.lock.withLock {
-                    !self.closed && self.accountEpoch == account
-                        && self.string(self.values["native_state"]?["activeProfileId"]) == profile
-                        && self.values["native_state"].flatMap(self.addonOwner) == owner
-                }
-            }, completion: { [weak self] result in
+            enqueueMutation(type: type, raw: "", actions: actions, admission: admission, completion: { [weak self] result in
                 guard case .success = result, let self else { return }
                 self.lock.withLock {
                     guard !self.closed, self.pendingProfileTransitions == 0,
@@ -2007,18 +2241,24 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     "type": .string("install_addon"), "profileId": .string(owner), "addon": descriptor.addon,
                 ]))], descriptor: descriptor)
             case "UninstallAddon", "UninstallAddonLocal":
-                guard let descriptor = addonDescriptor(args), let identity = addonMemberKey(descriptor.url),
-                      current.contains(where: { addonMemberKey($0) == identity }) else {
+                guard let descriptor = addonDescriptor(args), editable(descriptor.url, reviewed: args) else {
                     return fail("unknown_addon_identity")
                 }
                 return enqueueMutation(type: "remove_addon", raw: try raw(.object([
                     "type": .string("remove_addon"), "profileId": .string(owner), "transportUrl": .string(descriptor.url),
-                ])))
+                ])), admission: admission, completion: { [weak self] result in
+                    guard case .success = result, let self else { return }
+                    self.lock.withLock {
+                        guard self.addonOperation == operation, self.accountEpoch == account,
+                              self.watchlistProfileGeneration == viewer, self.registryGeneration != generation else { return }
+                        self.addonRemoval = (operation, account, profile, generation, self.registryGeneration, descriptor.url)
+                    }
+                })
             case "ReplaceAddon", "ReplaceAddonLocal":
                 // Validate both immutable identities before queuing any removal.  `dispatch` runs
                 // the whole list against one throwaway runtime, so an install/reorder failure leaves
                 // the old membership, order and visible registry untouched.
-                guard let old = addonDescriptor(args?["old"]), let new = addonDescriptor(args?["new"]),
+                guard let old = addonDescriptor(args?["old"]), editable(old.url, reviewed: args?["old"]), let new = addonDescriptor(args?["new"]),
                       let oldIdentity = addonMemberKey(old.url), let newIdentity = addonMemberKey(new.url),
                       let oldIndex = current.firstIndex(where: { addonMemberKey($0) == oldIdentity }),
                       (oldIdentity == newIdentity || !current.contains(where: { addonMemberKey($0) == newIdentity })) else {
@@ -2064,6 +2304,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let extras = definition["extra"]?.array ?? []
         let supported = Set(extras.compactMap { string($0["name"]) } + (definition["extraSupported"]?.array ?? []).compactMap { string($0) })
         guard request.extra.allSatisfy({ supported.contains($0[0]) }),
+              (definition["extraRequired"]?.array ?? []).allSatisfy({ name in request.extra.contains { .string($0[0]) == name } }),
               extras.filter({ $0["isRequired"] == .bool(true) }).allSatisfy({ definition in request.extra.contains { .string($0[0]) == definition["name"] } }) else { return false }
         for extra in request.extra {
             if extra[0] == "skip", UInt64(extra[1]) == nil { return false }
@@ -2075,6 +2316,30 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func catalogRequest(_ addon: VortxResourceAddon, _ request: VortxResourceRequest) -> VortxJSON {
         .object(["base": .string(addon.transportUrl), "path": (try? VortxResourceProjection.path(request)) ?? .null])
     }
+    /// Failures retry exactly the planned request. An initial failure has no preceding
+    /// offset, so revalidate its row against the current selection and installed registry.
+    private func catalogPagePlan(_ pages: [VortxJSON], field: String, index: Int)
+        -> ([VortxJSON], (VortxResourceAddon, VortxResourceRequest))? {
+        guard let last = pages.last else { return nil }
+        guard last["content"]?["type"] == .string("Err") else {
+            return nextCatalogPage(pages).map { (pages, $0) }
+        }
+        let preceding = Array(pages.dropLast())
+        let next: (VortxResourceAddon, VortxResourceRequest)
+        if preceding.isEmpty {
+            guard let selection = selections[field], values[field]?["selected"] == selection else { return nil }
+            let extras = (try? selection["extra"]?.decode([[String]].self)) ?? []
+            let plan = catalogRequests(extra: extras, type: string(selection["type"]))
+            guard plan.indices.contains(index), validCatalogRequest(plan[index].1, addon: plan[index].0) else { return nil }
+            next = plan[index]
+        } else {
+            guard let request = nextCatalogPage(preceding) else { return nil }
+            next = request
+        }
+        guard last["request"] == catalogRequest(next.0, next.1) else { return nil }
+        return (preceding, next)
+    }
+
     private func nextCatalogPage(_ pages: [VortxJSON]) -> (VortxResourceAddon, VortxResourceRequest)? {
         guard let last = pages.last, last["content"]?["type"] == .string("Ready"),
               let items = last["content"]?["content"]?.array, !items.isEmpty,
@@ -2083,7 +2348,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
               let definition = catalogDefinition(request, addon: addon),
               (definition["extra"]?.array ?? []).contains(where: { $0["name"] == .string("skip") }) || (definition["extraSupported"]?.array ?? []).contains(.string("skip")) else { return nil }
         let offset = request.extra.first(where: { $0.first == "skip" }).flatMap { UInt64($0[1]) } ?? 0
-        let (next, overflow) = offset.addingReportingOverflow(UInt64(items.count))
+        let sourceCount = last["content"]?["sourceCount"]?.projectedUInt64 ?? UInt64(items.count)
+        let (next, overflow) = offset.addingReportingOverflow(sourceCount)
         guard !overflow else { return nil }
         let result = VortxResourceRequest(resource: .catalog, type: request.type, id: request.id,
                                          extra: request.extra.filter { $0.first != "skip" } + [["skip", String(next)]])
@@ -2156,7 +2422,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 let supported = Set((catalog["extra"]?.array ?? []).compactMap { string($0["name"]) } + (catalog["extraSupported"]?.array ?? []).compactMap { string($0) })
                 guard extra.allSatisfy({ $0.count == 2 && supported.contains($0[0]) }) else { return nil }
                 let required = (catalog["extra"]?.array ?? []).filter { $0["isRequired"] == .bool(true) }.compactMap { string($0["name"]) }
-                guard required.allSatisfy({ name in extra.contains { $0.first == name } }) else { return nil }
+                guard required.allSatisfy({ name in extra.contains { $0.first == name } }),
+                      (catalog["extraRequired"]?.array ?? []).allSatisfy({ name in extra.contains { .string($0[0]) == name } })
+                else { return nil }
                 return (addon, VortxResourceRequest(resource: .catalog, type: kind, id: id, extra: extra))
             }
         }
@@ -2285,7 +2553,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         // The formatter is local to this complete pass: no mutable formatter crosses threads.
         let formatter = ISO8601DateFormatter()
         let projected = try projectedLibraryItems(state, formatter: formatter)
-        let membership = VortxLibraryMembership(projected)
+        let membership = VortxLibraryMembership(projected, playback: playback)
         let descriptors = (lock.withLock { resourceRegistryValid ? registry : [] }).map { addon in VortxJSON.object(["transportUrl": .string(addon.transportUrl), "manifest": addon.manifest ?? .object([:])]) }
         var fields: [String: VortxJSON] = ["native_state": state, "ctx": .object(["profile": .object(["addons": .array(descriptors)])]),
                 "addon_management": try lock.withLock { try addonManagementProjection(state: state, inventories: addonInventories) },

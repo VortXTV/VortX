@@ -20,13 +20,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +67,9 @@ import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.ratings.MdbListRatings
+import com.vortx.android.ratings.RatingPresentation
+import com.vortx.android.ratings.RatingsFormat
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
@@ -74,25 +77,32 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
+import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
 import com.vortx.android.ui.components.rememberPlayedTracks
 import com.vortx.android.ui.components.rememberSourcePicker
+import com.vortx.android.ui.components.ServerLookupNotices
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
 import com.vortx.android.debrid.TorBoxUsenetWaitBoard
 import com.vortx.android.debrid.TorBoxWaitAction
+import com.vortx.android.ui.theme.GlassDropdownMenu
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxMenuChoice
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.DetailNavigationFence
 import com.vortx.android.ui.viewmodel.Playback
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import kotlinx.coroutines.Job
 import com.vortx.android.ui.screens.DownloadedDetailFallback
+import com.vortx.android.ui.screens.RecoveryDialog
 import com.vortx.android.ui.screens.heroDownload
 import com.vortx.android.ui.screens.rememberCompletedTitleDownloads
 import kotlinx.coroutines.delay
@@ -278,7 +288,8 @@ fun TvDetailScreen(
 
     // Consume before dispatch; the immutable request admission also stays attached to the resolver.
     val resolving = playback is Playback.Resolving
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
         beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
@@ -287,7 +298,7 @@ fun TvDetailScreen(
     val colors = VortXTheme.colors
     Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
-            downloadAvailability.allowsMetadataFallback) {
+            !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             val localFocus = remember { FocusRequester() }
             DownloadedDetailFallback(
                 title = title,
@@ -383,7 +394,8 @@ private fun TvDetailContent(
     } else null
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
     val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
-    val watchEnabled = hasSources && playback !is Playback.Resolving
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
     val hasTrailer = detail.trailerYouTubeId != null
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
     val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)
@@ -400,6 +412,7 @@ private fun TvDetailContent(
     var focusRestoreRevision by remember(detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
+        if (viewModel.episodeBrowseAnchor.value?.revision != anchor.revision) return@LaunchedEffect
         if (anchor.showSources) {
             if (selectedEpisodeId == anchor.videoId) {
                 initialFocus.viewerActed()
@@ -449,6 +462,17 @@ private fun TvDetailContent(
     val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
+    com.vortx.android.ui.components.MovieFileDialog(viewModel.movieFiles)
+    com.vortx.android.ui.components.ServerDownloadConfirmation(viewModel)
+    val recovery by viewModel.recovery.collectAsStateWithLifecycle()
+    recovery?.let { prompt ->
+        key(prompt) {
+            RecoveryDialog(prompt, { if (viewModel.recovery.value === prompt) viewModel.dismissRecovery() }) { original, parity, digest ->
+                viewModel.confirmRecovery(prompt, original, parity, digest)
+            }
+        }
+    }
+    DisposableEffect(viewModel) { onDispose { viewModel.dismissRecovery() } }
 
     // View-local Person overlay + TMDB cast enrichment, mirroring the phone [DetailScreen] (held in the view,
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
@@ -467,7 +491,8 @@ private fun TvDetailContent(
     // as the cast credits are): the VortX cross-provider ratings token strip ([VortXRatingsClient]), the
     // Where-to-Watch providers ([WatchProvidersClient]), and the More-Like-This rail ([SimilarClient]).
     // Fail-soft -- a non-`tt` id / live type / down edge leaves each null/empty and its rail is simply omitted.
-    var vortxRatings by remember(detail.id) { mutableStateOf<MdbListRatings?>(null) }
+    var vortxRatings by remember(detail.id, detail.type) { mutableStateOf<MdbListRatings?>(null) }
+    val heroRatings = RatingPresentation.merged(vortxRatings, fallbackIMDb = detail.imdbRating)
     var similarItems by remember(detail.id) { mutableStateOf<List<MetaItem>>(emptyList()) }
     var watchProviders by remember(detail.id) { mutableStateOf<List<WatchProvider>>(emptyList()) }
     LaunchedEffect(detail.id, detail.type) {
@@ -567,7 +592,7 @@ private fun TvDetailContent(
                 )
                 val metaLine = listOfNotNull(
                     detail.releaseInfo,
-                    detail.imdbRating?.let { "★ $it" },
+                    heroRatings?.imdb?.let { "★ ${RatingsFormat.imdb(it)}" },
                     detail.runtime,
                     detail.genres.firstOrNull(),
                 ).joinToString("   ·   ")
@@ -626,6 +651,7 @@ private fun TvDetailContent(
                     // ranked Watch Now row and filters are one deterministic D-pad step away.
                     TvFilterChip(
                         label = "Sources",
+                        idleAlpha = VortXGlass.sourceFillAlpha,
                         selected = false,
                         onClick = { runCatching { sourcesFocus.requestFocus() } },
                     )
@@ -774,6 +800,7 @@ private fun TvDetailContent(
                         modifier = Modifier.focusRequester(sourcesFocus),
                     )
                 }
+                ServerLookupNotices(viewModel, tv = true, onManualAction = onManualAction)
                 TvSourceList(
                     streamsState = pickerState,
                     onFilterServerCopies = onManualAction,
@@ -811,7 +838,7 @@ private fun TvDetailContent(
             // VortX cross-provider critic scores (Rotten Tomatoes / Metacritic / TMDB) as a token strip just
             // beneath the hero band -- additive to the IMDb score already in the hero meta line, shown only
             // when the ratings service returned at least one.
-            vortxRatings?.takeIf { it.hasAny }?.let { r ->
+            RatingPresentation.belowHero(heroRatings)?.let { r ->
                 TvRatingsStrip(
                     ratings = r,
                     modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
@@ -892,8 +919,31 @@ private fun TvDetailContent(
                 }
             }
             if (detail.type == MediaType.SERIES && detail.videos.isNotEmpty()) {
+                val spoilerSafe = discoverPrefs.spoilerSafe
+                val profileId = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
+                var revealed by remember(viewModel, profileId, detail.id, spoilerSafe) {
+                    mutableStateOf(emptySet<String>())
+                }
+                SeriesSubtitleDetailControl(
+                    viewModel, detail, tv = true, manual = onQueueInteraction,
+                    modifier = Modifier.padding(horizontal = TvDimens.edge),
+                )
                 TvSeasonEpisodeSection(
                     detail = detail,
+                    spoilerSafe = spoilerSafe,
+                    revealedEpisodeIds = revealed,
+                    onRevealEpisode = { episodeId ->
+                        val previous = viewModel.episodeBrowseAnchor.value?.revision
+                        if (onQueueInteraction()) {
+                            // Cancelling queued playback can ask to refocus the old episode.
+                            // Consume just that request and keep the viewer on this card.
+                            viewModel.episodeBrowseAnchor.value?.takeIf {
+                                !it.showSources && it.revision != previous
+                            }?.let { viewModel.consumeEpisodeBrowseAnchor(it.revision) }
+                            focusRestoreEpisodeId = episodeId
+                            revealed = revealed + episodeId
+                        }
+                    },
                     selectedSeason = selectedSeason,
                     selectedEpisodeId = selectedEpisodeId,
                     focusRestoreEpisodeId = focusRestoreEpisodeId,
@@ -981,7 +1031,13 @@ private fun TvDetailContent(
 
     // While sources settle, Save is the stable enabled target. If that request could not land, Watch
     // gets one retry when it becomes enabled. A successful secondary request is never displaced.
-    LaunchedEffect(detail.id, watchEnabled) {
+    if (viewModel.choosingDownloadSource) {
+        LaunchedEffect(detail.id) {
+            if (viewModel.isRouteAdmissionCurrent()) {
+                initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
+            }
+        }
+    } else LaunchedEffect(detail.id, watchEnabled) {
         delay(140)
         if (focusRestoreEpisodeId != null) return@LaunchedEffect
         val target = initialFocus.next(watchEnabled) ?: return@LaunchedEffect
@@ -1007,13 +1063,16 @@ private fun TvDetailPlayerChoiceChip(
     Box {
         TvFilterChip(
             label = "Player · ${current.label}",
+            idleAlpha = VortXGlass.sourceFillAlpha,
             selected = selected != PlayerEngineRouter.Override.AUTO,
             stateDescription = "Selected player: ${current.label}. Applies to this launch only.",
             onClick = { menuOpen = true },
         )
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        GlassDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             choices.forEach { choice ->
+                val active = if (choice.preference == selected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                 DropdownMenuItem(
+                    modifier = Modifier.vortxMenuChoice(active),
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
@@ -1022,11 +1081,11 @@ private fun TvDetailPlayerChoiceChip(
                                 } else {
                                     choice.label
                                 },
-                                style = VortXTheme.type.label,
+                                style = VortXTheme.type.label.copy(color = active?.ink ?: VortXTheme.colors.textPrimary),
                             )
                             Text(
                                 text = choice.detail,
-                                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
+                                style = VortXTheme.type.label.copy(color = active?.ink ?: VortXTheme.colors.textPrimary),
                             )
                         }
                     },

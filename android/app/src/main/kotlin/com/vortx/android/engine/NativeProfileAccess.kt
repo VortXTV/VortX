@@ -2,6 +2,8 @@ package com.vortx.android.engine
 
 import com.vortx.android.profile.NativeProfileGateway
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.badges.BadgePatch
+import com.vortx.android.ui.badges.NativeBadgeRecord
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -115,6 +117,26 @@ internal class NativeProfileAccess(
         runtime.dispatch(actions, read.owner, host)
         return projection(runtime.read())
     }
+    override fun saveBadges(mount: Any, expected: NativeBadgeRecord, change: BadgePatch,
+                            current: () -> Boolean): NativeProfileGateway.Projection {
+        val runtime = session()
+        fun requireCurrent() {
+            check(current() && runtime === mount && session() === runtime && NativeSourceBadges.enabled) {
+                "Badge settings changed account or profile"
+            }
+        }
+        return runtime.withCurrentRead { read ->
+            requireCurrent()
+            check(read.owner.profileID == expected.id && projection(read).badges == expected)
+            runtime.dispatch(listOf(expected.action(change)), read.owner, verifyCandidate = { candidate ->
+                val record = JSONObject(candidate.stateJson()).getJSONObject("roster")
+                    .getJSONObject("profiles").getJSONObject(expected.id)
+                check(NativeBadgeRecord.read(record, expected.id)?.acknowledges(change) == true)
+            }, beforeCommit = ::requireCurrent)
+            projection(runtime.read())
+        }
+    }
+
     override fun remove(id: String): NativeProfileGateway.Projection {
         val runtime = session(); val read = runtime.read()
         check(id != read.owner.scope.ownerProfileID) { "Native owner cannot be removed" }
@@ -139,7 +161,9 @@ internal class NativeProfileAccess(
                     textScale = settings.getInt("textScale") / 1000.0,
                     disabledAddons = NativeAddonPreferences.disabled(read.copy(owner = read.owner.copy(profileID = id))).toList())
             }.toList().sortedWith(compareByDescending<UserProfile> { it.isOwner }.thenBy { it.id })
-            return NativeProfileGateway.Projection(profiles, read.owner.profileID)
+            val id = read.owner.profileID
+            val badges = if (NativeSourceBadges.enabled) NativeBadgeRecord.read(native.optJSONObject(id), id) else null
+            return NativeProfileGateway.Projection(profiles, id, badges)
         }
     }
 }

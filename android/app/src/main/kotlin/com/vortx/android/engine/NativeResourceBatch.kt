@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withPermit
 internal suspend fun <T : Any> collectNativeResourceBatch(
     count: Int,
     concurrency: Int = 4,
+    publishUnavailable: Boolean = false,
     load: suspend (Int) -> T,
     onUpdate: suspend (List<T>, Boolean) -> Unit,
 ) = coroutineScope {
@@ -42,7 +43,11 @@ internal suspend fun <T : Any> collectNativeResourceBatch(
             val pages = results.mapNotNull { it?.getOrNull() }
             // A failed leg never replaces the already accepted successful legs with an error.
             if (completed == count - 1 && pages.isEmpty()) {
-                throw requireNotNull(results.firstNotNullOfOrNull { it?.exceptionOrNull() })
+                // Paged Search can offer an individual retry for every missing provider. Let
+                // the owning session validate its lease before that empty receipt is published.
+                val failures = results.mapNotNull { it?.exceptionOrNull() }
+                if (!publishUnavailable) throw failures.first()
+                failures.firstOrNull { it is LinkageError }?.let { throw it }
             }
             onUpdate(pages, completed < count - 1)
         }

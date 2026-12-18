@@ -15,6 +15,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -40,9 +41,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.data.ContinueWatchingOwner
-import com.vortx.android.iptv.LiveChannelKey
+import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.iptv.key
+import com.vortx.android.iptv.legacyKey
 import com.vortx.android.iptv.LiveChannelVisit
 import com.vortx.android.iptv.LivePlayerChannel
+import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.isGuideChannel
 import com.vortx.android.iptv.liveNeighbours
@@ -57,7 +61,6 @@ import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveReminder
 import com.vortx.android.iptv.LiveReminderPolicy
 import com.vortx.android.iptv.LiveTVPreferences
-import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
@@ -68,15 +71,8 @@ import kotlinx.coroutines.delay
 // Compose state, the typed channel number, the reminder banner's body, and the channel menu with the same choices
 // as TalkBack actions. The rules live in iptv/LiveTVPreferences.kt.
 
-/** A listed channel's key in the Live TV memory (the guide's `LiveGuideChannel.key`). */
-val MetaItem.liveKey: String get() = LiveChannelKey.make(type.id, id)
-
-/** Every live channel by its key, first listing wins (the guide's rule). */
-fun liveChannelItems(rows: List<Catalog>): Map<String, MetaItem> {
-    val result = LinkedHashMap<String, MetaItem>()
-    rows.forEach { row -> row.items.forEach { result.putIfAbsent(it.liveKey, it) } }
-    return result
-}
+/** A control captured before the Live board was replaced must not act on its replacement. */
+internal val LocalLiveBoardCurrent = compositionLocalOf<() -> Boolean> { { false } }
 
 /** The app's Live TV memory, which follows the active profile. */
 @Composable
@@ -98,28 +94,31 @@ internal fun playerChannelSteps(
     onRoute: (Long) -> Boolean,
     ownsMount: () -> Boolean,
     open: (LiveViewModel, MetaItem) -> Unit,
-): List<LivePlayerChannel> {
-    if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail) ||
-        visit.owner != owner || visit.item.id != detail.id || visit.item.type != detail.type) return emptyList()
+): LivePlayerChannels? {
+    if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail, visit.owner) ||
+        visit.owner != owner || visit.item.id != detail.id || visit.item.type != detail.type) return null
     val board by visit.vm.state.collectAsStateWithLifecycle()
-    if (board !== visit.board) return emptyList()
+    if (board !== visit.board) return null
     val live = rememberLiveTVPreferences()
-    val original = live.state.collectAsStateWithLifecycle().value
-    val profile = profiles.active ?: return emptyList()
-    val access = profiles.preparedPlaybackAccess ?: return emptyList()
+    val original = remember(visit) { live.state.value }
+    val profile = profiles.active ?: return null
+    val access = profiles.preparedPlaybackAccess ?: return null
     fun eligible() = profiles.preparedPlaybackAccess === access && !profile.isKids && profiles.active == profile &&
         profile.id == visit.owner.profileId && original.profileId == profile.id && live.isCurrent(original) &&
         onRoute(visit.generation)
-    if (!eligible()) return emptyList()
+    if (!eligible()) return null
     val neighbours = remember(visit) { liveNeighbours(visit.board.data, visit.item) }
-    return neighbours.map { (forward, item) ->
+    val stations = remember(visit) { LiveStationBoard(visit.board.data) }
+    val steps = neighbours.mapNotNull { (forward, item) ->
+        if (stations.byKey.values.none { it.item === item }) return@mapNotNull null
         LivePlayerChannel(forward, item.name, visit.item) { exit ->
             if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
                 exit()
-                if (eligible() && visit.current() && live.recordOpened(original, item.liveKey) && eligible()) open(visit.vm, item)
+                if (eligible() && visit.current() && eligible()) open(visit.vm, item)
             }
         }
     }
+    return LivePlayerChannels(visit, steps, live, original) { eligible() && ownsMount() }
 }
 
 /** Retire outstanding schedule reads with the station list or viewer that issued them. */
@@ -129,7 +128,7 @@ internal fun rememberLiveGuideLoader(
 ): LiveGuideLoader = androidx.compose.runtime.key(channels, live, state.binding) {
     val scope = rememberCoroutineScope()
     remember {
-        LiveGuideLoader(scope, onLoaded = { channel, programmes ->
+        LiveGuideLoader(scope, current = { live.isCurrent(state) }, onLoaded = { channel, programmes ->
             live.reconcile(state, channel, programmes)
         })
     }
@@ -214,7 +213,7 @@ fun LiveNumberOverlay(input: LiveNumberInput, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface2)
+            .background(colors.control)
             .padding(horizontal = 20.dp, vertical = 12.dp)
             .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Assertive },
         horizontalAlignment = Alignment.End,
@@ -261,7 +260,7 @@ fun LiveReminderBanner(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface1)
+            .background(colors.control)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -290,8 +289,7 @@ fun LiveReminderBanner(
 fun LiveChannelMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
-    key: String,
-    name: String,
+    channel: LiveGuideChannel,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     programme: LiveGuideProgramme? = null,
@@ -299,9 +297,12 @@ fun LiveChannelMenu(
     preview: Pair<LiveGuideProgramme?, LiveGuideProgramme?>? = null,
     onWatch: (() -> Unit)? = null,
 ) {
+    val current = LocalLiveBoardCurrent.current
+    val favouriteKey = state.favouriteKey(channel)
+    val key = programme?.let { state.reminderKey(channel, it) } ?: channel.key
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
     val reminded = remindable != null && state.reminded(key, remindable)
-    val favourite = key in state.favourites
+    val favourite = favouriteKey in state.favourites
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (preview != null && live.isCurrent(state)) {
             val time = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
@@ -316,17 +317,17 @@ fun LiveChannelMenu(
             }
         }
         onWatch?.let { watch ->
-            DropdownMenuItem(text = { Text(stringResource(R.string.live_watch_now)) }, onClick = { onDismiss(); watch() })
+            DropdownMenuItem(text = { Text(stringResource(R.string.live_watch_now)) }, onClick = { onDismiss(); if (current() && live.isCurrent(state)) watch() })
         }
         if (remindable != null) {
             DropdownMenuItem(
                 text = { Text(stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)) },
-                onClick = { onDismiss(); toggleReminder(live, state, key, name, remindable) },
+                onClick = { onDismiss(); if (current()) toggleReminder(live, state, key, channel.name, remindable) },
             )
         }
         DropdownMenuItem(
             text = { Text(stringResource(if (favourite) R.string.live_remove_favourite else R.string.live_add_favourite)) },
-            onClick = { onDismiss(); live.toggleFavourite(key) },
+            onClick = { onDismiss(); if (current() && live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey) },
         )
     }
 }
@@ -334,20 +335,22 @@ fun LiveChannelMenu(
 /** The same choices as [LiveChannelMenu], as TalkBack actions on the channel or programme. */
 @Composable
 fun liveChannelActions(
-    key: String,
-    name: String,
+    channel: LiveGuideChannel,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     programme: LiveGuideProgramme? = null,
     nowMs: Long = System.currentTimeMillis(),
 ): List<CustomAccessibilityAction> {
+    val current = LocalLiveBoardCurrent.current
+    val favouriteKey = state.favouriteKey(channel)
+    val key = programme?.let { state.reminderKey(channel, it) } ?: channel.key
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
     val reminded = remindable != null && state.reminded(key, remindable)
     val reminderLabel = stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)
-    val favouriteLabel = stringResource(if (key in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
+    val favouriteLabel = stringResource(if (favouriteKey in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
     return buildList {
-        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, state, key, name, remindable); true })
-        add(CustomAccessibilityAction(favouriteLabel) { live.toggleFavourite(key); true })
+        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { if (current()) toggleReminder(live, state, key, channel.name, remindable); true })
+        add(CustomAccessibilityAction(favouriteLabel) { if (current() && live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey); true })
     }
 }
 

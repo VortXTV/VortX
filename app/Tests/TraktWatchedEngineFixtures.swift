@@ -332,6 +332,8 @@ enum WatchedEngineCases {
         // These all decode as PendingPush and belong to the current session, but cannot safely
         // execute their stated action. Their raw number spellings must survive the quarantine.
         let unusable = [
+            row(#""kind":"watched","isSeries":true,"tmdb":123,"season":1,"episode":1"#),
+            row(#""kind":"watched","isSeries":true,"tmdb":123,"season":1,"episode":0,"watchProfileID":"11111111-1111-1111-1111-111111111111""#),
             row(#""kind":"watched","isSeries":true,"tmdb":123"#),
             row(#""kind":"watched","isSeries":true,"tmdb":123,"season":1"#),
             row(#""kind":"watched","isSeries":true,"tmdb":123,"episode":2"#),
@@ -349,8 +351,8 @@ enum WatchedEngineCases {
         // Real caller-compatible controls: whole-title watchlist with and without copied episode
         // coordinates, actual episode watch, movie watch, score boundaries and a legacy nil stamp.
         let usable = [
-            row(#""kind":"watched","isSeries":true,"tmdb":123,"season":0,"episode":2"#),
-            row(#""kind":"watched","isSeries":false,"tmdb":124"#),
+            row(#""kind":"watched","isSeries":true,"tmdb":123,"season":0,"episode":2,"watchProfileID":"11111111-1111-1111-1111-111111111111""#),
+            row(#""kind":"watched","isSeries":false,"tmdb":124,"watchProfileID":"11111111-1111-1111-1111-111111111111""#),
             row(#""kind":"watchlistAdd","isSeries":true,"tmdb":125"#),
             row(#""kind":"watchlistAdd","isSeries":true,"tmdb":126,"season":1,"episode":2"#),
             row(#""kind":"watchlistRemove","isSeries":false,"tmdb":127"#),

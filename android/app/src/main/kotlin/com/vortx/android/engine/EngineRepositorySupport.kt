@@ -245,9 +245,9 @@ internal fun orderStreamGroupsByAppliedAddonOrder(
         .map { it.value }
 }
 
-/** A failed debrid episode resolve must never turn a hash-only season pack into the movie /0 fallback. */
-internal fun nativeTorrentFallbackFileIndex(fileIdx: Int?, isEpisode: Boolean): Int? =
-    fileIdx?.takeIf { it >= 0 } ?: if (fileIdx == null && !isEpisode) 0 else null
+/** Only an explicit index or a checked movie manifest can select a raw torrent file. */
+internal fun nativeTorrentFallbackFileIndex(fileIdx: Int?, isEpisode: Boolean, movie: MovieTorrentFile? = null): Int? =
+    if (fileIdx == null && !isEpisode) movie?.index else fileIdx?.takeIf { it >= 0 }
 
 internal fun StreamSource.debridResolveTarget(
     fallbackHandle: String,

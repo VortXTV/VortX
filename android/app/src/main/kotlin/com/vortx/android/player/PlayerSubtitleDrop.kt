@@ -15,11 +15,10 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -45,7 +44,9 @@ import androidx.compose.ui.unit.sp
 import com.vortx.android.R
 import com.vortx.android.player.subtitles.SubtitleFileDrop
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
-import com.vortx.android.ui.theme.vortxGlassProminent
+import com.vortx.android.ui.theme.GlassIcon
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxPlayerGlass
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -185,14 +186,15 @@ internal fun BoxScope.SubtitleFileDropHint(visible: Boolean, emberAccent: Color)
             val hint = stringResource(R.string.subtitle_drop_hint)
             Column(
                 modifier = Modifier
-                    .vortxGlassProminent(shape = RoundedCornerShape(12.dp), tint = emberAccent)
+                    .vortxPlayerGlass(shape = RoundedCornerShape(12.dp), tint = emberAccent)
                     .padding(horizontal = 20.dp, vertical = 14.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Icon(Icons.Filled.Subtitles, contentDescription = null, tint = Color.White,
-                    modifier = Modifier.size(28.dp))
+                GlassIcon(Icons.Filled.Subtitles, contentDescription = null, tint = Color.White,
+                    size = 28.dp)
                 Text(
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     text = hint,
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,

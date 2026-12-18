@@ -1,6 +1,8 @@
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
+  captureNativePlayback,
+  nativePlaybackOwned,
   nativeStatus,
   onNativeProgress,
   playTorrent,
@@ -8,10 +10,12 @@ import {
   setNativePaused,
   stopTorrent,
   torrentFile,
-  type NativeProgress,
+  type CheckedTorrentFile,
 } from "./desktop";
+import type { ControllerInputEvent } from "./gamepad";
 import type { Stream } from "./types";
 import { setLabel, setText } from "./domText";
+import { editingKey, isTypingTarget, playerKey, playerShortcuts, sameKey, type PlayerKey } from "./playerSeek";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import {
   TIME_LABEL_COPY,
@@ -41,12 +45,16 @@ interface NativeItem {
 export interface NativePlayOptions {
   item?: NativeItem;
   startSeconds?: number;
+  canControl?: () => boolean;
+  checkedFile?: CheckedTorrentFile;
   onNextEpisode?: (isCurrent: () => boolean) => void;
 }
 
 const SEEK_STEP_SECONDS = 10;
 const STATUS_POLL_MS = 2000;
-/** Passing this fraction counts as finished, matching the in-page player's Continue Watching rule. */
+/** Allow three intervals of the native five-second progress reporter, including one missed sample. */
+const MAX_PROGRESS_AGE_MS = 15_000;
+/** Require this much progress as well as a matching native end-of-file receipt. */
 const FINISHED_FRACTION = 0.95;
 const HIDE_AFTER_MS = 3000;
 /** The Ends at time and the clock move with the wall clock, so they are redrawn this often while shown. */
@@ -62,7 +70,15 @@ let paused = false;
 let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 let keyHandler: ((event: KeyboardEvent) => void) | null = null;
+let offKeySeek: (() => void) | null = null;
 let wiredHost: HTMLElement | null = null;
+let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
+
+/** A different handler for every started file, even when the same overlay is reused. */
+export function nativeGamepadTarget() {
+  return gamepadHandler;
+}
+
 /** The shell's last position report, in seconds (it reports no speed, so Ends at assumes normal speed). */
 let position: { seconds: number; duration: number } | null = null;
 let clockStyle: ClockStyle | null = null;
@@ -127,13 +143,23 @@ function renderClock(host: HTMLElement): void {
   setLabel(node, clock.accessibility);
 }
 
+/** The same #player element is reused for other players. Capture a child of this render too. */
+function captureMount(host: HTMLElement): () => boolean {
+  const mine = session;
+  const status = host.querySelector("[data-native-status]");
+  return () => session === mine && wiredHost === host && el("player") === host && host.isConnected &&
+    !host.classList.contains("hidden") && !!status && host.querySelector("[data-native-status]") === status;
+}
+
 /** While Ends at or the clock shows, redraw them every second (the shell stops reporting while paused). */
 function scheduleClock(host: HTMLElement): void {
   if (clockTimer !== null) clearInterval(clockTimer);
   clockTimer = null;
   const s = getSettings();
   if (s.timeLabelMode !== "endsAt" && !s.showClock) return;
+  const mounted = captureMount(host);
   clockTimer = setInterval(() => {
+    if (!mounted()) return;
     renderTime(host);
     renderClock(host);
   }, CLOCK_TICK_MS);
@@ -153,22 +179,31 @@ function revealChrome(host: HTMLElement): void {
   hideTimer = null;
   const status = host.querySelector<HTMLElement>("[data-native-status]")?.textContent ?? "";
   if (!autoHide || paused || status) return;
+  const mounted = captureMount(host);
   hideTimer = setTimeout(() => {
+    if (!mounted()) return;
     hideTimer = null;
     setChromeHidden(host, true);
   }, HIDE_AFTER_MS);
 }
 
 function removeKeyHandler(): void {
+  offKeySeek?.();
+  offKeySeek = null;
   if (keyHandler) document.removeEventListener("keydown", keyHandler, true);
   keyHandler = null;
 }
 
-function teardown(): void {
+function stopMonitoring(): void {
   unlisten?.();
   unlisten = null;
   if (statusTimer !== null) clearInterval(statusTimer);
   statusTimer = null;
+}
+
+function teardown(): void {
+  gamepadHandler = null;
+  stopMonitoring();
   removeKeyHandler();
   if (clockTimer !== null) clearInterval(clockTimer);
   clockTimer = null;
@@ -214,11 +249,10 @@ export async function closeNative(): Promise<void> {
   await stopTorrent();
 }
 
-async function togglePause(host: HTMLElement): Promise<void> {
-  const mine = session;
+async function togglePause(host: HTMLElement, current: () => boolean): Promise<void> {
   paused = !paused;
   await setNativePaused(paused);
-  if (mine !== session) return;
+  if (!current()) return;
   const button = host.querySelector<HTMLButtonElement>('[data-native-action="pause"]');
   if (button) {
     button.textContent = paused ? "Play" : "Pause";
@@ -227,73 +261,89 @@ async function togglePause(host: HTMLElement): Promise<void> {
   revealChrome(host); // paused, the overlay stays; playing again, the wait before it hides starts again
 }
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement &&
-    (target.isContentEditable || (typeof target.matches === "function" && target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
-}
-
 function isNativeControlTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && typeof target.matches === "function" &&
     target.matches("button, a, [role=button], input[type=range]");
 }
 
-function keyboardShortcutKey(event: KeyboardEvent): string {
-  if (event.key === " ") return "Space";
-  if (typeof event.key === "string" && event.key.length === 1) return event.key.toLowerCase();
-  return event.code;
-}
-
 /** A session that stopped on screen keeps one working control: Back, which closes the player. */
-function wireBackOnly(host: HTMLElement): void {
-  const mine = session;
+function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
+  const mounted = captureMount(host);
   wiredHost = host;
   host.onclick = (event) => {
-    if (mine !== session) return;
+    if (!mounted() || (nativePlaybackOwned() && !ownsPlayback?.())) return;
     const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
       .nativeAction;
     if (action === "close") void closeNative();
   };
 }
 
-function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => void): void {
+function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean,
+  seekBy: (seconds: number) => void, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
-    if (mine !== session) return;
+    if (!mounted()) return;
     const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
       .nativeAction;
     if (action === "close") void closeNative();
-    else if (action === "pause") void togglePause(host);
-    else if (action === "back10") void seekNative(-SEEK_STEP_SECONDS);
-    else if (action === "fwd10") void seekNative(SEEK_STEP_SECONDS);
+    else if (!current()) return;
+    else if (action === "pause") void togglePause(host, current);
+    else if (action === "back10") seekBy(-SEEK_STEP_SECONDS);
+    else if (action === "fwd10") seekBy(SEEK_STEP_SECONDS);
     else if (action === "next") onNextEpisode?.();
     else if (action === "time-label") updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   };
   const reveal = () => {
-    if (mine === session) revealChrome(host);
+    if (mounted()) revealChrome(host);
   };
   revealHandler = reveal;
   host.addEventListener("pointermove", reveal);
   host.addEventListener("pointerdown", reveal);
   offSettings = onSettingsChange(() => {
-    if (mine !== session) return;
+    if (!mounted()) return;
     renderTime(host);
     renderClock(host);
     scheduleClock(host);
   });
+  // The native bridge takes relative deltas. Submit the entire hold in one call on release.
+  const keyboardShortcutKey = playerShortcuts();
+  const discrete = new Set(["Space", "k", "KeyK", "n", "KeyN"]);
+  let pending: { key: PlayerKey; seconds: number } | null = null;
+  const cancel = () => { pending = null; };
+  const allowed = (e: KeyboardEvent) => current() && !document.hidden && !isNativeControlTarget(e.target);
+  const modified = (e: KeyboardEvent) => e.altKey || e.ctrlKey || e.metaKey || e.shiftKey;
+  const seek = (event: KeyboardEvent, delta: number): boolean => {
+    if (event.repeat) {
+      if (!pending || !sameKey(pending.key, event)) return false;
+      pending.seconds += delta;
+    } else pending = { key: playerKey(event), seconds: delta };
+    return true;
+  };
+  const release = (event: KeyboardEvent) => {
+    if (!pending || !sameKey(pending.key, event)) return;
+    const { seconds } = pending;
+    cancel();
+    if (allowed(event) && !event.defaultPrevented && !editingKey(event) && !modified(event)) seekBy(seconds);
+  };
+  document.addEventListener("keyup", release);
+  document.addEventListener("focusin", cancel);
+  document.addEventListener("visibilitychange", cancel);
+  globalThis.addEventListener?.("blur", cancel);
+  globalThis.addEventListener?.("pagehide", cancel);
+  offKeySeek = () => {
+    cancel();
+    document.removeEventListener("keyup", release);
+    document.removeEventListener("focusin", cancel);
+    document.removeEventListener("visibilitychange", cancel);
+    globalThis.removeEventListener?.("blur", cancel);
+    globalThis.removeEventListener?.("pagehide", cancel);
+  };
   keyHandler = (event: KeyboardEvent) => {
-    if (mine !== session || event.defaultPrevented || event.isComposing) return;
-    // Any key shows the overlay and restarts the wait before it hides.
+    if (!mounted() || event.defaultPrevented || editingKey(event)) return;
+    const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (modified(event) || (!isEscape && !allowed(event))) return;
     const shortcut = keyboardShortcutKey(event);
-    const isEscape = shortcut === "Escape";
-    if (isTypingTarget(event.target)) {
-      // Keep a text field's Escape local; the app-level document listener would otherwise close the player.
-      if (isEscape) event.stopImmediatePropagation();
-      return;
-    }
-    if (!isEscape && isNativeControlTarget(event.target)) return;
-    const discrete = new Set(["Space", "k", "KeyK", "n", "KeyN"]);
     if (event.repeat && discrete.has(shortcut)) return;
     let handled = true;
     switch (shortcut) {
@@ -304,17 +354,17 @@ function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => voi
       case "Space":
       case "k":
       case "KeyK":
-        void togglePause(host);
+        void togglePause(host, current);
         break;
       case "ArrowLeft":
       case "j":
       case "KeyJ":
-        void seekNative(-SEEK_STEP_SECONDS);
+        handled = seek(event, -SEEK_STEP_SECONDS);
         break;
       case "ArrowRight":
       case "l":
       case "KeyL":
-        void seekNative(SEEK_STEP_SECONDS);
+        handled = seek(event, SEEK_STEP_SECONDS);
         break;
       case "n":
       case "KeyN":
@@ -333,8 +383,9 @@ function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => voi
 
 /** Play a torrent stream in native mpv inside the desktop shell. */
 export async function playNative(stream: Stream, title: string, options: NativePlayOptions = {}): Promise<void> {
-  const file = torrentFile(stream, options.onNextEpisode ? undefined : options.item);
-  if (!file) return;
+  const file = torrentFile(stream);
+  if (!file || (options.checkedFile ? !options.checkedFile.permits(file, options.item?.resumeId ?? options.item?.id)
+      : options.item?.type === "series")) return;
   teardown();
   const mine = ++session;
   const host = el("player");
@@ -344,16 +395,40 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   const admitted = captureProgressAdmission();
+  const mounted = captureMount(host);
+  let playbackCurrent: ReturnType<typeof captureNativePlayback> | undefined;
+  let retired = false;
   let started = false;
   let nextGeneration = mine;
   let requestedNext = false;
-  const current = () => session === nextGeneration && admitted();
+  const current = () => {
+    if (retired || session !== nextGeneration || !admitted()) return false;
+    if (nextGeneration === mine) return mounted() && (!started || playbackCurrent?.() === true);
+    // A natural end removes our controls. The next lookup can outlive that precise stop,
+    // but cannot target a new bridge or a host that another player has already filled.
+    return el("player") === host && host.isConnected && host.classList.contains("hidden") &&
+      host.childNodes.length === 0 && playbackCurrent?.("afterStop") === true;
+  };
+  const canAdvance = () => started && !requestedNext && current() && options.canControl?.() !== false;
+  const canControl = () => session === mine && canAdvance();
   const advance = () => {
-    if (!started || requestedNext || !current()) return;
+    if (!canAdvance()) return;
     requestedNext = true;
     options.onNextEpisode?.(current);
   };
-  wireControls(host, mine, options.onNextEpisode ? advance : undefined);
+  // Back must remain available during startup or when the bridge disappears, never for a replacement file.
+  const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
+  let nearEnd: { at: number; duration: number } | null = null;
+  let seekRevision = 0;
+  let seeksPending = 0;
+  const seekBy = (seconds: number) => {
+    if (!canControl()) return;
+    nearEnd = null;
+    seekRevision++;
+    seeksPending++;
+    void seekNative(seconds).finally(() => { seeksPending--; });
+  };
+  wireControls(host, ownsControls, canControl, seekBy, options.onNextEpisode ? advance : undefined);
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
@@ -364,59 +439,128 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const start = options.startSeconds;
   try {
     started = await playTorrent(file, start !== undefined && Number.isFinite(start) && start > 0
-      ? start : resume > 5 ? resume : 0);
+      ? start : resume > 5 ? resume : 0, item, options.checkedFile, () => current() && options.canControl?.() !== false);
   } catch {
     started = false;
   }
-  if (mine !== session) return;
+  if (!mounted()) return;
   if (!started) {
     setStatus(host, "This source could not be played. It may have no peers right now.");
     // The overlay remains so Back still works, but a failed Windows/native start must not leave a
     // document-level shortcut handler claiming keys after the typed mpv command was rejected.
     removeKeyHandler();
+    wireBackOnly(host);
     return;
   }
+  playbackCurrent = captureNativePlayback();
   setStatus(host, "");
   autoHide = true;
   revealChrome(host);
 
-  let last: NativeProgress | null = null;
-  const stopListening = await onNativeProgress((progress) => {
-    if (mine !== session || progress.durationMs <= 0) return;
-    last = progress;
+  if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
+    if (!canControl() || document.hidden || isTypingTarget(document.activeElement)) return false;
+    const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
+    const seek = action === "seekBack" || action === "seekForward";
+    if (repeat && !move && !seek) return false;
+    if (move || action === "select") {
+      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-native-action]"))
+        .filter(button => !button.disabled && !button.closest("[hidden]"));
+      const pause = buttons.find(button => button.dataset.nativeAction === "pause");
+      if (!pause) return false;
+      const hidden = host.querySelector<HTMLElement>(".native-transport")?.style.opacity === "0";
+      const index = hidden ? -1 : buttons.findIndex(button => button === document.activeElement);
+      revealChrome(host);
+      if (index < 0) pause.focus();
+      else if (move) buttons[index + move]?.focus();
+      else buttons[index]?.click();
+      return true;
+    }
+    if (seek) {
+      const delta = SEEK_STEP_SECONDS * multiplier;
+      if (!Number.isFinite(delta) || delta <= 0) return false;
+      seekBy(action === "seekBack" ? -delta : delta);
+    } else if (action === "playPause") void togglePause(host, canControl);
+    else if (action === "next" && options.onNextEpisode) { advance(); return true; }
+    else return false;
+    revealChrome(host);
+    return true;
+  };
+
+  const ownsMonitor = () => {
+    if (retired || mine !== session) return false;
+    if (current() && (requestedNext || options.canControl?.() !== false)) return true;
+    retired = true;
+    stopMonitoring();
+    return false;
+  };
+  // Event registration can hang independently of the command bridge. Start polling immediately.
+  void onNativeProgress((progress, sessionBound) => {
+    if (!ownsMonitor() || seeksPending > 0 || progress.durationMs <= 0) return;
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
-    if (item) recordProgress(item, progress.positionMs / 1000, progress.durationMs / 1000, admitted);
+    if (!sessionBound || requestedNext) return;
+    // The store removes a nearly finished item. Wait for confirmed EOF before making that change.
+    if (progress.positionMs / progress.durationMs >= FINISHED_FRACTION) {
+      nearEnd = { at: performance.now(), duration: position.duration };
+    } else {
+      nearEnd = null;
+      if (item) recordProgress(item, position.seconds, position.duration, admitted);
+    }
+  }).then(off => {
+    if (ownsMonitor()) unlisten = off;
+    else off();
   });
-  if (mine !== session) {
-    stopListening();
-    return;
-  }
-  unlisten = stopListening;
 
-  statusTimer = setInterval(() => {
-    void nativeStatus()
-      .then((status) => {
-        if (mine !== session || status.state === "playing") return;
-        const progress = last as NativeProgress | null;
-        const finished =
-          !!progress && progress.durationMs > 0 && progress.positionMs / progress.durationMs >= FINISHED_FRACTION;
-        if (status.state === "failed") {
-          ++session; // Retire any other poll or control reply already in flight.
-          setStatus(host, "Playback stopped unexpectedly.");
-          teardown(); // also shows the overlay again
-          wireBackOnly(host); // so Back is in reach and still closes the player
-          return;
-        }
-        if (item && finished && progress) {
-          recordProgress(item, progress.durationMs / 1000, progress.durationMs / 1000, admitted);
-        }
-        const stopped = closeNative();
-        // A manual Next may still be fetching. Only this session's own idle
-        // transition carries that request over. An explicit close still revokes it.
-        nextGeneration = session;
-        if (finished && !requestedNext) void stopped.then(advance);
-      })
-      .catch(() => undefined);
+  let pending: { expired: boolean } | null = null;
+  let misses = 0;
+  const missed = () => {
+    nearEnd = null;
+    if (++misses === 2) {
+      setStatus(host, "Playback status unavailable. You can still use the controls or go back.");
+      revealChrome(host);
+    }
+  };
+  statusTimer = setInterval(async () => {
+    if (!ownsMonitor() || seeksPending > 0) return;
+    // An invoke cannot be cancelled. Discard its late reply without piling more calls behind it.
+    if (pending) {
+      pending.expired = true;
+      missed();
+      return;
+    }
+    const poll = { expired: false, revision: seekRevision };
+    pending = poll;
+    const requestedAt = performance.now();
+    const status = await nativeStatus().catch(() => null);
+    pending = null;
+    if (!ownsMonitor() || poll.expired || poll.revision !== seekRevision) return;
+    if (!status || performance.now() - requestedAt >= STATUS_POLL_MS) {
+      missed();
+      return;
+    }
+    if (status.state === "playing") {
+      if (misses >= 2) {
+        setStatus(host, "");
+        revealChrome(host);
+      }
+      misses = 0;
+      return;
+    }
+    if (status.state === "failed") {
+      ++session;
+      setStatus(host, "Playback stopped unexpectedly.");
+      teardown();
+      wireBackOnly(host, playbackCurrent);
+      return;
+    }
+    // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.
+    const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
+    if (item && finished && nearEnd && !requestedNext) {
+      recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
+    }
+    const stopped = closeNative();
+    // A manual Next may still be fetching. Only this session's natural end carries it over.
+    if (status.reason === "eof") nextGeneration = session;
+    if (finished && !requestedNext) void stopped.then(advance);
   }, STATUS_POLL_MS);
 }

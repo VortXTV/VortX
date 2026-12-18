@@ -21,6 +21,8 @@ data class SeriesSubtitleChoice(
     /** Whether the chosen track was a forced (foreign-parts-only) subtitle. */
     val forced: Boolean,
     val timestamp: Double,
+    /** Local fingerprint of the installation and language variant for an explicit forced file. */
+    val forcedInstallation: String? = null,
 ) {
     enum class Kind(val storageValue: String) { EMBEDDED("embedded"), ADDON("addon"), COMMUNITY("community") }
 }
@@ -88,7 +90,9 @@ class SeriesSubtitleMemory internal constructor(
                 cache?.let { return it[seriesKey] }
             }
         }
-        val (decoded, revision) = synchronized(processLock) { decodeStored(profile, tag) to processRevision }
+        val (decoded, revision) = synchronized(processLock) {
+            (decodeStored(profile, tag) ?: return null) to processRevision
+        }
         synchronized(lock) {
             cachedProfile = profile
             cachedOwner = tag
@@ -98,9 +102,53 @@ class SeriesSubtitleMemory internal constructor(
         return decoded[seriesKey]
     }
 
+    internal class Review(
+        val seriesKey: String, val profile: String, val ownerTag: String, val choice: SeriesSubtitleChoice?,
+    ) {
+        val summary: String
+            get() {
+                val value = choice ?: return "Profile defaults"
+                if (!value.enabled) return "Off"
+                val code = value.language?.takeIf { it.length in 2..3 && it.all { c -> c in 'a'..'z' } }
+                val name = code?.let { java.util.Locale.forLanguageTag(it).displayLanguage } ?: "On"
+                return if (value.forced) "$name (forced)" else name
+            }
+    }
+
+    internal fun review(seriesKey: String): Review? {
+        val tag = confirmedOwnerTag() ?: return null
+        val profile = profile()
+        if (seriesKey.isBlank()) return null
+        // Confirm a fresh, readable preference before presenting it as editable.
+        val choice = synchronized(processLock) { (decodeStored(profile, tag) ?: return null)[seriesKey] }
+        return Review(seriesKey, profile, tag, choice).takeIf { profile == profile() && tag == confirmedOwnerTag() }
+    }
+
+    /** Read the persisted row again in case a player changed it while confirmation was open. */
+    internal fun reset(review: Review, seriesKey: String, current: () -> Boolean): Boolean {
+        fun admitted() = review.profile == profile() && review.ownerTag == confirmedOwnerTag() && current()
+        if (review.seriesKey != seriesKey || review.choice == null || !admitted()) return false
+        return synchronized(processLock) {
+            val key = storageKey(review.profile)
+            val updated = runCatching {
+                val raw = persistence.read(key) ?: return@synchronized false
+                if (decodeOwned(raw, review.ownerTag)[seriesKey] != review.choice) return@synchronized false
+                JSONObject(raw).apply { remove(seriesKey) }.toString()
+            }.getOrNull() ?: return@synchronized false
+            if (!admitted() || !writeStored(key, updated)) return@synchronized false
+            processRevision += 1L
+            true
+        }
+    }
+
     /** The viewer explicitly turned a subtitle on. */
-    fun recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Boolean) =
-        store(seriesKey) { SeriesSubtitleChoice(true, canonicalLanguage(language), kind, forced, referenceSeconds()) }
+    fun recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Boolean,
+                 forcedInstallation: String? = null) = store(seriesKey) {
+        val fingerprint = forcedInstallation?.takeIf {
+            kind == SeriesSubtitleChoice.Kind.ADDON && forced && installationFormat.matches(it)
+        }
+        SeriesSubtitleChoice(true, canonicalLanguage(language), kind, forced, referenceSeconds(), fingerprint)
+    }
 
     /** The viewer explicitly turned subtitles off. The last language is kept so the next episode holds it ready. */
     fun recordOff(seriesKey: String) = store(seriesKey) { previous ->
@@ -114,9 +162,9 @@ class SeriesSubtitleMemory internal constructor(
         // Merge against the latest persisted map: several player instances may write in one process. Only this
         // owner's choices are kept: what another owner left is not this owner's to read or extend.
         synchronized(processLock) {
-            val latest = decodeStored(profile, tag)
+            val latest = decodeStored(profile, tag) ?: return
             val updated = prune(latest + (seriesKey to make(latest[seriesKey])))
-            if (!persistence.write(storageKey(profile), encode(updated, tag))) return
+            if (!writeStored(storageKey(profile), encode(updated, tag))) return
             processRevision += 1L
             synchronized(lock) {
                 cachedProfile = profile
@@ -127,9 +175,15 @@ class SeriesSubtitleMemory internal constructor(
         }
     }
 
-    // Fail open: a preference loss costs one re-pick, never playback.
-    private fun decodeStored(profile: String, ownerTag: String): Map<String, SeriesSubtitleChoice> =
-        persistence.read(storageKey(profile))?.let { runCatching { decodeOwned(it, ownerTag) }.getOrNull() } ?: emptyMap()
+    // An absent key starts empty. An unreadable one must not be cached or overwritten.
+    private fun decodeStored(profile: String, ownerTag: String): Map<String, SeriesSubtitleChoice>? =
+        runCatching {
+            val raw = persistence.read(storageKey(profile)) ?: return emptyMap()
+            decodeOwned(raw, ownerTag)
+        }.getOrNull()
+
+    private fun writeStored(key: String, value: String): Boolean =
+        runCatching { persistence.write(key, value) }.getOrDefault(false)
 
     private fun referenceSeconds(): Double = nowMs() / 1000.0 - APPLE_REFERENCE_UNIX_SECONDS
 
@@ -143,6 +197,7 @@ class SeriesSubtitleMemory internal constructor(
         private val unknownLanguages = setOf("", "und", "unknown", "mul", "zxx")
 
         private const val OWNER_FIELD = "owner"
+        private val installationFormat = Regex("[0-9a-f]{64}")
         private const val OWNER_TAG_CHARS = 16
 
         fun storageKey(profile: String): String = "stremiox.seriesSubtitleMemory.$profile"
@@ -183,6 +238,7 @@ class SeriesSubtitleMemory internal constructor(
                     choice.language?.let { put("language", it) }
                     choice.kind?.let { put("kind", it.storageValue) }
                     put("forced", choice.forced)
+                    choice.forcedInstallation?.let { put("forcedInstallation", it) }
                     put("ts", choice.timestamp)
                     put(OWNER_FIELD, ownerTag)
                 })
@@ -207,7 +263,9 @@ class SeriesSubtitleMemory internal constructor(
                 val kind = (row.opt("kind") as? String)?.let { value ->
                     SeriesSubtitleChoice.Kind.entries.firstOrNull { it.storageValue == value }
                 }
-                out[seriesKey] = SeriesSubtitleChoice(enabled, language, kind, row.optBoolean("forced", false), timestamp)
+                val fingerprint = (row.opt("forcedInstallation") as? String)?.takeIf(installationFormat::matches)
+                out[seriesKey] = SeriesSubtitleChoice(enabled, language, kind, row.optBoolean("forced", false),
+                    timestamp, fingerprint)
             }
             return out
         }

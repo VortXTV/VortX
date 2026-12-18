@@ -42,7 +42,7 @@ function moduleURL(name) {
   if (name === "index") {
     source = source.replace("EdgeAuthEnv, verifyClient", "verifyClient")
       .replace("MoatAuthEnv, verifyMoatToken", "verifyMoatToken").replace("AbuseEnv, checkAbuse", "checkAbuse");
-    for (const dependency of ["edge_auth", "moat_auth", "abuse"]) {
+    for (const dependency of ["edge_auth", "moat_auth", "abuse", "serve-pagination"]) {
       source = source.replace('"./' + dependency + '"', JSON.stringify(moduleURL(dependency)));
     }
   }
@@ -73,14 +73,15 @@ const contentID = serveURL.searchParams.get("content_id");
 const insert = database.prepare("INSERT INTO sources(source_uid,content_id,kind,id,quality,size_bytes,source_tag,seeders,corroboration,first_seen,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
 const witness = database.prepare("INSERT INTO source_witness(source_uid,bucket,seen_at) VALUES(?,?,?)");
 for (let index = 0; index < 120; index++) {
-  const uid = "withheld-" + index;
+  const uid = (index + 1).toString(16).padStart(64, "0");
   insert.run(uid, contentID, index % 2 ? "http" : "usenet", "https://cdn.example.com/media/" + index,
     "4K", 5_000_000_000, "", 100, 1, now, now);
   witness.run(uid, "witness-" + index, now);
 }
 const torrentID = "a".repeat(40);
-insert.run("usable-torrent", contentID, "torrent", torrentID, "720p", 1, "", 1, 1, now, now);
-witness.run("usable-torrent", "torrent-witness", now);
+const torrentUID = "f".repeat(64);
+insert.run(torrentUID, contentID, "torrent", torrentID, "720p", 1, "", 1, 1, now, now);
+witness.run(torrentUID, "torrent-witness", now);
 const day = Math.floor(now / 1000 / 86400);
 const secret = await moat.deriveMoatWindowSecret(env.MOAT_SEED, day);
 const payload = Buffer.from(JSON.stringify({ a: "synthetic-account", d: "synthetic-device",
@@ -93,16 +94,33 @@ async function get(url) {
   assert.equal(response.status, 200);
   return response.json();
 }
-const unfilteredURL = new URL(serveURL);
+// Retain the unpaged SQL filter proof for earlier clients.
+assert.equal(serveURL.searchParams.get("paged"), "1");
+const legacyURL = new URL(serveURL);
+legacyURL.searchParams.delete("paged");
+const unfilteredURL = new URL(legacyURL);
 unfilteredURL.searchParams.delete("kind");
 const unfiltered = await get(unfilteredURL);
 assert.equal(unfiltered.sources.length, 100);
 assert.ok(!unfiltered.sources.some(source => source.id === torrentID), "negative control: withheld URLs fill ranked limit");
-const filtered = await get(serveURL);
-assert.deepEqual(filtered.sources.map(source => source.id), [torrentID], "actual Swift request selects torrent before SQL LIMIT");
+const filtered = await get(legacyURL);
+assert.deepEqual(filtered.sources.map(source => source.id), [torrentID], "legacy filter selects torrent before SQL LIMIT");
 assert.ok(queries.some(query => /WHERE kind = \? AND live_count >= \?/.test(query.sql)
   && query.values.includes("torrent")), "actual worker SQL uses the bound kind filter");
-console.log(JSON.stringify({ result: "passed", actualSwiftRequest: serveURL.href, rankedURLRows: 120,
+// A paged worker can return an empty page before the first compatible row.
+// The current request must retain its kind, title and origin across that page.
+const first = await get(serveURL);
+assert.deepEqual(first.sources, []);
+assert.equal(first.paginationVersion, 1);
+assert.equal(first.hasMore, true);
+assert.ok(typeof first.nextCursor === "string" && first.nextCursor.length > 0);
+const next = new URL(serveURL);
+next.searchParams.set("cursor", first.nextCursor);
+const last = await get(next);
+assert.deepEqual(last.sources.map(source => [source.kind, source.id]), [["torrent", torrentID]]);
+assert.equal(last.hasMore, false);
+assert.equal(last.nextCursor, null);
+console.log(JSON.stringify({ result: "passed", pages: 2, actualSwiftRequest: serveURL.href, rankedURLRows: 120,
   unfilteredCount: 100, filteredTorrentCount: 1, liveNetworkCalls: 0, inputHashes,
   workerSourceSHA256: createHash("sha256").update(readWorker("src/index.ts")).digest("hex") }, null, 2));
 database.close();

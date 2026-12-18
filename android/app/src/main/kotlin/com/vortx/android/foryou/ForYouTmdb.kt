@@ -3,6 +3,7 @@ package com.vortx.android.foryou
 import com.vortx.android.home.CollectionsHubHttpTransport
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -15,29 +16,47 @@ import org.json.JSONObject
  * Titles for For You rows and smart collections, through the same signed keyless catalog edge as the
  * Collections hub. Every row is resolved to its IMDb `tt` id (like Apple `TMDBClient.resolveRows`), so a
  * card opens and plays like any catalog card and library ownership can be matched. Rows with no IMDb id
- * are dropped rather than shown as a dead card. Fail-soft: an empty list.
+ * are dropped rather than shown as a dead card. Return usable partial results, but never certify an
+ * empty discovery if a required page or ID lookup failed.
  */
 internal object ForYouTmdb {
     private const val IMAGE_BASE = "https://image.tmdb.org/t/p"
     private val transport = CollectionsHubHttpTransport()
     /** At most six external-id lookups in flight, so several rows never burst TMDB into rate limiting. */
     private val lookups = Semaphore(6)
+    private val imdbId = Regex("tt[0-9]{6,12}")
     private val appearanceGenres = setOf(10763, 10764, 10767)
 
     private data class Row(val tmdbId: Int, val series: Boolean, val name: String, val poster: String?,
                            val background: String?, val year: String?)
 
-    suspend fun ruleTitles(movieQuery: String?, tvQuery: String?, limit: Int = 20): List<MetaItem> = coroutineScope {
-        val movie = async { movieQuery?.let { page("movie", it) }.orEmpty() }
-        val tv = async { tvQuery?.let { page("tv", it) }.orEmpty() }
-        resolve(interleave(movie.await(), tv.await()), limit)
+    /** Keep failures attached to the pool even when some matches survive initial discovery. */
+    data class Discovery(val items: List<MetaItem>, val incomplete: Boolean = false)
+
+    suspend fun ruleTitles(movieQuery: String?, tvQuery: String?, limit: Int = 20,
+                           read: suspend (String) -> JSONObject = transport::getJson): Discovery = coroutineScope {
+        val (movie, tv) = awaitAll(
+            async { attempt { movieQuery?.let { page("movie", it, read) }.orEmpty() } },
+            async { attempt { tvQuery?.let { page("tv", it, read) }.orEmpty() } },
+        )
+        val candidates = interleave(movie.getOrNull().orEmpty(), tv.getOrNull().orEmpty())
+        val resolved = resolve(candidates, limit, read)
+        Discovery(resolved.cards(limit), movie.isFailure || tv.isFailure || resolved.any { it.isFailure })
+    }
+
+    private suspend fun <T> attempt(fetch: suspend () -> T): Result<T> = try {
+        Result.success(fetch())
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Result.failure(error)
     }
 
     /** A followed person's best-known work: acting plus directing and writing, most-voted first; self
      * appearances and talk, news and reality shows left out (they list every guest spot). */
     suspend fun personTopTitles(id: Int, limit: Int = 20): List<MetaItem> {
         if (id <= 0) return emptyList()
-        val root = runCatching { transport.getJson("/person/$id/combined_credits") }.getOrNull() ?: return emptyList()
+        val root = attempt { transport.getJson("/person/$id/combined_credits") }.getOrNull() ?: return emptyList()
         val crew = root.optJSONArray("crew").objects().filter { it.optString("department") in setOf("Directing", "Writing") }
         val seen = HashSet<String>()
         val ranked = (root.optJSONArray("cast").objects() + crew).mapNotNull { entry ->
@@ -50,12 +69,14 @@ internal object ForYouTmdb {
             if (genres.any(appearanceGenres::contains)) return@mapNotNull null
             row(entry, media == "tv")?.let { it to entry.optInt("vote_count", 0) }
         }
-        return resolve(ranked.sortedByDescending { it.second }.map { it.first }, limit)
+        return resolve(ranked.sortedByDescending { it.second }.map { it.first }, limit, transport::getJson).cards(limit)
     }
 
-    private suspend fun page(media: String, query: String): List<Row> {
-        val root = runCatching { transport.getJson("/discover/$media?$query&language=en-US&page=1") }.getOrNull() ?: return emptyList()
-        return root.optJSONArray("results").objects().mapNotNull { row(it, media == "tv") }
+    private suspend fun page(media: String, query: String, read: suspend (String) -> JSONObject): List<Row> {
+        val results = read("/discover/$media?$query&language=en-US&page=1").getJSONArray("results")
+        val rows = results.objects().mapNotNull { row(it, media == "tv") }
+        check(results.length() == 0 || rows.isNotEmpty())
+        return rows
     }
 
     private fun row(entry: JSONObject, series: Boolean): Row? {
@@ -69,19 +90,26 @@ internal object ForYouTmdb {
     }
 
     /** Over-fetch two candidates per slot (some have no IMDb id), keep order, de-duplicate, cap. */
-    private suspend fun resolve(rows: List<Row>, limit: Int): List<MetaItem> = coroutineScope {
+    private suspend fun resolve(rows: List<Row>, limit: Int,
+                                read: suspend (String) -> JSONObject): List<Result<MetaItem?>> = coroutineScope {
         rows.filter { it.poster != null }.take(limit * 2).map { row ->
             async {
                 lookups.withPermit {
-                    val ids = runCatching { transport.getJson("/${if (row.series) "tv" else "movie"}/${row.tmdbId}/external_ids") }.getOrNull()
-                    ids?.optString("imdb_id")?.takeIf { it.startsWith("tt") }?.let { imdb ->
+                    attempt {
+                        val ids = read("/${if (row.series) "tv" else "movie"}/${row.tmdbId}/external_ids")
+                        if (ids.get("imdb_id") == JSONObject.NULL) return@attempt null
+                        val imdb = ids.getString("imdb_id")
+                        check(imdb.matches(imdbId) && imdb.any { it in '1'..'9' })
                         MetaItem(id = imdb, type = if (row.series) MediaType.SERIES else MediaType.MOVIE, name = row.name,
                             poster = row.poster, year = row.year, background = row.background)
                     }
                 }
             }
-        }.awaitAll().filterNotNull().distinctBy { it.id }.take(limit)
+        }.awaitAll()
     }
+
+    private fun List<Result<MetaItem?>>.cards(limit: Int) =
+        mapNotNull { it.getOrNull() }.distinctBy { it.id }.take(limit)
 
     private fun interleave(first: List<Row>, second: List<Row>): List<Row> = buildList {
         repeat(maxOf(first.size, second.size)) { index ->

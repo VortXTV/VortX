@@ -104,6 +104,43 @@ enum PlaybackMutationTarget: Equatable {
         check(lookup.begin(id: "tmdb:101", type: "movie", imdb: a.id + ":1:2") == nil,
               "invalid IMDb cannot reserve a canonical page")
         lookup.finish(legitimate, fact: first)
+        let unseen = Card(id: "tmdb:movie:202")
+        let unverified = Card(id: "tmdb:303")
+        let signedParts: [[String: Any]] = [
+            ["id": 101], ["id": 202, "media_type": "movie"], ["id": 303, "media_type": "tv"],
+            ["id": 404], ["id": 404], ["id": true], ["id": 505, "belongs_to_collection": ["id": 17]],
+            ["id": 606, "imdb_id": a.id],
+        ]
+        let members = LibraryFranchise.verified(imdb: a.id, find: ["movie_results": [["id": 101]]],
+            movie: ["id": 101, "imdb_id": a.id, "belongs_to_collection": ["id": 11]],
+            payload: ["id": 11, "name": "Family", "parts": signedParts])!
+        record(members)
+        check(groups([unseen, unverified, b, a]).first?.items == [unseen, a],
+              "one confirmed collection can group a visible unvisited film by exact TMDB id")
+        check(groups([a, unverified, b, Card(id: "tmdb:404"), Card(id: "tmdb:1"),
+                      Card(id: "tmdb:505"), Card(id: "tmdb:606")]).isEmpty,
+              "a title, bad namespace, duplicate, malformed or conflicting part cannot donate identity")
+        record(proof(remake.id, 303, 22, parts: [303, 202])!)
+        check(groups([a, unseen, remake]).isEmpty, "conflicting providers for a member leave that member flat")
+        record(proof(remake.id, 303, 22)!)
+        check(groups([a, unseen]).first?.items == [a, unseen], "a replacement snapshot retires only its own evidence")
+        let oldAnchor = lookup.begin(id: a.id, type: "movie", imdb: a.id)!
+        let retiredPart = lookup.begin(id: unseen.id, type: "movie", imdb: b.id)!
+        lookup.finish(retiredPart, fact: nil)
+        check(groups([a, unseen]).isEmpty, "a denied first visit retires older direct TMDB membership")
+        lookup.finish(oldAnchor, fact: members)
+        check(groups([a, unseen]).isEmpty, "a delayed anchor cannot resurrect an explicitly withdrawn sibling")
+        check(changing(2, field: "belongs_to_collection", to: ["id": 17]) == nil &&
+              changing(2, field: "belongs_to_collection", to: NSNull()) == nil &&
+              changing(2, field: "belongs_to_collection", to: ["id": 11]) == first,
+              "the anchor itself must not disagree with the collection")
+        record(members)
+        record(sequel)
+        let removed = lookup.begin(id: b.id, type: "movie", imdb: b.id)!
+        lookup.finish(removed, fact: nil)
+        check(groups([a, unseen]).isEmpty, "a direct withdrawal overrides a sibling's older member list")
+        record(first)
+        check(groups([a, unseen]).isEmpty, "removed parts are absent after refreshing the anchor")
         record(sequel, id: "tmdb:999")
         check(groups(visible).isEmpty, "wrong page does not donate membership")
         record(sequel, id: "tmdb:movie:202")

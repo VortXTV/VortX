@@ -12,7 +12,7 @@ struct TrackPreferences {
         case always
     }
 
-    let audioLanguages: [String]
+    var audioLanguages: [String]
     let subtitleLanguages: [String]
     let forcedPolicy: ForcedPolicy
     let rejectTerms: [String]
@@ -61,6 +61,167 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         }
         ProfileStore.shared.activeID = profileA
 
+        let englishAudio = [audio(10, "en", selected: true)]
+        let signsOnly = [sub(201, "eng", "Signs", forced: true)]
+        let dialoguePolicy = prefs(.always, subtitles: ["en", "fr"])
+        let installedLanguages = SeriesSubtitleContinuity.installedDialogueLanguages(
+            .policy, audio: englishAudio, subtitles: signsOnly, preferences: dialoguePolicy)
+        let existing = installedLanguages.flatMap { languages in
+            AutomaticCaptionChoice(languages: languages,
+                labels: [("eng", "English_FORCED"), ("en", "Commentary"), ("fr", "Dialogue")],
+                rejected: dialoguePolicy.rejectTerms, canonical: TrackSelector.canonical)
+        }
+        check("forced signs admit existing dialogue without making the language eligible for a pool lookup",
+              existing?.eligibleFallback(2) == 2 && existing?.eligibleFallback(0) == nil &&
+              !TrackSelector.wantsExternalSubtitle(audio: englishAudio, subtitles: signsOnly, preferences: dialoguePolicy))
+        let tagged = AutomaticCaptionChoice(languages: ["en", "fr"],
+            labels: [("en", "Signs.srt"), ("en", "English_FORCED"), ("fr", "Dialogue")],
+            rejected: [], explicitlyForced: { $0 == 0 }, canonical: TrackSelector.canonical)
+        check("a declared forced role and a filename token independently exclude an automatic file",
+              tagged?.eligibleFallback(0) == nil && tagged?.eligibleFallback(1) == nil && tagged?.eligibleFallback(2) == 2)
+        check("a forced title is a whole token",
+              SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                  subtitles: [sub(202, "en", "English_FORCED")], preferences: dialoguePolicy) != nil &&
+              SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                  subtitles: [sub(203, "en", "Unforced")], preferences: dialoguePolicy) == nil)
+        for tracks in [[], [sub(204, "de", forced: true)], signsOnly + [sub(205, "fr")]] {
+            check("only matching signs without an embedded dialogue alternative permit the exception",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio, subtitles: tracks,
+                      preferences: dialoguePolicy) == nil)
+        }
+        for fallback in [SubtitleLoadDecision.ExternalFallback.none, .language("en")] {
+            check("never replace a series or provider decision",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(fallback, audio: englishAudio, subtitles: signsOnly,
+                      preferences: dialoguePolicy) == nil)
+        }
+        for policy in [TrackPreferences.ForcedPolicy.off, .forced] {
+            check("Off and forced-only stay in force with preferred audio",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio, subtitles: signsOnly,
+                      preferences: prefs(policy)) == nil)
+            let foreign = prefs(policy, subtitles: ["tr"], audio: ["tr"])
+            let signs = [sub(206, "tur", "Signs", forced: true)]
+            check("fallback audio leaves Turkish dialogue eligible only for the installed list",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signs, preferences: foreign) == ["tr"] &&
+                  !TrackSelector.wantsExternalSubtitle(audio: englishAudio, subtitles: signs, preferences: foreign))
+            check("a remembered Off stays off even with foreign audio",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.none, audio: englishAudio,
+                      subtitles: signs, preferences: foreign) == nil)
+            check("retained episode audio takes precedence over the profile for dialogue eligibility",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signs, preferences: foreign, episodeAudioLanguage: "en") == nil &&
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signsOnly, preferences: prefs(policy), episodeAudioLanguage: "tr") == ["en"])
+        }
+
+        let offers = [sub(1, "zh-Hans", "First"), sub(2, "zh-Hant", "Part.Forced"),
+                      sub(3, "zh-Hant", "Complete"), sub(4, "en", "English")]
+        let original = TrackSelector.preferredSubtitle(in: offers, languages: ["zh-Hant", "en"], language: \.lang)
+        let trial = AutomaticCaptionChoice(preferred: "zh-Hant", labels: offers.map { ($0.lang, $0.title) },
+                                           rejected: [], canonical: TrackSelector.canonical)
+        let trialIndex = trial?.selectedIndex { query in
+            check("query omits release labels and unrelated tracks", !query.contains("Complete") &&
+                  !query.contains("First") && !query.contains("English") && !query.contains("zh-hans"))
+            return #"{"kind":"subtitles","selected":{"track_index":1}}"#
+        }
+        let automatic = (trialIndex ?? trial?.eligibleFallback(0)).map { offers[$0] }
+        check("full external dialogue follows an explicit script before provider order", automatic?.id == 3)
+        check("legacy order stays available when the trial is disabled", original?.id == 1)
+        let mixedRegions = AutomaticCaptionChoice(preferred: "en",
+            labels: [("en-US", "English Forced"), ("eng_GB", "Dialogue"), ("en-CA", "Alternate")],
+            rejected: [], canonical: TrackSelector.canonical)
+        check("a forced row cannot pin an unrelated region ahead of full dialogue",
+              mixedRegions?.eligibleFallback(1) == 1 && mixedRegions?.eligibleFallback(2) == nil)
+        let releases = AutomaticCaptionChoice(preferred: "en",
+            labels: [("en", "First release"), ("en", "Second release")],
+            rejected: [], canonical: TrackSelector.canonical)
+        check("a conflicting engine order cannot substitute a different release with identical metadata",
+              releases?.selectedIndex { _ in #"{"kind":"subtitles","selected":{"track_index":1}}"# } == nil)
+        check("unsupported release metadata cannot remove another valid candidate",
+              AutomaticCaptionChoice(preferred: "en", labels: [("en", String(repeating: "a", count: 513)), ("en", "Complete")],
+                  rejected: [], canonical: TrackSelector.canonical)?.eligibleFallback(1) == 1)
+        let backup = AutomaticCaptionChoice(languages: ["zh-Hant", "en"],
+            labels: [("zh-Hans", "Full"), ("zh-Hant", "Forced"), ("en", "Dialogue")],
+            rejected: [], canonical: TrackSelector.canonical)
+        check("an explicit backup language beats a conflicting script or a forced-only release",
+              backup?.selectedIndex { _ in #"{"kind":"subtitles","selected":{"track_index":0}}"# } == 2 &&
+              backup?.eligibleFallback(0) == nil && backup?.eligibleFallback(1) == nil)
+        check("an enabled trial cannot fall back across scripts or onto a forced-only row",
+              trial?.eligibleFallback(0) == nil && trial?.eligibleFallback(1) == nil &&
+              trial?.eligibleFallback(2) == 2 && trial?.eligibleFallback(3) == nil &&
+              AutomaticCaptionChoice(preferred: "zh-Hant", labels: [("zh-Hans", nil), ("zh-Hant", "forced")],
+                                     rejected: [], canonical: TrackSelector.canonical) == nil)
+        for reply in [#"{"kind":"subtitles","selected":{"track_index":0}}"#,
+                      #"{"kind":"subtitles","selected":{"track_index":2}}"#,
+                      #"{"kind":"subtitles","selected":{"track_index":-1}}"#,
+                      #"{"kind":"subtitles","selected":{"track_index":true}}"#,
+                      #"{"kind":"other","selected":{"track_index":1}}"#, "null", String(repeating: " ", count: 8193)] {
+            check("forced, stale, malformed and out-of-range choices cannot replace the original",
+                  trial?.selectedIndex { _ in reply } == nil)
+        }
+        check("unsupported scripts decline the trial",
+              AutomaticCaptionChoice(preferred: "zh-Hant", labels: [("zh-Hans", nil), ("en", nil)],
+                                     rejected: [], canonical: TrackSelector.canonical) == nil)
+        let many = Array(repeating: ("zh-Hant", "Part.Forced"), count: 1_004)
+            + [("zh-Hans", "Other"), ("zh-Hant", "Commentary"), ("zh-Hant", "Release"), ("zh-Hant", "Later")]
+        let overflow = AutomaticCaptionChoice(languages: ["zh-Hant", "en"], labels: many,
+            rejected: ["commentary"], canonical: TrackSelector.canonical)
+        let late = overflow?.selectedIndex { query in
+            let payload = try JSONSerialization.jsonObject(with: Data(query.utf8)) as? [String: Any]
+            guard let tracks = payload?["tracks"] as? [[String: Any]], tracks.count <= 128,
+                  let first = tracks.firstIndex(where: { $0["forced"] as? Bool == false }),
+                  !query.contains("zh-hans"), !query.contains("Release") else { return "{}" }
+            return #"{"kind":"subtitles","selected":{"track_index":\#(first)}}"#
+        }
+        check("a bounded request can select the original dialogue after a long prefix of signs", late == 1_006)
+        check("a shortlist cannot make a forced, rejected or incompatible original eligible",
+              overflow?.eligibleFallback(1_006) == 1_006 && overflow?.eligibleFallback(1_005) == nil &&
+              overflow?.eligibleFallback(1_004) == nil && overflow?.eligibleFallback(0) == nil)
+        let manyRegions = AutomaticCaptionChoice(languages: ["en", "fr"],
+            labels: [("fr", "Backup")] + Array(repeating: ("en-US", "Signs"), count: 200) +
+                [("en-GB", "Print"), ("en-CA", "Other")], rejected: [],
+            explicitlyForced: { (1...200).contains($0) }, canonical: TrackSelector.canonical)
+        check("a late first language outranks an early backup and forced-only region",
+              manyRegions?.eligibleFallback(201) == 201 && manyRegions?.eligibleFallback(0) == nil &&
+              manyRegions?.eligibleFallback(202) == nil)
+
+        let hearingLabels = [("en", "Account.srt"), ("en", "Commentary.SDH"),
+                             ("en", "Forced.CC"), ("en", "English_sDh.srt"), ("en", "Later.CC")]
+        let accessible = AutomaticCaptionChoice(languages: ["en"], labels: hearingLabels,
+            rejected: ["commentary", "SDH"], preferSDH: true, canonical: TrackSelector.canonical)
+        let requested = accessible?.selectedIndex { query in
+            let payload = try JSONSerialization.jsonObject(with: Data(query.utf8)) as? [String: Any]
+            let prefs = payload?["prefs"] as? [String: Any]
+            let rows = payload?["tracks"] as? [[String: Any]]
+            guard prefs?["wantHearingImpaired"] as? Bool == true, prefs?["wantForced"] as? Bool == false,
+                  rows?.compactMap({ $0["hearingImpaired"] as? Bool }) == [false, true, true, true],
+                  !query.contains("Account"), !query.contains("English") else { return "{}" }
+            return #"{"kind":"subtitles","selected":{"track_index":2}}"#
+        }
+        check("SDH preference admits only eligible tagged dialogue and sends both intent and role", requested == 3)
+        for index in [0, 1, 3] {
+            check("a competing release, forced row or later accessible tie cannot override the first eligible SDH",
+                  accessible?.selectedIndex { _ in
+                      #"{"kind":"subtitles","selected":{"track_index":\#(index)}}"#
+                  } == nil)
+        }
+        let noSDH = AutomaticCaptionChoice(languages: ["en"], labels: [("en", "File.CC"), ("en", "Plain")],
+            rejected: ["sdh"], canonical: TrackSelector.canonical)
+        check("without opt-in the first admitted release retains its true role and place",
+              noSDH?.selectedIndex { query in
+                  guard query.contains(#""wantHearingImpaired":false"#),
+                        query.contains(#""hearingImpaired":true"#) else { return "{}" }
+                  return #"{"kind":"subtitles","selected":{"track_index":0}}"#
+              } == 0)
+        let manySDH = AutomaticCaptionChoice(languages: ["en"], labels: Array(repeating: ("en", "Full"), count: 1_002)
+            + [("en", "file.CC")], rejected: ["sdh"], preferSDH: true, canonical: TrackSelector.canonical)
+        check("the last request slot can carry a preferred file after the first thousand",
+              manySDH?.selectedIndex { _ in #"{"kind":"subtitles","selected":{"track_index":127}}"# } == 1_002)
+        let blocked = AutomaticCaptionChoice(languages: ["en"], labels: [("en", "First"), ("en", "Title_CC")],
+            rejected: ["cc"], preferSDH: true, canonical: TrackSelector.canonical)
+        check("the SDH preference never disables custom CC exclusions",
+              blocked?.eligibleFallback(1) == nil && blocked?.eligibleFallback(0) == 0)
+
         // The owner's S2E11 file: audio [ja, en, fr] with the English dub chosen, embedded subtitles en + fr,
         // neither forced. The default forced-only policy turns subtitles off here (the 01:43:56.473 log line).
         let nextAudio = [audio(1, "jpn"), audio(2, "eng", selected: true), audio(3, "fre")]
@@ -90,6 +251,57 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         check("Off carries the last language forward",
               SeriesSubtitleMemory.choice(for: series)?.language == "en"
                 && SeriesSubtitleMemory.choice(for: series)?.enabled == false)
+
+        // Opening the review is read-only, including when the previously hidden language is available.
+        do {
+            let key = "reset-series"
+            SeriesSubtitleMemory.recordOn(seriesKey: key, language: "eng", kind: .embedded, forced: false)
+            SeriesSubtitleMemory.recordOff(seriesKey: key)
+            let shown = SeriesSubtitleMemory.review(for: key)!
+            let saved = SeriesSubtitleMemory.choice(for: series)
+            check("Off is a local choice even when a remembered language exists", shown.summary == "Off")
+            check("no local choice shows profile defaults", SeriesSubtitleMemory.review(for: "other")?.summary == "Profile defaults")
+            check("closing a review keeps Off", SeriesSubtitleMemory.choice(for: key)?.enabled == false)
+            check("a different show cannot inherit a confirmation", !SeriesSubtitleMemory.reset(shown, for: "other") { true })
+            check("a retired account cannot confirm", !SeriesSubtitleMemory.reset(shown, for: key) { false })
+            var admissions = 0
+            check("a profile change before persistence stops the reset",
+                  !SeriesSubtitleMemory.reset(shown, for: key) {
+                      admissions += 1
+                      return admissions == 1
+                  })
+            check("Off stays active after a refusal", SeriesSubtitleMemory.choice(for: key)?.enabled == false)
+
+            ProfileStore.shared.activeID = profileB
+            SeriesSubtitleMemory.recordOff(seriesKey: key)
+            check("a different viewer cannot confirm", !SeriesSubtitleMemory.reset(shown, for: key) { true })
+            ProfileStore.shared.activeID = profileA
+            SeriesSubtitleMemory.recordOn(seriesKey: key, language: "fr", kind: .addon, forced: true)
+            check("a late confirmation cannot clear a newer selection", !SeriesSubtitleMemory.reset(shown, for: key) { true })
+            let fresh = SeriesSubtitleMemory.review(for: key)!
+            check("forced subtitles are identified", fresh.summary.hasSuffix("(forced)"))
+            SeriesSourceSticky.recordAudio(seriesKey: key, language: "ja")
+            let audioBefore = SeriesSourceSticky.currentSnapshot(for: key)
+            check("reset removes only the reviewed override", SeriesSubtitleMemory.reset(fresh, for: key) { true })
+            check("confirmation cannot be reused", !SeriesSubtitleMemory.reset(fresh, for: key) { true })
+            SeriesSubtitleMemory.invalidateCache()
+            check("no override returns after reloading", SeriesSubtitleMemory.choice(for: key) == nil)
+            check("the other show's hidden track survives", SeriesSubtitleMemory.choice(for: series) == saved)
+            check("a subtitle reset preserves audio and source memory", SeriesSourceSticky.currentSnapshot(for: key) == audioBefore)
+            let resetDecision = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs,
+                preferences: forcedOnly, memory: SeriesSubtitleMemory.choice(for: key))
+            check("next playback follows the current profile", resetDecision == SeriesSubtitleContinuity.decide(
+                audio: nextAudio, subtitles: nextSubs, preferences: forcedOnly, memory: nil))
+            ProfileStore.shared.activeID = profileB
+            check("the second profile still remembers Off", SeriesSubtitleMemory.choice(for: key)?.enabled == false)
+            let second = SeriesSubtitleMemory.review(for: key)!
+            check("reset also clears a remembered Off", SeriesSubtitleMemory.reset(second, for: key) { true })
+            let restored = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs,
+                preferences: prefs(.always), memory: SeriesSubtitleMemory.choice(for: key))
+            check("the current profile policy applies again after Off", restored.visible && restored.source == .policy)
+
+            ProfileStore.shared.activeID = profileA
+        }
 
         // 3. A subtitle record must never invalidate the prepared next episode: it is a sibling store, outside
         // SeriesSourceSticky's snapshot equality.
@@ -162,6 +374,56 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             preferAddonSubtitles: true)
         check("an add-on memory with add-ons preferred shows embedded now and replaces it with the add-on",
               preferAddon.track == 1 && preferAddon.visible && preferAddon.external == .language("en"))
+
+        // An installed forced file is scoped to the series, installation and exact language variant.
+        let installation = "https://fixture.invalid/private-options/manifest.json"
+        func binding(_ code: String, _ show: String = "bound", _ base: String = installation) -> String? {
+            AutomaticCaptionChoice.forcedInstallation(series: show, base: base, language: code,
+                                                        canonical: TrackSelector.canonical)
+        }
+        let key = binding("eng")
+        check("a forced role can be declared or a whole filename token",
+              AutomaticCaptionChoice.isForced("Signs", explicit: true) &&
+              AutomaticCaptionChoice.isForced("Movie_FORCED.srt", explicit: false) &&
+              !AutomaticCaptionChoice.isForced("Unforced", explicit: false))
+        check("the same installation accepts aliases but another series, installation or variant cannot match",
+              key?.count == 64 && key == binding("en") && key != binding("en", "next") &&
+              key != binding("en", "bound", "https://fixture.invalid/other/manifest.json") &&
+              binding("zh-Hant") != binding("zh-Hans") && binding("und") == nil && binding("") == nil)
+        check("the legacy Brazilian tag restores only Brazilian Portuguese signs",
+              binding("pob") == binding("pt-BR") && binding("POB") == binding("por_BR") &&
+              binding("pob") != binding("por") && binding("pob") != binding("pt") &&
+              binding("pob") != binding("pt-PT") && binding("pob-PT") == nil)
+        SeriesSubtitleMemory.recordOn(seriesKey: "bound", language: "eng", kind: .addon, forced: true,
+                                      forcedInstallation: key)
+        SeriesSubtitleMemory.invalidateCache()
+        let savedFile = SeriesSubtitleMemory.choice(for: "bound")
+        let bound = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: signsOnly + nextSubs,
+            preferences: prefs(.always), memory: savedFile, preferAddonSubtitles: true)
+        check("the next episode waits for the chosen installed signs and never requests the pool",
+              savedFile?.forced == true && bound.forcedInstallation == key && !bound.visible &&
+              bound.track == -1 && bound.external == .none)
+        let savedData = UserDefaults.standard.data(forKey: SeriesSubtitleMemory.storageKey(profileA.uuidString))!
+        check("only the local fingerprint is stored and profile transfer contains just role and language",
+              !String(decoding: savedData, as: UTF8.self).contains("private-options") &&
+              SeriesSubtitleShare(local: savedFile, saved: nil)?.localValue == "forced.en")
+        SeriesSubtitleMemory.recordOff(seriesKey: "bound")
+        let clearedFile = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs, preferences: prefs(.always),
+                                                    memory: SeriesSubtitleMemory.choice(for: "bound"))
+        check("an explicit Off cancels the installed match",
+              clearedFile.forcedInstallation == nil && !clearedFile.visible && clearedFile.external == .none)
+        for tag in [nil, "eng"] as [String?] {
+            SeriesSubtitleMemory.recordOn(seriesKey: "bound", language: tag, kind: .addon, forced: true)
+            let missing = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: signsOnly + nextSubs,
+                preferences: prefs(.always), memory: SeriesSubtitleMemory.choice(for: "bound"))
+            check("a forced file with missing evidence cannot be recovered by URL or become embedded or full",
+                  missing.forcedFile != nil && missing.forcedInstallation == nil && !missing.visible && missing.external == .none)
+        }
+        let prior = try JSONDecoder().decode(SeriesSubtitleChoice.self, from: Data(
+            #"{"enabled":true,"language":"en","kind":"addon","forced":false,"ts":100}"#.utf8))
+        check("older installed preferences keep their exact behaviour",
+              SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs, preferences: forcedOnly,
+                  memory: prior, preferAddonSubtitles: true) == preferAddon)
 
         // 8. Profiles are isolated and persistence is synchronous in the owner turn.
         let savedA = try JSONDecoder().decode([String: SeriesSubtitleChoice].self,
@@ -354,15 +616,72 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                     && source.contains("seriesSubtitleHold.freeze(")
                     && source.contains("memory: seriesSubtitleHold.memory(")
                     && source.components(separatedBy: "seriesSubtitleHold.clear()").count >= 4)
+            let reapply = source.components(separatedBy: "private func reapplySubtitleChoice(").last?
+                .components(separatedBy: "case let .external(urlStr, _, _):").last?
+                .components(separatedBy: "addonSubs.first(where:").first ?? ""
+            check("\(name) checks the forced installation before any engine recovery by URL",
+                  reapply.contains("subtitleLoadDecision(TrackPreferences.current).forcedFile") &&
+                  reapply.contains("applySubtitleDecision(track: -1, visible: false)") &&
+                  reapply.contains("if file.installation != nil") && reapply.contains("autoAddonSubTried = false"))
+            for marker in ["selectPrimarySubtitleTrack", "selectPrimaryPooledSubtitle", "selectAddonSubtitle"] {
+                let body = source.components(separatedBy: "private func \(marker)(").last?
+                    .components(separatedBy: "\n    }").first ?? ""
+                let manual = body.components(separatedBy: "userPickedSubtitle = true").last ?? ""
+                check("\(name) \(marker) supersedes pending recovery",
+                      manual.contains("pendingSubtitleReapply = nil"))
+            }
+            check("\(name) records a mounted role only on the current player's successful mount",
+                  source.contains("self.mountedForcedFiles.record(sub, identity: source.identityURL, key: subtitleKey,") &&
+                  source.contains("series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)") &&
+                  source.contains("mountedForcedFiles.forcedFile(track: track.id, series: series, player: player)") &&
+                  source.contains("forcedInstallation: file.installation"))
+            let capture = source.components(separatedBy: "private func captureSubtitleChoice(").last?
+                .components(separatedBy: "if let selected = selectedAetherExternalSubtitle").first ?? ""
+            check("\(name) prioritises the exact primary mount before matching previous files by URL or language",
+                  capture.contains("mountedForcedFiles.forcedFile(track: primary.id, series: series, player: player)") &&
+                  capture.contains("return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)") &&
+                  (capture.contains("let primary = primarySubtitleTrack") || capture.contains("track.id == $0 } ?? track.selected")))
+            check("\(name) requires exact forced-file evidence before replacing a series' embedded primary",
+                  source.contains("series == nil || !AutomaticCaptionChoice.isForced($0.releaseName, explicit: $0.forced)"))
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in
                       !line.contains("seriesStickyKey")
                           && (line.contains("seriesSubtitleMemoryKey") || line.contains("seriesKey: series"))
                   })
+            check("\(name) rechecks the series after the forced-file inventory scan",
+                  source.contains("pick = .forced(installation: installation, series: series)") &&
+                  source.contains("series == seriesSubtitleMemoryKey, addonSubs == inventory"))
             check("\(name) remembers an embedded pick or Off only under the fenced key",
                   source.contains("guard let series = seriesSubtitleMemoryKey else { return }"))
         }
+
+        for path in ["app/SourcesTV/SettingsView.swift", "app/SourcesiOS/iOSSettingsView.swift"] {
+            let settings = try String(contentsOfFile: path, encoding: .utf8)
+            check("\(path) offers the viewer-bound SDH setting beside add-on preferences",
+                  settings.contains("AddonSubtitleHearingToggle(core: core)"))
+        }
+        let chooser = try String(contentsOfFile: "app/Sources/Player/PlayerAutomaticCaptionChoice.swift", encoding: .utf8)
+        let background = chooser.components(separatedBy: "await Task.detached(priority: .utility)").last?
+            .components(separatedBy: "}.value").first ?? ""
+        check("restoring a unique forced installation scans the original inventory off the main actor",
+              background.contains("rememberedForcedIndex(in: offers") &&
+              chooser.contains("nonisolated private static func rememberedForcedIndex("))
+        check("a stored add-on hearing preference needs the current credential and device owner",
+              chooser.contains("switch binding.credential.scope") && chooser.contains("sync.account?.id == owner") &&
+              chooser.contains("DevicePlaybackMemory.ownerKey) == owner") &&
+              chooser.contains("preferSDH == hearingPreference()") && chooser.contains("guard isCurrent else { return }"))
+
+        for path in ["app/SourcesTV/DetailView.swift", "app/SourcesiOS/iOSDetailView.swift"] {
+            let detail = try String(contentsOfFile: path, encoding: .utf8)
+            check("\(path) shows the series subtitle setting on the current metadata", detail.contains(
+                "SeriesSubtitleDetailControl(series: meta.id, title: meta.name"))
+        }
+        let control = try String(contentsOfFile: "app/SourcesShared/SeriesSubtitleDetailControl.swift", encoding: .utf8)
+        check("the device-only reset confirms the original choice and live viewer",
+              control.contains(".confirmationDialog(") && control.contains("SeriesSubtitleMemory.reset(item.review, for: series)")
+                && control.contains("item.owner.isCurrent()") && control.contains("core.metaDetails?.meta?.id == series")
+                && !control.contains("performSeriesSubtitleAction") && !control.contains("markWatched("))
 
         // The host adapter remains an app dependency. Keep the real mutation and publication
         // seams in this source contract, alongside the executable device/transfer checks above.

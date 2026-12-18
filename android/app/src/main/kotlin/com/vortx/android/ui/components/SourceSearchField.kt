@@ -16,7 +16,12 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import com.vortx.android.R
 import com.vortx.android.sources.SourceSearchQuery
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.artworkFill
+import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.VortXTheme
 
 /**
@@ -40,18 +45,21 @@ internal fun SourceSearchField(
     OutlinedTextField(
         value = query.text,
         onValueChange = { onChange(SourceSearchQuery(it)) },
-        leadingIcon = { Icon(VortXIcons.search, contentDescription = null, tint = colors.textSecondary) },
+        leadingIcon = { Icon(VortXIcons.search, contentDescription = null, tint = colors.artworkDetail) },
         trailingIcon = if (clearIcon && query.text.isNotEmpty()) {
             {
                 IconButton(onClick = { onChange(SourceSearchQuery.EMPTY) }) {
-                    Icon(VortXIcons.close, contentDescription = stringResource(R.string.source_search_clear), tint = colors.textSecondary)
+                    Icon(VortXIcons.close, contentDescription = stringResource(R.string.source_search_clear), tint = colors.artworkDetail)
                 }
             }
         } else null,
         label = { Text(stringResource(R.string.source_search_placeholder), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        placeholder = { Text(stringResource(R.string.source_search_hint), style = VortXTheme.type.body, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        placeholder = { Text(stringResource(R.string.source_search_hint), style = VortXTheme.type.body.copy(color = colors.artworkDetail), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingText = if (query.isActive) {
+            { Text(query.explanation, color = colors.artworkDetail) }
+        } else null,
         singleLine = true,
-        textStyle = VortXTheme.type.body,
+        textStyle = VortXTheme.type.body.copy(color = colors.textPrimary),
         keyboardOptions = KeyboardOptions(
             capitalization = KeyboardCapitalization.None,
             autoCorrectEnabled = false,
@@ -59,10 +67,13 @@ internal fun SourceSearchField(
         ),
         keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
         colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = colors.accent,
+            focusedBorderColor = colors.textPrimary,
+            focusedLabelColor = colors.textPrimary,
+            unfocusedLabelColor = colors.artworkDetail,
             unfocusedBorderColor = colors.hairline,
-            cursorColor = colors.accent,
+            cursorColor = colors.textPrimary,
         ),
-        modifier = modifier,
+        modifier = modifier.vortxGlass(VortXShapes.control, fill = colors.artworkFill(VortXGlass.sourceFillAlpha),
+            shadow = VortXGlass.Shadow.disc),
     )
 }

@@ -6,7 +6,7 @@ import UIKit
 import AppKit
 #endif
 
-private extension SourceBadgeColours {
+extension SourceBadgeColours {
     @MainActor static func resolved(_ colour: Color) -> String {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         #if canImport(UIKit)
@@ -20,21 +20,11 @@ private extension SourceBadgeColours {
 
     @MainActor init(theme: ThemeManager, style: String, tints: [String: String]) {
         let accent = Self.resolved(theme.accent)
-        #if os(tvOS)
-        let surface = Self.resolved(theme.surface1)
-        let highlighted = Self.resolved(theme.surface2)
-        let glass = false
-        #else
-        // The plate itself stays translucent. Choose its ink against the
-        // glass that the row draws at rest and when focused or hovered.
-        func glassSurface(_ alpha: Double) -> String {
-            let veil = Self.mix(Self.resolved(theme.glassVeil), alpha, Self.resolved(theme.canvas))
-            return Self.mix("#FFFFFF", 0.05, Self.mix(accent, 0.06, veil))
-        }
-        let surface = glassSurface(0.50)
-        let highlighted = glassSurface(0.64)
-        let glass = true
-        #endif
+        // The selected rim does not change the ink background.
+        let glass = VisualEffects.glassEnabled
+        let surface = glass ? Self.mix(accent, VortXGlass.normalTint, Self.resolved(theme.canvas))
+                            : Self.resolved(theme.surface1)
+        let highlighted = glass ? surface : Self.resolved(theme.surface2)
         self.init(accent: accent, glass: glass, style: style, tints: tints, surface: surface, highlightedSurface: highlighted)
     }
 }
@@ -42,6 +32,7 @@ private extension SourceBadgeColours {
 /// Keep the binding owned by the profile it was created for, including a colour
 /// picker that might close after a profile switch. Re-read after a file restore.
 private struct SourceBadgeProfile<Content: View>: View {
+    @ObservedObject private var projection = NativeBadgeProjection.shared
     @ObservedObject private var profiles = ProfileStore.shared
     // Sign-out can leave the fixed owner UUID on screen without republishing the roster.
     @ObservedObject private var account = VortXSyncManager.shared
@@ -56,11 +47,13 @@ private struct SourceBadgeProfile<Content: View>: View {
 
     var body: some View {
         let profile = profiles.sourceBadgeViewer
+        let basis = projection.basis
         content(Binding(get: { choice(profile) }, set: { value in
             guard let profile, profile == ProfileStore.shared.sourceBadgeViewer else { return }
-            saved = (profile, value)
-            SourceBadgeChoice.store(value, profile: profile.key)
+            projection.choose(value, from: choice(profile), viewer: profile, basis: basis)
+            saved = (profile, SourceBadgeChoice.read(profile.key))
         }))
+        .task(id: profile) { projection.reconcile() }
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: RunLoop.main)) { _ in
             guard let profile, profile == ProfileStore.shared.sourceBadgeViewer else { return }
             let next = SourceBadgeChoice.read(profile.key)
@@ -235,6 +228,7 @@ private struct SourceBadgeChooser: View {
         #elseif os(macOS)
         .frame(width: 540, height: 520)
         #endif
+        .vortxDialogSurface()
         .transaction { if reduceMotion { $0.disablesAnimations = true } }
     }
 

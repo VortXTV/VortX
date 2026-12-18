@@ -70,13 +70,17 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var onBufferedPosition: ((Double) -> Void)?
     var onTracksChanged: (() -> Void)?
     var onFirstFrame: (() -> Void)?
+    var onSeekEvent: ((UInt64, VortXAetherSeekPhase, Double, Double) -> Void)?
     var onSubtitleText: ((String?) -> Void)?
     var keepsPlayingInBackground = true
     var loads: [URL] = [], seeks: [Double] = []
     var suspendsLoads = false
     var onLoadStarted: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
-    func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool) async throws {
+    var requestedAudioDelaySeconds = 0.0
+    func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
+              audioDelaySeconds: Double) async throws {
+        requestedAudioDelaySeconds = audioDelaySeconds
         loads.append(url)
         if suspendsLoads {
             await withCheckedContinuation { continuation in
@@ -107,7 +111,11 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     func seek(to seconds: Double, exact: Bool) async { seeks.append(seconds) }
     func setRate(_ rate: Double) {}
     func setVideoSize(_ mode: String) {}
-    func setAudioDelay(_ seconds: Double) {}
+    var liveAudioDelays = [Double]()
+    func setAudioDelay(_ seconds: Double) {
+        liveAudioDelays.append(seconds)
+        requestedAudioDelaySeconds = seconds
+    }
     var volume = 1.0, currentTime = 0.0, duration = 100.0, bufferedPosition = 0.0
     var canSeek = true, isSeeking = false
     // Outcome policy is tested against the actual wrapper in AetherPlayerObservationTests.
@@ -183,12 +191,46 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     }
     static func main() async throws {
         do {
+            let (controller, _, fake, _) = try fresh()
+            final class Viewer { var current = true }
+            let viewer = Viewer()
+            _ = await issue(controller, fake, sourceA).value()
+            let original = controller.activeLoadToken!
+            fake.activeAudioTrackID = 0
+            fake.onFirstFrame?()
+            check(controller.requestAudioDelay(-0.3, whileCurrent: { viewer.current }),
+                  "the active viewer sends a live delay")
+            func retry() -> Receipt<Bool> {
+                let entered = Receipt<Bool>()
+                fake.onLoadStarted = { entered.record(true) }
+                controller.prepareAudioDelayRecovery(from: controller.activeLoadToken)
+                controller.loadFile(sourceA, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+                return entered
+            }
+            _ = await retry().value()
+            check(controller.activeLoadToken != original && fake.requestedAudioDelaySeconds == -0.3 &&
+                  fake.liveAudioDelays == [-0.3], "in-place recovery changes the load token and keeps the offset")
+            let queued = retry()
+            viewer.current = false
+            _ = await queued.value()
+            check(fake.requestedAudioDelaySeconds == 0 && fake.liveAudioDelays == [-0.3],
+                  "a profile change before admission drops the queued audio request")
+            fake.activeAudioTrackID = 1
+            fake.onFirstFrame?()
+            _ = controller.requestAudioDelay(0.5, whileCurrent: { true })
+            _ = await issue(controller, fake, sourceB).value()
+            check(fake.requestedAudioDelaySeconds == 0 && fake.liveAudioDelays == [-0.3, 0.5],
+                  "a new media load clears the previous delay before playback")
+        }
+        do {
             let (controller, _, fake, delegate) = try fresh()
             let first = issue(controller, fake, sourceA); _ = await first.value()
             fake.videoWidth = 1920; fake.videoHeight = 1080; fake.duration = 100
             fake.onFirstFrame?(); fake.onTime?(120)
             check(delegate.positions.last?.positionSettled == true, "first session remains usable before replacement")
             let previousCount = delegate.properties.count
+            let staleFrame = fake.onFirstFrame, staleTime = fake.onTime, staleBuffer = fake.onBuffering
+            let staleTrack = fake.onTracksChanged, staleSubtitle = fake.onSubtitleText
             let next = issue(controller, fake, sourceB)
             check(fake.stops == 1 && fake.loads == [sourceA], "completed session stops synchronously before queued replacement enters")
             check(delegate.properties.count == previousCount, "synchronous stop publications cannot be stamped with successor token")
@@ -202,6 +244,10 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
                     && controller.playbackPositionSeconds == 0,
                   "retired engine readback is cleared before replacement starts")
             _ = await next.value()
+            let afterStart = delegate.properties
+            staleFrame?(); staleTime?(100); staleBuffer?(true); staleTrack?(); staleSubtitle?("old")
+            check(delegate.properties == afterStart && controller.subtitleOverlay.text == nil,
+                  "captured kit callbacks cannot publish after successor starts")
             fake.onTime?(1)
             check(delegate.positions.last?.positionSettled == false,
                   "retired first-frame callback cannot settle successor's first clock")

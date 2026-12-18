@@ -2,7 +2,7 @@
 //
 //   xcrun swiftc -strict-concurrency=complete -warnings-as-errors \
 //     -o /tmp/avplayer-mid-playback-recovery-policy-test \
-//     app/Sources/Player/PlayerStallPolicy.swift \
+//     app/Sources/Player/PlayerStallPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift \
 //     app/Tests/AVPlayerMidPlaybackRecoveryPolicyTests.swift \
 //     && /tmp/avplayer-mid-playback-recovery-policy-test
 

@@ -9,7 +9,7 @@ sed -n '/^struct AVPlayerRemuxStartupSignal:/,/^}/p' \
 shared_sources=(
   app/Sources/Player/ApplePlaybackRecoveryPolicy.swift
   app/Sources/Player/MPVTrack.swift
-  app/Sources/Player/PlayerStallPolicy.swift
+  app/Sources/Player/PlayerStallPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift
 )
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   "${shared_sources[@]}" app/Tests/AppleEngineSurfaceTransferTests.swift \

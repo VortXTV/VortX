@@ -36,11 +36,12 @@ internal fun Playable.serverPlaybackIssue(): ServerPlaybackIssue? =
 internal fun Playable.serverAccessEnded(): Boolean =
     (playbackLease as? MediaServerPlayback)?.active() == false
 
-/** Limit this policy to the private progressive reader. Other sources retain their retry policy. */
+/** Conversion failures return to the original. They never authorise a second video session. */
 @UnstableApi
-internal class ServerReadPolicy(private val lease: MediaServerPlayback) : DefaultLoadErrorHandlingPolicy() {
+internal class ServerReadPolicy(private val lease: MediaServerPlayback, private val conversion: JellyfinVideoRoute? = null) :
+    DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-        if (lease.issue?.stopRetry == true || !lease.active()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+        if (conversion != null || lease.issue?.stopRetry == true || !lease.active()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
 }
 
 /** Only the local progressive reader can turn a mounted opaque handle into a request. */
@@ -59,6 +60,8 @@ internal class MediaServerPlayback(
     private val plexPartId: String? = null,
     private val textTarget: JellyfinTextTarget? = null,
     private val replaySize: Long? = null,
+    internal val periods: List<PlexPeriod> = emptyList(),
+    private val videoTarget: JellyfinVideoTarget? = null,
 ) : AutoCloseable {
     // Only a foreground resolution pairs a history context with this specific mounted file.
     @Volatile private var historyContext: PlaybackContext? = null
@@ -81,6 +84,21 @@ internal class MediaServerPlayback(
         return textTarget?.file(output, read, calls, requireNotNull(authorization), ::active, track)
     }
 
+    private val conversion = java.util.concurrent.atomic.AtomicReference<JellyfinVideoRoute?>()
+    internal fun canConvertVideo() = videoTarget?.allowed() == true && editionHandle != null &&
+        authorization != null && active() && conversion.get()?.active() != true
+
+    internal suspend fun compatibleVideo(output: JellyfinOutput, read: JellyfinCaptionRead,
+        supported: (JellyfinDecoder.Input) -> Boolean = JellyfinDecoder::supported): JellyfinVideoRoute? {
+        val old = conversion.get()
+        if (!canConvertVideo() || !canCheckText(output) || !read.current()) return null
+        val route = videoTarget?.prepare(output, read, calls, requireNotNull(authorization), ::active, supported) ?: return null
+        if (conversion.compareAndSet(old, route) && read.current() && route.active()) return route
+        route.close()
+        return null
+    }
+
+    internal fun ownsConversion(route: JellyfinVideoRoute) = conversion.get() === route && route.active()
 
     @Volatile private var replayTag: String? = null
     internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
@@ -89,6 +107,24 @@ internal class MediaServerPlayback(
     internal suspend fun checkProgress(durationMs: Long, sourceCurrent: () -> Boolean): JellyfinProgress? {
         if (!canCheckProgress(durationMs) || !sourceCurrent()) return null
         return progressTarget?.read(requireNotNull(authorization), calls) { active() && sourceCurrent() }
+    }
+
+    internal suspend fun resumeIdentity(context: PlaybackContext, durationMs: Long, preview: JellyfinProgress,
+                                        current: () -> Boolean): String? {
+        val mounted = { ownsProgress(context) && current() && canCheckProgress(durationMs) }
+        if (!mounted()) return null
+        return progressTarget?.resumeIdentity(authorization ?: return null, calls, preview,
+            editionHandle ?: return null, mounted)
+    }
+
+    internal val watchServerId get() = progressTarget?.serverId
+
+    internal suspend fun syncWatch(context: PlaybackContext, durationMs: Long, previous: Boolean?,
+                                   current: () -> Boolean, local: suspend () -> JellyfinWatchMark?,
+                                   apply: suspend (JellyfinWatchMark, Boolean) -> Boolean): Boolean? {
+        val mounted = { ownsProgress(context) && current() && canCheckProgress(durationMs) }
+        if (!mounted()) return null
+        return progressTarget?.sync(requireNotNull(authorization), calls, previous, mounted, local, apply)
     }
 
     @Volatile private var lastIssue: ServerPlaybackIssue? = null
@@ -122,6 +158,7 @@ internal class MediaServerPlayback(
             pending.keys.toList().also { pending.clear() }
         }
         outstanding.forEach { it.cancel() }
+        conversion.getAndSet(null)?.close()
         return true
     }
 
@@ -135,12 +172,39 @@ internal class MediaServerPlayback(
         }
     }
 
+    /** One Media3 window owns all the periods. Refuse a changed boundary before publishing an end. */
+    internal fun validTimeline(count: Int, index: Int, positionMs: Long, ended: Boolean,
+                               durationAt: (Int) -> Long?): Boolean {
+        fun reject(): Boolean {
+            retire()
+            return false
+        }
+        if (!active() || periods.isEmpty() || count != periods.size || index !in periods.indices) return reject()
+        var advertised = 0L
+        var observed = 0L
+        for ((i, part) in periods.withIndex()) {
+            val sample = durationAt(i)
+            if (sample == null && ended && i == periods.lastIndex) return reject()
+            val duration = sample ?: part.durationMs
+            if (duration <= 0 || duration > Long.MAX_VALUE - observed) return reject()
+            advertised += part.durationMs
+            observed += duration
+            if (kotlin.math.abs(observed - advertised) > 1000L) return reject()
+        }
+        if (ended && (index != periods.lastIndex || positionMs < 0 || kotlin.math.abs(positionMs - observed) > 1000L))
+            return reject()
+        return active()
+    }
+
     fun open(uri: String, position: Long, length: Long): Response {
-        if (uri != handle || !active() || position < 0 ||
+        val part = periods.singleOrNull { it.handle == uri }
+        val permitted = if (periods.isEmpty()) uri == handle else
+            part != null && position in 0 until part.bytes && (length == -1L || length <= part.bytes - position)
+        if (!permitted || !active() || position < 0 ||
             length != -1L && (length <= 0 || position > Long.MAX_VALUE - (length - 1))) {
             throw IOException("Invalid server playback request")
         }
-        val request = Request.Builder().url(target)
+        val request = Request.Builder().url(part?.target ?: target)
             .apply { authorization?.let { header("Authorization", it) } }
             .apply {
                 if (replaySize != null) {
@@ -174,10 +238,11 @@ internal class MediaServerPlayback(
             if (!active()) throw IOException("Server playback expired")
             // PMS documents 509 only for GET /library/parts/{partId}/{changestamp}/{filename}.
             // A 503 on this route has several meanings. Neither status proves a session cap.
-            if (response.code == 509 && kind == MediaServerKind.PLEX && plexPartId != null &&
+            val boundPart = part?.id ?: plexPartId
+            if (response.code == 509 && kind == MediaServerKind.PLEX && boundPart != null &&
                 response.priorResponse == null && response.request.url == request.url &&
                 request.url.queryParameterNames == setOf("X-Plex-Token") &&
-                PLEX_PART.find(request.url.encodedPath)?.groupValues?.get(1) == plexPartId) {
+                PLEX_PART.find(request.url.encodedPath)?.groupValues?.get(1) == boundPart) {
                 retire(ServerPlaybackIssue.DIRECT_PLAY_BANDWIDTH)
                 throw IOException("Direct play bandwidth unavailable")
             }
@@ -195,6 +260,11 @@ internal class MediaServerPlayback(
                 in 500..599 -> ServerPlaybackIssue.UNAVAILABLE
                 else -> null
             })
+            if (part != null && (response.priorResponse != null || response.request.url != request.url ||
+                    response.code in 200..299 && !part.accepts(response, position, length))) {
+                retire()
+                throw IOException("Plex part changed. Reload sources.")
+            }
             if (response.code == 206) {
                 val range = RANGE.matchEntire(response.header("Content-Range").orEmpty())
                 val start = range?.groupValues?.get(1)?.toLongOrNull()

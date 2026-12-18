@@ -33,6 +33,7 @@ import com.vortx.android.data.CatalogRepository
 import com.vortx.android.library.LibraryTransfer
 import com.vortx.android.model.LibraryPortability
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.Dispatchers
@@ -65,7 +66,6 @@ fun LibraryTransferScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
     // Read once per composition rather than held: ProfileStore is a process singleton and Android surfaces no
     // profile picker yet, so the active profile cannot change while this screen is open.
@@ -138,7 +138,7 @@ fun LibraryTransferScreen(
                 title = { Text("Library", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(VortXIcons.back, contentDescription = "Back")
+                        NavigationBackIcon(contentDescription = "Back")
                     }
                 },
             )

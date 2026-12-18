@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -43,6 +42,7 @@ import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.Wordmark
 import com.vortx.android.ui.components.shimmer
 import com.vortx.android.ui.theme.VortXAccents
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -69,7 +69,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                     title = { Text("Design gallery") },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
-                            Icon(VortXIcons.back, contentDescription = "Back")
+                            NavigationBackIcon(contentDescription = "Back")
                         }
                     },
                 )

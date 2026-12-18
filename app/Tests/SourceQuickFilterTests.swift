@@ -10,6 +10,8 @@ enum SourceQuickFilterTests {
     }
     static func main() {
         sourceResultWindows()
+        compareIndexedRoutes()
+        waitingFilters()
         let unlabelled = stream(["url": "https://example.invalid/plain", "name": "Unknown"])
         let advertisedCache = stream(["url": "https://example.invalid/cached", "name": "Cached ⚡"])
         let first = stream(["infoHash": "ABC", "name": "same", "behaviorHints": ["filename": "DV HEVC"]])
@@ -159,6 +161,72 @@ enum SourceQuickFilterTests {
         expect(!TVDetailSourceColumnFocusPolicy.sourceRowOwnsUpEscape(at: 3, groupsCount: 2, hasQuickFilters: true),
                "deeper source rows retain native Up")
         print("Source quick-filter production policy and focus tests PASS")
+    }
+
+    private static func waitingFilters() {
+        let hash = String(repeating: "a1", count: 20)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var measured = stream(["infoHash": hash])
+        let unmeasured = measured
+        measured.waitingObservedAt = now
+        measured.waitingSeeders = 2
+        measured.waitingAgeSeconds = 7 * 86_400
+        let group = CoreStreamSourceGroup(id: "one", addon: "One", streams: [measured, unmeasured])
+        let index = SourceQuickFilterPolicy.Index(groups: [group]) { _ in [] }
+        var filter = SourceQuickFilterPolicy.Selection()
+        filter.swarm.minSeeds = 5
+        expect(index.nextWaitingExpiry(now: now) == now.addingTimeInterval(120),
+               "a response batch shares an expiry without refreshing the provider")
+        expect(index.nextWaitingExpiry(now: now.addingTimeInterval(120)) == nil,
+               "past measurements cannot keep an expiry timer alive")
+        func visible(_ seconds: TimeInterval, cache: Set<String> = []) -> [CoreStream] {
+            index.project(filter, cachedHashes: cache, cachedUsenetURLs: [], now: now.addingTimeInterval(seconds))
+                .flatMap(\.group.streams)
+        }
+        expect(visible(119) == [unmeasured], "same hash does not lend another row a reading")
+        expect(visible(120) == group.streams && visible(-1) == group.streams, "stale and future readings never exclude")
+        expect(visible(0, cache: [hash]) == group.streams, "an account hit retires the waiting filter")
+        expect(filter.pills == .init(), "age and seed limits are list-only")
+        filter.swarm.minSeeds = 2
+        filter.swarm.maxDays = 7
+        expect(visible(0) == group.streams, "both limits include the exact boundary")
+        filter.swarm.maxDays = 1
+        expect(visible(0) == [unmeasured], "age narrows only measured waiting torrents")
+    }
+
+    private static func compareIndexedRoutes() {
+        let hash = String(repeating: "ab", count: 20)
+        func row(_ extra: [String: Any] = [:]) -> CoreStream {
+            stream((["infoHash": hash, "fileIdx": 0, "name": "1080p", "description": "AV1"] as [String: Any])
+                .merging(extra) { _, replacement in replacement })
+        }
+        let a = row(), b = row(["infoHash": hash.uppercased()])
+        let conflicts = [row(["fileIdx": 1]), row(["name": "720p"]), row(["description": "French"]),
+                         row(["url": "https://example.invalid/a"]), row(["infoHash": String(repeating: "0", count: 40)])]
+        let groups = [CoreStreamSourceGroup(id: "one", addon: "One", streams: [a]),
+                      CoreStreamSourceGroup(id: "two", addon: "Two", streams: conflicts + [b])]
+        let index = SourceQuickFilterPolicy.Index(groups: groups) { _ in [] }
+        let choices = SourceQuickFilterPolicy.comparisons(in: index.groups)
+        expect(choices.count == 1 && choices[0].ids.count == 2, "same hash and declared index across two installations")
+        let many = (0..<1_000).map { row(["fileIdx": $0]) }
+        let indexed = SourceQuickFilterPolicy.Index(groups: [
+            CoreStreamSourceGroup(id: "one", addon: "One", streams: many),
+            CoreStreamSourceGroup(id: "two", addon: "Two", streams: many)
+        ]) { _ in [] }
+        let chooser = SourceQuickFilterPolicy.ComparisonPages(groups: indexed.groups)
+        let pages = (0...chooser.lastPage).map { chooser.page($0) }
+        expect(pages.allSatisfy { !$0.isEmpty && $0.count <= 12 }, "no eager menu with a thousand choices")
+        expect(pages.flatMap { $0 }.map(\.first) == indexed.groups[0].rows.map(\.id), "every file remains reachable in order")
+        expect(chooser.page(-1).isEmpty && chooser.page(Int.max).isEmpty, "bad page cannot select a file")
+        let selection = SourceQuickFilterPolicy.Selection(comparison: choices[0])
+        let result = index.project(selection, cachedHashes: [], cachedUsenetURLs: [])
+        expect(result.map(\.group.streams) == [[a], [b]], "compare preserves exact row facts and routes")
+        expect(index.project(selection.searching("two"), cachedHashes: [], cachedUsenetURLs: []).map(\.id) == ["two"],
+               "comparison never bypasses the search")
+        expect(selection.pills == .init(), "a comparison is transient")
+        expect(SourceQuickFilterPolicy.comparisons(in: [index.groups[0], index.groups[0]]).isEmpty,
+               "one installation alone does not imply another route")
+        expect(index.project(.init(), cachedHashes: [], cachedUsenetURLs: []).map(\.group) == groups, "all routes return unchanged")
     }
 
     private static func sourceResultWindows() {

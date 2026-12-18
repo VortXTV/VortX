@@ -134,6 +134,16 @@ class ForYouRowsModelTest {
         assertEquals(2, requests)
     }
 
+    @Test fun `a failed interest search cannot stop other Home rows`() = runTest(StandardTestDispatcher()) {
+        val model = ForYouRowsModel(this, ruleTitles = { _, _ -> throw IOException("offline") },
+            personTitles = { listOf(MetaItem("tt1234567", MediaType.MOVIE, "Working")) },
+            onRows = { rows = it })
+        val interests = ForYouInterests(genres = listOf("scifi"), people = listOf(ForYouPerson(7, "Someone")), decided = true)
+        model.refresh("A", interests, emptyList(), emptySet(), emptySet(), true)
+        advanceUntilIdle()
+        assertEquals(listOf("tt1234567"), rows.interest.flatMap { it.items }.map { it.id })
+    }
+
     @Test fun `collections retry only empty or failed raw rows and retain successful rows`() = runTest(StandardTestDispatcher()) {
         for (throws in listOf(false, true)) {
             var fetched = 0

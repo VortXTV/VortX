@@ -21,6 +21,15 @@ enum SourceSearch {
 
         /// A query with no terms ("", spaces, punctuation) is no search at all.
         var isActive: Bool { !terms.isEmpty }
+
+        /// Show the rule matching actually uses. Clip the hint, never the search itself.
+        var explanation: String {
+            let parts = terms.prefix(3).map { term in
+                if let options = SourceSearch.aliases[term] { return "(" + options.joined(separator: " or ") + ")" }
+                return String(term.prefix(24)) + "…"
+            }
+            return parts.joined(separator: " and ") + (terms.count > 3 ? " +\(terms.count - 3)" : "")
+        }
     }
 
     /// The searchable words of one row, built once per ranked list, never per keystroke.

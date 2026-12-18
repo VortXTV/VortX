@@ -7,6 +7,79 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServerPlaybackAssessmentTest {
+    @Test fun onlyClearSupportedTracksFromTheReviewedOriginalCanBeOffered() {
+        val current = ServerVideoInput(0, 3840, 2160, PlaybackDynamicRange.DOLBY_VISION,
+            selected = true, supported = true, clear = true)
+        val second = ServerVideoInput(3, 1920, 1080, PlaybackDynamicRange.SDR,
+            selected = false, supported = true, clear = true)
+        fun options(vararg videos: ServerVideoInput, hdr: Boolean? = null) = serverVideoAlternatives(videos.toList()) { hdr }
+        val available = options(current, second)
+        assertEquals(listOf(3), available.map { it.group })
+        assertEquals("1920 × 1080 · SDR", available.single().detail)
+        assertTrue(options(current).isEmpty())
+        assertTrue(options(current, second.copy(selected = true)).isEmpty())
+        assertTrue(options(current.copy(selected = false), second).isEmpty())
+        assertTrue(options(current, second.copy(group = 0)).isEmpty())
+        assertTrue(options(current.copy(clear = false), second).isEmpty())
+        for (ineligible in listOf(second.copy(clear = false), second.copy(supported = false), second.copy(width = 0),
+            second.copy(height = 32768), second.copy(range = PlaybackDynamicRange.UNKNOWN), second.copy(group = -1))) {
+            assertTrue(options(current, ineligible).isEmpty())
+        }
+        for (range in listOf(PlaybackDynamicRange.HLG, PlaybackDynamicRange.PQ, PlaybackDynamicRange.DOLBY_VISION)) {
+            val hdr = second.copy(range = range)
+            assertTrue(options(current, hdr).isEmpty())
+            assertTrue(options(current, hdr, hdr = false).isEmpty())
+            assertEquals(3, options(current, hdr, hdr = true).single().group)
+        }
+    }
+
+    @Test fun videoChoicesRequireANewCheckOfOwnerDisplayTracksAndLeaseBeforeAnExplicitPick() {
+        fun read(name: String) = File("src/main/kotlin/com/vortx/android/player/$name.kt").readText()
+        val engine = read("ExoPlayerEngine")
+        val adapter = engine.substringAfter("internal fun serverVideoChoices(").substringBefore("internal fun jellyfinTextEvidence(")
+        assertTrue("serverVideoAlternatives(" in adapter)
+        for (required in listOf("serverReadKey(lease)", "lease.editionHandle", "C.CRYPTO_TYPE_NONE",
+            "C.FORMAT_HANDLED", "serverDisplaySupport(", "current()", "TrackSelectionOverride(",
+            "MEDIA3_RENDERED_FIRST_FRAME", "activeInputFormats()", "groups.add(group.mediaTrackGroup)")) {
+            assertTrue(required, required in adapter)
+        }
+        assertFalse("setMediaSource(" in adapter || "seekTo(" in adapter || "http" in adapter)
+        assertTrue("clearServerVideoOverride()" in engine.substringAfter("private fun load(playable:"))
+        val screen = read("PlayerScreen")
+        assertTrue("ControlSheet.QUALITY" in screen && "serverVideoChoices(" in screen)
+        val chrome = read("PlayerChrome")
+        val quality = chrome.substringAfter("ControlSheet.QUALITY ->").substringBefore("ControlSheet.EPISODES ->")
+        assertTrue("serverVideoChoices" in quality && "onPick = choice.choose" in quality)
+    }
+
+    @Test fun compatibleRoutesUseMeasuredAlternativesAndLeaveSelectionToTheViewer() {
+        val alternative = PlayerTrack(13, "private", selected = false, channels = 2, fileAudio = true)
+        val choices = original.copy(audioTracks = original.audioTracks + alternative)
+        val failed = formats.copy(audio = ServerTrack(12, ServerSupport.UNSUPPORTED))
+        val view = rows(choices, failed)
+        assertEquals("Audio · supported stereo track available", view["Playback options"])
+        assertFalse("private" in view.toString())
+        assertNull(rows(choices)["Playback options"])
+        assertNull(rows(choices, failed, edition = false)["Playback options"])
+        assertNull(rows(choices.copy(audioTracks = original.audioTracks + alternative.copy(fileAudio = false)), failed)["Playback options"])
+        assertNull(rows(choices.copy(audioTracks = original.audioTracks + alternative.copy(id = 12)), failed)["Playback options"])
+        assertNull(rows(choices.copy(audioTracks = original.audioTracks + alternative.copy(channels = 6)), failed)["Playback options"])
+        assertNull(rows(choices, failed.copy(video = ServerSupport.PROTECTED))["Playback options"])
+        for (other in listOf(alternative.copy(lang = "fr"), alternative.copy(disposition = TrackDisposition(commentary = true)),
+            alternative.copy(disposition = TrackDisposition(described = true)), alternative.copy(id = -1))) {
+            assertNull(choices.copy(audioTracks = original.audioTracks + other).serverStereoAlternative())
+        }
+        assertNull(choices.copy(audioTracks = choices.audioTracks + alternative.copy(id = 14)).serverStereoAlternative())
+        assertNull(choices.copy(hasEnded = true).serverStereoAlternative())
+        assertNull(choices.copy(startupEvidence = PlaybackStartupEvidence.AWAITING).serverStereoAlternative())
+        val surround = choices.copy(audioTracks = listOf(voice.copy(channels = 6, fileAudio = true), alternative),
+            metadata = choices.metadata.copy(audioChannels = 6))
+        assertEquals(alternative, surround.serverStereoAlternative())
+        assertNotNull(rows(surround)["Playback options"])
+        assertNull(rows(surround, receiver = SoundPanelFacts())["Playback options"])
+        assertNull(rows(surround, receiver = SoundPanelFacts(AudioRouteKind.HDMI, AudioOutputReading(encoded = true)))["Playback options"])
+    }
+
     private val voice = PlayerTrack(12, "private name", selected = true, channels = 2)
     private val original = PlayerState(
         metadata = PlaybackMetadata(1920, 1080, PlaybackDynamicRange.SDR, audioSelected = true,
@@ -141,6 +214,10 @@ class ServerPlaybackAssessmentTest {
         }
         val screen = read("PlayerScreen")
         assertTrue("engine.serverFileInfo(" in screen && "serverMountMatches(" in screen)
+        assertTrue("engine.serverReadKey(serverFile) != serverRead" in screen && "serverStereoAlternative()" in screen)
+        assertTrue("format.cryptoType == C.CRYPTO_TYPE_NONE && format.drmInitData == null" in engine)
+        val picker = read("PlayerChrome").substringAfter("ControlSheet.AUDIO ->").substringBefore("ControlSheet.AUDIO_LANGUAGE ->")
+        assertTrue("Supported stereo" in picker && "serverStereoTrack() == track" in picker)
         val info = read("PlayerChrome").substringAfter("ControlSheet.INFO ->").substringBefore("ControlSheet.GAMEPAD_SHORTCUTS ->")
         for (sheet in listOf("AUDIO", "SUBTITLE", "SOURCES")) assertTrue("ControlSheet.$sheet" in info)
         for (action in listOf("onSelectAudio(", "onSelectSubtitle(", "onSwitchSource(", "onSelectEnginePreference("))

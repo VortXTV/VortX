@@ -597,6 +597,10 @@ quoted \"words\" & second line
             // One real detached utility task owns every check; each check also verifies that it
             // is off the main thread.
             let worker: Task<Void, Error> = Task.detached(priority: .utility) {
+                let choice = AutomaticCaptionChoice(preferred: "zh-Hant",
+                    labels: [("zh-Hans", nil), ("zh-Hant", "Forced"), ("zh-Hant", "Full"), ("en", nil)],
+                    rejected: [], canonical: { String($0.prefix(2)) })
+                try Self.require(choice?.resolveIndex() == 2, "full dialogue and explicit script lost in choice")
                 try Self.requireLocalRefusals()
                 try Self.requirePositiveDefaultC()
                 try Self.requireMismatchedPairProbeDefaultC()

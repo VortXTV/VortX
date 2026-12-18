@@ -84,6 +84,79 @@ class ServerOriginalDownloadTest {
         }
     }
 
+    @Test fun largeCompletedRepairsRoundTripWithoutGrantingAnyDownloadOrOtherViewerAccess() {
+        for (bytes in listOf(8_388_609L, 3L shl 30, 16L shl 30)) {
+            val copy = row.copy(remoteURL = ServerDownloads.RECOVERED, state = DownloadState.COMPLETED,
+                bytesTotal = bytes, bytesDone = bytes, sourceName = "Recovered copy")
+            val stored = DownloadStore.recordFromJson(JSONObject(DownloadStore.recordToJson(copy).toString()))
+            assertEquals(copy, stored)
+            assertTrue(ServerDownloads.visible(checkNotNull(stored), owner))
+            assertFalse(ServerDownloads.visible(stored, ServerDownloads.owner("account1", "other")))
+            assertFalse(ServerDownloads.visible(stored.copy(bytesDone = bytes - 1), owner))
+            assertFalse(DownloadReplacement.supports(stored))
+            val tooBig = (16L shl 30) + 1L
+            assertFalse(ServerDownloads.recovered(stored.copy(bytesTotal = tooBig, bytesDone = tooBig)))
+        }
+    }
+
+    @Test fun failedRollbackCannotAdmitAConflictOnRestartEvenWhenItHasTheRightLength() {
+        for (mode in listOf("refused", "throws", "noMedia", "readback")) {
+            val directory = java.nio.file.Files.createTempDirectory("repair-hydration").toFile()
+            try {
+                val recovered = row.copy(remoteURL = ServerDownloads.RECOVERED, state = DownloadState.COMPLETED,
+                    bytesDone = row.bytesTotal, sourceName = "Recovered copy")
+                val other = row.copy(id = "other", localFilename = "unrelated.mp4")
+                val index = File(directory, "index.json")
+                val media = File(directory, recovered.localFilename)
+                val part = File(directory, recovered.localFilename + ".part")
+                val staged = File(directory, recovered.localFilename + ".reclaiming").apply { writeText("verified") }
+                var current = true
+                var rollback = false
+                val saved = RecoveryStaging.commit(staged, media, part, row.bytesTotal,
+                    current = { current },
+                    writeIndex = {
+                        index.writeBytes(checkNotNull(DownloadStore.indexBytes(listOf(recovered))))
+                        if (mode != "noMedia") media.writeText("conflict")
+                        current = false
+                        mode != "readback"
+                    },
+                    rollback = {
+                        rollback = true
+                        if (mode == "throws") error("restore failed")
+                        false
+                    })
+                assertFalse(mode, saved)
+                assertTrue(mode, rollback)
+                assertTrue(mode, RecoveryStaging.pending(media))
+                assertTrue(staged.delete())
+                val reloaded = DownloadStore.decodeIndexRecords(index.readText())
+                assertEquals(1, reloaded.size)
+                assertEquals(listOf(other), DownloadStore.settledRecoveryRows(reloaded + other, directory))
+                if (mode != "noMedia") assertEquals("conflict", media.readText())
+            } finally {
+                directory.deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun videoRecoveryReservesItsHeadroomOnceAndOnlyForItsLiveGeneration() {
+        val size = 3L shl 30
+        val margin = 200L shl 20
+        val demand = checkNotNull(com.vortx.android.usenet.RecoveryFiles.budget(size))
+        val repair = row.copy(bytesDone = 0, bytesTotal = demand.admission)
+        val transfer = row.copy(id = "still-active", transferGeneration = "active",
+            state = DownloadState.DOWNLOADING, bytesDone = 1_000, bytesTotal = 2_000)
+        val generations = mapOf(transfer.id to "active", repair.id to "private")
+        val charged = mapOf("private" to demand.outstanding, "retired" to 999L)
+        fun short(candidate: DownloadRecord, free: Long) = DownloadQueuePolicy.hasStorageShortfall(
+            candidate, listOf(transfer), generations, emptySet(), charged, free, margin)
+        val initial = 2 * size + margin + 1_000
+        assertFalse(short(repair, initial))
+        assertTrue(short(repair, initial - 1))
+        for (written in listOf(0L, size / 2, size)) assertFalse(short(transfer, initial - written))
+        assertTrue(short(transfer, initial - size - 1))
+    }
+
     @Test fun freshReadProjectsBothTheOriginalValidatorAndExplicitDownloadPermission() {
         val url = file.verificationUrl(config)
         assertEquals("/box/Items", url.encodedPath)
@@ -272,14 +345,24 @@ class ServerOriginalDownloadTest {
         assertEquals("abcdefgh", restart.toString())
     }
 
-    @Test fun serverOnlyHasTheExplicitPhonePathAndGenerationBoundWorker() {
+    @Test fun serverSharesTheExplicitPhoneAndTvConfirmationAndGenerationBoundWorker() {
         fun read(path: String) = File("src/main/kotlin/com/vortx/android/$path.kt").readText()
         val detail = read("ui/viewmodel/DetailViewModel")
         assertTrue(detail.contains(".serverOriginal(source, episode)"))
         assertTrue(detail.contains("sourceRequestFence.accepts(request"))
         assertTrue(detail.contains("original.current()"))
-        assertTrue(read("ui/screens/DetailScreen").contains("viewModel.confirmServerDownload("))
-        assertFalse(read("ui/tv/TvDetailScreen").contains("confirmServerDownload"))
+        for (screen in listOf("ui/screens/DetailScreen", "ui/tv/TvDetailScreen")) {
+            assertTrue(read(screen).contains("ServerDownloadConfirmation(viewModel)"))
+            assertFalse(read(screen).contains("confirmServerDownload("))
+        }
+        val prompt = read("ui/components/ServerDownloadConfirmation")
+        assertTrue(prompt.contains("viewModel.confirmServerDownload(prompt, resume = prompt.canResume)"))
+        assertTrue(prompt.contains("viewModel.confirmServerDownload(prompt, resume = false)"))
+        assertTrue(prompt.contains("if (!prompt.current()) return"))
+        assertTrue(prompt.contains("cancel.requestFocus()"))
+        assertTrue(detail.contains("_serverDownload.compareAndSet(prompt, null)"))
+        assertFalse(detail.substringAfter("private fun offerServerDownload").substringBefore("val detail =")
+            .contains("UI_MODE_TYPE_TELEVISION"))
         val worker = read("downloads/DownloadWorker")
         assertTrue(worker.indexOf("takeServerPermit(") in 0 until worker.indexOf("val prepared = transfer("))
         assertTrue(read("downloads/DownloadManager").contains("serverPermits.remove(generation)"))

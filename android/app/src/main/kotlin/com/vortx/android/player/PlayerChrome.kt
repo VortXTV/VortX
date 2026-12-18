@@ -4,10 +4,11 @@ import android.app.Activity
 import com.vortx.android.iptv.LivePlayerChannel
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.Build
 import android.view.Display
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -34,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessMedium
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Replay30
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -73,6 +77,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -80,16 +85,21 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -99,7 +109,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -114,8 +130,11 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.vortx.android.R
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
@@ -126,6 +145,7 @@ import com.vortx.android.player.extras.AutoLandscapeSetting
 import com.vortx.android.player.extras.HdrToneMapSetting
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
 import com.vortx.android.player.extras.HandoffSubtitle
+import com.vortx.android.player.extras.ExternalPlayerResults
 import com.vortx.android.player.extras.PlayerHandoff
 import com.vortx.android.player.extras.SeekBarStyle
 import com.vortx.android.player.extras.SkipBand
@@ -134,6 +154,7 @@ import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.SubtitleFileImport
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
 import com.vortx.android.model.LanguagePriority
@@ -141,13 +162,21 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.integrations.NativeProviderAccess
+import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
+import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.rememberGlassOpaque
 import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
+import com.vortx.android.ui.theme.vortxPlayerGlass
 import kotlin.math.roundToInt
 
 /// Sheets are shared by the phone and TV hosts. Focus trapping is only valid for the couch host: a phone
@@ -168,6 +197,8 @@ internal class ServerSkipAction(val label: Int, val onPick: () -> Unit)
 @Composable
 internal fun PlayerChrome(
     playable: Playable,
+    scrubOwner: Any,
+    beginExternalHandoff: () -> (() -> Boolean)?,
     state: PlayerState,
     torrentStatus: String? = null,
     /// The relative-seek step (ms + whole seconds) for the transport +/- buttons, from the viewer's Skip
@@ -214,6 +245,7 @@ internal fun PlayerChrome(
     /// auto-hide tick, and an error must always be visible. The host owns the show/hide/auto-hide
     /// policy; defaults to always-visible so the chrome stays usable in isolation.
     controlsVisible: Boolean = true,
+    onCaptionTransportHeight: ((Int) -> Unit)? = null,
     /// Reported for chrome-internal continuous interactions (scrubber drags, sheet opens) so the host
     /// can re-arm its auto-hide timer. No-op by default.
     onInteraction: () -> Unit = {},
@@ -284,9 +316,12 @@ internal fun PlayerChrome(
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
     liveChannels: List<LivePlayerChannel> = emptyList(),
+    liveRestartLabel: String? = null,
+    onLiveRestart: (() -> Unit)? = null,
     onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
     jellyfinText: JellyfinTextChoice? = null,
+    jellyfinVideo: JellyfinVideoChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
     sourceSwitchError: String? = null,
@@ -316,6 +351,8 @@ internal fun PlayerChrome(
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
     /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
+    serverVideoChoices: List<ServerVideoChoice> = emptyList(),
+    serverStereoTrack: () -> PlayerTrack? = { null },
     /// Hardware / software decode toggle (mpv-only; hidden on the Dolby Vision player). Software is the
     /// escape hatch for green / garbled frames; Hardware (mediacodec) stays the default.
     hardwareDecodingAvailable: Boolean = false,
@@ -418,13 +455,10 @@ internal fun PlayerChrome(
     // chrome untouched. [trackPrefs] mirrors the persisted value so the sheets show the current pick and a
     // change round-trips to disk immediately.
     val context = LocalContext.current
-    // The other player reports where the viewer stopped; seek there so this session saves it (on the next
-    // progress tick or when the player closes) and resume picks up from it.
-    val externalPlayer = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        @Suppress("DEPRECATION")
-        PlayerHandoff.returnedPositionMs(result.resultCode == Activity.RESULT_OK, { key -> result.data?.extras?.get(key) },
-            state.durationMs)?.let(onSeek)
-    }
+    // Bind the callback to the engine, source and seek action that launched it.
+    val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
+    val externalResults = remember(scrubOwner, registry) { ExternalPlayerResults() }
+    DisposableEffect(externalResults) { onDispose { externalResults.retire() } }
     val trackStore = remember(context) {
         TrackPreferencesStore(context.applicationContext, PerformanceMode.isConstrainedDevice(context))
     }
@@ -482,17 +516,13 @@ internal fun PlayerChrome(
     }
 
     Box(modifier = modifier) {
-        // Top scrim so the title, back button, and controls stay legible over bright video.
+        // Title and time use local shadows. Reserve the extra gradient for increased contrast.
         // Gated (with the transport bar below) on [controlsVisible]: this pair is what auto-hides.
         if (controlsVisible) Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
-                    )
-                )
+                .playerHeaderContrast()
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 8.dp, vertical = 8.dp),
         ) {
@@ -502,8 +532,9 @@ internal fun PlayerChrome(
                 // jump from an icon to a scrubber or a background touch target on wide TV panels.
                 modifier = if (isTvPlayer) Modifier.focusGroup() else Modifier,
             ) {
-                IconButton(
+                PlaybackIconButton(
                     onClick = onBack,
+                    fillAlpha = VortXGlass.navigationFillAlpha,
                     modifier = if (isTvPlayer) {
                         Modifier
                             .focusRequester(tvChromeFocus)
@@ -516,14 +547,15 @@ internal fun PlayerChrome(
                         Modifier.focusRequester(tvChromeFocus)
                     },
                 ) {
-                    Icon(
+                    GlassIcon(
                         Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
+                        contentDescription = stringResource(R.string.player_close_back),
                         tint = Color.White,
                     )
                 }
                 Text(
                     text = playable.title,
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
@@ -616,6 +648,7 @@ internal fun PlayerChrome(
 
         // Bottom transport: play/pause + scrubber, driven entirely by [state] (engine-agnostic).
         if (controlsVisible) TransportBar(
+            scrubOwner = scrubOwner,
             state = state,
             emberAccent = emberAccent,
             onTogglePause = onTogglePause,
@@ -636,6 +669,7 @@ internal fun PlayerChrome(
             tvHeaderFocus = tvChromeFocus,
             modifier = Modifier
                 .fillMaxWidth()
+                .captionClearance(onCaptionTransportHeight)
                 .align(Alignment.BottomCenter),
         )
 
@@ -781,6 +815,12 @@ internal fun PlayerChrome(
             ControlSheet.QUALITY -> ControlSelectionSheet(
                 title = qualityTitle,
                 options = buildList {
+                    if (!sourceSwitching && !episodeSwitchPending && serverVideoChoices.isNotEmpty()) {
+                        add(SheetOption("Other video tracks in this file", false, enabled = false, isHeader = true))
+                        for (choice in serverVideoChoices) {
+                            add(SheetOption(choice.label, false, detail = choice.detail, onPick = choice.choose))
+                        }
+                    }
                     if (sourceSwitching) {
                         add(SheetOption(if (episodeSwitchPending) stringResource(R.string.player_episode_switching) else switchingSource,
                             false, enabled = false, isStatus = true))
@@ -861,15 +901,20 @@ internal fun PlayerChrome(
             ControlSheet.AUDIO -> ControlSelectionSheet(
                 title = "Audio",
                 options = buildList {
+                    val stereo = serverStereoTrack()
                     state.audioTracks.forEach { track ->
+                        val detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
+                            inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
                         add(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
-                                detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
-                                    inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION }),
+                                detail = if (track == stereo) listOf("Supported stereo", detail)
+                                    .filter(String::isNotBlank).joinToString(" · ") else detail,
                                 selected = track.selected,
                                 isChoice = true,
-                                onPick = { selectManualAudioTrack(track) },
+                                onPick = {
+                                    if (track != stereo || serverStereoTrack() == track) selectManualAudioTrack(track)
+                                },
                             ),
                         )
                     }
@@ -955,7 +1000,7 @@ internal fun PlayerChrome(
                     // Their rows carry the timing state: selected while the subtitle is on screen and the
                     // "Fits this video" mark once its own check accepted it in this load (design S1, S4).
                     addonSubtitles.forEach { sub ->
-                        val key = SubtitleTimingMemory.addonSubtitleKey(sub.url)
+                        val key = StreamSubtitleChoices.timingKey(sub)
                         add(
                             SheetOption(
                                 label = "${sub.lang} · ${sub.displayTitle}",
@@ -991,11 +1036,12 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    if (!isTvPlayer && downloadCaptions != null) {
+                    if (downloadCaptions != null) {
                         addDownloadCaptions(context, downloadCaptions, subtitleTiming, controlSheet)
                     }
                     if (onAddSubtitleFile != null) {
-                        add(SheetOption(subtitleTimingStrings.addFile, false, onPick = onAddSubtitleFile))
+                        add(SheetOption(subtitleTimingStrings.addFile, false,
+                            detail = context.getString(R.string.subtitle_file_formats), onPick = onAddSubtitleFile))
                     } else if (isTvPlayer) {
                         add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
                     }
@@ -1153,6 +1199,32 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.JELLYFIN_VIDEO -> {
+                DisposableEffect(jellyfinVideo) { onDispose { jellyfinVideo?.dismiss() } }
+                val close = { jellyfinVideo?.dismiss(); openSheet = ControlSheet.NONE }
+                val offer = jellyfinVideo?.offered
+                val message = when {
+                    jellyfinVideo?.loading == true -> R.string.jf_video_loading
+                    offer == null || jellyfinVideo.failed -> R.string.jf_video_unavailable
+                    else -> R.string.jf_video_explanation
+                }
+                ControlSelectionSheet(
+                    title = stringResource(R.string.jf_video_title),
+                    options = buildList {
+                        add(SheetOption(context.getString(R.string.jf_video_keep), false, onPick = close))
+                        add(SheetOption(context.getString(message), false, enabled = false, isStatus = true))
+                        if (jellyfinVideo != null && offer != null && !jellyfinVideo.loading && !jellyfinVideo.failed) {
+                            add(SheetOption(context.getString(R.string.jf_video_confirm), false, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.JELLYFIN_VIDEO) {
+                                    jellyfinVideo.confirm(offer, progressScope) { openSheet = ControlSheet.NONE }
+                                }
+                            }))
+                        }
+                    },
+                    emberAccent = emberAccent,
+                    onDismiss = close,
+                )
+            }
             ControlSheet.JELLYFIN_TEXT -> {
                 DisposableEffect(jellyfinText) { onDispose { jellyfinText?.dismiss() } }
                 val tracks = jellyfinText?.preview().orEmpty()
@@ -1209,7 +1281,25 @@ internal fun PlayerChrome(
             ControlSheet.MORE -> {
                 val progressOffer = jellyfinProgress?.takeIf { it.available() }
                 val textOffer = jellyfinText?.takeIf { it.available() }
+                val conversion = jellyfinVideo?.current()
                 val moreOptions = buildList {
+                    if (jellyfinVideo != null && conversion != null) {
+                        add(SheetOption(context.getString(R.string.jf_video_restore), false,
+                            detail = context.getString(R.string.jf_video_stop),
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) {
+                                    jellyfinVideo.original(conversion)
+                                    openSheet = ControlSheet.NONE
+                                }
+                            }))
+                    } else if (jellyfinVideo?.available() == true) {
+                        add(SheetOption(stringResource(R.string.jf_video_title), false,
+                            detail = context.getString(R.string.jf_video_target), showChevron = true,
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE && jellyfinVideo.offer() != null)
+                                    openMoreSubsheet(ControlSheet.JELLYFIN_VIDEO)
+                            }))
+                    }
                     if (textOffer != null) {
                         add(SheetOption(stringResource(R.string.jf_text_title), false, showChevron = true,
                             detail = stringResource(R.string.jf_text_check), dismissOnPick = false, onPick = {
@@ -1221,6 +1311,12 @@ internal fun PlayerChrome(
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false,
                             onPick = jellyfinProgressPick(controlSheet, progressOffer, progressScope, ::openMoreSubsheet)))
+                    }
+                    if (playable.isLive) {
+                        add(SheetOption(liveRestartLabel ?: "Programme restart unavailable for this source", false,
+                            enabled = onLiveRestart != null, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) onLiveRestart?.invoke()
+                            }))
                     }
                     liveChannels.forEach { channel ->
                         val title = if (channel.forward) R.string.live_channel_up else R.string.live_channel_down
@@ -1521,15 +1617,33 @@ internal fun PlayerChrome(
                         label = "Open in another player",
                         selected = false,
                         detail = "Hand off to an installed video app",
-                        onPick = {
-                            if (!state.isPaused) onTogglePause()
+                        onPick = handoff@{
+                            val current = beginExternalHandoff() ?: return@handoff
                             // The add-on subtitle on screen goes along, named as its row here; the player only
                             // receives it in the extras its own documentation names.
                             val chosen = addonSubtitles
-                                .firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
+                                .firstOrNull { it.streamAttachment == null &&
+                                    subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
                                 ?.let { HandoffSubtitle(it.url, "${it.lang} · ${it.displayTitle}") }
-                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) {
-                                externalPlayer.launch(it)
+                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) { request ->
+                                externalResults.launch(state.durationMs, current, onSeek) { key, deliver ->
+                                    val launcher = checkNotNull(registry).register(key, ActivityResultContracts.StartActivityForResult()) { result ->
+                                        @Suppress("DEPRECATION")
+                                        deliver(result.resultCode == Activity.RESULT_OK) { field -> result.data?.extras?.get(field) }
+                                    }
+                                    try {
+                                        launcher.launch(request)
+                                    } catch (failure: RuntimeException) {
+                                        launcher.unregister()
+                                        throw failure
+                                    }
+                                    // ActivityResultRegistry removes its in-flight key after dispatch.
+                                    // Defer unregister until then so the mapping is also released.
+                                    val close: () -> Unit = {
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post { launcher.unregister() }
+                                    }
+                                    close
+                                }
                             }
                         },
                     ),
@@ -1570,6 +1684,7 @@ internal fun PlayerChrome(
                     options = buildList {
                         add(SheetOption("Close", false))
                         if (server != null && rows.isNotEmpty() && !sourceSwitching) {
+                            if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
                             if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
                             add(review("Subtitles", ControlSheet.SUBTITLE))
                             if (sourceOptions.any { !playerSourceIsCurrent(it, currentSource) })
@@ -1776,6 +1891,7 @@ internal enum class ControlSheet {
     MORE,
     JELLYFIN_PROGRESS,
     JELLYFIN_TEXT,
+    JELLYFIN_VIDEO,
     PLAYER_SETTINGS,
     SLEEP,
     SEEK_BAR_STYLE,
@@ -1932,6 +2048,9 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
         when {
             choice?.loading == true -> status(context.getString(R.string.jf_progress_loading))
             choice == null || preview == null -> status(context.getString(R.string.jf_progress_unavailable))
+            choice.changed -> status(context.getString(R.string.jf_saved_changed), context.getString(R.string.jf_saved_retry))
+            choice.comparisonState == JellyfinProgressChoice.Comparison.CHECKING ->
+                status(context.getString(R.string.jf_trakt_loading))
             else -> {
                 status(context.getString(if (preview.watched) R.string.jf_progress_watched else R.string.jf_progress_unwatched),
                     preview.lastPlayed?.let { context.getString(R.string.jf_progress_last_played, date(it)) }.orEmpty())
@@ -1967,29 +2086,57 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
                 }
                 fun direction(target: Long) = context.getString(if (target < positionMs) R.string.jf_progress_back
                     else R.string.jf_progress_forward)
-                if (choice.canSeek(preview, positionMs)) {
+                val memory = pause?.let { choice.resumeReview() }
+                val saved = memory?.choice
+                if (memory != null && saved != null) {
+                    val server = saved == ResumeDecision.Source.JELLYFIN
+                    val target = if (server) preview.positionMs else pause.positionMs
+                    val provider = if (server) "Jellyfin" else "Trakt"
+                    if (target != positionMs) {
+                        add(SheetOption(context.getString(R.string.jf_saved_resume, provider, formatTime(target)), true,
+                            detail = context.getString(R.string.jf_saved_cut, direction(target)),
+                            onPick = { choice.chooseSaved(memory, preview, pause, positionMs) }))
+                    } else status(context.getString(R.string.jf_saved_at, provider), formatTime(target))
+                }
+                if (saved != ResumeDecision.Source.JELLYFIN && choice.canSeek(preview, positionMs)) {
                     add(SheetOption(context.getString(R.string.jf_progress_use, formatTime(preview.positionMs)), false,
                         detail = direction(preview.positionMs), onPick = { choice.choose(preview, positionMs) }))
-                } else if (!preview.watched) {
+                } else if (saved != ResumeDecision.Source.JELLYFIN && !preview.watched) {
                     status(context.getString(if (preview.positionMs > 0 && preview.positionMs == positionMs)
                         R.string.jf_progress_same else R.string.jf_progress_no_position))
                 }
                 if (viewer != null) when (choice.comparisonState) {
                     JellyfinProgressChoice.Comparison.OFFER -> if (choice.importState == JellyfinProgressChoice.Import.OFFER) {
                         add(SheetOption(context.getString(R.string.jf_trakt_check), false,
-                            detail = context.getString(R.string.jf_trakt_read), dismissOnPick = false, onPick = {
-                                choice.compare(scope, preview, viewer.current, viewer::admitted) { request, current ->
+                            detail = context.getString(R.string.jf_saved_probe),
+                            dismissOnPick = false, onPick = {
+                                choice.compare(scope, preview, viewer.current, viewer::admitted,
+                                    NativeProviderAccess.resumeDecisions(viewer.account, viewer.epoch, viewer.profileId),
+                                    viewer::resumeAdmitted) { request, current ->
                                     TraktAuth.personalAction(viewer.account, viewer.epoch, request, current)
                                 }
                             }))
                     }
-                    JellyfinProgressChoice.Comparison.CHECKING -> status(context.getString(R.string.jf_trakt_loading))
+                    JellyfinProgressChoice.Comparison.CHECKING -> Unit
                     JellyfinProgressChoice.Comparison.CHECKED -> if (pause == null) {
                         status(context.getString(R.string.jf_trakt_unavailable))
-                    } else if (pause.positionMs != positionMs) {
+                    } else if (saved != ResumeDecision.Source.TRAKT && pause.positionMs != positionMs) {
                         add(SheetOption(context.getString(R.string.jf_trakt_use, formatTime(pause.positionMs)), false,
                             detail = direction(pause.positionMs), onPick = { choice.chooseTrakt(pause, positionMs) }))
                     }
+                }
+                if (memory != null) {
+                    status(context.getString(R.string.jf_saved_memory), context.getString(R.string.jf_saved_note))
+                    if (saved != ResumeDecision.Source.JELLYFIN) {
+                        add(SheetOption(context.getString(R.string.jf_saved_server, formatTime(preview.positionMs)), false,
+                            dismissOnPick = false, onPick = { choice.resolve(scope, memory, ResumeDecision.Source.JELLYFIN) }))
+                    }
+                    if (saved != ResumeDecision.Source.TRAKT) {
+                        add(SheetOption(context.getString(R.string.jf_saved_trakt, formatTime(pause.positionMs)), false,
+                            dismissOnPick = false, onPick = { choice.resolve(scope, memory, ResumeDecision.Source.TRAKT) }))
+                    }
+                    if (saved != null) add(SheetOption(context.getString(R.string.jf_saved_forget), false, dismissOnPick = false,
+                        onPick = { choice.resolve(scope, memory, null) }))
                 }
                 if (positionMs > 0) add(SheetOption(context.getString(R.string.jf_progress_restart), false,
                     detail = direction(0), onPick = { choice.restart(preview, positionMs) }))
@@ -2076,12 +2223,12 @@ private fun StreamLinkQrOverlay(link: String, title: String, onDismiss: () -> Un
                 ) {
                     Image(
                         bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "QR code for $title",
+                        contentDescription = stringResource(R.string.player_code_description, title),
                         modifier = Modifier.size(360.dp),
                     )
                 }
             } else {
-                Text("Could not build a code for this link.", color = Color.White, fontSize = 14.sp)
+                Text(stringResource(R.string.player_code_failed), color = Color.White, fontSize = 14.sp)
             }
             Text(
                 text = link,
@@ -2104,7 +2251,8 @@ private fun PlaybackInfoRows(rows: List<Pair<String, String>>, accent: Color) {
     val tv = LocalPlayerChromeIsTv.current
     Column {
         if (rows.isEmpty()) Text("Playback details unavailable", color = Color.White, fontSize = 15.sp)
-        rows.forEach { (label, value) ->
+        rows.forEach { (key, value) ->
+            val label = if (key == ACTIVE_ANDROID_ROUTE) stringResource(R.string.player_active_android_route) else key
             var focused by remember { mutableStateOf(false) }
             Text(
                 text = "$label · $value",
@@ -2264,8 +2412,8 @@ private fun sessionAudioPresetOptions(
 ): List<SheetOption> = buildList {
     add(SheetOption(stringResource(R.string.player_audio_preset_title), false, enabled = false, isHeader = true))
     val reason = when (state.availability) {
-        SessionAudioPresetAvailability.UNSUPPORTED -> R.string.player_audio_preset_media3_unavailable
-        SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
+        SessionAudioPresetAvailability.FILTER_UNAVAILABLE, SessionAudioPresetAvailability.PCM_UNAVAILABLE -> null
+        SessionAudioPresetAvailability.UNSUPPORTED, SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
         SessionAudioPresetAvailability.PASSTHROUGH -> R.string.player_audio_preset_passthrough
         SessionAudioPresetAvailability.SAFETY_UNAVAILABLE -> R.string.player_audio_preset_safety_unavailable
         SessionAudioPresetAvailability.UNKNOWN -> R.string.player_audio_preset_unknown
@@ -2277,7 +2425,13 @@ private fun sessionAudioPresetOptions(
         SessionAudioPresetNotice.UNAVAILABLE -> reason ?: R.string.player_audio_preset_safety_unavailable
         SessionAudioPresetNotice.NONE -> reason
     }
-    if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
+    if (state.availability == SessionAudioPresetAvailability.FILTER_UNAVAILABLE) {
+        add(SheetOption("Dialogue and Night filters are unavailable on VortX Player.", false, enabled = false, isHeader = true))
+    } else if (state.availability == SessionAudioPresetAvailability.PCM_UNAVAILABLE) {
+        add(SheetOption("Presets need mono or stereo PCM on the built-in speaker or HDMI.", false, enabled = false, isHeader = true))
+    } else if (state.outputScope != null) {
+        add(SheetOption("Presets reset when playback pauses or the output changes.", false, enabled = false, isHeader = true))
+    } else if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
     SessionAudioPreset.entries.forEach { preset ->
         val label = preset.labelResource()
         val detail = when (preset) {
@@ -2321,6 +2475,7 @@ private fun savedSoundPresetOptions(
     )
 }
 
+@Composable
 private fun audioSyncOptions(
     available: Boolean,
     facts: SoundPanelFacts,
@@ -2354,6 +2509,10 @@ private fun audioSyncOptions(
         detail = if (outputAvailable) "" else "Saved preference · ${outputMode.label}"))
     add(SheetOption("Player output · ${facts.outputLabel}", false, enabled = false, isStatus = true))
     add(SheetOption("Expected Android route · ${facts.routeLabel}", false, enabled = false, isStatus = true))
+    val routeTitle = stringResource(R.string.player_active_android_route)
+    add(SheetOption("$routeTitle · ${facts.activeRouteLabel}", false, enabled = false, isStatus = true,
+        detail = stringResource(if (facts.output?.activeRoute == null) R.string.player_active_route_unavailable
+            else R.string.player_active_route_scope)))
     if (outputModes.isNotEmpty()) {
         outputModes.forEach { mode ->
             add(
@@ -2445,7 +2604,7 @@ private fun SubtitleLinePickerSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (waiting) 0f else 0.4f))
+            .background(if (!waiting && rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
             .clickable(onClick = onDismiss),
     ) {
         Column(
@@ -2546,6 +2705,46 @@ private fun SubtitleLinePickerSheet(
     }
 }
 
+/** The player's sheet is in its own focus window while a dropped or picked file is awaiting a choice. */
+@Composable
+internal fun rememberSubtitleFileImport(
+    session: PlayerPlaybackSessionKey,
+    engine: PlayerEngine,
+    isTvPlayer: Boolean,
+    emberAccent: Color,
+): SubtitleFileImport {
+    // Match the launcher’s lifetime. A restored activity must drain any old result without
+    // restoring the document, player ownership or pending choices.
+    val slot = rememberSaveable(saver = Saver<SubtitleFileImport.PickerSlot, Boolean>(
+        save = { it.busy }, restore = { SubtitleFileImport.PickerSlot(it) },
+    )) { SubtitleFileImport.PickerSlot() }
+    val imports = remember(session, engine) { SubtitleFileImport(slot) }
+    DisposableEffect(imports) { onDispose { imports.clear() } }
+    key(imports) { SubtitleFileTrackPicker(imports, isTvPlayer, emberAccent) }
+    return imports
+}
+
+@Composable
+private fun SubtitleFileTrackPicker(imports: SubtitleFileImport, isTvPlayer: Boolean, emberAccent: Color) {
+    val pending by imports.pending.collectAsState()
+    val prompt = pending ?: return
+    val dismiss = { imports.answer(prompt, null) }
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CompositionLocalProvider(LocalPlayerChromeIsTv provides isTvPlayer) {
+            val cancel = stringResource(android.R.string.cancel)
+            ControlSelectionSheet(
+                title = stringResource(R.string.subtitle_sami_choose_track),
+                options = prompt.tracks.map { track ->
+                    SheetOption(track.title, false, isChoice = true, dismissOnPick = false,
+                        onPick = { imports.answer(prompt, track) })
+                } + SheetOption(cancel, false, dismissOnPick = false, onPick = dismiss),
+                emberAccent = emberAccent,
+                onDismiss = dismiss,
+            )
+        }
+    }
+}
+
 /// A bottom selection panel (scrim + card of rows). Deliberately a lightweight custom overlay rather than
 /// a ModalBottomSheet: it renders over full-screen video, needs no experimental sheet-state plumbing, and
 /// the scrim tap dismisses. The picked row invokes its action and closes the sheet.
@@ -2571,7 +2770,7 @@ private fun ControlSelectionSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.4f))
+            .background(if (rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
             .clickable(onClick = onDismiss),
     ) {
         Column(
@@ -2580,8 +2779,6 @@ private fun ControlSelectionSheet(
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
                 .then(if (styledSources) Modifier else Modifier.verticalScroll(rememberScrollState()))
-                // The selection sheet is a VortX glass panel (was a flat near-black fill): high-alpha warm
-                // glass so track labels stay legible over bright video. Top-rounded, flush to the bottom.
                 .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -2592,15 +2789,31 @@ private fun ControlSelectionSheet(
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(text = title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 4.dp))
+            val raisedText = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow)
+            Text(text = title, style = raisedText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 4.dp))
             if (options.isEmpty()) {
-                Text(text = "None available", color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
+                Text(text = "None available", style = raisedText, color = Color.White, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             }
             val optionRow: @Composable (Int, SheetOption) -> Unit = { index, option ->
+                val selection = if (option.selected) {
+                    VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent)
+                } else null
+                val labelStyle = if (selection != null) LocalTextStyle.current else raisedText
+                val detailInk = selection?.ink ?: Color.White.copy(alpha = .88f)
+                var focused by remember { mutableStateOf(false) }
+                val shape = RoundedCornerShape(8.dp)
+                val face = if (selection != null || styledSources || focused) {
+                    Modifier.vortxGlass(shape, highlight = .28f, shadow = VortXGlass.Shadow.disc,
+                        activeFill = if (focused) Color.White else null,
+                        fill = selection?.fill ?: VortXTheme.colors.glassFill(
+                            if (styledSources) VortXGlass.sourceFillAlpha else VortXGlass.playerControlFillAlpha,
+                        ))
+                } else Modifier.clip(shape)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
+                        .onFocusChanged { focused = it.isFocused }
+                        .then(face)
                         .then(
                             if (index == firstEnabledIndex) {
                                 Modifier.focusRequester(firstOptionFocus)
@@ -2644,9 +2857,10 @@ private fun ControlSelectionSheet(
                             modifier = option.spokenLabel?.let { spoken ->
                                 Modifier.clearAndSetSemantics { contentDescription = spoken }
                             } ?: Modifier,
+                            style = labelStyle,
                             color = when {
-                                option.selected -> emberAccent
-                                option.enabled -> Color.White
+                                selection != null -> selection.ink
+                                option.enabled || option.isHeader -> Color.White
                                 else -> Color.White.copy(alpha = 0.65f)
                             },
                             fontWeight = when {
@@ -2658,7 +2872,8 @@ private fun ControlSelectionSheet(
                         if (longDetail) {
                             Text(
                                 text = option.detail,
-                                color = Color.White.copy(alpha = 0.65f),
+                                style = labelStyle,
+                                color = detailInk,
                                 fontSize = 12.sp,
                                 maxLines = 2,
                             )
@@ -2669,17 +2884,17 @@ private fun ControlSelectionSheet(
                         }
                     }
                     if (option.detail.isNotEmpty() && !longDetail) {
-                        Text(text = option.detail, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                        Text(text = option.detail, style = labelStyle, color = detailInk, fontSize = 13.sp)
                     }
                     if (option.showChevron) {
-                        Text(" ›", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp,
+                        Text(" ›", style = labelStyle, color = detailInk, fontSize = 13.sp,
                             modifier = Modifier.clearAndSetSemantics { })
                     }
                     if (option.selected) {
                         Icon(
                             imageVector = Icons.Filled.Check,
                             contentDescription = stringResource(R.string.player_current_selection),
-                            tint = emberAccent,
+                            tint = selection?.ink ?: Color.White,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -2752,7 +2967,7 @@ private fun VolumeSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.4f))
+            .background(if (rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
             .clickable(onClick = onDismiss),
     ) {
         Column(
@@ -2784,6 +2999,7 @@ internal fun PlayerLevelControls(
     Text("Volume", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
     PlayerLevelSlider(
         label = "Player volume",
+        level = PlayerLevel.VOLUME,
         icon = if (muted || volume <= 0.0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
         fraction = (volume / 100.0).toFloat().coerceIn(0f, 1f),
         muted = muted,
@@ -2820,10 +3036,23 @@ internal fun PlayerLevelControls(
     }
     if (!isTvPlayer) {
         val activity = LocalContext.current.findActivity() ?: return
+        var unavailable by remember(activity) { mutableStateOf(false) }
+        TextButton(
+            onClick = {
+                val audio = runCatching { activity.getSystemService(AudioManager::class.java) }.getOrNull()
+                unavailable = audio == null || !showSystemMediaVolume({ audio.isVolumeFixed }, audio::adjustStreamVolume)
+            },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) { Text(stringResource(R.string.player_system_media_volume), color = Color.White) }
+        if (unavailable) {
+            Text(stringResource(R.string.player_system_media_unavailable), color = Color.White,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
         var brightness by remember(activity) { mutableStateOf(windowBrightnessFraction(activity)) }
         Text("Brightness", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         PlayerLevelSlider(
             label = "Screen brightness",
+            level = PlayerLevel.BRIGHTNESS,
             icon = Icons.Filled.BrightnessMedium,
             fraction = brightness,
             muted = false,
@@ -2849,6 +3078,7 @@ internal fun PlayerLevelControls(
 @Composable
 private fun PlayerLevelSlider(
     label: String,
+    level: PlayerLevel,
     icon: ImageVector,
     fraction: Float,
     muted: Boolean,
@@ -2856,9 +3086,22 @@ private fun PlayerLevelSlider(
     isTvPlayer: Boolean,
     onChange: (Float) -> Unit,
 ) {
+    if (!fraction.isFinite()) return
     val percentage = "${(fraction * 100).roundToInt()}%"
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val lower = level.step(fraction, increase = false)
+    val raise = level.step(fraction, increase = true)
+    val decrease = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_decrease
+        else R.string.player_brightness_decrease)
+    val increase = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_increase
+        else R.string.player_brightness_increase)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(imageVector = icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+        if (!isTvPlayer) {
+            IconButton(onClick = { lower?.let(onChange) }, enabled = lower != null, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Remove, contentDescription = decrease)
+            }
+        }
         Slider(
             value = fraction,
             onValueChange = { if (it.isFinite()) onChange(it.coerceIn(0f, 1f)) },
@@ -2870,9 +3113,33 @@ private fun PlayerLevelSlider(
                 .semantics {
                     contentDescription = label
                     stateDescription = if (muted) "Muted, $percentage" else percentage
+                    customActions = buildList {
+                        if (lower != null) add(CustomAccessibilityAction(decrease) {
+                            onChange(lower)
+                            true
+                        })
+                        if (raise != null) add(CustomAccessibilityAction(increase) {
+                            onChange(raise)
+                            true
+                        })
+                    }
+                }
+                .onPreviewKeyEvent { event ->
+                    if (!isTvPlayer || (event.key != Key.DirectionLeft && event.key != Key.DirectionRight)) {
+                        return@onPreviewKeyEvent false
+                    }
+                    if (event.type == KeyEventType.KeyDown) {
+                        level.remoteStep(fraction, right = event.key == Key.DirectionRight, rtl = rtl)?.let(onChange)
+                    }
+                    true
                 }
                 .then(tvOverlayFocusExitModifier(isTvPlayer)),
         )
+        if (!isTvPlayer) {
+            IconButton(onClick = { raise?.let(onChange) }, enabled = raise != null, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Add, contentDescription = increase)
+            }
+        }
         Text(
             text = percentage,
             color = Color.White,
@@ -2900,7 +3167,7 @@ private fun PlayerErrorOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.85f)),
+            .background(if (rememberGlassOpaque()) Color.Black else Color.Transparent),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -2908,9 +3175,11 @@ private fun PlayerErrorOverlay(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.padding(24.dp),
         ) {
-            Text("This source didn't play", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("This source didn't play", style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
                 detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 14.sp,
             )
@@ -2920,10 +3189,9 @@ private fun PlayerErrorOverlay(
             ) {
                 Text(
                     text = "Choose another source",
-                    color = Color.White,
+                    color = VortXTheme.colors.glassAction(tint = emberAccent).ink,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp,
-                    // Primary recovery action as ember glass (was a solid accent slab).
                     modifier = Modifier
                         .vortxGlassProminent(shape = RoundedCornerShape(8.dp), tint = emberAccent)
                         .focusRequester(recoveryFocus)
@@ -2934,13 +3202,13 @@ private fun PlayerErrorOverlay(
                 Text(
                     text = "Back",
                     color = Color.White,
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     fontSize = 15.sp,
-                    // Secondary action as neutral VortX glass (was a flat white 12% fill).
                     modifier = Modifier
                         .vortxGlass(
                             shape = RoundedCornerShape(8.dp),
-                            fillAlpha = VortXGlass.fieldFillAlpha,
-                            shadow = VortXGlass.Shadow.flat,
+                            fillAlpha = VortXGlass.navigationFillAlpha,
+                            shadow = VortXGlass.Shadow.disc,
                         )
                         .clickable(onClick = onBack)
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
@@ -2956,6 +3224,7 @@ private fun PlayerErrorOverlay(
 /// a mid-drag position update from the engine does not fight the gesture.
 @Composable
 private fun TransportBar(
+    scrubOwner: Any,
     state: PlayerState,
     emberAccent: Color,
     onTogglePause: () -> Unit,
@@ -2981,8 +3250,8 @@ private fun TransportBar(
     tvHeaderFocus: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
-    var scrubbing by remember { mutableStateOf(false) }
-    var scrubValue by remember { mutableStateOf(0f) }
+    var scrubbing by remember(scrubOwner) { mutableStateOf(false) }
+    var scrubValue by remember(scrubOwner) { mutableStateOf(0f) }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
     val tvTimeLabelFocus = remember { FocusRequester() }
     val toggleLabel = stringResource(R.string.player_transport_toggle)
@@ -3011,11 +3280,6 @@ private fun TransportBar(
 
     Column(
         modifier = modifier
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
-                )
-            )
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .then(if (isTvPlayer) Modifier.focusGroup() else Modifier),
@@ -3051,7 +3315,7 @@ private fun TransportBar(
                 )
             },
         ) {
-            IconButton(
+            PlaybackIconButton(
                 onClick = onTogglePause,
                 modifier = Modifier
                     .then(
@@ -3065,7 +3329,7 @@ private fun TransportBar(
                         stateDescription = playbackState
                     },
             ) {
-                Icon(
+                GlassIcon(
                     imageVector = if (state.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                     contentDescription = stringResource(if (state.isPaused) R.string.player_transport_play else R.string.player_transport_pause),
                     tint = Color.White,
@@ -3077,23 +3341,23 @@ private fun TransportBar(
             // slider on a known duration.
             val backIcon = if (backStepMs >= 30_000L) Icons.Filled.Replay30 else Icons.Filled.Replay10
             val forwardIcon = if (seekStepSeconds >= 30) Icons.Filled.Forward30 else Icons.Filled.Forward10
-            IconButton(
+            PlaybackIconButton(
                 onClick = { onSeekBy(-backStepMs) },
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
             ) {
-                Icon(
+                GlassIcon(
                     imageVector = backIcon,
                     contentDescription = backLabel,
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
                 )
             }
-            IconButton(
+            PlaybackIconButton(
                 onClick = { onSeekBy(seekStepMs) },
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
             ) {
-                Icon(
+                GlassIcon(
                     imageVector = forwardIcon,
                     contentDescription = forwardLabel,
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
@@ -3106,23 +3370,23 @@ private fun TransportBar(
             if (chapters.size >= 2) {
                 val prevTarget = prevChapterTargetMs(chapters, position)
                 val nextTarget = nextChapterTargetMs(chapters, position)
-                IconButton(
+                PlaybackIconButton(
                     onClick = { prevTarget?.let(onSeek) },
                     enabled = prevTarget != null,
                     modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
                 ) {
-                    Icon(
+                    GlassIcon(
                         imageVector = Icons.Filled.SkipPrevious,
                         contentDescription = stringResource(R.string.player_previous_chapter),
                         tint = if (prevTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
                     )
                 }
-                IconButton(
+                PlaybackIconButton(
                     onClick = { nextTarget?.let(onSeek) },
                     enabled = nextTarget != null,
                     modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
                 ) {
-                    Icon(
+                    GlassIcon(
                         imageVector = Icons.Filled.SkipNext,
                         contentDescription = stringResource(R.string.player_next_chapter),
                         tint = if (nextTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
@@ -3130,12 +3394,14 @@ private fun TransportBar(
                 }
             }
             Text(
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 text = formatTime(if (scrubbing && duration > 0L) (scrubValue * duration).toLong() else position),
                 color = Color.White,
                 fontSize = 12.sp,
                 modifier = Modifier.width(52.dp),
             )
             StyledScrubber(
+                scrubOwner = scrubOwner,
                 displayProgress = sliderValue,
                 bufferedFraction = if (duration > 0L) {
                     (state.bufferedPositionMs.toFloat() / duration.toFloat())
@@ -3164,16 +3430,14 @@ private fun TransportBar(
                 } else {
                     null
                 },
-                onScrubStart = {
-                    onInteraction()
-                    scrubbing = true
-                },
                 onScrub = {
                     onInteraction()
                     scrubbing = true
                     scrubValue = it
                 },
+                onScrubCancel = { scrubbing = false },
                 onScrubEnd = {
+                    onInteraction()
                     if (duration > 0L) onSeek((it * duration).toLong())
                     scrubbing = false
                 },
@@ -3249,7 +3513,37 @@ private fun tvOverlayFocusExitModifier(isTvPlayer: Boolean): Modifier = if (isTv
 private fun tvOverlayFocusTrapModifier(isTvPlayer: Boolean): Modifier =
     if (isTvPlayer) tvOverlayFocusExitModifier(true).focusGroup() else Modifier
 
-/// One control-cluster icon button (white, or [tint]-highlighted when its state is active).
+/// The accessible header still backs the title. Transport contrast belongs to the separate buttons.
+@Composable
+private fun Modifier.playerHeaderContrast(): Modifier {
+    if (!rememberGlassOpaque()) return this
+    return background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)))
+}
+
+@Composable
+private fun PlaybackIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier,
+    enabled: Boolean = true,
+    fillAlpha: Float = VortXGlass.playerControlFillAlpha,
+    content: @Composable () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    IconButton(
+        onClick = onClick,
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
+        enabled = enabled,
+    ) {
+        // The visual discs have breathing room inside the existing Material touch and TV focus targets.
+        Box(
+            modifier = Modifier.size(36.dp).vortxGlass(CircleShape, fillAlpha = fillAlpha,
+                highlight = 0.32f, shadow = VortXGlass.Shadow.disc,
+                activeFill = if (focused) VortXTheme.colors.accentBright else null),
+            contentAlignment = Alignment.Center,
+        ) { content() }
+    }
+}
+
 @Composable
 private fun ChromeIcon(
     icon: ImageVector,
@@ -3258,8 +3552,8 @@ private fun ChromeIcon(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, modifier = modifier) {
-        Icon(imageVector = icon, contentDescription = description, tint = tint)
+    PlaybackIconButton(onClick = onClick, modifier = modifier) {
+        GlassIcon(imageVector = icon, contentDescription = description, tint = tint)
     }
 }
 
@@ -3313,12 +3607,11 @@ private fun ChromeBadge(text: String, accent: Color) {
     Text(
         text = text,
         color = Color.White,
+        style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
         fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
-        // The SOURCE / DOLBY VISION / speed badges as ember glass (was a near-opaque accent fill): the
-        // prominent glass keeps the ember color but reads as tinted glass over the video frame.
         modifier = Modifier
-            .vortxGlassProminent(shape = RoundedCornerShape(6.dp), tint = accent)
+            .vortxPlayerGlass(shape = RoundedCornerShape(6.dp), tint = accent)
             .padding(horizontal = 8.dp, vertical = 3.dp),
     )
 }
@@ -3338,4 +3631,13 @@ fun displaySupportsDolbyVision(context: Context): Boolean {
     @Suppress("DEPRECATION")
     val hdr = display?.hdrCapabilities ?: return false
     return hdr.supportedHdrTypes.contains(Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION)
+}
+
+@Composable
+private fun Modifier.captionClearance(report: ((Int) -> Unit)?): Modifier {
+    if (report == null) return this
+    var measured by remember { mutableIntStateOf(0) }
+    DisposableEffect(report) { onDispose { report(0) } }
+    LaunchedEffect(report, measured) { report(measured) }
+    return onSizeChanged { measured = it.height }
 }

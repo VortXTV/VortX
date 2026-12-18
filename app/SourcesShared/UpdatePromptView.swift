@@ -18,6 +18,7 @@ struct UpdatePromptView: View {
     @Environment(\.openURL) private var openURL
     @State private var openFailed = false
     @State private var openRequest: UUID?
+    @State private var expandedNotesKey: String?
 
     private var versionLine: String {
         let v = release.version.isEmpty ? "" : "Version \(release.version)"
@@ -44,20 +45,8 @@ struct UpdatePromptView: View {
                     .multilineTextAlignment(.center)
             }
 
-            if !release.notes.isEmpty {
-                ScrollView {
-                    Text(release.notes)
-                        .font(.callout)
-                        .foregroundStyle(Theme.Palette.textSecondary)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(Theme.Space.md)
-                }
-                .frame(maxHeight: notesMaxHeight)
-                // Clip the scrolling notes to the card shape FIRST, then draw the shared settings-card
-                // glass behind them (its rounded shape matches the clip), replacing the flat surface1 slab.
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                .vortxSettingsCard()
+            if !release.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                releaseNotes
             }
 
             #if os(tvOS)
@@ -110,14 +99,40 @@ struct UpdatePromptView: View {
         #else
         .frame(maxWidth: maxCardWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #if os(iOS)
         .vortxDialogSurface()
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        #endif
         #endif
         .tint(Theme.Palette.accent)
         .onDisappear { openRequest = nil }
+    }
+
+    private var releaseNotes: some View {
+        let preview = release.notesPreview
+        let expanded = expandedNotesKey == release.key
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            if expanded || !preview.isEmpty {
+                ScrollView {
+                    Text(verbatim: expanded ? release.notes : preview)
+                        .font(.callout)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                #if os(tvOS)
+                .focusable()
+                #endif
+                .id(expanded)
+            }
+            if preview != release.notes {
+                Button(expanded ? "Show less" : "Full release notes") {
+                    expandedNotesKey = expanded ? nil : release.key
+                }
+                .buttonStyle(ChipButtonStyle(profileTinted: true))
+            }
+        }
+        .padding(Theme.Space.md)
+        .frame(maxHeight: notesMaxHeight)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .vortxSettingsCard()
     }
 
     private func finish() {

@@ -480,6 +480,46 @@ do {
     }
     check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil,
           "a day-old provider response is not current")
+    let legacy = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
+    check(legacy?.output == .unavailable && legacy?.matches(written: nil, read: nil) == false,
+          "an old extension signal has no exact-publication authority")
+    let page = TopShelfSnapshot.Content(items: items, recommended: [], layout: .rows, labels: nil)
+    let firstWrite = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    let firstRead = TopShelfSnapshot.readResult(inContainer: feedback)
+    check(firstRead.publicationID != nil && firstRead.publicationID == firstWrite.publicationID,
+          "the decoder retains the opaque identifier of the bytes actually read")
+    let retained = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    check(retained.result == .unchanged && retained.publicationID == firstWrite.publicationID,
+          "identical publications reuse the stored identifier")
+    for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+        TopShelfSnapshot.noteProviderOutput(output, publicationID: firstRead.publicationID, inContainer: feedback)
+        let echo = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
+        check((try? Data(contentsOf: receipt))?.count == 16 && echo?.output == output &&
+              echo?.matches(written: retained.publicationID, read: firstRead.publicationID) == true,
+              "current extension feedback fits the existing response limit")
+    }
+    let replacement = TopShelfSnapshot.writeOutcome(.init(items: [], recommended: [], layout: .rows, labels: nil), inContainer: feedback)
+    let replacementRead = TopShelfSnapshot.readResult(inContainer: feedback)
+    TopShelfSnapshot.noteProviderOutput(.rows, publicationID: firstRead.publicationID, inContainer: feedback)
+    let late = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
+    check(replacementRead.status == .empty && replacementRead.publicationID == replacement.publicationID
+            && replacement.publicationID != firstWrite.publicationID,
+          "clearing a shelf issues a different identifier")
+    check(late?.matches(written: replacement.publicationID, read: replacementRead.publicationID) == false
+            && late?.matches(written: firstWrite.publicationID, read: replacementRead.publicationID) == false
+            && late?.matches(written: replacement.publicationID, read: firstRead.publicationID) == false,
+          "delayed extension work cannot confirm a different write or a replaced file")
+    let returned = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    check(returned.publicationID != firstWrite.publicationID &&
+          late?.matches(written: returned.publicationID, read: returned.publicationID) == false,
+          "restoring the same titles after a clear never reuses an earlier confirmation")
+    check(TopShelfSnapshot.lastProviderReceipt(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil &&
+          TopShelfSnapshot.lastProviderReceipt(inContainer: feedback, now: Date().addingTimeInterval(-60)) == nil,
+          "future and expired publication receipts are ignored")
+    for bad in ["x:12345678901234", "r:1234567890123", "r:1234567890123/", "r:123456789012345"] {
+        try Data(bad.utf8).write(to: receipt)
+        check(TopShelfSnapshot.lastProviderReceipt(inContainer: feedback) == nil, "malformed receipt ignored")
+    }
     try! Data(repeating: 0x41, count: 128).write(to: receipt)
     check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == nil, "oversized provider response ignored")
     try! fm.removeItem(at: receipt)
@@ -961,7 +1001,7 @@ do {
         check(false, "open the signed-route fixture bundles")
     }
 
-    func signedBundles(_ name: String, groups: [String]) throws -> (host: Bundle, provider: Bundle)? {
+    func signedBundles(_ name: String, groups: [String], hostGroups: [String]? = nil) throws -> (host: Bundle, provider: Bundle)? {
         let groupsXML = try PropertyListSerialization.data(fromPropertyList: [
             "com.apple.security.application-groups": groups
         ], format: .xml, options: 0)
@@ -971,7 +1011,21 @@ do {
         let executables = signedProvider.appendingPathComponent("Contents/MacOS", isDirectory: true)
         try FileManager.default.createDirectory(at: executables, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: executable, to: executables.appendingPathComponent("Provider"))
-        try hostInfo.write(to: signedHost.appendingPathComponent("Contents/Info.plist"))
+        let hostPlist = signedHost.appendingPathComponent("Contents/Info.plist")
+        if let hostGroups {
+            let hostXML = try PropertyListSerialization.data(fromPropertyList: [
+                "com.apple.security.application-groups": hostGroups
+            ], format: .xml, options: 0)
+            let main = try signedFixture([(UInt32(5), entitlement(0xfade7171, hostXML)), der])
+            let appBin = signedHost.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            try FileManager.default.createDirectory(at: appBin, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: main, to: appBin.appendingPathComponent("Host"))
+            let props = ["CFBundleIdentifier": "test.vortx.signing-host", "CFBundlePackageType": "APPL",
+                         "CFBundleExecutable": "Host"]
+            try PropertyListSerialization.data(fromPropertyList: props, format: .xml, options: 0).write(to: hostPlist)
+        } else {
+            try hostInfo.write(to: hostPlist)
+        }
         try providerInfo.write(to: signedProvider.appendingPathComponent("Contents/Info.plist"))
         guard let hostBundle = Bundle(url: signedHost), let providerBundle = Bundle(url: signedProvider) else { return nil }
         return (hostBundle, providerBundle)
@@ -991,6 +1045,31 @@ do {
               "a denied pick still reports how many groups were offered")
     } else {
         check(false, "open the pool fixture bundles")
+    }
+    if let pair = try signedBundles("Shared", groups: signerPoolDeviceOrder,
+                                    hostGroups: [signerPool[3], signerPool[2], unrelatedGroup]) {
+        for bundle in [pair.host, pair.provider] {
+            var checked = [String]()
+            let selected = TopShelfSnapshot.resolveAppGroupID(bundle: bundle) {
+                checked.append($0)
+                return [signerPool[3], signerPool[2]].contains($0)
+            }
+            check(selected == signerPool[2] && checked == [signerPool[2]],
+                  "both processes check only the first shared grant when their signed pools differ")
+            check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: bundle) { _ in true } == 2,
+                  "diagnostics count only candidates common to both signed components")
+            check(TopShelfSnapshot.resolveAppGroupID(bundle: bundle) { $0 == signerPool[3] } == nil,
+                  "a denied shared pick never moves just one process to another group")
+        }
+    } else { check(false, "the partly overlapping fixture must load") }
+    for (variant, grants) in [("Disjoint", [unrelatedGroup]), ("EmptyHost", [])] {
+        if let pair = try signedBundles(variant, groups: [signerGroup], hostGroups: grants) {
+            for bundle in [pair.host, pair.provider] {
+                var probed = false
+                let selected = TopShelfSnapshot.resolveAppGroupID(bundle: bundle) { _ in probed = true; return true }
+                check(selected == nil && !probed, "no container probes when the signed app cannot share the provider grant")
+            }
+        } else { check(false, "the non-sharing fixture must load") }
     }
     if let (hostBundle, providerBundle) = try signedBundles("Ten", groups: (1...10).reversed().map { poolPrefix + "\($0)" }) {
         check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: hostBundle) { _ in true } == 9
@@ -1025,6 +1104,59 @@ do {
         if provider { info["NSExtension"] = ["NSExtensionPointIdentifier": "com.apple.tv-top-shelf"] }
         let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try plist.write(to: contents.appendingPathComponent("Info.plist"))
+    }
+    // A signer may leave the extension's profile out but keep the shared grant on the app.
+    func profilePair(_ name: String, app: [String], nested: [String],
+                     appHints: [String] = [], nestedHints: [String] = [],
+                     appTeam: String = "", nestedTeam: String = "") throws -> [Bundle] {
+        let home = fixture.appendingPathComponent(name + "/Player.app", isDirectory: true)
+        let shelf = home.appendingPathComponent("Contents/PlugIns/VortXTopShelf.appex", isDirectory: true)
+        try writeBundle(home, id: "test." + name, groups: appHints, provider: false)
+        try writeBundle(shelf, id: "test." + name + ".topshelf", groups: nestedHints, provider: true)
+        for (component, groups, signingTeam) in [(home, app, appTeam), (shelf, nested, nestedTeam)] where !groups.isEmpty {
+            let resources = component.appendingPathComponent("Contents/Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+            var profile: [String: Any] = ["Entitlements": ["com.apple.security.application-groups": groups]]
+            if !signingTeam.isEmpty { profile["TeamIdentifier"] = [signingTeam] }
+            let bytes = try PropertyListSerialization.data(fromPropertyList: profile, format: .xml, options: 0)
+            try bytes.write(to: resources.appendingPathComponent("embedded.mobileprovision"))
+        }
+        return try [home, shelf].map {
+            guard let bundle = Bundle(url: $0) else { throw CocoaError(.fileReadCorruptFile) }
+            return bundle
+        }
+    }
+    let choices = ["group.001.public", teamCopy]
+    for nested in [[String](), choices] {
+        let name = nested.isEmpty ? "HostProfile" : "HostAndProvider"
+        for side in try profilePair(name, app: choices, nested: nested, appHints: choices, appTeam: team) {
+            check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == teamCopy,
+                  "provider and app prefer a dedicated copy verified by the containing app")
+            check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { $0 != teamCopy } == nil,
+                  "a denied dedicated group must not send the provider to a generic one")
+        }
+    }
+    for side in try profilePair("NestedProof", app: choices, nested: choices, nestedHints: choices, nestedTeam: team) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == teamCopy,
+              "provider and app also honour a dedicated copy verified by the provider")
+    }
+    for side in try profilePair("SplitTeam", app: choices, nested: choices, appHints: choices, nestedTeam: team) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == choices[0],
+              "metadata from one component cannot be paired with the other component's team")
+    }
+    for side in try profilePair("OneProfile", app: [signerGroup], nested: []) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { $0 == signerGroup } == signerGroup,
+              "a missing provider hint can use the containing app's group after a local access check")
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in false } == nil,
+              "a profile never substitutes for the system container check")
+    }
+    for side in try profilePair("SharedProfile", app: [signerPool[1]], nested: signerPool) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == signerPool[1],
+              "profile pools with unique common membership agree in both processes")
+    }
+    for side in try profilePair("DifferentProfile", app: [unrelatedGroup], nested: [signerGroup]) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == nil,
+              "disjoint profiles cannot fall back to either private group")
     }
     try writeBundle(host, id: "test.vortx.host", groups: [unrelatedGroup, signerGroup], provider: false)
     try writeBundle(provider, id: "test.vortx.host.topshelf", groups: [signerGroup], provider: true)
@@ -1292,9 +1424,18 @@ do {
     let plain = continuing.map { TopShelfSnapshot.Item(id: $0.id, type: $0.type, title: $0.title, poster: $0.poster, progress: $0.progress) }
     check(TopShelfSnapshot.writeResult(plain, to: file) == .written, "a Continue Watching only publication replaces the earlier rows")
     let plainObject = try rawObject()
-    check(Set(plainObject.keys) == ["version", "writtenAt", "items"]
+    check((plainObject["publicationID"] as? String)?.utf8.count == 14,
+          "changed snapshots carry one opaque identifier for a bounded extension response")
+    check(Set(plainObject.keys) == ["version", "writtenAt", "items", "publicationID"]
             && (plainObject["items"] as? [[String: Any]])?.allSatisfy { Set($0.keys) == ["id", "type", "title", "poster", "progress"] } == true,
-          "a publication with only Continue Watching rows has exactly the keys an earlier reader decodes")
+          "Continue Watching preserves every earlier key and adds only the optional publication identifier")
+    var broken = plainObject
+    broken["publicationID"] = "not valid"
+    try JSONSerialization.data(withJSONObject: broken).write(to: file)
+    let damagedReceipt = TopShelfSnapshot.readResult(from: file)
+    check(damagedReceipt.publicationID == nil && damagedReceipt.items == plain,
+          "an invalid optional identifier never hides playable titles or confirms an update")
+    try JSONSerialization.data(withJSONObject: plainObject).write(to: file)
     let plainRead = TopShelfSnapshot.readResult(from: file)
     check(plainRead.status == .ready && plainRead.items == plain && plainRead.recommended.isEmpty && plainRead.layout == .rows
             && plainRead.labels == nil,
@@ -1308,7 +1449,7 @@ do {
     let bothPartsObject = try rawObject()
     check(bothPartsObject["version"] as? Int == 1 && TopShelfSnapshot.currentVersion == 1
             && ((bothPartsObject["items"] as? [Any])?.count ?? 99) <= TopShelfSnapshot.maxItems
-            && Set(bothPartsObject.keys) == ["version", "writtenAt", "items", "recommended", "layout", "labels"]
+            && Set(bothPartsObject.keys) == ["version", "writtenAt", "items", "recommended", "layout", "labels", "publicationID"]
             && bothPartsObject["layout"] as? String == "spotlight",
           "the encoded payload still has version 1 and at most eight items, with the additions under their own keys")
     let downgraded = try decoder.decode(EarlierReaderPayload.self, from: Data(contentsOf: file))
@@ -1351,7 +1492,7 @@ do {
           "the same Continue Watching rows through the item-array overload are a change while recommended titles are published")
     let forwarded = TopShelfSnapshot.readResult(from: file)
     check(try forwarded.items == continuing && forwarded.recommended.isEmpty && forwarded.layout == .rows && forwarded.labels == nil
-            && Set(rawObject().keys) == ["version", "writtenAt", "items"],
+            && Set(rawObject().keys) == ["version", "writtenAt", "items", "publicationID"],
           "the item-array overload forwards with an empty recommended part, the rows layout and no labels")
     check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: [], layout: .rows, labels: nil), to: file) == .unchanged,
           "the item-array overload and a rows content with no recommended part are one publication")
@@ -1562,7 +1703,7 @@ do {
                 && $0.context == "Up Next" && $0.poster == nil && $0.wide == nil && $0.summary == nil && $0.genre == nil },
           "last the Continue Watching rows are compacted: identity, progress, a bounded title and the context label stay")
     check(try compactedPayload.recommended == nil && compactedPayload.layout == nil && compactedPayload.labels == nil
-            && Set(rawObject().keys) == ["version", "writtenAt", "items"],
+            && Set(rawObject().keys) == ["version", "writtenAt", "items", "publicationID"],
           "a compacted publication carries no recommended part, no spotlight layout and no labels")
     let compactedRead = TopShelfSnapshot.readResult(from: file)
     check(compactedRead.status == .ready && compactedRead.items.map(\.id) == bulkyItems.map(\.id) && compactedRead.layout == .rows,
@@ -1825,6 +1966,31 @@ do {
         check(shown(respelled.absoluteString, in: wideDirectory) == row(wide: respelled.absoluteString),
               "the same file reached through another spelling of the container path is still inside the folder")
     }
+    func rowArt(poster: String?, wide: String?) -> TopShelfSnapshot.RowArtwork? {
+        let item = row(wide: wide).replacingPoster(poster)
+        return TopShelfSnapshot.displayable(item, artworkDirectory: artworkDirectory, wideDirectory: wideDirectory)?.rowArtwork
+    }
+    let livePoster = try stored("local-poster.jpg", in: artworkDirectory)
+    let remotePoster = URL(string: "https://fixture.invalid/good.jpeg")!
+    check(rowArt(poster: remotePoster.absoluteString, wide: real.absoluteString) == .poster(remotePoster),
+          "a valid public poster remains the first choice in rows")
+    check(rowArt(poster: livePoster.absoluteString, wide: real.absoluteString) == .poster(livePoster),
+          "a local poster still present takes precedence over wide artwork")
+    try FileManager.default.removeItem(at: livePoster)
+    check(rowArt(poster: livePoster.absoluteString, wide: nil) == nil,
+          "a purged local poster has no row image when no wide art was stored")
+    check(rowArt(poster: livePoster.absoluteString, wide: "https://fixture.invalid/unsafe.jpg") == nil,
+          "a rejected wide image cannot restore a purged local poster")
+    check(rowArt(poster: remotePoster.absoluteString, wide: nil) == .poster(remotePoster),
+          "public posters need no local image")
+    for lost in [nil, livePoster.absoluteString, "http://fixture.invalid/not-safe.jpg"] {
+        check(rowArt(poster: lost, wide: real.absoluteString) == .landscape(real),
+              "a missing, purged or rejected poster falls back to the validated wide file")
+    }
+    for (wide, name) in refused {
+        check(rowArt(poster: nil, wide: wide) == nil, "a missing poster cannot expose rejected wide art: " + name)
+    }
+    check(rowArt(poster: nil, wide: nil) == nil, "the original title and actions survive without an image")
     let richStored = richItem.replacingWide(real.absoluteString)
     check(TopShelfSnapshot.displayable(richStored.replacingPoster("http://fixture.invalid/poster.jpg"),
                                        artworkDirectory: artworkDirectory, wideDirectory: wideDirectory) == richStored.replacingPoster(nil),

@@ -16,6 +16,9 @@ function block(source, anchor) {
   return source.slice(start, end) + '\n';
 }
 require('./extract-source-quick-filter-models.cjs');
+const models = fs.readFileSync(root + '/app/SourcesShared/CoreModels.swift', 'utf8');
+process.stdout.write('enum PlaybackSettings { static let torrentsDisabled = false }\nextension CoreStream {\n' +
+  block(models, 'var needsMovieFile: Bool {') + block(models, 'var isPlaybackCandidate: Bool {') + '}\n');
 process.stdout.write(block(prefs, 'enum SourceType: String, CaseIterable, Codable, Sendable {'));
 process.stdout.write(block(prefs, 'protocol SourcePrefsReading {'));
 const weights = prefs.match(/^    fileprivate nonisolated static let tierWeights = .+$/m);

@@ -92,8 +92,9 @@ struct ProbeColor: Equatable, Sendable {
     var alpha: Double = 1
     func opacity(_ value: Double) -> Self { Self(name: name, alpha: value) }
 }
+enum VortXGlass { static let seekRemaining = 0.52 }
 enum Theme { enum Palette {
-    static let accent = ProbeColor(name: "accent")
+    static let accentBright = ProbeColor(name: "accentBright")
     static let textPrimary = ProbeColor(name: "textPrimary")
 } }
 enum SeekBarStyle: String, CaseIterable {

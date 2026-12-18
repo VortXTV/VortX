@@ -44,22 +44,29 @@ class LiveViewModel internal constructor(
 
     private val scope: CoroutineScope get() = scopeOverride ?: viewModelScope
     private var collectJob: Job? = null
-    private var boardOwner: ContinueWatchingOwner? = null
+    @Volatile private var boardOwner: ContinueWatchingOwner? = null
 
-    internal fun channelVisit(item: MetaItem, generation: Long): LiveChannelVisit? {
+    internal fun channelVisit(item: MetaItem, generation: Long, key: String? = null): LiveChannelVisit? {
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
         val board = state.value as? UiState.Success ?: return null
         val owner = boardOwner ?: return null
-        if (board.data.none { row -> row.items.any { it === item } } || repo.continueWatchingOwner() != owner) return null
-        return LiveChannelVisit(this, owner, generation, item, board) {
-            boardOwner == owner && state.value === board && repo.continueWatchingOwner() == owner &&
-                PlaybackOwnerEpoch.isCurrent(epoch)
+        val channel = LiveGuidePolicy.channels(board.data).singleOrNull {
+            it.id == item.id && it.type == item.type.id && (key == null || it.key == key)
+        } ?: return null
+        val onBoard = { boardOwner == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) }
+        val station = LiveStationSelection(owner, channel, onBoard)
+        if (board.data.none { row -> station.belongsTo(row) && row.items.any { it === item } } ||
+            repo.continueWatchingOwner() != owner || !onBoard()) return null
+        return LiveChannelVisit(this, owner, generation, item, board, station) {
+            onBoard() && repo.continueWatchingOwner() == owner
         }
     }
 
     internal fun admitsChannel(visit: LiveChannelVisit, item: MetaItem): Boolean {
         if (visit.vm !== this || !visit.current()) return false
-        val row = visit.board.data.firstOrNull { catalog -> catalog.items.any { it === item } } ?: return false
+        val row = visit.board.data.firstOrNull { catalog ->
+            (item !== visit.item || visit.station.belongsTo(catalog)) && catalog.items.any { it === item }
+        } ?: return false
         val admitted = repo.admitClientHomeRows(listOf(row.copy(items = listOf(item))), visit.owner).getOrNull()
         return admitted?.singleOrNull()?.items?.singleOrNull() == item && visit.current()
     }

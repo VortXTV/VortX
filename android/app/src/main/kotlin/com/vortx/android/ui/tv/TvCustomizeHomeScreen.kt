@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +58,8 @@ fun TvCustomizeHomeScreen(
 ) {
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
+    val tasteRevision by preferences.taste.revision.collectAsStateWithLifecycle()
+    val taste = preferences.taste.choice(tasteRevision)
     val rails = remember(layout) { preferences.ordered(HomeRailSurface.TV) }
     val catalogs = rememberCatalogLayoutEditorState()
 
@@ -72,6 +75,18 @@ fun TvCustomizeHomeScreen(
                     "Move or hide Home rows. Continue Watching always stays first.",
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
+                if (taste != null) {
+                    TvHomeEditorAction(
+                        label = if (taste.enabled) "History recommendations on" else "History recommendations off",
+                        selected = taste.enabled,
+                        enabled = true,
+                        onClick = { preferences.taste.set(taste, !taste.enabled) },
+                    )
+                    Text(
+                        "Use this profile’s history and Library with TMDB and Cinemeta for Top Picks and Because You Watched.",
+                        style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+                    )
+                }
                 Text("Catalog layout", style = VortXTheme.type.cardTitle)
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     TvHomeEditorAction(
@@ -293,15 +308,17 @@ private fun TvHomeEditorAction(
         modifier = if (description == null) modifier else modifier.semantics { contentDescription = description },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) colors.accent else colors.surface1,
-            contentColor = if (selected) colors.onAccent else colors.textPrimary,
-            focusedContainerColor = if (selected) colors.accentBright else colors.surface3,
-            focusedContentColor = if (selected) colors.onAccent else colors.textPrimary,
-            disabledContainerColor = colors.surface1,
+            containerColor = colors.control,
+            contentColor = if (selected) colors.accentBright else colors.textPrimary,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
             disabledContentColor = colors.textTertiary,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.Transparent),
+                shape = VortXShapes.control),
             focusedBorder = Border(
                 border = BorderStroke(2.dp, colors.accentBright),
                 shape = VortXShapes.control,

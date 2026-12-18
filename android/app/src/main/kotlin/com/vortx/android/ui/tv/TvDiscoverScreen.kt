@@ -18,6 +18,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -29,6 +32,7 @@ import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DiscoverViewModel
 import kotlinx.coroutines.launch
@@ -79,14 +83,15 @@ fun TvDiscoverScreen(
 
     val state by viewModel.state.collectAsStateWithLifecycle()
     val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
+    val pageFailed by viewModel.pageFailed.collectAsStateWithLifecycle()
     val advancedFilters by viewModel.advancedFilters.collectAsStateWithLifecycle()
     val filters = (state as? UiState.Success<DiscoverResult>)?.data?.filters
     var showAdvancedFilters by remember { mutableStateOf(false) }
 
     val successData = (state as? UiState.Success<DiscoverResult>)?.data
     val shownItems = successData?.let(viewModel::filteredItems).orEmpty()
-    var focusedItem by remember(successData?.items?.firstOrNull()?.id) { mutableStateOf<MetaItem?>(null) }
-    val heroItem = focusedItem ?: shownItems.firstOrNull()
+    var focusedItem by remember(advancedFilters) { mutableStateOf<MetaItem?>(null) }
+    val heroItem = focusedItem?.takeIf { it in shownItems } ?: shownItems.firstOrNull()
     val enriched = rememberEnrichedHeroItem(heroItem)
     val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.44f).dp.coerceIn(240.dp, 400.dp)
 
@@ -95,12 +100,36 @@ fun TvDiscoverScreen(
     // never force-scrolls; only a bump that happens WHILE this screen is composed scrolls. Fail-soft if the
     // grid is not attached yet.
     val discoverGridState = rememberLazyGridState()
+    // Detail replaces the shell, so its ViewModel owns a single return intent. Resolve it against
+    // the current typed results, including any full-width headers inserted above the grid.
+    val returnFocus = remember { FocusRequester() }
+    var target by remember(viewModel) { mutableStateOf(viewModel.takeGridReturn()) }
+    val headerCount = (if (snapshot.isVisible) 1 else 0) +
+        (if (advancedFilters.isActive && successData?.items?.isNotEmpty() == true) 1 else 0)
+    LaunchedEffect(target, headerCount, advancedFilters, successData?.filters?.pageGeneration) {
+        val selected = target ?: return@LaunchedEffect
+        val index = shownItems.indexOfFirst { it.type == selected.type && it.id == selected.id }
+        if (index >= 0) {
+            discoverGridState.scrollToItem(index + headerCount)
+            withFrameNanos { }
+            if (target == selected && discoverGridState.layoutInfo.visibleItemsInfo.any { it.key == searchResultItemKey(selected) }) {
+                runCatching { returnFocus.requestFocus() }
+            }
+        }
+        target = null
+    }
     val initialReselect = remember { reselectSignal }
     LaunchedEffect(reselectSignal) {
-        if (reselectSignal != initialReselect) runCatching { discoverGridState.animateScrollToItem(0) }
+        if (reselectSignal != initialReselect) {
+            target = null
+            runCatching { discoverGridState.animateScrollToItem(0) }
+        }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize().onPreviewKeyEvent {
+        target = null
+        false
+    }) {
         TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight))
         TvDiscoverFilters(
             filters = filters,
@@ -142,14 +171,18 @@ fun TvDiscoverScreen(
                     null
                 },
                 footer = if (s.data.filters.hasNextPage) {
-                    { TvLoadMore(loading = loadingMore, onClick = viewModel::loadMore) }
+                    { TvLoadMore(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
                 } else {
                     null
                 },
             ) { item ->
                 TvPosterCard(
                     item = item,
-                    onClick = { onItem(item) },
+                    onClick = {
+                        viewModel.rememberGridReturn(item)
+                        onItem(item)
+                    },
+                    focusRequester = returnFocus.takeIf { target?.type == item.type && target?.id == item.id },
                     onFocused = { focusedItem = item },
                     width = null,
                 )
@@ -240,7 +273,7 @@ private fun TvDiscoverFilters(
 /// page to the same catalog, so [DiscoverViewModel.loadMore] needs no manual merge here). A focusable chip so
 /// the D-pad can reach it after the last row.
 @Composable
-private fun TvLoadMore(loading: Boolean, onClick: () -> Unit) {
+private fun TvLoadMore(loading: Boolean, failed: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = TvDimens.rowGap),
         horizontalArrangement = Arrangement.Center,
@@ -249,7 +282,7 @@ private fun TvLoadMore(loading: Boolean, onClick: () -> Unit) {
         if (loading) {
             CircularProgressIndicator(color = VortXTheme.colors.accent)
         } else {
-            TvFilterChip(label = stringResource(R.string.discover_load_more), selected = false, onClick = onClick)
+            TvFilterChip(label = stringResource(if (failed) R.string.action_retry else R.string.discover_load_more), selected = false, onClick = onClick)
         }
     }
 }

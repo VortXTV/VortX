@@ -5,6 +5,8 @@ import org.junit.Test
 
 class PlaybackStartupPresentationTest {
     private val pending = PlaybackStartupEvidence.AWAITING
+    private fun evidence(prior: MpvStartupSample?, next: MpvStartupSample, gapMs: Long = 200L) =
+        mpvStartupEvidence(prior, next, gapMs)
     private fun video(clock: Double = 1.0) = MpvStartupSample(clock, null, true, true, false, 1920, 1080, false, false)
     private fun audio(clock: Double = 1.0) = MpvStartupSample(clock, clock, false, false, true, 0, 0, false, false)
 
@@ -47,34 +49,72 @@ class PlaybackStartupPresentationTest {
         assertFalse(window.pending(99, pending, true))
         assertFalse(window.pending(101, pending, true))
     }
-    @Test fun nativeSampleBudgetThrottlesAndStopsAtFiniteDeadline() {
-        val budget = StartupSampleBudget(0)
+    @Test fun nativeSampleBudgetThrottlesAcrossTimeJumps() {
+        val budget = StartupSampleBudget()
         assertTrue(budget.take(0))
         assertFalse(budget.take(0))
         assertFalse(budget.take(199))
         assertTrue(budget.take(200))
-        assertFalse(budget.take(12_000))
-        assertFalse(budget.take(12_200))
+        assertTrue(budget.take(12_000))
+        assertFalse(budget.take(12_050))
         assertFalse(budget.take(0))
     }
+    @Test fun slowLoadOrInitialPartyPauseDoesNotUseUpThePlaybackReceiptWindow() {
+        val budget = StartupSampleBudget()
+        assertFalse(budget.take(0L, playing = false))
+        assertFalse(budget.take(23_999L, playing = false))
+        assertTrue(budget.take(24_000L, playing = true))
+        assertFalse(budget.take(24_199L, playing = true))
+        assertTrue(budget.take(24_200L, playing = true))
+        assertFalse(budget.take(25_000L, playing = false))
+        assertTrue(budget.take(36_000L, playing = true))
+        assertNull(evidence(video(1.0), video(1.2), budget.intervalMs))
+        assertTrue(budget.take(36_200L, playing = true))
+        assertEquals(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            evidence(video(1.2), video(1.4), budget.intervalMs))
+    }
+    @Test fun longPauseOrSilentCacheAfterFirstSampleStillAllowsTwoFreshReads() {
+        for (silent in listOf(false, true)) {
+            val budget = StartupSampleBudget()
+            assertTrue(budget.take(0L))
+            if (!silent) assertFalse(budget.take(13_000L, playing = false))
+            assertTrue(budget.take(13_001L))
+            assertNull(evidence(audio(), audio(1.1), budget.intervalMs))
+            assertTrue(budget.take(13_201L))
+            assertEquals(PlaybackStartupEvidence.AUDIO_ONLY, evidence(audio(1.1), audio(1.3), budget.intervalMs))
+        }
+    }
+    @Test fun deferredResumeJumpAloneIsNeverPlayback() {
+        assertNull(evidence(video(), video(850.0)))
+        assertNull(evidence(audio(), audio(850.0)))
+        assertNull(evidence(audio(), audio(1.2).copy(audioClockSeconds = 850.0)))
+        assertEquals(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            evidence(video(850.0), video(850.2)))
+    }
     @Test fun nativeSampleBudgetCannotBecomePermanentPolling() {
-        val budget = StartupSampleBudget(0)
+        val budget = StartupSampleBudget()
         assertEquals(60, (0..1000).count { budget.take(it * 200L) })
         assertFalse(budget.take(Long.MAX_VALUE))
+        val intermittent = StartupSampleBudget()
+        assertEquals(60, (0..1000).count {
+            val now = it * 15_000L
+            assertFalse(intermittent.take(now, playing = false))
+            intermittent.take(now + 1)
+        })
     }
     @Test fun twoSettledConfiguredNativeSamplesAreNotCalledFirstPixels() {
         assertEquals(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
-            mpvStartupEvidence(video(), video(1.2)))
+            evidence(video(), video(1.2)))
         assertNotEquals(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
-            mpvStartupEvidence(video(), video(1.2)))
-        assertNull(mpvStartupEvidence(null, video(1.2)))
+            evidence(video(), video(1.2)))
+        assertNull(evidence(null, video(1.2)))
     }
     @Test fun previousUnsettledOrUnconfiguredVideoCannotSeedReceipt() {
         listOf(video().copy(seeking = true), video().copy(cachePaused = true),
             video().copy(selectedVideo = false), video().copy(hasVideoTracks = false),
             video().copy(videoWidth = 0), video().copy(videoHeight = 0),
             video(Double.NaN), video(-1.0)).forEach { prior ->
-            assertNull("Rejected prior: $prior", mpvStartupEvidence(prior, video(1.2)))
+            assertNull("Rejected prior: $prior", evidence(prior, video(1.2)))
         }
     }
     @Test fun currentUnknownOrStaticClockCannotDismiss() {
@@ -82,19 +122,19 @@ class PlaybackStartupPresentationTest {
             video().copy(selectedVideo = false), video().copy(hasVideoTracks = false),
             video().copy(videoWidth = 0), video().copy(videoHeight = 0),
             video(Double.NaN), video(Double.POSITIVE_INFINITY), video(-1.0), video(1.0)).forEach { current ->
-            assertNull("Rejected current: $current", mpvStartupEvidence(video(), current))
+            assertNull("Rejected current: $current", evidence(video(), current))
         }
     }
     @Test fun definitiveAudioOnlyRequiresSelectedAdvancingAudioInBothSamples() {
-        assertEquals(PlaybackStartupEvidence.AUDIO_ONLY, mpvStartupEvidence(audio(), audio(1.2)))
+        assertEquals(PlaybackStartupEvidence.AUDIO_ONLY, evidence(audio(), audio(1.2)))
         listOf(audio().copy(selectedAudio = false), audio().copy(hasVideoTracks = true),
             audio().copy(audioClockSeconds = null), audio().copy(audioClockSeconds = Double.NaN),
             audio().copy(seeking = true), audio().copy(cachePaused = true)).forEach { prior ->
-            assertNull(mpvStartupEvidence(prior, audio(1.2)))
+            assertNull(evidence(prior, audio(1.2)))
         }
-        assertNull(mpvStartupEvidence(audio(), audio(1.2).copy(hasVideoTracks = true)))
-        assertNull(mpvStartupEvidence(audio(), audio(1.2).copy(audioClockSeconds = 1.0)))
-        assertNull(mpvStartupEvidence(video(), audio(1.2)))
+        assertNull(evidence(audio(), audio(1.2).copy(hasVideoTracks = true)))
+        assertNull(evidence(audio(), audio(1.2).copy(audioClockSeconds = 1.0)))
+        assertNull(evidence(video(), audio(1.2)))
     }
     @Test fun absentOrRejectedNativeReadPerformsNoSample() {
         var sampled = 0

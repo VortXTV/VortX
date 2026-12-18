@@ -8,11 +8,11 @@ import com.vortx.android.model.PreferredEpisode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -50,53 +50,34 @@ internal class SimklContinueWatchingModel(
     private var playback: List<JSONObject> = emptyList()
     private var cached: List<MetaItem> = emptyList()
     private var lastAttempt: Long? = null
+    private var artworkWindow: ContinueWatchingWindow? = null
     private var errorMessage: String? = null
 
-    suspend fun refresh(allowOwner: Boolean): SimklContinueWatchingRefresh = mutex.withLock {
+    suspend fun refresh(allowOwner: Boolean, window: ContinueWatchingWindow = ContinueWatchingWindow.ITEMS_20): SimklContinueWatchingRefresh = mutex.withLock {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         val plan = synchronized(lock) {
             val next = source.sessionEpoch()
             if (!allowOwner || next == null) { reset(null); return@withLock snapshot() }
             if (epoch != next) reset(next)
             val elapsed = lastAttempt?.let { nowMillis() - it }
-            if (elapsed != null && elapsed in 0 until 300_000) return@withLock snapshot()
+            if (artworkWindow == window && elapsed != null && elapsed in 0 until 300_000) return@withLock snapshot()
+            artworkWindow = window
             lastAttempt = nowMillis()
             Plan(next, revision, activities, library, playback)
         }
         val result = try {
-            val nextActivities = JSONObject(source.get("/sync/activities", plan.epoch).getOrThrow())
-            require(nextActivities.has("all") && (nextActivities.isNull("all") || parseContinueWatchingActivity(nextActivities.optString("all")) != null)) {
-                "SIMKL activity cursor unavailable" }
-            val initial = plan.activities == null
-            val libraryChanged = initial || bucketsChanged(plan.activities, nextActivities,
-                listOf("watching", "plantowatch", "hold", "completed", "dropped", "notinteresting"))
-            val removed = !initial && bucketsChanged(plan.activities, nextActivities, listOf("removed_from_list"))
-            var nextLibrary = plan.library
-            if (libraryChanged) {
-                val params = linkedMapOf("next_watch_info" to "yes")
-                plan.activities?.takeUnless { it.isNull("all") }?.optString("all")?.let { params["date_from"] = it }
-                val delta = simklLibraryRows(JSONObject(source.get(simklReadPath("/sync/all-items", params), plan.epoch).getOrThrow()))
-                nextLibrary = if (initial) delta else mergeSimklLibraryDelta(nextLibrary, delta)
-            }
-            if (removed) {
-                val current = simklLibraryRows(JSONObject(source.get(simklReadPath("/sync/all-items",
-                    mapOf("extended" to "simkl_ids_only")), plan.epoch).getOrThrow())).keys
-                nextLibrary = nextLibrary.filterKeys(current::contains)
-            }
-            // Playback removals and plan-based expiry carry no tombstones. A throttled full playback pull
-            // reconciles both, even when activities are unchanged; no date_from playback merge can do that.
-            val nextPlayback = jsonObjects(JSONArray(source.get(simklReadPath("/sync/playback",
-                mapOf("hide_watched" to "true", "limit" to "10000")), plan.epoch).getOrThrow()))
-            require(nextPlayback.size < 10000) { "SIMKL playback snapshot may be incomplete" }
-            val seeds = foldSimklContinueWatching(nextPlayback, nextLibrary.values.toList())
-            val slots = Semaphore(6)
-            val items = coroutineScope { seeds.map { seed -> async { slots.withPermit { resolveArtwork(seed) } } }.awaitAll() }
-            Result.success(Accepted(nextActivities, nextLibrary, nextPlayback, items))
+            Result.success(withContext(Dispatchers.Default) { readSnapshot(plan, window) })
         } catch (cancelled: CancellationException) {
             synchronized(lock) { if (revision == plan.revision && epoch == plan.epoch) lastAttempt = null }
             throw cancelled
         }
         catch (error: Throwable) { Result.failure(error) }
         synchronized(lock) {
+            if (!context.isActive) {
+                if (revision == plan.revision && epoch == plan.epoch) lastAttempt = null
+                context.ensureActive()
+            }
             if (revision != plan.revision || epoch != plan.epoch || source.sessionEpoch() != plan.epoch) {
                 if (revision == plan.revision) reset(null)
                 return@withLock snapshot()
@@ -109,12 +90,44 @@ internal class SimklContinueWatchingModel(
         }
     }
 
+    private suspend fun readSnapshot(plan: Plan, window: ContinueWatchingWindow): Accepted {
+        val nextActivities = JSONObject(source.get("/sync/activities", plan.epoch).getOrThrow())
+        require(nextActivities.has("all") && (nextActivities.isNull("all") || parseContinueWatchingActivity(nextActivities.optString("all")) != null)) {
+            "SIMKL activity cursor unavailable" }
+        val initial = plan.activities == null
+        val libraryChanged = initial || bucketsChanged(plan.activities, nextActivities,
+            listOf("watching", "plantowatch", "hold", "completed", "dropped", "notinteresting"))
+        val removed = !initial && bucketsChanged(plan.activities, nextActivities, listOf("removed_from_list"))
+        var nextLibrary = plan.library
+        if (libraryChanged) {
+            val params = linkedMapOf("next_watch_info" to "yes")
+            plan.activities?.takeUnless { it.isNull("all") }?.optString("all")?.let { params["date_from"] = it }
+            val delta = simklLibraryRows(JSONObject(source.get(simklReadPath("/sync/all-items", params), plan.epoch).getOrThrow()))
+            nextLibrary = if (initial) delta else mergeSimklLibraryDelta(nextLibrary, delta)
+        }
+        if (removed) {
+            val current = simklLibraryRows(JSONObject(source.get(simklReadPath("/sync/all-items",
+                mapOf("extended" to "simkl_ids_only")), plan.epoch).getOrThrow())).keys
+            nextLibrary = nextLibrary.filterKeys(current::contains)
+        }
+        // Playback removals and plan-based expiry carry no tombstones. A throttled full playback pull
+        // reconciles both, even when activities are unchanged; no date_from playback merge can do that.
+        val nextPlayback = jsonObjects(JSONArray(source.get(simklReadPath("/sync/playback",
+            mapOf("hide_watched" to "true", "limit" to "10000")), plan.epoch).getOrThrow()))
+        require(nextPlayback.size < 10000) { "SIMKL playback snapshot may be incomplete" }
+        val seeds = foldSimklContinueWatching(nextPlayback, nextLibrary.values.toList())
+        val items = continueWatchingArtwork(seeds, window, nowMillis(), fallback = { seed ->
+            simklContinueWatchingPresentation(seed, traktContinueWatchingFallback(seed.artworkSeed()))
+        }, resolve = resolveArtwork)
+        return Accepted(nextActivities, nextLibrary, nextPlayback, items)
+    }
+
     fun clear() = synchronized(lock) { reset(null) }
     internal fun acceptedCursor(): String? = synchronized(lock) { activities?.takeUnless { it.isNull("all") }?.optString("all") }
     private fun snapshot() = SimklContinueWatchingRefresh(cached, epoch, errorMessage)
     private fun reset(next: Long?) {
         revision += 1; epoch = next; activities = null; library = emptyMap(); playback = emptyList()
-        cached = emptyList(); lastAttempt = null; errorMessage = null
+        cached = emptyList(); lastAttempt = null; artworkWindow = null; errorMessage = null
     }
     private data class Plan(val epoch: Long, val revision: Long, val activities: JSONObject?, val library: Map<String, JSONObject>, val playback: List<JSONObject>)
     private data class Accepted(val activities: JSONObject, val library: Map<String, JSONObject>, val playback: List<JSONObject>, val items: List<MetaItem>)

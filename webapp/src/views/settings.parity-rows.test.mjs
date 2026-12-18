@@ -13,7 +13,7 @@ import { createFakeDom, FakeEvent } from "../lib/fixtures/fakeDom.mjs";
 const mocks = {
   "../lib/account": "export const currentSession = () => null; export const signOut = async () => {}; export const accountSyncStatus = () => ({}); export const retryAccountSync = () => {};",
   "../lib/vault": "export const sessionOwner = () => ({ revision: 0 });",
-  "../lib/store": "export const exportBackup = () => ''; export const importBackup = () => false;",
+  "../lib/store": "export const exportBackup = () => ''; export const importBackup = () => false; export const hasWatchClockWarning = () => false;",
   "../lib/usenetReleaseMemory": "export const webReleaseMemory = { rememberedCount: () => 0, forgetAll: () => {} };",
   "../lib/profiles": `const me = { id: "p1", name: "Me", avatar: "A" };
     export const profiles = () => [me]; export const activeProfileId = () => "p1"; export const activeProfile = () => me;

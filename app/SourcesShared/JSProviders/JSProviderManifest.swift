@@ -45,9 +45,11 @@ struct JSProviderManifest: Decodable, Equatable {
             let filenameIsSafe = !filename.isEmpty
                 && filename.count <= 256
                 && filename.hasSuffix(".js")
-                && !filename.hasPrefix("/")
-                && !filename.contains("\\\\")
-                && !decodedFilename.split(separator: "/").contains(where: { $0 == ".." || $0.isEmpty })
+                && !decodedFilename.contains("\\")
+                && !decodedFilename.contains("?")
+                && !decodedFilename.contains("#")
+                && decodedFilename.split(separator: "/", omittingEmptySubsequences: false)
+                    .allSatisfy { !$0.isEmpty && $0 != ".." && $0 != "." }
                 && URL(string: filename)?.scheme == nil
             let types = supportedTypes ?? ["movie", "tv"]
             let typesAreSafe = !types.isEmpty && types.allSatisfy {
@@ -56,6 +58,27 @@ struct JSProviderManifest: Decodable, Equatable {
             let digestIsSafe = sha256.range(of: "^[A-Fa-f0-9]{64}$", options: .regularExpression) != nil
             return idIsSafe && filenameIsSafe && typesAreSafe && digestIsSafe
         }
+    }
+}
+
+// decodeIfPresent would treat an explicit null permission as an omitted field and grant the default.
+extension JSProviderManifest.Entry {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, version, supportedTypes, filename, sha256, enabled, hasSettings, contentLanguage, logo
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        name = try fields.decodeIfPresent(String.self, forKey: .name)
+        version = try fields.decodeIfPresent(String.self, forKey: .version)
+        supportedTypes = fields.contains(.supportedTypes) ? try fields.decode([String].self, forKey: .supportedTypes) : nil
+        filename = try fields.decode(String.self, forKey: .filename)
+        sha256 = try fields.decode(String.self, forKey: .sha256)
+        enabled = fields.contains(.enabled) ? try fields.decode(Bool.self, forKey: .enabled) : nil
+        hasSettings = try fields.decodeIfPresent(Bool.self, forKey: .hasSettings)
+        contentLanguage = try fields.decodeIfPresent([String].self, forKey: .contentLanguage)
+        logo = try fields.decodeIfPresent(String.self, forKey: .logo)
     }
 }
 
@@ -152,8 +175,9 @@ enum JSProviderManifestLoader {
     }
 
     /// Fetch and decode the manifest.
-    static func fetchManifest(from raw: String) async -> Result<(url: URL, manifest: JSProviderManifest), LoadError> {
-        guard let url = manifestURL(from: raw), await JSProviderURLPolicy.default.isAllowedResolved(url) else {
+    static func fetchManifest(from raw: String, current: @MainActor @Sendable () -> Bool = { true }) async -> Result<(url: URL, manifest: JSProviderManifest), LoadError> {
+        guard await current(), let url = manifestURL(from: raw),
+              await JSProviderURLPolicy.default.isAllowedResolved(url), await current() else {
             return .failure(.invalidManifestURL)
         }
         var request = URLRequest(url: url)
@@ -166,10 +190,16 @@ enum JSProviderManifestLoader {
         case let .failed(status): return .failure(.manifestFetchFailed(status))
         case .tooLarge: return .failure(.manifestTooLarge)
         }
-        guard let manifest = try? JSONDecoder().decode(JSProviderManifest.self, from: data) else {
+        return decodeManifest(data, url: url)
+    }
+
+    static func decodeManifest(_ data: Data, url: URL) -> Result<(url: URL, manifest: JSProviderManifest), LoadError> {
+        guard data.count <= maximumManifestBytes,
+              (try? VortxNativeBootstrapArchive.requireUnambiguousJSON(data)) != nil,
+              let manifest = try? JSONDecoder().decode(JSProviderManifest.self, from: data) else {
             return .failure(.manifestDecodeFailed)
         }
-        guard !manifest.scrapers.isEmpty, manifest.scrapers.count <= JSProviderManifest.maximumEntries,
+        guard manifest.scrapers.count <= JSProviderManifest.maximumEntries,
               Set(manifest.scrapers.map(\.id)).count == manifest.scrapers.count,
               manifest.scrapers.allSatisfy(\.isSafeForInstallation) else {
             return .failure(.invalidEntries)
@@ -178,9 +208,10 @@ enum JSProviderManifestLoader {
     }
 
     /// Fetch one provider's pre-built JS text.
-    static func fetchProviderCode(for entry: JSProviderManifest.Entry, manifestURL: URL) async -> Result<(code: String, digest: String), LoadError> {
-        guard let url = providerURL(for: entry, manifestURL: manifestURL),
-              await JSProviderURLPolicy.default.isAllowedResolved(url) else {
+    static func fetchProviderCode(for entry: JSProviderManifest.Entry, manifestURL: URL,
+                                  current: @MainActor @Sendable () -> Bool = { true }) async -> Result<(code: String, digest: String), LoadError> {
+        guard await current(), entry.isEnabled, let url = providerURL(for: entry, manifestURL: manifestURL),
+              await JSProviderURLPolicy.default.isAllowedResolved(url), await current() else {
             return .failure(.providerFetchFailed(id: entry.id, status: 0))
         }
         var request = URLRequest(url: url)
@@ -207,15 +238,23 @@ enum JSProviderManifestLoader {
 
     /// Fetch the manifest and every enabled provider's code, returning the installable set. Failed providers are
     /// skipped (fail-soft), so one bad entry does not sink the rest.
-    static func install(from raw: String) async -> Result<(manifestName: String?, providers: [JSInstalledProvider]), LoadError> {
-        let manifestResult = await fetchManifest(from: raw)
+    typealias Validated = @MainActor @Sendable (JSProviderManifest) -> Void
+
+    static func install(from raw: String, current: @MainActor @Sendable () -> Bool = { true },
+                        validated: @escaping Validated = { _ in }) async -> Result<(manifestName: String?, providers: [JSInstalledProvider]), LoadError> {
+        let manifestResult = await fetchManifest(from: raw, current: current)
         guard case let .success((manifestURL, manifest)) = manifestResult else {
             if case let .failure(error) = manifestResult { return .failure(error) }
             return .failure(.manifestDecodeFailed)
         }
+        await validated(manifest)
         var installed: [JSInstalledProvider] = []
+        var lastFailure: LoadError?
         for entry in manifest.scrapers where entry.isEnabled {
-            if case let .success((code, digest)) = await fetchProviderCode(for: entry, manifestURL: manifestURL) {
+            guard !Task.isCancelled, await current() else { return .failure(.invalidEntries) }
+            switch await fetchProviderCode(for: entry, manifestURL: manifestURL, current: current) {
+            case let .failure(error): lastFailure = error
+            case let .success((code, digest)):
                 installed.append(JSInstalledProvider(
                     id: entry.id,
                     name: entry.displayName,
@@ -227,6 +266,7 @@ enum JSProviderManifestLoader {
                 ))
             }
         }
+        if installed.isEmpty, let lastFailure { return .failure(lastFailure) }
         return .success((manifest.name, installed))
     }
 }

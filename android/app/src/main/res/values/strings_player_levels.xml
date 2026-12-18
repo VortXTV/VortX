@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_volume_decrease">Decrease player volume</string>
+    <string name="player_volume_increase">Increase player volume</string>
+    <string name="player_brightness_decrease">Decrease screen brightness</string>
+    <string name="player_brightness_increase">Increase screen brightness</string>
+    <string name="player_system_media_volume">Show Android media volume</string>
+    <string name="player_system_media_unavailable">Android media volume is unavailable on this output.</string>
+</resources>

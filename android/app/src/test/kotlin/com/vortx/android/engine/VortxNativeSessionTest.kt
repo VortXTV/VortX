@@ -1,5 +1,12 @@
 package com.vortx.android.engine
 
+import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.SearchPageSnapshot
+import com.vortx.android.data.searchPagesForDisplay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+import com.vortx.android.model.CatalogPagePrompt
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.PlaybackContext
@@ -28,6 +35,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VortxNativeSessionTest {
+    @Test fun historyRequestsTreatAPreEpochClockAsUnknown() {
+        assertEquals(0L, ownerHistorySeconds(Long.MIN_VALUE))
+        assertEquals(0L, ownerHistorySeconds(-1_000L))
+        assertEquals(0L, ownerHistorySeconds(0L))
+        assertEquals(86_400L, ownerHistorySeconds(86_400_999L))
+    }
+
+    @Test fun onlyAcceptedMergeEventsCarryAWatchClockWarning() {
+        val event = JSONObject().put("event", "native_sync_merged")
+        val response = JSONObject().put("ok", true).put("events", JSONArray().put(event))
+        fun clock() = VortxNativeSession.watchClockWarning(response)
+        assertEquals(false, clock())
+        event.put("watchOrderUnresolved", "true")
+        assertEquals(false, clock())
+        event.put("watchOrderUnresolved", true)
+        assertEquals(true, clock())
+        response.put("ok", false)
+        assertNull(clock())
+        response.put("ok", true)
+        event.put("event", "progress")
+        assertNull(clock())
+    }
+
     private val scope = VortxAccountScope("account-A", "owner")
     private class Store : VortxCheckpointStore {
         var value: String? = null
@@ -93,20 +123,41 @@ class VortxNativeSessionTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val fixture = JSONObject(File("../../test/fixtures/native-resource-contract.json").readText())
+        var observeRequest: ((JSONObject) -> Unit)? = null
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
+        var emptyCatalogGroups = false
+        val catalogVisits = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
+        val catalogQueries = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var catalogPage: ((String?) -> JSONArray)? = null
         val catalogSkips = java.util.Collections.synchronizedList(mutableListOf<String>())
         override fun makeCancellation() = object : VortxResourceCancellation { override fun cancel() {}; override fun close() {} }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request")
+            observeRequest?.invoke(input)
             if (request.getString("id") == "slow" || request.getJSONArray("extra").toString().contains("slow")) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
             val skip = request.getJSONArray("extra").let { extras -> (0 until extras.length()).map { extras.getJSONArray(it) }.find { it.getString(0) == "skip" }?.getString(1) }
+            if (request.getString("resource") == "catalog") {
+                catalogVisits += request.getString("id") to skip
+                val extras = request.getJSONArray("extra")
+                for (i in 0 until extras.length()) {
+                    val extra = extras.getJSONArray(i)
+                    if (extra.getString(0) == "search") catalogQueries += extra.getString(1)
+                }
+            }
             if (skip != null) catalogSkips += skip
-            val content = if (skip != null && request.getString("resource") == "catalog") JSONObject().put("metas", JSONArray()) else fixture.getJSONObject(request.getString("resource"))
+            val content = when {
+                request.getString("resource") != "catalog" -> fixture.getJSONObject(request.getString("resource"))
+                catalogPage != null -> JSONObject().put("metas", catalogPage!!.invoke(skip))
+                skip != null -> JSONObject().put("metas", JSONArray())
+                else -> fixture.getJSONObject("catalog")
+            }
             val addons = input.getJSONArray("addons")
+            val noGroups = (emptyStreams && request.getString("resource") == "stream") ||
+                (emptyCatalogGroups && request.getString("resource") == "catalog")
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
-                .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (emptyStreams && request.getString("resource") == "stream") 0 else addons.length()).map {
+                .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (noGroups) 0 else addons.length()).map {
                     JSONObject().put("addonId", addons.getJSONObject(it).getString("id")).put("status", if (failedStreams && request.getString("resource") == "stream" || failedCatalog == request.getString("id")) "error" else "ready").put("content", content)
                 })).toString()
         }
@@ -438,7 +489,7 @@ class VortxNativeSessionTest {
         assertEquals("https://addon.example/config%2Fsecret%3Fvalue/manifest.json", repo.normalizedAddonUrl("https://ADDON.example/config%2Fsecret%3Fvalue/"))
         assertNull(repo.normalizedAddonUrl("https://addon.example/manifest.json?token=never-forward"))
     }
-    @Test fun `repository reads native resource fixtures and durable library without legacy engine`() = runBlocking {
+    private fun catalogFixture(transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null): VortxNativeSession {
         val runtime = Runtime(); val store = Store(); open(runtime, store).close()
         val state = JSONObject(store.value!!)
         val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
@@ -448,18 +499,483 @@ class VortxNativeSessionTest {
             .put("extra", JSONArray().put(JSONObject().put("name", "search"))))
         state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject().put("records", JSONObject().put(addon.getString("transportUrl"), JSONObject()
             .put("addedAt", 1).put("removedAt", 0).put("valueAt", 1).put("value", addon))).put("order", JSONObject().put("ids", JSONArray())))
+        if (secondProvider != null) {
+            val records = state.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("owner").getJSONObject("records")
+            val alternate = JSONObject(records.getJSONObject(addon.getString("transportUrl")).toString())
+            alternate.getJSONObject("value").put("transportUrl", secondProvider)
+            records.put(secondProvider, alternate)
+        }
         // Hydration does not alter an existing sync carrier in this focused fake.
         val bindings = object : VortxRuntimeBindings by runtime {
+            override fun resolve(handle: Long, request: String): String {
+                val query = JSONObject(request)
+                if (query.getString("kind") != "catalog") return runtime.resolve(handle, request)
+                val rows = query.getJSONArray("metas")
+                return query.put("metas", JSONArray((0 until rows.length()).map(rows::getJSONObject)
+                    .filterNot { it.getString("id") in hidden })).toString()
+            }
             override fun dispatch(handle: Long, action: String): String = if (JSONObject(action).getString("type") == "bind_sync_scope") "{\"ok\":true}" else runtime.dispatch(handle, action)
         }
+        if (hidden.isNotEmpty()) state.getJSONObject("roster").getJSONObject("profiles")
+            .getJSONObject("owner").getJSONObject("parental").put("kids", true)
         store.value = state.toString()
+        return VortxNativeSession.open(scope, "Owner", bindings, store, transport)
+    }
+
+    private fun catalogTitles(vararg ids: String) = JSONArray(ids.map { id ->
+        JSONObject().put("type", if (id.startsWith("movie:")) "movie" else "series")
+            .put("id", id.substringAfter(':')).put("name", id)
+    })
+
+    @Test fun `catalog pages count raw overlaps but stop at a reordered repeat and keep types separate`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("a", "b")
+                "2" -> catalogTitles("b", "c", "movie:a")
+                "5" -> catalogTitles("c", "b")
+                else -> error("Requested past end")
+            } }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            repo.discover().getOrThrow()
+            val more = repo.discoverNextPage().getOrThrow()
+            assertEquals(listOf("a", "b", "c", "movie:a"), more.items.map { it.name })
+            assertTrue(more.filters.hasNextPage)
+            val last = repo.discoverNextPage().getOrThrow()
+            assertEquals(more.items, last.items)
+            assertFalse(last.filters.hasNextPage)
+            assertEquals(last.items, repo.discoverNextPage().getOrThrow().items)
+            assertEquals(listOf("2", "5"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `catalog page failure retries the same raw offset and a hidden page is progress`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("first")
+                "1" -> catalogTitles("hidden", "hidden2")
+                "3" -> catalogTitles("last")
+                else -> catalogTitles("hidden2")
+            } }
+        }
+        catalogFixture(transport, setOf("hidden", "hidden2")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val first = repo.discover().getOrThrow()
+            transport.failedCatalog = "popular"
+            assertTrue(repo.discoverNextPage().isFailure)
+            transport.failedCatalog = ""
+            val filtered = repo.discoverNextPage().getOrThrow()
+            assertEquals(first.items, filtered.items)
+            assertTrue(filtered.filters.hasNextPage)
+            assertEquals(listOf("first", "last"), repo.discoverNextPage().getOrThrow().items.map { it.id })
+            assertFalse(repo.discoverNextPage().getOrThrow().filters.hasNextPage)
+            assertEquals(listOf("1", "1", "3", "4"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `Search suggests saved titles locally with folded names and the exact admitted profile policy`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport, setOf("private")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val names = listOf("Amélie", "AMELIE", "Amelie Street", "Private Amelie")
+            names.forEachIndexed { index, name ->
+                repo.addToLibrary(MetaItem(if (index == 3) "private" else "item" + index, MediaType.MOVIE, name)).getOrThrow()
+            }
+            assertTrue(repo.searchSuggestionUpdates("a").first().isEmpty())
+            val hints = repo.searchSuggestionUpdates("  AMElie ").first()
+            assertEquals(listOf("Amélie", "Amelie Street"), hints.map { it.name })
+            assertTrue(repo.searchSuggestionUpdates("private").first().isEmpty())
+            assertTrue(transport.catalogVisits.isEmpty())
+        }
+    }
+
+    @Test fun `Search caps local library hints and retires them after a different mount takes over`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport).use { first ->
+            catalogFixture(transport).use { replacement ->
+                var active = first
+                val changes = MutableStateFlow(0)
+                val repo = NativeCatalogRepository(sessionChanges = changes.map { Unit }) { active }
+                repeat(13) { index ->
+                    repo.addToLibrary(MetaItem("item" + index, MediaType.MOVIE, "Travel " + index)).getOrThrow()
+                }
+                val values = Channel<List<String>>(Channel.UNLIMITED)
+                val watching = launch { repo.searchSuggestionUpdates("travel").collect { rows -> values.send(rows.map { it.name }) } }
+                try {
+                    assertEquals((0..9).map { "Travel " + it }, withTimeout(3000) { values.receive() })
+                    active = replacement
+                    changes.value++
+                    assertTrue(withTimeout(3000) { values.receive() }.isEmpty())
+                    assertTrue(transport.catalogVisits.isEmpty())
+                } finally { watching.cancel() }
+            }
+        }
+    }
+
+    @Test fun `Search rejects the wrong viewer before dispatching any catalogue request`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val result = runCatching {
+                repo.searchPagesForDisplay("bird", kotlinx.coroutines.flow.emptyFlow()) { mount, profile ->
+                    assertSame(session, mount)
+                    assertEquals("owner", profile)
+                    false
+                }.collect { fail("A retired viewer must not receive the result") }
+            }
+            assertEquals("Search viewer changed", result.exceptionOrNull()?.message)
+            assertTrue(transport.catalogVisits.isEmpty())
+        }
+    }
+
+    @Test fun `Search offers individual retries for a transport outage while one shot still fails`() = runBlocking {
+        val transport = Transport().apply { catalogPage = { throw java.io.IOException("Transport unavailable") } }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.search("bird").isFailure)
+            val result = withTimeout(3000) {
+                repo.searchPagesForDisplay("bird", kotlinx.coroutines.flow.emptyFlow()).first { !it.loading }
+            }
+            assertTrue(result.items.isEmpty())
+            assertEquals(2, result.actions.size)
+            assertTrue(result.actions.all { it.retry })
+        }
+    }
+
+    @Test fun `Search keeps retry on a missing source receipt until it returns a ready empty result`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { catalogTitles("first") }
+            failedCatalog = "broken"
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val observing = launch { repo.searchPagesForDisplay("bird", requests.receiveAsFlow()).collect { updates.send(it) } }
+            suspend fun settled() = withTimeout(3000) {
+                var value = updates.receive()
+                while (value.loading) value = updates.receive()
+                value
+            }
+            try {
+                val initial = settled()
+                val retry = initial.actions.single { it.retry }
+                transport.catalogVisits.clear()
+                transport.failedCatalog = ""
+                transport.emptyCatalogGroups = true
+                requests.send(retry)
+                val missing = settled()
+                assertEquals(initial.items, missing.items)
+                val again = missing.actions.single { it.retry }
+                assertNotEquals(retry.generation, again.generation)
+                transport.emptyCatalogGroups = false
+                transport.catalogPage = { JSONArray() }
+                requests.send(again)
+                val empty = settled()
+                assertEquals(initial.items, empty.items)
+                assertEquals(initial.actions.filterNot { it.retry }, empty.actions)
+                assertEquals(listOf("broken" to null, "broken" to null), transport.catalogVisits)
+                assertEquals(List(4) { "bird" }, transport.catalogQueries)
+            } finally { observing.cancel() }
+        }
+    }
+
+    @Test fun `Search can advance a healthy source and retry an unavailable peer without replaying either page`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("first", "hidden")
+                "2" -> catalogTitles("hidden2", "movie:first")
+                else -> catalogTitles("movie:first", "first")
+            } }
+        }
+        catalogFixture(transport, setOf("hidden", "hidden2")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val observing = launch { repo.searchPagesForDisplay(" bird ", requests.receiveAsFlow()).collect { updates.send(it) } }
+            suspend fun settled() = withTimeout(3000) {
+                var value = updates.receive()
+                while (value.loading) value = updates.receive()
+                value
+            }
+            try {
+                val initial = settled()
+                assertEquals(listOf(false, true), initial.actions.map { it.retry })
+                assertEquals(2, initial.actions.map { it.title }.distinct().size)
+                assertTrue(initial.actions.none { it.title.contains("fixture.invalid") })
+                assertEquals(listOf("first"), initial.items.map { it.id })
+                val healthy = initial.actions.first()
+                val broken = initial.actions.last()
+                transport.catalogVisits.clear()
+                transport.failedCatalog = "popular"
+                requests.send(healthy)
+                val failed = settled()
+                assertEquals(initial.items, failed.items)
+                assertTrue(failed.actions.first().retry)
+                transport.failedCatalog = "broken"
+                requests.send(failed.actions.first())
+                val more = settled()
+                assertEquals(listOf(MediaType.SERIES, MediaType.MOVIE), more.items.map { it.type })
+                assertEquals(broken, more.actions.last())
+                requests.send(healthy)
+                requests.send(more.actions.first())
+                assertEquals(listOf(broken), settled().actions)
+                transport.failedCatalog = ""
+                requests.send(broken)
+                assertTrue(settled().actions.isEmpty())
+                assertEquals(listOf("popular" to "2", "popular" to "2", "popular" to "4", "broken" to null), transport.catalogVisits)
+                assertEquals(List(6) { "bird" }, transport.catalogQueries)
+            } finally { observing.cancel() }
+        }
+    }
+
+    @Test fun `Search ignores a stale source action when an identical query replaces its session`() = runBlocking {
+        val transport = Transport().apply { catalogPage = { catalogTitles("first") } }
+        catalogFixture(transport).use { original ->
+            catalogFixture(transport).use { replacement ->
+                var current = original
+                val repo = NativeCatalogRepository { current }
+                val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+                val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+                val observing = async {
+                    runCatching {
+                        repo.searchPagesForDisplay("bird", requests.receiveAsFlow()).collect { updates.send(it) }
+                    }
+                }
+                try {
+                    val old = withTimeout(3000) {
+                        var value = updates.receive()
+                        while (value.loading) {
+                            value = updates.receive()
+                        }
+                        value.actions.single()
+                    }
+                    current = replacement
+                    repo.search("bird").getOrThrow()
+                    requests.send(old)
+                    assertTrue(withTimeout(3000) { observing.await() }.isFailure)
+                    assertTrue(transport.catalogSkips.isEmpty())
+                } finally { observing.cancel() }
+            }
+        }
+    }
+
+    @Test fun `a Home page hidden by profile policy leaves a manual continuation after existing cards`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("first")
+                "1" -> catalogTitles("hidden", "hidden2")
+                else -> catalogTitles("later")
+            } }
+        }
+        catalogFixture(transport, setOf("hidden", "hidden2")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val first = repo.home().getOrThrow().single { it.title == "popular" }
+            repo.loadHomeRowNextPage(first).getOrThrow()
+            val hidden = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == first.id }
+            assertEquals(first.items, hidden.items)
+            assertEquals(CatalogPagePrompt.CONTINUE, hidden.pagePrompt)
+            repo.loadHomeRowNextPage(hidden).getOrThrow()
+            val later = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == first.id }
+            assertEquals(listOf("first", "later"), later.items.map { it.id })
+            assertNull(later.pagePrompt)
+            assertEquals(listOf("1", "3"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `Home retries only its failed first source and keeps the working peer generation`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { catalogTitles("first") }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val rows = repo.home().getOrThrow()
+            val good = rows.single { it.title == "popular" }
+            val failed = rows.single { it.title == "broken" }
+            assertTrue(failed.items.isEmpty() && failed.hasNextPage)
+            assertEquals(CatalogPagePrompt.RETRY, failed.pagePrompt)
+            transport.failedCatalog = ""
+            transport.catalogVisits.clear()
+            repo.loadHomeRowNextPage(failed).getOrThrow()
+            val after = withTimeout(3000) { repo.homeUpdates().first() }.rows
+            assertEquals(good, after.single { it.id == good.id })
+            assertEquals("first", after.single { it.id == failed.id }.items.single().id)
+            repo.loadHomeRowNextPage(failed).getOrThrow()
+            assertEquals(listOf("broken" to null), transport.catalogVisits)
+        }
+    }
+
+    @Test fun `Home retry keeps raw skip and cards but refuses a duplicate end event from before the error`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> if (skip == null) catalogTitles("first", "first") else catalogTitles("second") }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val good = repo.home().getOrThrow().single { it.title == "popular" }
+            transport.failedCatalog = "popular"
+            assertTrue(repo.loadHomeRowNextPage(good).isFailure)
+            val failed = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == good.id }
+            assertNotEquals(good.pageGeneration, failed.pageGeneration)
+            assertEquals(CatalogPagePrompt.RETRY, failed.pagePrompt)
+            assertEquals(good.items, failed.items)
+            transport.failedCatalog = ""
+            repo.loadHomeRowNextPage(good).getOrThrow()
+            assertEquals(listOf("2"), transport.catalogSkips)
+            repo.loadHomeRowNextPage(failed).getOrThrow()
+            assertEquals(listOf("2", "2"), transport.catalogSkips)
+            val recovered = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == good.id }
+            assertEquals(listOf("first", "second"), recovered.items.map { it.id })
+            assertNull(recovered.pagePrompt)
+        }
+    }
+
+    @Test fun `catalog home stale and duplicate end events never advance a replacement row`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { skip ->
+                if (skip != null) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                catalogTitles("a", "b", "a")
+            }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val old = repo.home().getOrThrow().single { it.title == "popular" }
+            val current = repo.home().getOrThrow().single { it.title == "popular" }
+            assertEquals(listOf("a", "b"), current.items.map { it.id })
+            val held = async(Dispatchers.Default) { repo.loadHomeRowNextPage(current) }
+            try {
+                assertTrue(transport.entered.await(5, TimeUnit.SECONDS))
+                withTimeout(2000) { repo.loadHomeRowNextPage(current) }
+            } finally { transport.release.countDown() }
+            held.await().getOrThrow()
+            repo.loadHomeRowNextPage(current)
+            assertEquals(listOf("3"), transport.catalogSkips)
+            repo.home().getOrThrow()
+            repo.loadHomeRowNextPage(old)
+            assertEquals(listOf("3"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `Live and additional Home collectors share the current owner page cursor`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { skip -> if (skip == null) catalogTitles("first") else catalogTitles("second") }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val original = repo.home().getOrThrow().single { it.title == "popular" }
+            repo.ensureLiveCatalogsLoaded().getOrThrow()
+            val browse = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
+            val home = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
+            repo.loadHomeRowNextPage(original).getOrThrow()
+            assertEquals(listOf("1"), transport.catalogSkips)
+            assertEquals(original.pageGeneration, browse.pageGeneration)
+            assertEquals(browse.pageGeneration, home.pageGeneration)
+            val later = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
+            assertEquals(listOf("first", "second"), later.items.map { it.id })
+            assertNotEquals(original.pageGeneration, later.pageGeneration)
+        }
+    }
+
+    @Test fun `same owner after a native session reopens loads a new Home generation`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { catalogTitles("same") }
+        }
+        catalogFixture(transport).use { first ->
+            catalogFixture(transport).use { second ->
+                var current = first
+                val repo = NativeCatalogRepository { current }
+                val before = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
+                current = second
+                val after = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
+                assertNotEquals(before.pageGeneration, after.pageGeneration)
+                repo.loadHomeRowNextPage(before).getOrThrow()
+                assertTrue(transport.catalogSkips.isEmpty())
+            }
+        }
+    }
+
+    @Test fun `catalog selection and session changes retire pending continuations`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip ->
+                if (skip != null) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                catalogTitles("a", "movie:a")
+            }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val first = repo.discover().getOrThrow()
+            assertEquals(2, first.items.size)
+            val pending = async(Dispatchers.Default) { runCatching { repo.discoverNextPage().getOrThrow() } }
+            try {
+                assertTrue(transport.entered.await(5, TimeUnit.SECONDS))
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
+            } finally { transport.release.countDown() }
+            assertTrue(pending.await().isFailure)
+            assertTrue(repo.discoverNextPage().isFailure)
+            assertEquals(listOf("2"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `a new selection and a reopened session reject the original page generation`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport).use { first ->
+            catalogFixture(transport).use { second ->
+                var active = first
+                val repo = NativeCatalogRepository { active }
+                val original = repo.discover().getOrThrow()
+                val replacement = repo.discover().getOrThrow()
+                assertTrue(repo.discoverNextPage(requireNotNull(original.filters.pageGeneration)).isFailure)
+                active = second
+                assertTrue(repo.discoverNextPage(requireNotNull(replacement.filters.pageGeneration)).isFailure)
+                assertTrue(transport.catalogSkips.isEmpty())
+            }
+        }
+    }
+
+    @Test fun overlappingStationsConstrainTheRealMetadataAndSourceRequests() = runBlocking {
+        val selected = "https://second.invalid/configured/manifest.json"
+        val transport = Transport()
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        transport.observeRequest = { call ->
+            val addons = call.getJSONArray("addons")
+            for (i in 0 until addons.length()) requests += call.getJSONObject("request").getString("resource") to
+                addons.getJSONObject(i).getString("transportUrl")
+        }
+        transport.fixture.put("meta", JSONObject().put("meta", JSONObject().put("id", "same").put("type", "tv").put("name", "Second")))
+        transport.fixture.put("stream", JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://media.invalid/live.m3u8"))))
+        catalogFixture(transport, secondProvider = selected).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val channel = com.vortx.android.iptv.LiveGuideChannel("same", "tv", "Second", null, selected, legacyAllowed = false)
+            var listed = true
+            val choice = com.vortx.android.iptv.LiveStationSelection(repo.continueWatchingOwner(), channel) { listed }
+            assertEquals("Second", repo.liveMeta(MediaType.TV, "same", choice).getOrThrow().name)
+            val last = repo.liveStationStreams(MediaType.TV, "same", choice).toList().last()
+            assertEquals(listOf(selected), last.groups.map { it.base }.distinct())
+            assertEquals(setOf("meta", "stream"), requests.map { it.first }.toSet())
+            assertTrue(requests.all { it.second == selected })
+            listed = false
+            requests.clear()
+            assertTrue(repo.liveMeta(MediaType.TV, "same", choice).isFailure)
+            assertTrue(runCatching { repo.liveStationStreams(MediaType.TV, "same", choice).toList() }.isFailure)
+            assertTrue(requests.isEmpty())
+            repo.meta(MediaType.TV, "same").getOrThrow()
+            assertEquals(2, requests.map { it.second }.distinct().size)
+        }
+    }
+
+    @Test fun `repository reads native resource fixtures and durable library without legacy engine`() = runBlocking {
         val transport = Transport().also { it.failedCatalog = "broken" }
-        VortxNativeSession.open(scope, "Owner", bindings, store, transport).use { session ->
+        catalogFixture(transport).use { session ->
             val repo = NativeCatalogRepository { session }
             val stats = WatchStatsModel(repo)
             stats.load(); assertNull(stats.state.value.error)
-            assertEquals("Fixture Series", repo.home().getOrThrow().last().items.single().name)
-            val homeRow = repo.home().getOrThrow().last()
+            assertEquals("Fixture Series", repo.home().getOrThrow().single { it.title == "popular" }.items.single().name)
+            val homeRow = repo.home().getOrThrow().single { it.title == "popular" }
             assertTrue(homeRow.hasNextPage)
             repo.loadHomeRowNextPage(homeRow).getOrThrow()
             repo.loadHomeRowNextPage(homeRow).getOrThrow()
@@ -684,6 +1200,20 @@ class VortxNativeSessionTest {
         current!!.close(); current = null; changes.value++
         current = open(); changes.value++
         try { assertEquals(2, values.await().size); assertEquals(2, contexts.await().size) } finally { current!!.close() }
+    }
+
+    @Test fun `removing an absent row never submits a tombstone even without an editor token`() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val main = requireNotNull(repo.addonViewers().first())
+            val previous = runtime.dispatched
+            val stale = com.vortx.android.model.InstalledAddon("https://example.invalid/old/manifest.json",
+                "First", rawDescriptorJson = "{}")
+            assertTrue(repo.removeAddon(stale).isFailure)
+            assertTrue(main.repo.removeAddon(stale).isFailure)
+            assertEquals(previous, runtime.dispatched)
+        }
     }
 
     @Test fun `shared add-on viewer can read and sort locally but cannot change Main or follow a profile switch`() = runBlocking {

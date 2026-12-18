@@ -213,6 +213,42 @@ struct UpdateCheckerTests {
             else { failures += 1; print("FAIL  \(message)") }
         }
 
+        func previewRelease(_ notes: String) -> UpdateChecker.Release {
+            .init(version: "0.3.16", build: 234, name: "VortX 0.3.16", notes: notes,
+                  ipa: "https://invalid.example/not-an-artifact", altstore: nil, size: nil, sha256: nil)
+        }
+        check(previewRelease("").notesPreview.isEmpty && previewRelease(" \n\t").notesPreview.isEmpty,
+              "missing notes need no summary")
+        let body = """
+        # VortX 0.3.16
+        <!-- vortx-build: 234 -->
+        [Download](https://invalid.example/release)
+        ### Jump to a section
+        - [New](#new)
+        ## New
+        - **Watch Party** works across devices.
+        - Watch Party works across devices.
+        - A second change in the same section.
+        ## Fixed
+        * Reprise de la lecture. [#42](https://invalid.example/42)
+        ## Changed
+        • 字幕の位置を調整しました。
+        """
+        let updateCard = previewRelease(body)
+        check(updateCard.notesPreview == "• Watch Party works across devices.\n• Reprise de la lecture.\n• 字幕の位置を調整しました。",
+              "one change per section outranks repeated bullets, badges and navigation")
+        check(updateCard.notes == body && updateCard.installURL == nil && updateCard.key == "0.3.16.234",
+              "showing highlights never changes full notes, build identity or rejected package links")
+        check(previewRelease("## الصوت\r\n\r\n## हिंदी में मदद").notesPreview == "• الصوت\n• हिंदी में मदद" &&
+              previewRelease("Crashes fixed.").notesPreview == "Crashes fixed.",
+              "headings and short plain notes survive in their original language")
+        let longLine = String(repeating: "👩🏽‍💻", count: 222)
+        let longPreview = previewRelease("- \(longLine)\n- B\n- C\n- D").notesPreview
+        check(longPreview.count <= 300 && longPreview.hasSuffix("👩🏽‍💻…\n• B\n• C") && !longPreview.contains("�"),
+              "the preview bounds each change and preserves whole characters")
+        check(previewRelease("- **[Get the file](https://invalid.example/malformed\n<!-- comment -->").notesPreview.isEmpty,
+              "a broken link or machine marker cannot become a highlight")
+
         let suiteName = "UpdateCheckerTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -686,6 +722,8 @@ struct UpdateCheckerTests {
             ("\(releaseTitle) (286)", "Build 999.\n\n<!-- vortx-build: 285 -->", 285, "explicit machine build marker"),
             ("\(releaseTitle) (285)", "<!-- vortx-build: 285 -->\n<!-- vortx-build: 286 -->", nil, "ambiguous build markers rejected"),
             (releaseTitle, "Notes about Beta 13.", nil, "beta number is not a build"),
+            ("\(releaseTitle) (285)", String(repeating: "a", count: 50_000), 285, "a 50,000 character body stays eligible"),
+            ("\(releaseTitle) (285)", String(repeating: "a", count: 50_001), nil, "a preview cannot admit oversized release notes"),
         ]
         for (index, format) in releaseFormats.enumerated() {
             let domain = "\(suiteName).release-format.\(index)"

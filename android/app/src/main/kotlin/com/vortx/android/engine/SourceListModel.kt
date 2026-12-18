@@ -168,7 +168,7 @@ class SourceListModel(
             launch {
                 combine(context, torbox.streams) { ctx, rows -> ctx to rows }.collectLatest { (ctx, rows) ->
                     val id = ctx.contentId ?: return@collectLatest
-                    if (!ctx.prefs.limits.hasRules("")) return@collectLatest
+                    // The visible count expires even when there is no active seed or age filter.
                     val snapshot = torbox.snapshotFor(id)
                     if (snapshot.streams !== rows) return@collectLatest
                     val observed = rows.minOfOrNull { (it.measurement as? SourceMeasurement.Swarm)?.observedMs ?: Long.MAX_VALUE }
@@ -212,6 +212,9 @@ class SourceListModel(
     /// resolves from [com.vortx.android.mediaserver.MediaServerRepository]).
     fun setMediaServerGroups(groups: List<StreamGroup>) { mediaServerGroups.value = groups }
 
+    internal fun matchesSourceInputs(snapshot: SourceListState) = snapshot.rawGroupsHash == rawGroups.value.hashCode() &&
+        snapshot.mediaServerGroupsHash == mediaServerGroups.value.hashCode()
+
     /// Update the view-owned ranking inputs. Publishes nothing synchronously; only nudges the coalescer.
     /// Mirrors Apple `setContext`.
     fun setContext(ctx: Context) {
@@ -230,6 +233,37 @@ class SourceListModel(
 
     /// Stop the coalescer. The TorBox / Singularity sources own their own scopes (close them separately).
     fun close() { job?.cancel() }
+
+    /** A contributor may change before the coalescer publishes a replacement list.
+     * Check identities on Main and leave the full input hashes to the background comparison. */
+    internal fun observationGuard(sample: SourceListState): () -> Boolean {
+        val tb = torbox ?: return { false }
+        val sing = singularity ?: return { false }
+        val js = communityJs
+        val raw = rawGroups.value
+        val media = mediaServerGroups.value
+        val ctx = context.value
+        val tbState = tb.settlement.value
+        val singState = sing.settlement.value
+        val jsSettled = js?.settled?.value
+        return {
+            state.value === sample && context.value === ctx && rawGroups.value === raw && mediaServerGroups.value === media &&
+                torbox === tb && singularity === sing && communityJs === js &&
+                tb.epoch == sample.torboxEpoch && sing.epoch == sample.singularityEpoch &&
+                (js?.epoch?.value ?: 0) == sample.communityJsEpoch && js?.settled?.value == jsSettled &&
+                tb.settlement.value == tbState && sing.settlement.value == singState
+        }
+    }
+
+    /** Read existing contributor receipts without waiting or starting any work. */
+    internal fun observationSettled(sample: SourceListState): Boolean {
+        val tb = torbox ?: return false
+        val sing = singularity ?: return false
+        val js = communityJs
+        return state.value === sample && sourceAssemblySettledForTarget(sample, sample.requestGeneration, sample.streamId,
+            tb.settlement.value, sing.settlement.value, tb.epoch, sing.epoch, js?.epoch?.value ?: 0,
+            js?.settled?.value ?: true, rawGroups.value.hashCode(), mediaServerGroups.value.hashCode())
+    }
 
     /**
      * Wait until the target's unified list has been assembled after both asynchronous contributor lanes settle.
@@ -295,6 +329,7 @@ class SourceListModel(
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
             inputsHash = inputsHash(ctx),
+            pin = ctx.pin,
             releasesRevision = releases.revision,
         )
         if (signature == publishedSignature) return // published output already correct: skip the assembly
@@ -312,14 +347,14 @@ class SourceListModel(
             rawGroupsHash = raw.hashCode(),
             mediaServerGroupsHash = media.hashCode(),
         )
-        comparison = if (compareOwner == null || mode == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
+        comparison = if (compareOwner == null || mode == null) null else eligible?.let {
             VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)
         }
         playerOrder.prepare(assembled.requestGeneration, assembled.groups)
         _state.value = assembled
     }
 
-    /// A stable hash of exactly the ranking inputs that move the assembly, mirroring Apple's `Hasher.combine`
+    /// A stable hash of the non-pin ranking inputs, mirroring Apple's `Hasher.combine`
     /// fold. Uses [SourcePrefsSnapshot.cacheTag] (a stable string) rather than the snapshot's identity, so an
     /// equal-but-rebuilt preference snapshot does not force a spurious rebuild.
     private fun inputsHash(ctx: Context): Int = listOf(
@@ -328,7 +363,6 @@ class SourceListModel(
         ctx.requestGeneration,
         ctx.continuity,
         ctx.binge,
-        ctx.pin?.let { "${it.scope}:${it.pin.label}:${it.pin.bingeGroup}" },
         ctx.sticky?.addon,
         ctx.sticky?.bingeGroup,
         ctx.sticky?.resolution,
@@ -353,6 +387,8 @@ class SourceListModel(
         val singularityEpoch: Int,
         val communityJsEpoch: Int,
         val inputsHash: Int,
+        // Two installations may share every visible field. Compare the full preference on an open list.
+        val pin: ResolvedPin?,
         val releasesRevision: Long,
     )
 
@@ -423,7 +459,8 @@ class SourceListModel(
             // store, mirroring Apple's task-local prefs binding.
             StreamRanking.installReading(ctx.prefs)
             StreamRanking.installReleases(releases)
-            val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases)
+            val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases,
+                orderRows = if (SourceDecisions.orderingEnabled) SourceDecisions::order else null)
             val best = StreamRanking.best(
                 ranked,
                 continuity = ctx.continuity,

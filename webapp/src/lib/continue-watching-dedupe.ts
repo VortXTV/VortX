@@ -86,6 +86,39 @@ export function canonicalPlaybackIdentity(id: string, type: string): string | nu
   return canonical ? `${normalizedType}\u001f${canonical}` : null;
 }
 
+// A finish is scoped to the played episode. Its keys never overlap the title alias
+// component used by a deliberate "Remove from Continue Watching" action.
+const EPISODE_PREFIX = "episode\u001fseries\u001f";
+
+export function isEpisodeFinishKey(key: string): boolean {
+  return typeof key === "string" && key.startsWith(EPISODE_PREFIX) && key.length > EPISODE_PREFIX.length;
+}
+
+export function episodeFinishKeys(identity: ContinueWatchingIdentity, resumeId: string): Set<string> {
+  const keys = new Set<string>();
+  if (normalizeType(identity.type) !== "series") return keys;
+  const played = canonicalProviderId(resumeId, "series", false);
+  if (!played) return keys;
+  const title = canonicalProviderId(resumeId, "series", true);
+  if (!title || title === played) {
+    // Opaque labels such as "episode-2" may recur on unrelated series.
+    keys.add(EPISODE_PREFIX + JSON.stringify([canonicalProviderId(identity.id, "series", true), played]));
+    return keys;
+  }
+  keys.add(EPISODE_PREFIX + played);
+  const suffix = played.slice(title.length);
+  for (const raw of [identity.id, ...(identity.aliases ?? [])]) {
+    const alias = canonicalProviderId(raw, "series", true);
+    const exact = canonicalProviderId(raw, "series", false);
+    // Only carry the same S/E to a recognized provider title. An unrelated episode
+    // in an identity-link group is never itself a completion.
+    if (alias && (exact === alias || exact === alias + suffix) && canonicalProviderId(alias + suffix, "series", true) === alias) {
+      keys.add(EPISODE_PREFIX + alias + suffix);
+    }
+  }
+  return keys;
+}
+
 export function identityKeysIntersect(lhs: Set<string>, rhs: Set<string>): boolean {
   return intersects(lhs, rhs);
 }

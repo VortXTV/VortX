@@ -42,10 +42,22 @@ enum LastStreamStore {
     }
 }
 
+enum CoreBridge {
+    struct Bridge { func restoredDebridID(slot: String?, service: DebridService) -> UUID? { nil } }
+    static let shared = Bridge()
+}
+extension LastStreamStore.Entry {
+    var debridOrigin: String? { nil }
+}
+enum InstalledDebridAccess {
+    struct Access { func permits(_ id: UUID?, _ service: DebridService) -> Bool { id == nil } }
+    static let shared = Access()
+}
+
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool, installedServiceID: UUID?) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         throw StubError.unavailable
     }
 }
@@ -218,8 +230,9 @@ private func video(id: String, season: Int, episode: Int) -> CoreVideo {
 }
 
 private func metaEntry(base: String, state: String, videoIDs: [String] = ["s1e1"],
-                       loadedID: String = "show") -> [String: Any] {
-    let path: [String: Any] = ["resource": "meta", "type": "series", "id": "show"]
+                       loadedID: String = "show", loadedType: String = "series",
+                       requestedID: String = "show") -> [String: Any] {
+    let path: [String: Any] = ["resource": "meta", "type": "series", "id": requestedID]
     var entry: [String: Any] = [
         "request": ["base": base, "path": path],
     ]
@@ -227,7 +240,7 @@ private func metaEntry(base: String, state: String, videoIDs: [String] = ["s1e1"
         entry["content"] = [
             "type": "Ready",
             "content": [
-                "id": loadedID, "type": "series", "name": "Show",
+                "id": loadedID, "type": loadedType, "name": "Show",
                 "videos": videoIDs.enumerated().map {
                     ["id": $0.element, "title": $0.element, "season": 1, "episode": $0.offset + 1]
                 },
@@ -253,9 +266,9 @@ private func streamGroup(id: String, state: String) -> [String: Any] {
 }
 
 private func metaDetails(entries: [[String: Any]], selectedID: String = "show",
-                         streamIDs: [(String, String)] = []) -> CoreMetaDetails {
+                         selectedType: String = "series", streamIDs: [(String, String)] = []) -> CoreMetaDetails {
     let selectedPath: [String: Any] = [
-        "resource": "meta", "type": "series", "id": selectedID,
+        "resource": "meta", "type": selectedType, "id": selectedID,
     ]
     let json: [String: Any] = [
         "selected": ["metaPath": selectedPath],
@@ -575,9 +588,63 @@ private func supplementalEpisodeTests() {
            "manual choice rechecks owner and cannot trigger implicit source requests or autoplay")
 }
 
+private func archiveUnavailabilityTests() {
+    func decode(_ rows: [[String: Any]]) -> [CoreStream]? {
+        try? JSONDecoder().decode([CoreStream].self, from: JSONSerialization.data(withJSONObject: rows))
+    }
+    let ordinary = ["url": "https://example.invalid/movie.mp4", "name": "Movie"]
+    let parts: [[Any]] = [["opaque-first", 31], ["opaque-next"], ["opaque-last", NSNull()]]
+    let families = ["rarUrls": "RAR", "zipUrls": "ZIP", "7zipUrls": "7z", "tgzUrls": "TGZ", "tarUrls": "TAR"]
+    for (key, format) in families {
+        let conflict: [String: Any] = [key: NSNull(), "name": "private", "url": "https://private.invalid/movie.mp4",
+            "infoHash": String(repeating: "d", count: 40), "fileIdx": 0, "sources": ["private"],
+            "externalUrl": "private", "ytId": "abcdefghijk", "nzbUrl": "https://private.invalid/n.nzb",
+            "nzbUrls": ["private"], "servers": ["private"], "vortxProvider": "private",
+            "behaviorHints": ["proxyHeaders": ["request": ["X-Test": "private"]]]]
+        guard let rows = decode([ordinary, conflict, conflict, ordinary]), rows.count == 4 else {
+            expect(false, "\(format) retained between ordinary rows"); continue
+        }
+        let row = rows[1]
+        let previews = [conflict, ["ytId": "ordinary-id", "fileMustInclude": []]]
+        let clips = try? JSONDecoder().decode([CoreStream.Trailer].self, from: JSONSerialization.data(withJSONObject: previews))
+        expect(clips?.first?.url == nil && clips?.compactMap(\.ytId) == ["ordinary-id"],
+               "\(format) keeps home trailer selection on the ordinary neighbour")
+        expect(rows.first == rows.last && rows[0].playableURL?.absoluteString == ordinary["url"],
+               "\(format) leaves both neighbours playable")
+        expect(row.name == "\(format) archive" && row.description?.contains("conflicting") == true
+               && row.id != rows[2].id, "\(format) conflict shown distinctly")
+        expect(!row.isPlaybackCandidate && !row.isYouTubeTrailer && !row.isTorrent && !row.isUsenet
+               && row.playableURL(isEpisode: true) == nil && row.requestHeaders == nil && row.streamSubtitles.isEmpty,
+               "\(format) with null and competing routes never plays")
+        expect(!String(reflecting: row).contains("private") && row.vortxProvider == nil
+               && row.externalUrl == nil && row.fileIdx == nil, "\(format) holds no route or private value")
+        expect(decode([ordinary, [key: parts, "url": [:], "fileMustInclude": ["["], "behaviorHints": false], ordinary])?.count == 3,
+               "\(format) invalid detail fields cannot suppress adjacent sources")
+    }
+    let probes: [[String: Any]] = [["rarUrls": parts, "fileIdx": 0, "fileMustInclude": []], ["7zipUrls": parts],
+        ["zipUrls": parts], ["rarUrls": parts, "fileIdx": 65536], ["rarUrls": parts, "fileMustInclude": ["[private"]],
+        ["rarUrls": parts, "behaviorHints": ["vortx": ["fileIdx": 1]]], ["rarUrls": parts, "tgzUrls": NSNull()]]
+    let rejected: [Any] = [NSNull(), [], [["opaque", 0]], [["opaque", "10"]], [["opaque", 1, 2]], [["a"], ["a"]],
+        [[" leading"]], [[String(repeating: "x", count: 8193)]], (0..<129).map { ["p\($0)"] },
+        (0..<9).map { [String($0) + String(repeating: "x", count: 8191)] }]
+    guard let rows = decode(probes + rejected.map { ["tarUrls": $0] }) else {
+        expect(false, "archive selectors remain a local refusal"); return
+    }
+    for (index, reason) in ["cannot open", "cannot open", "format", "filter or file", "filter or file", "conflicting", "conflicting"].enumerated() {
+        expect(rows[index].description?.contains(reason) == true, "archive reason \(index)")
+    }
+    expect(rows[0].archive?.member == 0 && rows[1].archive?.member == nil
+        && rows[0].archive?.lengths == [31, nil, nil], "ordered lengths and explicit zero survive separately from a playback selector")
+    expect(CoreStream.declaresArchive(["rarUrls": NSNull()]) && !CoreStream.declaresArchive(ordinary),
+           "raw progress identity also excludes null archives")
+    expect(rows.dropFirst(probes.count).allSatisfy { $0.description?.contains("invalid") == true }, "reject invalid parts and budgets")
+    expect(rows.allSatisfy { !$0.isPlaybackCandidate && !String(reflecting: $0).contains("opaque") }, "no implicit archive route")
+}
+
 @main
 private struct EpisodePlaybackIdentityTests {
     static func main() async {
+        archiveUnavailabilityTests()
         supplementalEpisodeTests()
         // Same anime title, two metadata arrivals: the first must not pin a blank hero/inventory.
         func metadata(_ changes: [String: Any] = [:]) -> CoreMetaItem {
@@ -820,6 +887,23 @@ private struct EpisodePlaybackIdentityTests {
         let canonicalAlias = metaDetails(entries: [
             metaEntry(base: "alias", state: "Ready", videoIDs: ["s1e1", "s1e2"], loadedID: "tt-canonical")
         ])
+        let launchRow = metaEntry(base: "launch", state: "Ready", videoIDs: ["opaque", "opaque"])
+        expect(metaDetails(entries: [launchRow]).appleCWLaunchEpisodes(for: "show").map(\.id) == ["opaque", "opaque"],
+               "direct resume preserves duplicate rows for the editor to recognise ambiguity")
+        expect(canonicalAlias.appleCWLaunchEpisodes(for: "show").isEmpty
+               && metaDetails(entries: [launchRow], selectedID: "other").appleCWLaunchEpisodes(for: "show").isEmpty,
+               "direct resume requires both the selected and returned series to match")
+        let wrongRequest = metaEntry(base: "alias", state: "Ready", requestedID: "other")
+        let movie = metaEntry(base: "alias", state: "Ready", loadedType: "movie")
+        expect(metaDetails(entries: [wrongRequest]).appleCWLaunchEpisodes(for: "show").isEmpty
+               && metaDetails(entries: [launchRow], selectedType: "movie").appleCWLaunchEpisodes(for: "show").isEmpty
+               && metaDetails(entries: [movie]).appleCWLaunchEpisodes(for: "show").isEmpty,
+               "direct resume rejects an unrelated provider request or a movie with the same ID")
+        var loading = metaEntry(base: "loading", state: "Loading")
+        loading["retainedWhileLoading"] = launchRow["content"]
+        let retainedLaunch = metaDetails(entries: [loading])
+        expect(retainedLaunch.meta?.videos?.count == 2 && retainedLaunch.appleCWLaunchEpisodes(for: "show").isEmpty,
+               "retained display rows cannot supply a direct resume episode identity")
         expect(canonicalAlias.appleCWNavigationMeta(for: "show", streamID: "s1e1")?.id == "tt-canonical",
                "canonical alias metadata supplies exact-episode navigation after a CW launch")
         expect(canonicalAlias.appleCWNavigationMeta(for: "other-show", streamID: "s1e1") == nil,
@@ -1162,12 +1246,35 @@ private struct EpisodePlaybackIdentityTests {
                "episode raw URL retains E2 file selector")
         expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: nil, isEpisode: true) == nil,
                "hash-only episode row fails closed instead of selecting file zero")
-        expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: nil, isEpisode: false) == 0,
-               "movie hash-only behavior remains file-zero compatible")
+        expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: nil, isEpisode: false) == nil,
+               "a hash-only movie requires an admitted file manifest")
+        expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: 0, isEpisode: false) == 0,
+               "an explicitly selected first file remains playable")
         expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: -1, isEpisode: true) == nil,
                "negative episode file selector fails closed")
         expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: -1, isEpisode: false) == nil,
                "negative movie file selector fails closed")
+        let rawMovie = try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+            "name": "Feature 1080p", "description": "Dolby Vision", "infoHash": hash,
+            "behaviorHints": ["filename": "Feature.mkv", "videoHash": "old", "videoSize": 123] as [String: Any],
+        ]))
+        expect(rawMovie.needsMovieFile && rawMovie.isPlaybackCandidate && rawMovie.playableURL == nil,
+               "a movie can be offered without granting a URL")
+        let chosen = rawMovie.selectingMovieFile(2, filename: "Other.mkv", length: 456, alternative: true)
+        expect(chosen?.playableURL?.absoluteString == "\(StremioServer.base)/\(hash)/2" && rawMovie.fileIdx == nil,
+               "only the selected copy gains the checked file URL")
+        expect(chosen?.behaviorHints?.filename == "Other.mkv" && chosen?.behaviorHints?.videoSize == 456 &&
+               chosen?.behaviorHints?.videoHash == nil && chosen?.name == "Other.mkv" && chosen?.description == nil,
+               "an alternate file cannot inherit a sibling's subtitle hash or quality claims")
+        expect(chosen?.selectingMovieFile(0, filename: "A.mkv", length: 100, alternative: false) == nil,
+               "an explicit movie file cannot be replaced by a manifest")
+        expect(EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: nil, isEpisode: false, refreshed: false),
+               "a stored implicit movie URL needs fresh selection")
+        expect(!EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: 0, isEpisode: false, refreshed: false) &&
+               !EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: nil, isEpisode: false, refreshed: true) &&
+               !EpisodePlaybackIdentity.needsMovieFileSelection(torrent: false, fileIdx: nil, isEpisode: false, refreshed: false) &&
+               !EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: nil, isEpisode: true, refreshed: false),
+               "a saved explicit file, refreshed provider, plain URL or episode retains its own admission")
         let unavailableMovieURL = URL(string: "http://127.0.0.1:0/fixture/0")!
         let availableMovieURL = URL(string: "http://127.0.0.1:11470/fixture/0")!
         expect(EpisodePlaybackIdentity.usableTorrentFallbackURL(unavailableMovieURL) == nil,

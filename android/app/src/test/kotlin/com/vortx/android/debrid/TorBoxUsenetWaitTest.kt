@@ -12,7 +12,6 @@ import com.vortx.android.usenet.UsenetProviderServerList
 import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
-import com.vortx.android.usenet.UsenetFallbackCreates
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -765,22 +764,6 @@ class TorBoxUsenetWaitTest {
         assertNull(coordinator.resolvePlaybackRef(candidate, expectedOwner = stale, usenetWait = unasked))
         assertNull("a play that never reached TorBox leaves no row waiting", board.status("unasked", tag))
         assertEquals(TorBoxUsenetWaitBoard.Status.Ready, board.status(fixture.hash, tag))
-    }
-
-    // ---- the one fallback download ----
-
-    @Test
-    fun onlyAnAcknowledgedCreateSpendsTheOneFallbackDownload() {
-        val scope = "owner-${UUID.randomUUID()}"
-        assertTrue(UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        assertFalse("a pending claim still blocks a second", UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        UsenetFallbackCreates.release(scope, "key-a", "nzb-a")
-        assertTrue("a released claim may be made again", UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        UsenetFallbackCreates.spend(scope, "key-a", "nzb-a")
-        UsenetFallbackCreates.release(scope, "key-a", "nzb-a")
-        assertFalse("a spent claim stays spent", UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        UsenetFallbackCreates.spend(scope, "key-a", "nzb-b")
-        assertTrue("spending without a claim changes nothing", UsenetFallbackCreates.claim(scope, "key-a", "nzb-b"))
     }
 
     @Test

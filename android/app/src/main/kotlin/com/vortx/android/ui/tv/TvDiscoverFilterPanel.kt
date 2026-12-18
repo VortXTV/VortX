@@ -56,7 +56,7 @@ fun TvDiscoverFilterPanel(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(VortXTheme.colors.canvas)
+                .background(VortXTheme.colors.control)
                 .verticalScroll(rememberScrollState())
                 .padding(vertical = TvDimens.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),

@@ -183,7 +183,7 @@ extension SmartCollectionRules {
                 .padding(Theme.Space.screenInset)
             }
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         .confirmationDialog("Delete this collection?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) { delete() }
             Button("Cancel", role: .cancel) {}

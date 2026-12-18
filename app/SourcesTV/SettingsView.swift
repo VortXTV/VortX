@@ -19,6 +19,7 @@ struct SettingsView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @EnvironmentObject private var profiles: ProfileStore
     @State private var serverOnline: Bool?
+    @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Empty shows the category landing page. A query searches every section, across all categories.
     @State private var settingsQuery = ""
     @AppStorage("stremiox.hdrToneMapMode") private var hdrToneMapMode = "auto"   // auto / on / off
@@ -59,7 +60,6 @@ struct SettingsView: View {
     // Bumped when a PIN profile's shelf choice is stored. That choice lives under a per-profile key no @AppStorage
     // observes, so the row reads this to redraw with the value just stored.
     @State private var topShelfPinRevision = 0
-    @State private var topShelfRefreshStatus: String?
     @AppStorage("vortx.collections.refreshCadence") private var hubCadence = "daily"
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true
@@ -172,13 +172,25 @@ struct SettingsView: View {
     private enum AccountFocus: Hashable { case vortx, importStremio }
     @FocusState private var accountFocus: AccountFocus?
 
-    var body: some View {
+    private var settingsNavigation: some View {
         NavigationStack {
             settingsLanding
                 .navigationDestination(for: TVSettingsCategory.self) { category in
                     settingsCategoryPage(category)
                 }
+                .navigationDestination(for: TVSettingsSearch.Destination.self) { destination in
+                    settingsSearchPage(destination)
+                }
         }
+        .onChange(of: profiles.activeID) { settingsQuery = "" }
+        .onChange(of: account.credentialBoundaryGeneration) { settingsQuery = "" }
+        .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in
+            settingsQuery = ""
+        }
+    }
+
+    var body: some View {
+        settingsNavigation
         .fullScreenCover(isPresented: $showDiagExport, onDismiss: {
             VXDiagExport.shared.stop()
             diagExport = nil
@@ -208,7 +220,7 @@ struct SettingsView: View {
         // and 13 chained onChange modifiers blew this body's type-check budget (b176 gate). The
         // equality guard inside capturePlayback keeps a switch's own reload() echo from becoming a
         // roster edit unless it genuinely materializes new values.
-        .onChange(of: sourcePrefs.rankingSignature) { ProfileStore.shared.capturePlayback() }
+        .onChange(of: sourcePrefs.playbackSignature) { ProfileStore.shared.capturePlayback() }
         .onAppear {
             refreshExternalPlayerChoices()   // six canOpenURL IPC probes, once per appearance
         }
@@ -227,8 +239,7 @@ struct SettingsView: View {
                     try? await Task.sleep(for: .seconds(12))
                     continue
                 }
-                let online = await StremioServer.isOnline()
-                serverOnline = online
+                let online = await refreshServerStatus()
                 try? await Task.sleep(for: .seconds(online ? 12 : 3))
             }
         }
@@ -236,13 +247,26 @@ struct SettingsView: View {
 
     // MARK: Category navigation
 
+    @MainActor @discardableResult private func refreshServerStatus() async -> Bool {
+        await StremioServer.refreshStatus(serverStatusOwner, enabled: { !effectiveDirectLinksOnly }) { serverOnline = $0 }
+    }
+
     private var settingsLanding: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
                 searchSection
                 if isSearching {
-                    if !hasAnySettingsMatch { noSettingsMatchSection }
+                    let destinations = settingsSearch?.matches(settingsQuery) ?? []
+                    if destinations.isEmpty && matchingSettingsSections.isEmpty { noSettingsMatchSection }
+                    ForEach(destinations, id: \.self) { destination in
+                        NavigationLink(value: destination) {
+                            Label(searchTitle(destination.action), systemImage: "arrow.right.circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(Theme.Space.md)
+                        }
+                        .buttonStyle(RowFocusStyle())
+                    }
                     ForEach(matchingSettingsSections, id: \.self) { id in
                         settingsSection(id)
                     }
@@ -345,9 +369,58 @@ struct SettingsView: View {
         SettingsSearchSection.matchingSections(for: settingsQuery)
     }
 
-    /// True when at least one section matches the current query (drives the empty-state card).
-    private var hasAnySettingsMatch: Bool {
-        !matchingSettingsSections.isEmpty
+    private var settingsSearch: TVSettingsSearch? {
+        TVSettingsSearch(profileID: profiles.active?.id, accountGeneration: account.credentialBoundaryGeneration,
+                         vortxGeneration: CredentialScopeRegistry.shared.capture().generation,
+                         unlocked: !profiles.needsPicker && profiles.pickerPresentation().pinChallenge == nil,
+                         isKids: profiles.active?.isKids != false || ProfileStore.activeIsKids(),
+                         canAddServer: MediaServerOwner.current != nil, shipsTopShelf: Self.shipsTopShelf)
+    }
+
+    private func searchTitle(_ action: TVSettingsSearch.Action) -> String {
+        switch action {
+        case .topShelf: return String(localized: "Top Shelf")
+        case .addServer: return String(localized: "Add a server")
+        case .watchParty: return String(localized: "Watch Party")
+        case .subtitleTiming: return SubtitleTimingContract.S_NAME.text
+        case .subtitleStyle: return String(localized: "Subtitle Style")
+        }
+    }
+
+    // Keep the query on the landing page. Remote Back pops only the control.
+    @ViewBuilder private func settingsSearchPage(_ destination: TVSettingsSearch.Destination) -> some View {
+        if isSearching, settingsSearch?.admits(destination) == true {
+            switch destination.action {
+            case .addServer:
+                MediaServersSettingsView(addFirst: true)
+            case .topShelf:
+                searchControl { section("Appearance") { topShelfSettings } }
+            case .watchParty:
+                searchControl { section("Appearance") { WatchPartySettingsToggle() } }
+            case .subtitleTiming:
+                searchControl {
+                    section("Audio & Subtitles") {
+                        Text("To adjust the current track during playback, open Subtitles → Subtitle Settings → Timing. Choose Earlier or Later if available.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        subtitleTimingControls(isOn: $autoSubtitleTiming, name: SubtitleTimingContract.S_NAME.text,
+                                               detail: SubtitleTimingContract.S_DESCRIPTION.text)
+                    }
+                }
+            case .subtitleStyle:
+                searchControl { subtitleSection }
+            }
+        } else {
+            Text("This setting is no longer available.")
+        }
+    }
+
+    private func searchControl<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            content()
+                .padding(.horizontal, Theme.Space.screenEdge)
+                .padding(.vertical, Theme.Space.xl)
+        }
+        .background(Theme.Palette.canvas.ignoresSafeArea())
     }
 
     /// The focusable search field at the top of Settings. Focusing it opens the tvOS keyboard; typing
@@ -917,7 +990,7 @@ struct SettingsView: View {
                 Text(serverBadgeText)
                     .font(Theme.Typography.eyebrow).tracking(1)
                     .padding(.horizontal, 12).padding(.vertical, 5)
-                    .background(Theme.Palette.surface3, in: Capsule())
+                    .vortxGlassControl(in: Capsule())
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
 
@@ -958,7 +1031,7 @@ struct SettingsView: View {
                     Text("The app quits immediately. Open it again from the Home Screen; the streaming server restarts with it.")
                 }
                 NavigationLink {
-                    ServerConfigView { Task { serverOnline = await StremioServer.isOnline() } }
+                    ServerConfigView { Task { await refreshServerStatus() } }
                 } label: {
                     Label("Configure server", systemImage: "server.rack")
                 }
@@ -1198,6 +1271,8 @@ struct SettingsView: View {
     /// VortX Lite ships no Top Shelf extension, so it shows one line saying so instead of controls that do nothing.
     @ViewBuilder private var topShelfSettings: some View {
         if Self.shipsTopShelf {
+            TopShelfStatusHeader()
+                .id("\(profiles.activeID?.uuidString ?? "none"):\(account.credentialBoundaryGeneration)")
             choiceRow(String(localized: "Continue Watching on the TV Home screen"), [("1", "Show"), ("0", "Hide")],
                       selection: Binding(get: { topShelfCW ? "1" : "0" },
                                          set: { topShelfCW = ($0 == "1"); TopShelfSnapshotWriter.publishCurrent() }))
@@ -1245,17 +1320,8 @@ struct SettingsView: View {
                 Text("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that screen unless you choose Show. Changing or removing the PIN turns this off again.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
-            Button {
-                topShelfRefreshStatus = TopShelfSnapshotWriter.refreshFromSettings()
-            } label: {
-                Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(ChipButtonStyle(selected: false))
-            if let topShelfRefreshStatus {
-                Text(topShelfRefreshStatus)
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            }
         } else {
+            TopShelfStatusHeader.title
             if Self.isLite {
                 Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
@@ -1270,7 +1336,7 @@ struct SettingsView: View {
     private static let isLite = TopShelfSnapshot.urlScheme == "vortx-lite"
 
     private var missingShelfExtension: some View {
-        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing and installing VortX.")
+        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing, and give VortX and its extension the same App Group before reinstalling.")
             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
     }
 
@@ -1415,6 +1481,14 @@ struct SettingsView: View {
 
     // MARK: Audio & subtitle preferences
 
+    @ViewBuilder private func subtitleTimingControls(isOn: Binding<Bool>, name: String, detail: String) -> some View {
+        Toggle(isOn: isOn) {
+            Text(name).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+        }
+        .toggleStyle(.switch).tint(Theme.Palette.accent)
+        Text(detail).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+    }
+
     private var audioSubtitleSection: some View {
         section("Audio & Subtitles") {
             choiceRow(String(localized: "Match audio to subtitle languages"), [("0", "Off"), ("1", "On")], selection: $matchAudioSubRaw)
@@ -1448,15 +1522,17 @@ struct SettingsView: View {
             .toggleStyle(.switch).tint(Theme.Palette.accent)
             Text("Use a matching add-on subtitle when available. Keep the built-in track if loading fails.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if let preference = AddonSubtitleHearingToggle(core: core) {
+                preference.id(profiles.activeID)
+                    .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+                    .toggleStyle(.switch).tint(Theme.Palette.accent)
+                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else. VortX and
             // VortX Lite share this screen.
-            Toggle(isOn: $autoSubtitleTiming) {
-                Text(SubtitleTimingContract.S_NAME.text)
-                    .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-            }
-            .toggleStyle(.switch).tint(Theme.Palette.accent)
-            Text(SubtitleTimingContract.S_DESCRIPTION.text)
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            subtitleTimingControls(isOn: $autoSubtitleTiming, name: SubtitleTimingContract.S_NAME.text,
+                                   detail: SubtitleTimingContract.S_DESCRIPTION.text)
             Text("The player auto-picks these when a title starts. Each language falls back to your second choice when a title has none in the first. Turn on Match audio to subtitle languages to drive both from one list. Forced shows only foreign-dialogue captions; Always shows full subtitles in your language. Foreign-language titles always get full subtitles so you can follow. Only show subtitles in my languages hides add-on and community subtitles in other languages from the in-player list (untagged-language subtitles always stay). Recognize image subtitles uses on-device text recognition to make PGS subtitles selectable during Dolby Vision playback. Turn it off if recognition affects performance. This setting stays on this device.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
@@ -1845,6 +1921,46 @@ struct SettingsView: View {
     }
 }
 
+private struct TopShelfStatusHeader: View {
+    @Environment(\.scenePhase) private var phase
+    @State private var status: String?
+
+    static var title: some View {
+        Text("Top Shelf · Apple TV Home")
+            .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack {
+                Self.title
+                Spacer()
+                Button {
+                    status = TopShelfSnapshotWriter.refreshFromSettings()
+                } label: {
+                    Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ChipButtonStyle())
+            }
+            .focusSection()
+            if let status {
+                Text(status).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+            }
+            Text("Move VortX to the top row on Apple TV Home and focus it to check the shelf.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        .task(id: phase) { updateStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: TopShelfSnapshotWriter.statusDidChange)
+            .receive(on: RunLoop.main)) { _ in updateStatus() }
+    }
+
+    private func updateStatus() {
+        guard phase == .active else { return }
+        status = TopShelfSnapshotWriter.refreshFromSettings(publish: false)
+    }
+}
+
 private struct TogglePill: View {
     let isOn: Bool
 
@@ -1855,7 +1971,7 @@ private struct TogglePill: View {
                 .tracking(1)
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(isOn ? Theme.Palette.accent.opacity(0.24) : Theme.Palette.surface3)
+                    .strokeBorder(isOn ? Theme.Palette.accent : Theme.Palette.textTertiary, lineWidth: 1.5)
                     .frame(width: 64, height: 34)
                 Circle()
                     .fill(isOn ? Theme.Palette.accent : Theme.Palette.textTertiary)
@@ -1866,7 +1982,7 @@ private struct TogglePill: View {
         .foregroundStyle(isOn ? Theme.Palette.accent : Theme.Palette.textSecondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Theme.Palette.surface2, in: Capsule(style: .continuous))
+        .vortxGlassControl(in: Capsule(style: .continuous))
     }
 }
 
@@ -1880,7 +1996,7 @@ private struct UnavailableBadge: View {
             .foregroundStyle(Theme.Palette.textSecondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Theme.Palette.surface2, in: Capsule(style: .continuous))
+            .vortxGlassControl(in: Capsule(style: .continuous))
     }
 }
 

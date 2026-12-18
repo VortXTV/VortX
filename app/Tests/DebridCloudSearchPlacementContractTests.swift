@@ -79,11 +79,38 @@ require(cloud.contains("DebridCoordinator.shared.cloudLibrary()"),
         "Debrid Cloud reuses the existing provider aggregation")
 require(cloud.contains("DebridCoordinator.shared.resolveLibraryItem(item)"),
         "Debrid Cloud reuses the existing item resolver")
+require(containsInOrder(cloud, ["DebridCoordinator.shared.resolveLibraryItem(item)", "item.listing?.isCurrent == true",
+                                "presenter.request = PlaybackRequest"]), "recheck the viewer on the main actor before launching")
+require(cloud.contains(".task(id: listing)") && cloud.contains("model.loadedFor == listing"),
+        "only show rows belonging to the live listing")
+require(containsInOrder(cloud, [".onDisappear", "playTask?.cancel()"]),
+        "leaving the browser cancels pending play")
 require(cloud.contains("presenter.request = PlaybackRequest(url: url, title: item.name)"),
         "Apple TV selection launches through PlayerPresenter")
 require(cloud.contains(".iOSPlayerCover($launch, account: account, core: core)"),
         "iOS and Mac selection retains the normal player cover")
+require(containsInOrder(cloud, ["guard item.listing?.isCurrent == true, model.isVisible(section)",
+                                "DebridCoordinator.shared.resolveLibraryItem(item)",
+                                "guard item.listing?.isCurrent == true, model.isVisible(section)",
+                                "presenter.request = PlaybackRequest"]),
+        "an old folder cannot start playback after navigation or refresh")
+require(cloud.contains("Load more") && cloud.contains("folder.name") && cloud.contains(".parent"),
+        "provider rows offer explicit paging, folders and a way back")
+require(cloud.contains("LazyVStack") && cloud.contains("model.cancelBrowsing()"),
+        "the library renders visible rows and retires page work on exit")
 require(cloud.contains(".vortxCardButton()"),
         "Apple TV cloud rows use visible custom focus treatment")
+
+require(containsInOrder(cloud, ["ScrollViewReader", ".task(id: pendingFocus", "proxy.scrollTo", "Task.yield()",
+                                "!Task.isCancelled", "model.isVisible", "focused ="]),
+        "only focus a still-visible page after its lazy row has scrolled into view")
+require(containsInOrder(cloud, ["focused == nil || focused == target.trigger", "proxy.scrollTo", "Task.yield()",
+                                "pendingFocus?.section.version == target.section.version",
+                                "focused == nil || focused == target.trigger", "focused = target.anchor"]),
+        "the remote can move on before or during the scroll")
+require(containsInOrder(cloud, ["model.browse(section, step)", "guard focused == anchor", ".landing(from:"]),
+        "finishing an old request leaves the remote alone when it has moved")
+require(!cloud.contains("if loading {\n                ProgressView()\n            } else if let problem"),
+        "loading keeps the focused paging button mounted")
 
 print("PASS  Debrid Cloud Search placement contract")

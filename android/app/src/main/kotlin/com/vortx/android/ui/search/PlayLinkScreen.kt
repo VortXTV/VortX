@@ -44,9 +44,23 @@ import com.vortx.android.search.classifyPlayLink
 import com.vortx.android.search.parseMagnet
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+
+internal suspend fun resolvePlayLinkChoice(resolve: suspend () -> Result<Playable>, finished: () -> Unit): Result<Playable> =
+    try {
+        resolve()
+    } catch (cancel: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(IllegalStateException("The selection changed. Select the link again."))
+    } finally {
+        finished()
+    }
 
 /// The "Play a link / magnet" screen (SD-1), the Android port of Apple `iOSOpenLinkView`
 /// (iOSRootView.swift:3510-3607). A single input accepts a direct/debrid/usenet http(s) link or a magnet;
@@ -66,6 +80,8 @@ fun PlayLinkScreen(
     val savedLinks = remember { SavedLinksStore(context) }
     val directLinksOnly = remember { PlaybackBehaviorSettings.directLinksOnly(context) }
     val scope = rememberCoroutineScope()
+    val movieFiles = remember { com.vortx.android.engine.MovieFileChooser(magnet = true) }
+    com.vortx.android.ui.components.MovieFileDialog(movieFiles)
     val focusManager = LocalFocusManager.current
     val colors = VortXTheme.colors
 
@@ -83,8 +99,11 @@ fun PlayLinkScreen(
         // Capture before the launch and repository IO hops. No credential values are requested.
         val current = if (magnetLink == null) null else captureProviderGesture()
         scope.launch {
-            val result = if (current == null) resolve() else withProviderPlay(current) { resolve() }
-            working = false
+            val result = resolvePlayLinkChoice({
+                if (current == null) resolve() else kotlinx.coroutines.withContext(movieFiles) {
+                    withProviderPlay(current) { resolve() }
+                }
+            }) { working = false }
             if (current != null && !current()) {
                 result.getOrNull()?.playbackLease?.close()
                 isError = true
@@ -159,7 +178,7 @@ fun PlayLinkScreen(
             androidx.compose.material3.TopAppBar(
                 title = { Text("Play a link", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
                 },
             )
         },

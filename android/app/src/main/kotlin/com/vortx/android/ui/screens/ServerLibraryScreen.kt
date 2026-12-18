@@ -44,6 +44,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.PlayerScreen
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -148,7 +149,7 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
             TopAppBar(
                 title = { Text(here.title, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(onClick = ::back) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    IconButton(onClick = ::back) { NavigationBackIcon(contentDescription = "Back") }
                 },
                 actions = {
                     IconButton(onClick = { refresh++ }, enabled = failure != null || page != null) {
@@ -177,6 +178,9 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
             if (shelf.television) {
                 Text("Replay is checked on request for completed recordings. Manage recordings on your server.",
                     style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
+            result?.notice?.let { note ->
+                Text(note, style = VortXTheme.type.label.copy(color = colors.textSecondary))
             }
             shelf.archive?.let { archive ->
                 Chip(archive.label, selected = false, onClick = {
@@ -235,7 +239,7 @@ private fun LibraryCard(row: ServerRow, open: () -> Unit) {
     val folder = row.shelves.isNotEmpty()
     val interaction = when {
         row.replay != null -> Modifier.clickable(onClickLabel = "Replay recording", onClick = open)
-        folder -> Modifier.clickable(onClickLabel = "Open", onClick = open)
+        folder -> Modifier.clickable(onClickLabel = row.openLabel, onClick = open)
         row.summary != null -> Modifier.clickable(onClickLabel = if (expanded) "Show less" else "Show more") { expanded = !expanded }
         else -> Modifier.focusable()
     }
@@ -244,7 +248,7 @@ private fun LibraryCard(row: ServerRow, open: () -> Unit) {
         Column(modifier = Modifier.padding(VortXTheme.spacing.md), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.title, style = VortXTheme.type.cardTitle)
             if (row.replay != null) Text("Replay recording", style = VortXTheme.type.label.copy(color = colors.accentBright))
-            Text(if (folder) "${row.detail} · Open" else row.detail,
+            Text(if (folder) "${row.detail} · ${row.openLabel}" else row.detail,
                 style = VortXTheme.type.label.copy(color = if (folder) colors.accentBright else colors.textSecondary))
             row.summary?.let {
                 Text(it, style = VortXTheme.type.body, maxLines = if (expanded) Int.MAX_VALUE else 2,

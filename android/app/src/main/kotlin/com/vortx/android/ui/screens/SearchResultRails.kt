@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
@@ -30,10 +31,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
+import com.vortx.android.data.SearchPageAction
 import com.vortx.android.home.CollectionsHubLabel
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.PosterRail
@@ -61,6 +64,8 @@ internal fun SearchResultRails(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     errorMessage: String? = null,
+    pageActions: List<SearchPageAction> = emptyList(),
+    onPage: (SearchPageAction) -> Unit = {},
 ) {
     val collections = if (isSearchQueryEligible(query)) rememberDiscoverHub() else null
     val snapshot = collections?.snapshot?.collectAsStateWithLifecycle()?.value
@@ -134,12 +139,22 @@ internal fun SearchResultRails(
         items(sections.filter { it.kind == SearchResultSectionKind.OTHER }, key = { "search-rail:${it.kind}" }) { section ->
             SearchPosterResultRail(section, isLoading, onItem)
         }
+        if (pageActions.isNotEmpty()) item("catalog-page-actions") {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
+                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            ) {
+                items(pageActions) { action ->
+                    Chip(action.label, selected = false, enabled = !isLoading, onClick = { onPage(action) })
+                }
+            }
+        }
         if (errorMessage != null) {
             item("search-addon-error") {
                 Text(errorMessage, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                     modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
             }
-        } else if (!isLoading && !collectionsLoading && sections.isEmpty() && collectionTiles.isEmpty()) {
+        } else if (!isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
             item("search-empty") {
                 searchEmptyMessage(query, UiState.Success(items))?.let {
                     EmptyState(stringResource(it.textResourceId))

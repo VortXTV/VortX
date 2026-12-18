@@ -50,6 +50,10 @@ values.set("vortx.web.activeProfile.v1", "owner");
 const { setActiveProfile } = await import("./profiles.ts");
 const {
   clearProgress,
+  cwPosition,
+  cwResumeId,
+  setNativeAccountProjection,
+  webProgressTombstones,
   continueWatching,
   exportBackup,
   importBackup,
@@ -175,4 +179,142 @@ test("web Continue Watching keeps alias removal and profile boundaries durable",
   );
   assert.ok(values.has("vortx.web.cw.removed.v1"));
   assert.ok(values.has("vortx.web.cw.removed.v1.overlay"));
+});
+
+test("finishing one episode survives reload without dismissing unfinished siblings or another viewer", async () => {
+  clearCW();
+  const later = entry({ resumeId: "tt0903747:1:5" });
+  const earlier = entry({ resumeId: "tt0903747:1:2" });
+  values.set("vortx.web.cw.v1", JSON.stringify([later, earlier]));
+  values.set("vortx.web.cw.v1.overlay", JSON.stringify([earlier]));
+  recordProgress(earlier, 189, 200);
+  assert.equal(cwPosition(earlier.resumeId), 189);
+  recordProgress(earlier, 190, 200);
+  const reloaded = await import("./store.ts?finish-reload");
+  assert.equal(reloaded.cwResumeId(later.id), later.resumeId);
+  assert.equal(reloaded.cwPosition(later.resumeId), 1200);
+  assert.equal(reloaded.cwPosition(earlier.resumeId), 0);
+  const [{ removedAt }] = reloaded.webProgressTombstones();
+  assert.equal(reloaded.mergeContinueWatching([
+    entry({ id: "tt0903747", resumeId: "imdb:TT0903747:1:2", updatedAt: removedAt }),
+    entry({ id: "tmdb:tv:1396", resumeId: "tmdb:1396:1:2", updatedAt: removedAt - 1 }),
+  ]), false, "stale aliases of the finished episode stay hidden");
+  assert.ok(reloaded.mergeContinueWatching([{ ...earlier, updatedAt: removedAt + 1 }]));
+  assert.equal(reloaded.cwResumeId(later.id), earlier.resumeId, "a real rewatch wins");
+  setActiveProfile("overlay");
+  assert.equal(reloaded.cwPosition(earlier.resumeId), 1200);
+  setActiveProfile("owner");
+});
+
+test("a finish cannot extend an older explicit series dismissal across a newer play", () => {
+  clearCW();
+  const original = entry({ resumeId: "episode-one" });
+  const later = entry({ resumeId: "episode-five" });
+  const earlier = entry({ resumeId: "episode-two" });
+  const clock = Date.now;
+  try {
+    Date.now = () => 300;
+    values.set("vortx.web.cw.v1", JSON.stringify([original]));
+    clearProgress(original.id);
+    Date.now = () => 400;
+    recordProgress(later, 100, 200);
+    Date.now = () => 500;
+    recordProgress(earlier, 200, 200);
+    assert.equal(cwResumeId(later.id), later.resumeId);
+    assert.equal(mergeContinueWatching([original, { ...earlier, updatedAt: 450 }]), false);
+    clearProgress(later.id);
+    assert.deepEqual(continueWatching(), []);
+    assert.equal(mergeContinueWatching([{ ...later, updatedAt: 450 }]), false);
+  } finally { Date.now = clock; }
+});
+
+test("native overlay and pending episode removals leave other episodes visible and respect viewer binding", () => {
+  clearCW();
+  const profile = { id: "owner", main: true, binding: "first" };
+  const earlier = entry({ resumeId: "tt0903747:1:2" });
+  const later = entry({ resumeId: "tt0903747:1:5" });
+  const remote = { ...later, updatedAt: 10, t: 30_000, d: 60_000 };
+  const view = { scope: "account.synthetic", profiles: [profile], watchRemovalsByProfile: {}, continueByProfile: {} };
+  const pending = { addons: [], progress: {} };
+  try {
+    setNativeAccountProjection(view, () => pending);
+    recordProgress(later, 30, 60);
+    recordProgress(earlier, 25, 60);
+    view.watchRemovalsByProfile.owner = [{ ...earlier, aliases: [later.resumeId], removedAt: Date.now() + 10 }];
+    assert.equal(cwPosition(earlier.resumeId), 0);
+    assert.equal(cwPosition(later.resumeId), 30, "native episode completion cannot erase browser progress on E5");
+    view.watchRemovalsByProfile.owner = [];
+    recordProgress(earlier, 60, 60);
+    const markers = webProgressTombstones();
+    pending.progress[""] = { entries: [], tombstones: markers };
+    view.continueByProfile.owner = [remote, { ...remote, resumeId: earlier.resumeId }];
+    assert.equal(cwPosition(earlier.resumeId), 0);
+    assert.equal(cwResumeId(later.id), later.resumeId);
+    view.continueByProfile.owner[1].updatedAt = Math.ceil(markers[0].removedAt / 1000) + 1;
+    assert.equal(cwPosition(earlier.resumeId), 30, "native rewatch supersedes the pending finish");
+    view.continueByProfile.owner[1].updatedAt = 10;
+    pending.progress = {};
+    profile.binding = "second";
+    assert.equal(cwPosition(earlier.resumeId), 30, "a different native slot has independent progress");
+    assert.deepEqual(webProgressTombstones(), []);
+    profile.binding = "first";
+    profile.locked = true;
+    assert.deepEqual(continueWatching(), []);
+    assert.deepEqual(webProgressTombstones(), []);
+  } finally { setNativeAccountProjection(null, () => ({ addons: [], progress: {} })); }
+});
+
+test("episode finish retention is bounded independently from explicit title dismissals", () => {
+  clearCW();
+  values.set("vortx.web.cw.removed.v1", JSON.stringify([{ keys: ["movie\u001fimdb:tt1"], removedAt: 100 }]));
+  const clock = Date.now;
+  let time = 200;
+  try {
+    Date.now = () => time++;
+    for (let episode = 1; episode <= 103; episode++) {
+      recordProgress(entry({ resumeId: "tt0903747:1:" + episode }), 95, 100);
+    }
+    assert.equal(webProgressTombstones().length, 101, "one dismissal plus the 100 latest episode finishes");
+    assert.equal(mergeContinueWatching([entry({ type: "movie", id: "tt1", resumeId: "tt1", updatedAt: 99 })]), false);
+    assert.equal(mergeContinueWatching([entry({ resumeId: "tt0903747:1:4", updatedAt: 99 })]), false);
+    assert.equal(mergeContinueWatching([entry({ resumeId: "tt0903747:1:3", updatedAt: 99 })]), true);
+  } finally { Date.now = clock; }
+});
+
+test("a native opaque played ID stays episode-specific even when also listed as a link", () => {
+  clearCW();
+  const profile = { id: "owner", main: true, binding: "opaque" };
+  const earlier = entry({ resumeId: "opaque-video-two" });
+  const later = entry({ resumeId: "opaque-video-five" });
+  const view = { scope: "account.synthetic", profiles: [profile], watchRemovalsByProfile: {}, continueByProfile: {} };
+  try {
+    setNativeAccountProjection(view);
+    recordProgress(later, 50, 100);
+    recordProgress(earlier, 42, 100);
+    view.watchRemovalsByProfile.owner = [{ ...earlier, aliases: [earlier.id, earlier.resumeId], removedAt: Date.now() + 1 }];
+    assert.equal(cwPosition(earlier.resumeId), 0);
+    assert.equal(cwPosition(later.resumeId), 50);
+    view.watchRemovalsByProfile.owner[0].resumeId = earlier.id;
+    assert.deepEqual(continueWatching(), [], "an explicit native title removal still covers every episode");
+  } finally { setNativeAccountProjection(null); }
+});
+
+test("an older finish retains fresher synced progress and prunes stale aliases on disk", () => {
+  clearCW();
+  const episode = entry({ resumeId: "tt0903747:1:2" });
+  const rewatch = { ...episode, updatedAt: Date.now() + 10_000 };
+  const alias = entry({ resumeId: "tmdb:1396:1:2" });
+  values.set("vortx.web.cw.v1", JSON.stringify([rewatch, alias]));
+  recordProgress(episode, 95, 100);
+  assert.equal(cwPosition(episode.resumeId), rewatch.position);
+  assert.deepEqual(JSON.parse(values.get("vortx.web.cw.v1")), [rewatch]);
+});
+
+test("a provider's reused opaque episode label cannot finish a different title", () => {
+  clearCW();
+  const first = entry({ resumeId: "episode-2" });
+  const other = { ...first, id: "tt111", name: "Another series" };
+  values.set("vortx.web.cw.v1", JSON.stringify([other]));
+  recordProgress(first, 95, 100);
+  assert.deepEqual(continueWatching(), [other]);
 });

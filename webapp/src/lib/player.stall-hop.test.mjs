@@ -36,7 +36,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|addon|nativeProfileEvents|store|profiles|settings)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|liveGuide|nativeProfileEvents|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -193,9 +193,11 @@ test("an ended event from a retired source cannot trigger the current episode's 
   stallFor(30);
   const active = state.controls.at(-1);
   assert.notEqual(active.video, retired);
+  Object.assign(retired, { currentTime: retired.duration, ended: true });
   retired.dispatchEvent(new Event("ended"));
   assert.equal(active.episodeEnds, 0);
   assert.equal(next, 0);
+  Object.assign(current(), { currentTime: current().duration, ended: true });
   current().dispatchEvent(new Event("ended"));
   assert.equal(active.episodeEnds, 1);
   assert.equal(next, 1);

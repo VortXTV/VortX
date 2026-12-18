@@ -20,6 +20,7 @@ import com.vortx.android.usenet.ProtectedNzbRuntime
 import com.vortx.android.usenet.ProtectedNzbCommands
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
+import com.vortx.android.usenet.NzbPlaybackLifetime
 import com.vortx.android.usenet.UsenetFallbackCreates
 import com.vortx.android.usenet.UsenetLoginBlock
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -212,8 +213,8 @@ internal class DebridCoordinator(
     /// additionally wrapped so even an unexpected throw hides only that provider and never cancels its
     /// siblings ([supervisorScope]). Real-Debrid contributes nothing (it removed its instant cache-check).
     /// Empty with no key. Mirrors the Apple `DebridCoordinator.cacheCheck` `withTaskGroup` + priority merge.
-    suspend fun cacheCheck(
-        hashes: List<String>,
+    internal suspend fun cacheCheck(
+        hashes: TorrentProbeBatch,
         expectedOwner: DebridOwnerToken? = keys.ownerToken(),
     ): Map<String, CacheHit> {
         val owner = expectedOwner ?: return emptyMap()
@@ -225,7 +226,11 @@ internal class DebridCoordinator(
             val deferreds = services.map { service ->
                 service to async(Dispatchers.IO) {
                     try {
-                        resolver.checkCache(service, hashes, owner)
+                        val requested = hashes.hashes(service)
+                        if (requested.isEmpty()) emptyMap() else withProviderSource(hashes::current, null) {
+                            val permitted = requested.toHashSet()
+                            resolver.checkCache(service, requested, owner).filterKeys { it in permitted }
+                        }
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
@@ -240,8 +245,8 @@ internal class DebridCoordinator(
             collected
         }
 
-        val hits = mergeTorrentCacheHits(hashes, maps)
-        return hits.takeIf { keys.isCurrent(owner) }.orEmpty()
+        val hits = mergeTorrentCacheHits(hashes.requested, maps)
+        return hits.takeIf { keys.isCurrent(owner) && hashes.current() }.orEmpty()
     }
 
     /// Which of [nzbMd5s] the user's TorBox usenet account has cached (drives the usenet cache badge). The
@@ -407,10 +412,13 @@ internal class DebridCoordinator(
             throw IllegalStateException("Usenet routes changed. Select the source again.")
         }
         val routes = selection?.routes ?: AddonUsenetRoutes()
-        if (!routes.addon && !routes.saved && !routes.torBox)
+        if (!routes.addon && !routes.saved && !routes.permitsCloudNzb)
             throw IllegalStateException("Usenet routes are off for this add-on. Change them in Add-ons.")
         if ((nativeUsenetEnabled || protectedRuntime != null) && !candidate.hasDirectUrl && candidate.usenetUrls.isNotEmpty()) {
             // This branch is exclusive: native mode never falls through to Kotlin NntpClient/ProgressiveSession.
+            // Bind both cache reads and the optional fallback to the account selected before local work.
+            val torBoxRevision = if (routes.permitsCloudNzb) keys.credentialSnapshot(DebridService.TOR_BOX)
+                .takeIf { it.owner == owner && it.key.isNotBlank() && it.revision >= 0 }?.revision else null
             val providerRead = usenetProviderStore?.snapshot(owner)
             val providerRevision = when (providerRead) {
                 is UsenetProviderRead.Available -> providerRead.revision
@@ -426,7 +434,10 @@ internal class DebridCoordinator(
             val current = { playbackIsCurrent() && playbackLifetimeIsCurrent() && credentialsCurrent() &&
                 (protectedRuntime == null || (epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) &&
                     pinned.get()?.valid() != false)) }
-            val playbackCurrent = { playbackLifetimeIsCurrent() && credentialsCurrent() }
+            val retained = (playbackLifetimeIsCurrent as? NzbPlaybackLifetime)?.retained
+            val playbackCurrent = NzbPlaybackLifetime({ playbackLifetimeIsCurrent() && credentialsCurrent() }) {
+                retained?.invoke() == true && credentialsCurrent()
+            }
             // What each own-provider attempt heard about the release, for this device's release memory.
             val releaseMemory = UsenetReleaseMemory.installed()
             val memoryGeneration = releaseMemory?.engineGeneration
@@ -457,6 +468,7 @@ internal class DebridCoordinator(
                     releaseMemory.rememberProtected(it, memoryGeneration, candidate.usenetUrls, releaseAttempts.reports, opened)
                 }
             }
+            var fallbackClaim: UsenetFallbackCreates.Claim? = null
             val routed = try {
                 NativeNzbRouting.resolve(
                     mirrors = candidate.usenetUrls,
@@ -464,7 +476,7 @@ internal class DebridCoordinator(
                     savedServers = saved,
                     savedLoginBlock = loginBlock,
                     confirmedCached = confirmedUsenetURLs,
-                    torBoxConfigured = routes.torBox && keys.isConfigured(DebridService.TOR_BOX, owner),
+                    torBoxConfigured = torBoxRevision != null,
                     allLocalRoutes = allLocalRoutes,
                     timeoutMs = usenetRouteTimeoutMs(usenetWait),
                     isCurrent = current,
@@ -494,19 +506,22 @@ internal class DebridCoordinator(
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
                                 episode, owner, allowCreate = allowCreate, wait = usenetWait, addonSelection = selection,
-                                onCreateIssued = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
+                                expectedRevision = torBoxRevision, fallbackClaim = fallbackClaim)
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
                         }
                     },
                     claimFallbackCreate = { url ->
-                        fullSet && permitsUsenetFallbackCreate &&
-                            UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
+                        if (fullSet && permitsUsenetFallbackCreate) {
+                            val credential = keys.credentialSnapshot(DebridService.TOR_BOX)
+                            if (credential.owner != owner || credential.revision != torBoxRevision || !current())
+                                throw DebridResolver.DebridException.OwnerChanged
+                            fallbackClaim = UsenetFallbackCreates.claim(credential, candidate.usenetKnownHash?.lowercase() ?: url)
+                        }
+                        fallbackClaim != null
                     },
-                    releaseFallbackCreate = { url ->
-                        UsenetFallbackCreates.release(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
-                    },
+                    releaseFallbackCreate = { fallbackClaim?.release() },
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -519,6 +534,11 @@ internal class DebridCoordinator(
                 val result = routed ?: return null
                 if (!current()) throw CancellationException("Usenet playback owner changed")
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                // The strict create keeps its index. A pattern-only retry or cloud route cannot prove it.
+                if (result.isLocal && result.selectedFileIdx != null && memoryGeneration != null &&
+                    result.localAdmission?.invoke() != false) {
+                    releaseMemory?.admitFirstFrame(result.url, candidate.usenetUrls, result.selectedFileIdx, memoryGeneration)
+                }
                 return DebridPlaybackRef(result.url, DebridService.TOR_BOX, owner, "", null, null,
                     candidate.fileIdx, episode, isNativeFile = result.isLocal, progressiveSession = result.lease,
                     localAdmission = if (selection == null) result.localAdmission else {
@@ -544,7 +564,7 @@ internal class DebridCoordinator(
                 ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
                     routes.addon && NativeNzbInputs.hasPlainLogin(candidate.orderedUsenetServers)
                 }
-            val cloudAllowed = routes.torBox && (confirmedUsenetURLs == null || candidate.nzbUrl in confirmedUsenetURLs)
+            val cloudAllowed = routes.permitsCloudNzb && (confirmedUsenetURLs == null || candidate.nzbUrl in confirmedUsenetURLs)
             if (routes.saved && providerStore != null && providerRead is UsenetProviderRead.Available) {
                 try {
                     val result = UsenetProviderFallbackPolicy.firstReady(
@@ -625,7 +645,7 @@ internal class DebridCoordinator(
             if (loginBlock != null && (torBoxFailure == null || torBoxFailure === DebridResolver.DebridException.NotCached)) {
                 throw NativeNzbTransport.Unavailable(loginBlock.reason)
             }
-            if (nativeFailure != null && torBoxFailure == null && (!routes.torBox || !keys.isConfigured(DebridService.TOR_BOX, owner))) {
+            if (nativeFailure != null && torBoxFailure == null && (!routes.permitsCloudNzb || !keys.isConfigured(DebridService.TOR_BOX, owner))) {
                 throw nativeFailure
             }
             torBoxFailure?.let { throw it }
@@ -640,21 +660,23 @@ internal class DebridCoordinator(
         if (confirmedCachedHashes != null && candidate.confirmedCachedService == null) return null
         val service = torrentResolveService(
             candidate.confirmedCachedService,
-            keys.configuredServices(owner),
+            keys.configuredServices(owner).filter { candidate.source?.permitsDebrid(it) != false },
         ) ?: return null
         val magnet = candidate.magnet?.takeIf { it.isNotBlank() } ?: resolver.magnet(hash, candidate.trackers)
 
         return withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
             try {
-                val link = resolver.resolveWithIds(
-                    service,
-                    hash,
-                    magnet,
-                    candidate.fileIdx,
-                    episode,
-                    candidate.trackers,
-                    owner,
-                )
+                val link = withTorrentInstallation(candidate.source) {
+                    resolver.resolveWithIds(
+                        service,
+                        hash,
+                        magnet,
+                        candidate.fileIdx,
+                        episode,
+                        candidate.trackers,
+                        owner,
+                    )
+                }
                 if (!keys.isCurrent(owner)) return@withTimeoutOrNull null
                 DebridPlaybackRef(
                     url = link.url,
@@ -910,39 +932,40 @@ internal class DebridCoordinator(
     // Browsable debrid cloud library (aggregate)
     // ------------------------------------------------------------------------------------------------
 
-    /// Every configured provider's cloud library, keyed by service, queried CONCURRENTLY (the resolver legs
-    /// run on [Dispatchers.IO] under a [supervisorScope]). FAIL-SOFT: with no key the map is empty; a provider
-    /// that errors or is empty simply does not appear (its per-provider catch collapses to no entry), so the
-    /// browse UI hides that section rather than erroring. Mirrors the Apple `DebridCoordinator.cloudLibrary`.
+    /// One read per configured provider. Keep failed sections distinct from a confirmed empty reply.
     suspend fun cloudLibrary(
         expectedOwner: DebridOwnerToken? = keys.ownerToken(),
-    ): Map<DebridService, List<DebridResolver.DebridLibraryItem>> {
+    ): Map<DebridService, DebridResolver.CloudPage> {
         val owner = expectedOwner ?: return emptyMap()
-        if (!keys.isCurrent(owner)) return emptyMap()
+        val revision = keys.currentCredentialRevision()
+        if (revision < 0 || !keys.isCurrent(owner)) return emptyMap()
         val services = keys.configuredServices(owner)
-        if (services.isEmpty()) return emptyMap()
-        val collected: Map<DebridService, List<DebridResolver.DebridLibraryItem>> = supervisorScope {
-            val deferreds = services.map { service ->
-                service to async(Dispatchers.IO) {
-                    try {
-                        resolver.listCloudLibrary(service, owner)
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (error: Exception) {
-                        emptyList()
-                    }
+        val pages = supervisorScope {
+            services.map { service ->
+                async(Dispatchers.IO) {
+                    browseCloud(DebridResolver.CloudPage(service, owner, revision), DebridResolver.CloudStep.Start)
                 }
-            }
-            // await() is a suspend call, so collect in a plain loop (the supervisorScope block IS a suspend
-            // context), matching the [cacheCheck] fan-out above; keep only providers that returned items.
-            val out = LinkedHashMap<DebridService, List<DebridResolver.DebridLibraryItem>>()
-            for ((service, deferred) in deferreds) {
-                val items = deferred.await()
-                if (items.isNotEmpty()) out[service] = items
-            }
-            out
+            }.mapNotNull { it.await() }.filter {
+                it.more || it.issue != null || it.items.isNotEmpty() || it.folders.isNotEmpty()
+            }.associateBy { it.service }
         }
-        return collected.takeIf { keys.isCurrent(owner) }.orEmpty()
+        return pages.takeIf { keys.isCurrent(owner) && keys.currentCredentialRevision() == revision }.orEmpty()
+    }
+
+    suspend fun browseCloud(page: DebridResolver.CloudPage, step: DebridResolver.CloudStep): DebridResolver.CloudPage? {
+        fun current() = keys.isCurrent(page.owner) && keys.currentCredentialRevision() == page.revision
+        if (!current()) return null
+        val result = try {
+            resolver.listCloudLibrary(page, step)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: DebridResolver.DebridException.InvalidKey) {
+            page.copy(issue = DebridResolver.CloudIssue.SIGN_IN, retry = null, more = false)
+        } catch (_: Exception) {
+            page.copy(issue = DebridResolver.CloudIssue.INTERRUPTED, retry = step)
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        return result.takeIf { current() }
     }
 
     /// Resolve a chosen library item to a direct, streamable URL through its own provider's resolve leg.

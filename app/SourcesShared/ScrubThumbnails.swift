@@ -12,31 +12,56 @@ typealias ScrubImage = NSImage
 typealias ScrubImage = UIImage
 #endif
 
-/// Pure, platform-independent size-floor rule for a captured trickplay frame (task 3). A real detailed frame
-/// JPEG-compresses to tens of KB, while a black or unrendered frame compresses to ~2-4 KB, so the encoded byte
-/// count alone separates them with no pixel decode. Extracted from `decodeCapturedFrame` so the keep decision is
-/// unit testable without decoding an image, and so both platform branches read the exact same floor constant.
+/// Detailed JPEGs clear the size floor without rasterising the capture a second time.
+/// A flat-colour scene can be just as small as a black frame, so check its pixels before discarding it.
 enum TrickplayFrameByteFloor {
-    /// A frame at or above this encoded size is treated as definitely real (not black) on every platform.
     static let nonBlackByteFloor = 8000
 
-    /// Non-sampler platforms (tvOS/iOS): the size test IS the whole keep decision. A ~2-4 KB black or unrendered
-    /// tile is dropped; a real tens-of-KB frame is kept.
     static func keepBySize(byteCount: Int) -> Bool {
         byteCount >= nonBlackByteFloor
     }
 
-    /// macOS: a large frame is kept even when the crude pixel sampler misfires and reports black; otherwise the
-    /// sampler verdict decides. The only case that drops is a small frame the sampler also calls black.
     static func keep(byteCount: Int, samplerBlack: Bool) -> Bool {
-        byteCount >= nonBlackByteFloor || !samplerBlack
+        keepBySize(byteCount: byteCount) || !samplerBlack
+    }
+
+    static func keepCapture(byteCount: Int, image: () -> CGImage?) -> Bool {
+        if keepBySize(byteCount: byteCount) { return true }
+        guard let source = image(), let black = isBlack(source) else {
+            // Preserve each platform's previous behaviour when a sample is unavailable.
+            #if canImport(AppKit)
+            return true
+            #else
+            return false
+            #endif
+        }
+        return keep(byteCount: byteCount, samplerBlack: black)
+    }
+
+    private static func isBlack(_ image: CGImage) -> Bool? {
+        // Render into a known sRGB format. The source can have wide components, padding or alpha first.
+        let info = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
+                                      bytesPerRow: 64, space: space, bitmapInfo: info) else { return nil }
+        context.setBlendMode(.copy)
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        return withExtendedLifetime(context) {
+            guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            var lit = 0
+            for (x, y) in [(4, 4), (12, 4), (8, 8), (4, 12), (12, 12)] {
+                let offset = y * context.bytesPerRow + x * 4
+                if max(bytes[offset], bytes[offset + 1], bytes[offset + 2]) >= 30 {
+                    lit += 1
+                    if lit == 2 { return false }
+                }
+            }
+            return true
+        }
     }
 }
 
-// The pure `TrickplayFrameByteFloor` above has no dependencies; the store below pulls in the engine bridge,
-// RemoteConfig, VXProbe, and Combine. TRICKPLAY_BYTEFLOOR_TESTING (defined only by the standalone byte-floor test
-// harness, never by any real build) drops the store so the pure floor rule compiles and is unit-tested in
-// isolation. This mirrors CommunityTrickplay.swift's TRICKPLAY_E2E_POLICY_TESTING seam; production never sets it.
 #if !TRICKPLAY_BYTEFLOOR_TESTING
 import CryptoKit
 import Combine
@@ -57,6 +82,24 @@ struct TrickplayCaptureSource: Equatable, Sendable {
     }
 }
 
+extension CoreStream {
+    /// Match the actual selection, never a refreshed source-list row that happens to share a URL.
+    /// A native provider's chosen file can differ from its source index and is excluded by both hosts.
+    @MainActor func hostedPreviewEdition(playing mountedURL: URL, isEpisode: Bool) -> HostedScrubPreview.Edition? {
+        guard vortxProvider == nil, mediaServerPlaybackURL == nil, mediaServerSelectionID == nil,
+              mediaServerLinkedFile != true, ytId == nil, externalUrl == nil,
+              nzbUrl == nil, nzbUrls == nil, servers == nil,
+              let scheme = mountedURL.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              mountedURL.host?.isEmpty == false, mountedURL.user == nil, mountedURL.password == nil,
+              !["m3u", "m3u8", "mpd"].contains(mountedURL.pathExtension.lowercased()),
+              let edition = HostedScrubPreview.Edition(
+                torrent: isTorrent, videoHash: behaviorHints?.videoHash, videoSize: behaviorHints?.videoSize,
+                infoHash: infoHash, fileIdx: fileIdx),
+              playableURL(isEpisode: isEpisode)?.absoluteString == mountedURL.absoluteString else { return nil }
+        return edition
+    }
+}
+
 /// A self-hosted preview is authorised for one accepted viewer, title and physical load.
 struct HostedScrubClaim: Equatable, Sendable {
     let grantID: UUID
@@ -68,12 +111,14 @@ struct HostedScrubClaim: Equatable, Sendable {
     let episodeGeneration: Int
 
     @MainActor init?(target: PlaybackMutationTarget, metadata: PlaybackMeta, source: TrickplayCaptureSource,
-                     duration: Double, playbackSessionID: String, sourceGeneration: Int, episodeGeneration: Int) {
+                     duration: Double, edition: HostedScrubPreview.Edition, playbackSessionID: String,
+                     sourceGeneration: Int, episodeGeneration: Int) {
         guard let grant = HostedPreviewConsent.shared.grant, grant.viewer.target == target,
               grant.viewer == HostedPreviewConsent.Viewer.current(),
               let preview = HostedScrubPreview(origin: grant.origin, type: metadata.type, id: metadata.libraryId,
                                                video: metadata.videoId, season: metadata.season,
-                                               episode: metadata.episode, duration: duration) else { return nil }
+                                               episode: metadata.episode, duration: duration,
+                                               edition: edition) else { return nil }
         grantID = grant.id
         self.preview = preview
         localKey = "v:\(metadata.libraryId):\(metadata.videoId)"
@@ -276,7 +321,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             // Diagnose an empty server table: log WHY we never key (the remaining culprits are a non-tt,
             // non-tmdb libraryId, e.g. kitsu:/paste-a-link, or a zero duration).
             if enabled, communityKey == nil {
-                VXProbe.log("tp", "community NOT keyed (need a tt-imdb id + duration>0): imdb=\(VXProbeRedaction.identityToken(imdbId)) dur=\(Int(duration))")
+                VXProbe.log("tp", "community NOT keyed (need a tt-imdb id + duration>0): imdb=\(VXProbeRedaction.identityToken(imdbId)) dur=\(duration)")
             }
             return
         }
@@ -488,6 +533,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// MAIN THREAD during scrubbing; that read+decode is now hopped off the main actor and the resolved frame
     /// is assigned back on the MainActor, gated by `showToken` so a stale late result can't overwrite a newer one.
     func show(time: Double) {
+        guard time.isFinite, time >= 0 else { clear(); return }
         // Retire queued I/O even when the newest preview resolves from community or memory.
         cancelPendingLocalRead()
         activeScrubTime = time; showToken &+= 1; pendingLocalReadToken = nil; image = nil
@@ -557,59 +603,22 @@ final class ScrubThumbnailsStore: ObservableObject {
         switch communityRemotePhase { case .idle: return .unavailable; case .loading: return .loading; case .settled: return .unavailable }
     }
 
-    /// Heavy frame processing (JPEG decode + macOS near-black rasterization/sampling), kept OFF the main
-    /// actor. `nonisolated` + `static` so a background capture-queue caller can run it before hopping to the
-    /// main actor: previously this decode + the macOS cgImage rasterization + the isBlackImage pixel sample all
-    /// ran on @MainActor (the capture completion hops to main before touching store state), so every ~10s a 4K
-    /// JPEG was decoded on the UI thread, contributing to jank. Returns the decoded image, or nil when the JPEG
-    /// failed to decode or the frame is near-black (unrendered) and should be dropped. Fail-soft: logs the drop.
+    /// The capture queue can decode and sample small tiles before updating the store on the main actor.
     nonisolated static func decodeCapturedFrame(_ data: Data, at time: Double) -> ScrubImage? {
+        guard TrickplayTimeline.milliseconds(time) != nil else { return nil }
         guard let decoded = ScrubImage(data: data) else {
             VXProbe.log("tp", "dropping frame at \(Int(time))s: JPEG decode failed")
             return nil
         }
-        // SIZE-BASED FLOOR (shared by both platform branches, task 3): see TrickplayFrameByteFloor. A real
-        // detailed frame JPEG-compresses to tens of KB, while a black or unrendered frame compresses to ~2-4 KB,
-        // so the encoded byte count alone separates them with no pixel decode. macOS additionally runs a crude
-        // pixel sampler and keeps a large frame even when that sampler misfires; the non-AppKit path (tvOS/iOS)
-        // has no sampler, so its keep decision is purely this size test. Both branches read the one shared floor.
-        #if canImport(AppKit)
-        // macOS-only unrendered-frame guard. This USED to silently drop the frame with no log, which made it a
-        // prime suspect for the owner-device zero-contribution bug: a libmpv 4K/HDR/DV frame can JPEG-decode to a
-        // CGImage that is NOT plain 8-bit/32-bpp (wide-gamut / 16-bit-per-component), and the old sampler hardcoded
-        // an 8-bit RGBA byte layout (x*4 striding, <30 thresholds), so it could read garbage and wrongly flag EVERY
-        // real frame as black - dropping them all before sessionFrames.append, with zero trace. isBlackImage is now
-        // format-guarded (only samples a safe 8-bit/32-bpp buffer; any other layout is treated as NOT black so a
-        // valid frame is never discarded on a format we can't sample), and the drop is logged so it is traceable.
-        //
-        // SIZE-BASED OVERRIDE (task 3): a real detailed frame JPEG-compresses to tens of KB, while a truly black /
-        // unrendered frame compresses to ~2-4 KB. So a frame whose encoded JPEG is >= the floor is DEFINITELY
-        // not black no matter what the pixel sampler reads (the sampler misfires on 10-bit/HDR frames). We only drop
-        // as near-black when BOTH the sampler says black AND the encoded size is small. The probe below logs the
-        // encoded size + sampler verdict + keep decision so every frame's fate is visible in the terminal log.
-        var samplerBlack = false
-        if let cgImage = decoded.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            samplerBlack = isBlackImage(cgImage)
+        let kept = TrickplayFrameByteFloor.keepCapture(byteCount: data.count) {
+            #if canImport(AppKit)
+            decoded.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            #else
+            decoded.cgImage
+            #endif
         }
-        let kept = TrickplayFrameByteFloor.keep(byteCount: data.count, samplerBlack: samplerBlack)
-        VXProbe.log("tp", "frame at \(Int(time))s bytes=\(data.count) samplerBlack=\(samplerBlack ? "true" : "false") kept=\(kept ? "true" : "false")")
-        if !kept {
-            VXProbe.log("tp", "dropping frame at \(Int(time))s: near-black (unrendered) bytes=\(data.count)")
-            return nil
-        }
-        #else
-        // Non-AppKit platforms (tvOS/iOS, the platforms most users are on) have no pixel sampler, so the keep
-        // decision is purely the size floor above: a black or unrendered ~2-4 KB tile is dropped, a real
-        // tens-of-KB frame is kept. Without this, every captured frame was kept unconditionally, so tiny
-        // black/unrendered tiles were accepted into the shared community pool (and, because session retention
-        // pins the timeline endpoints, an un-evictable black tile 0). No sampler here, so kept = size >= floor.
-        let kept = TrickplayFrameByteFloor.keepBySize(byteCount: data.count)
-        VXProbe.log("tp", "frame at \(Int(time))s bytes=\(data.count) samplerBlack=n/a kept=\(kept ? "true" : "false") floor=\(TrickplayFrameByteFloor.nonBlackByteFloor)")
-        if !kept {
-            VXProbe.log("tp", "dropping frame at \(Int(time))s: near-black (unrendered) bytes=\(data.count) floor=\(TrickplayFrameByteFloor.nonBlackByteFloor)")
-            return nil
-        }
-        #endif
+        VXProbe.log("tp", "frame at \(Int(time))s bytes=\(data.count) kept=\(kept ? "true" : "false")")
+        guard kept else { return nil }
         return decoded
     }
 
@@ -626,7 +635,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// `decodeCapturedFrame` so only this small tail touches @MainActor state.
     func recordDecodedFrame(_ decoded: ScrubImage, data: Data, at time: Double,
                             captureSource: TrickplayCaptureSource? = nil) {
-        guard let key = localCacheKey, !key.isEmpty else { return }
+        guard let key = localCacheKey, !key.isEmpty, LocalTrickplayFramePolicy.bucketFor(time) != nil else { return }
         let capture = durableCaptureWrite(source: captureSource)
         Self.localFrameCache.store(image: decoded, data: data, for: key, time: time, capture: capture)
         // Keep a bounded sample spanning the whole observed timeline. Once the current validated fleet maximum
@@ -960,36 +969,6 @@ final class ScrubThumbnailsStore: ObservableObject {
             }
         }
     }
-
-    /// Samples five points; considers the frame black (unrendered) if four or more are near-black.
-    ///
-    /// FORMAT-GUARDED: the raw byte sampler below is only valid for a plain 8-bit, 32-bits-per-pixel buffer
-    /// (RGBA/BGRA - the first three channels are colour on both, so a <30 test on bytes [off..off+2] holds).
-    /// A libmpv 4K/HDR/DV capture can JPEG-decode to a 16-bit-per-component or otherwise non-32bpp CGImage; for
-    /// those the byte striding + <30 threshold are meaningless and previously flagged EVERY frame as black,
-    /// silently discarding all community frames on a tester's Mac. So anything that is not a safe 8-bit/32bpp
-    /// buffer returns false (NOT black) - never discard a real frame on a layout we cannot sample.
-    #if canImport(AppKit)
-    // nonisolated: pure pixel sampling with no main-actor state, so the nonisolated `decodeCapturedFrame`
-    // (run off the main thread on the capture queue) can call it without an actor hop.
-    nonisolated private static func isBlackImage(_ cgImage: CGImage) -> Bool {
-        guard cgImage.width > 0, cgImage.height > 0 else { return false }
-        // Only trust the raw sampler on a plain 8-bit, 4-byte-per-pixel image. Bail (not-black) otherwise.
-        guard cgImage.bitsPerComponent == 8, cgImage.bitsPerPixel == 32 else { return false }
-        let w = cgImage.width, h = cgImage.height
-        guard let data = cgImage.dataProvider?.data else { return false }
-        let bytes = CFDataGetBytePtr(data)
-        let bpr = cgImage.bytesPerRow
-        let len = CFDataGetLength(data)
-        let points = [(w/4, h/4), (3*w/4, h/4), (w/2, h/2), (w/4, 3*h/4), (3*w/4, 3*h/4)]
-        let blackCount = points.filter { x, y in
-            let off = y * bpr + x * 4
-            guard off + 3 < len else { return false }
-            return (bytes?[off] ?? 0) < 30 && (bytes?[off+1] ?? 0) < 30 && (bytes?[off+2] ?? 0) < 30
-        }.count
-        return blackCount >= 4
-    }
-    #endif
 }
 
 // MARK: - Local frame cache
@@ -1001,7 +980,10 @@ private enum LocalTrickplayFramePolicy {
     static let ttl: TimeInterval = 48 * 3600
     static let maxDiskBytes: Int64 = 256 * 1024 * 1024
 
-    static func bucketFor(_ time: Double) -> Int { Int(max(0, floor(time / bucketSeconds))) }
+    static func bucketFor(_ time: Double) -> Int? {
+        guard TrickplayTimeline.milliseconds(time) != nil else { return nil }
+        return Int(time / bucketSeconds)
+    }
 }
 
 /// Immutable scalar provenance crosses the existing serial I/O queue. Hashing and JSON/file work
@@ -1296,7 +1278,7 @@ private final class LocalTrickplayFrameCache {
 
     func store(image: ScrubImage, data: Data, for key: String, time: Double,
                capture: LocalTrickplayCaptureWrite? = nil) {
-        let bucket = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let bucket = LocalTrickplayFramePolicy.bucketFor(time) else { return }
         operations.append(.store(image: image, data: data, key: key, bucket: bucket,
                                  time: time, capture: capture))
         startNextOperation()
@@ -1313,12 +1295,13 @@ private final class LocalTrickplayFrameCache {
     }
 
     func exactMemoryImage(for key: String, time: Double) -> ScrubImage? {
-        memory.object(forKey: memKey(key, LocalTrickplayFramePolicy.bucketFor(time)))?.image
+        guard let bucket = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
+        return memory.object(forKey: memKey(key, bucket))?.image
     }
 
     /// Approximate in-memory placeholder. The disk lookup still checks for a closer at-or-before frame.
     func memoryImage(for key: String, time: Double) -> ScrubImage? {
-        let target = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
         let minBucket = max(0, target - LocalTrickplayFramePolicy.maxLookbackBuckets)
         for bucket in stride(from: target, through: minBucket, by: -1) {
             if let cached = memory.object(forKey: memKey(key, bucket)) { return cached.image }
@@ -1330,7 +1313,7 @@ private final class LocalTrickplayFrameCache {
     func nearestResidentImage(for key: String, time: Double, maxRadius: Int,
                               cancellation: TrickplayLocalReadLease? = nil) -> ScrubImage? {
         if cancellation?.isCancelled == true { return nil }
-        let target = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
         if let hit = memory.object(forKey: memKey(key, target)) { return hit.image }
         var radius = 1
         while radius <= maxRadius {
@@ -1411,7 +1394,7 @@ private final class LocalTrickplayFrameCache {
     /// actor-owned. The final hop occurs exactly once, not once for each primary or nearest-search bucket.
     func imageAsync(for key: String, time: Double, lease: TrickplayLocalReadLease,
                     completion: @escaping @MainActor (ScrubImage?) -> Void) {
-        let target = LocalTrickplayFramePolicy.bucketFor(time)
+        guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { completion(nil); return }
         operations.append(.read(key: key, target: target, lease: lease, completion: completion))
         startNextOperation()
     }

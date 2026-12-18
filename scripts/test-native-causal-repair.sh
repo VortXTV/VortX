@@ -31,6 +31,7 @@ causal_inputs=(
     app/SourcesShared/CatalogRowResolution.swift app/SourcesShared/VortXSyncCrypto.swift app/SourcesShared/NativeForegroundSyncPolicy.swift app/SourcesShared/SyncBackupUploadFailure.swift
     app/SourcesShared/AddonReorderMove.swift app/SourcesShared/ProfileRosterSyncPolicy.swift app/SourcesShared/PlaybackMutationOwnershipPolicy.swift
     app/SourcesShared/HomeCatalogLoadPolicy.swift app/SourcesShared/TabBarPrefs.swift
+    app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/NativeBadgeRecord.swift
     app/SourcesShared/BecauseYouWatchedHistoryPolicy.swift app/SourcesShared/ContinueWatchingPreferences.swift app/SourcesShared/HomeContinueWatchingSelection.swift
     app/SourcesShared/SettingsDirtyKeys.swift app/SourcesShared/SyncDocumentRevisionPolicy.swift app/SourcesShared/NativePreferenceIntentStore.swift
     app/SourcesShared/CredentialRetryCoordinator.swift "$causal_dir/UserProfile.swift" "$causal_dir/Discovery.swift" "$causal_dir/Models.swift" "$causal_dir/CatalogConsumers.swift" "$causal_dir/HomeRails.swift" "$causal_dir/Combined.swift" "$causal_dir/OwnerHistoryFixtureCarriers.swift"

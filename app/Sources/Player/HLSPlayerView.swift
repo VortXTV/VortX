@@ -228,7 +228,7 @@ extension HLSPlayerView {
         private func iconButton(_ systemName: String, label: String, action: @escaping () -> Void) -> some View {
             Button(action: action) {
                 Image(systemName: systemName).font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white).padding(11).background(.black.opacity(0.35), in: Circle())
+                    .foregroundStyle(.white).padding(11).vortxGlassDisc(in: Circle())
                     .frame(width: 44, height: 44).contentShape(Circle())   // min 44pt tap target
             }
             .accessibilityLabel(label)

@@ -11,6 +11,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.VortXApplication
+import com.vortx.android.engine.NativeSourceBadges
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
@@ -54,6 +57,33 @@ internal class BadgeSession(
     val backupKeys: Set<String> get() = if (blocked) emptySet() else keys?.names.orEmpty()
 }
 
+/** Project only an admitted adult. Merely receiving a profile never authors a sync edit. */
+internal class BadgeMirror {
+    private var owner: SessionOwnerSnapshot.Account? = null
+    private val record = MutableStateFlow<NativeBadgeRecord?>(null)
+    val active = record.asStateFlow()
+
+    fun projectEdit(file: SharedPreferences, roster: AdmittedPickerRoster, edit: BadgePatch) {
+        val keys = BadgeKeys.forProfile(roster.account.id, roster.activeID) ?: return
+        val local = keys.read(file)
+        val next = edit.appliedTo(local)
+        if (local != next) keys.write(file, next)
+    }
+
+    fun publish(file: SharedPreferences, roster: AdmittedPickerRoster?, incoming: NativeBadgeRecord?) {
+        val current = incoming?.takeIf { entry ->
+            roster != null && !roster.needsSelection && roster.activeID == entry.id &&
+                roster.profiles.singleOrNull { it.id == entry.id }?.isKids == false
+        }
+        val prior = record.value?.takeIf { owner == roster?.account && it.id == current?.id }
+        if (current != null && prior?.values != current.values) {
+            projectEdit(file, checkNotNull(roster), current.values.difference(prior?.values))
+        }
+        owner = roster?.account
+        record.value = current
+    }
+}
+
 /** Each list observes the three settings once. A late dialog response cannot edit a different profile. */
 @Composable
 internal fun rememberBadgeSession(): BadgeSession {
@@ -63,6 +93,8 @@ internal fun rememberBadgeSession(): BadgeSession {
     val manager = (context as? VortXApplication)?.syncManager
     val current = manager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()?.value
     val roster = store?.pickerRoster?.collectAsStateWithLifecycle()?.value
+    val basis = store?.sourceBadges?.collectAsStateWithLifecycle()?.value
+    val admission = store?.preparedPlaybackAccess
     val owner = LastStreamStore.confirmedOwner()
     val id = badgeProfileId(owner, current, roster, profile)
     val keys = remember(current, roster?.mount, owner, id) { id?.let { BadgeKeys.forProfile(owner, it) } }
@@ -80,12 +112,23 @@ internal fun rememberBadgeSession(): BadgeSession {
     val blocked = keys == null || store?.needsPicker == true
     fun isCurrent() = !blocked && owner == LastStreamStore.confirmedOwner() &&
         manager?.sessionOwnerPresentation?.value == current && store?.pickerRoster?.value === roster &&
-        store?.active == profile && store?.needsPicker != true
-    return BadgeSession(keys, value, profile?.isKids == true, blocked, ::isCurrent) { next ->
+        store?.active == profile && store?.needsPicker != true && store?.preparedPlaybackAccess === admission &&
+        store?.sourceBadges?.value === basis
+    val previous = value
+    return BadgeSession(keys, previous, profile?.isKids == true, blocked, ::isCurrent) { next ->
         if (!blocked) NativeSettingsFence.tryFlatSettingsMutation {
-            if (isCurrent()) {
-                keys.write(file, next)
-                value = next
+            fun live() = isCurrent() && keys.read(file) == previous
+            if (live() && previous != next) {
+                if (basis != null && roster != null && NativeSourceBadges.enabled) {
+                    try {
+                        store.saveSourceBadges(roster, basis, BadgePatch.change(previous, next), ::live)
+                    } catch (cancelled: java.util.concurrent.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        return@tryFlatSettingsMutation
+                    }
+                } else keys.write(file, next)
+                value = keys.read(file)
             }
         }
     }

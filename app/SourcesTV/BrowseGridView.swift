@@ -364,6 +364,101 @@ struct RemoteCover: View {
     }
 }
 
+// A detail selection owns one return. Appending pages keeps its route, but a new selection,
+// viewer, navigation grant or intentional tab reset retires it before either scroll or focus.
+@MainActor struct TVPosterReturn<Route: Hashable> {
+    private struct Selection {
+        let id = UUID()
+        let route: Route
+        let key: [String]
+        let access: TVArtworkAccess
+        let tabTokens: [String: Int]
+    }
+
+    private var selection: Selection?
+    private var awaitingLayout = false
+    var hasSelection: Bool { selection != nil }
+
+    mutating func select(_ route: Route, key: [String]) {
+        cancel()
+        guard let access = TVArtworkAccess() else { return }
+        selection = Selection(route: route, key: key, access: access, tabTokens: TabScrollToTop.shared.tokens)
+    }
+
+    private func current(_ choice: Selection, _ visible: (Route) -> Bool) -> Bool {
+        choice.access.isCurrent && choice.tabTokens == TabScrollToTop.shared.tokens && visible(choice.route)
+    }
+
+    mutating func validate(_ visible: (Route) -> Bool) {
+        if let choice = selection, !current(choice, visible) { cancel() }
+    }
+
+    mutating func begin(_ visible: (Route) -> Bool) -> [String]? {
+        guard !awaitingLayout, let choice = selection else { return nil }
+        guard current(choice, visible) else { cancel(); return nil }
+        awaitingLayout = true
+        return choice.key
+    }
+
+    func ticket(for key: [String]) -> UUID? {
+        awaitingLayout && selection?.key == key ? selection?.id : nil
+    }
+
+    mutating func finish(_ ticket: UUID, key: [String], _ visible: (Route) -> Bool) -> Bool {
+        guard let choice = selection, self.ticket(for: key) == ticket else { return false }
+        defer { cancel() }
+        return current(choice, visible)
+    }
+
+    mutating func focusMoved(from previous: [String]?, to key: [String]?) {
+        // On Back tvOS can seat an initial default poster before it lays out our card.
+        // Directional input also sends a focus heading, even on this first assignment.
+        guard awaitingLayout, previous != nil, key != selection?.key else { return }
+        cancel()
+    }
+
+    mutating func cancel() {
+        selection = nil
+        awaitingLayout = false
+    }
+}
+
+extension View {
+    /// Attach the probe only to the requested card. A lazy grid can create the card before
+    /// it reaches the viewport, so a single run-loop turn cannot prove it can receive focus.
+    func whenPosterVisible(_ ticket: UUID?, focus: @escaping (UUID) -> Void) -> some View {
+        overlay {
+            if let ticket {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        guard let viewport = geometry.bounds(of: .scrollView(axis: .vertical)) else { return false }
+                        return CGRect(origin: .zero, size: geometry.size).intersects(viewport)
+                    } action: { visible in
+                        if visible { focus(ticket) }
+                    }
+                    .id(ticket)
+            }
+        }
+    }
+
+    /// Observe a directional move without taking ownership of native remote navigation.
+    func onPosterRemoteMove(_ cancel: @escaping () -> Void) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIFocusSystem.movementDidFailNotification))) { note in
+            let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
+            if note.name == UIFocusSystem.movementDidFailNotification || context?.focusHeading.isEmpty == false {
+                cancel()
+            }
+        }
+    }
+}
+
+private extension MetaPreview {
+    var posterKey: [String] { [type, id] }
+}
+
 // MARK: - Category browse (sub-catalog pills + grid)
 
 struct TVCategoryBrowse: View {
@@ -378,7 +473,21 @@ struct TVCategoryBrowse: View {
 
     @State private var selectedID: String = ""
     @State private var items: [MetaPreview] = []
-    @State private var seen = Set<String>()
+    @State private var seen = Set<[String]>()
+    private struct Destination: Hashable {
+        let hub: HubTarget
+        let source: String
+        let region: String
+        let revision: UUID
+        let type: String
+        let id: String
+    }
+    @State private var revision = UUID()
+    @State private var detail: Destination?
+    @State private var posterReturn = TVPosterReturn<Destination>()
+    @FocusState private var focusedTitle: [String]?
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.engineObservationActive) private var engineActive
     @State private var page = 1
     @State private var done = false
     /// Why the provider returned no items, including a later page that can be retried.
@@ -403,21 +512,38 @@ struct TVCategoryBrowse: View {
     var body: some View {
         ZStack {
             BrowseHeroBackdrop(model: focusModel, detailsBottom: 520)
-            ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.md) {
-                    Text(LocalizedStringKey(target.title)).screenTitleStyle().padding(.horizontal, Theme.Space.screenEdge)
-                    pills
-                    grid
-                    if !items.isEmpty && done && canRetryPage {
-                        emptyState
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Space.md) {
+                        Text(LocalizedStringKey(target.title)).screenTitleStyle().padding(.horizontal, Theme.Space.screenEdge)
+                        pills
+                        grid
+                        if !items.isEmpty && done && canRetryPage {
+                            emptyState
+                        }
                     }
+                    .padding(.top, Theme.Space.sm)
+                    .padding(.bottom, Theme.Space.xl)
                 }
-                .padding(.top, Theme.Space.sm)
-                .padding(.bottom, Theme.Space.xl)
+                .task(id: detail) {
+                    guard detail == nil, engineActive, scenePhase == .active,
+                          let key = posterReturn.begin(visibleReturn) else { return }
+                    proxy.scrollTo(key, anchor: .center)
+                }
             }
             .heroBottomStrip()
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        .navigationDestination(item: $detail) { destination in
+            DetailView(type: destination.type, id: destination.id)
+        }
+        .onPosterRemoteMove { if detail == nil && posterReturn.hasSelection { posterReturn.cancel() } }
+        .onChange(of: focusedTitle) { previous, current in
+            if posterReturn.hasSelection { posterReturn.focusMoved(from: previous, to: current) }
+        }
+        .onChange(of: engineActive && scenePhase == .active) { _, active in
+            if !active && detail == nil { posterReturn.cancel() }
+        }
         .onAppear {
             isVisible = true
             if selectedID.isEmpty {
@@ -430,6 +556,7 @@ struct TVCategoryBrowse: View {
         .onDisappear {
             guard isVisible else { return }
             isVisible = false
+            if detail == nil { posterReturn.cancel() }
             resumePageOnAppear = loadTask != nil
             cancelLoad()
         }
@@ -456,13 +583,27 @@ struct TVCategoryBrowse: View {
             }
         } else {
             LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
-                ForEach(items) { item in
+                ForEach(items, id: \.posterKey) { item in
+                    let destination = Destination(hub: target, source: selectedID, region: TMDBClient.deviceRegion,
+                                                  revision: revision, type: item.type, id: item.id)
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                isWatched: watchedIndex.ids.contains(item.id),
                                width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
                                menu: .catalog,
-                               onFocus: { focusModel.focus(hero(for: item)) })
-                        .onAppear { if item.id == items.last?.id { loadNext() } }
+                               onFocus: { focusModel.focus(hero(for: item)) },
+                               onDetails: {
+                                   guard isVisible, detail == nil, visibleReturn(destination) else { return }
+                                   posterReturn.select(destination, key: item.posterKey)
+                                   detail = destination
+                               })
+                        .id(item.posterKey)
+                        .focused($focusedTitle, equals: item.posterKey)
+                        .whenPosterVisible(posterReturn.ticket(for: item.posterKey)) { ticket in
+                            guard detail == nil, engineActive, scenePhase == .active,
+                                  posterReturn.finish(ticket, key: item.posterKey, visibleReturn) else { return }
+                            focusedTitle = item.posterKey
+                        }
+                        .onAppear { if item.posterKey == items.last?.posterKey { loadNext() } }
                 }
             }
             .padding(.horizontal, Theme.Space.screenEdge)
@@ -485,10 +626,18 @@ struct TVCategoryBrowse: View {
         .padding(Theme.Space.xxl)
     }
 
+    private func visibleReturn(_ destination: Destination) -> Bool {
+        target == destination.hub && selectedID == destination.source && revision == destination.revision
+            && TMDBClient.deviceRegion == destination.region
+            && items.lazy.filter { $0.type == destination.type && $0.id == destination.id }.prefix(2).count == 1
+    }
+
     private func select(_ id: String) {
+        posterReturn.cancel()
         guard id != selectedID || (items.isEmpty && loadTask == nil) else { return }
         focusModel.resetFocus()
         cancelLoad()
+        revision = UUID()
         selectedID = id
         items = []; seen = []; page = 1; done = false; emptyCause = nil
         loadNext()
@@ -505,6 +654,7 @@ struct TVCategoryBrowse: View {
     }
 
     private func retryPage() {
+        posterReturn.cancel()
         guard isVisible, done, canRetryPage else { return }
         done = false
         emptyCause = nil
@@ -522,7 +672,7 @@ struct TVCategoryBrowse: View {
             loadTask = nil
             if next.items.isEmpty { emptyCause = next.cause; done = true; return }
             page += 1
-            let fresh = next.items.filter { seen.insert($0.id).inserted }
+            let fresh = next.items.filter { seen.insert($0.posterKey).inserted }
             items.append(contentsOf: fresh)
             if focusModel.hero == nil, let first = items.first { focusModel.seedIfEmpty(hero(for: first)) }
         }

@@ -112,6 +112,7 @@ final class WatchPartyClientSession {
     private var activeChatTicket: UUID?
     var onPhoneView: (@MainActor (WatchPartyPhone.View?) -> Void)?
     var phoneAuthorityCurrent: (@MainActor () -> Bool)?
+    var readPhoneTV: (@MainActor () -> WatchPartyPhone.TV?)?
     var performPhoneControl: (@MainActor (WatchPartyPhone.Command) -> Bool)?
     private var chatTail: Task<Void, Never>?
     var currentChatAccess: (@MainActor () -> WatchPartyChat.Access?)?
@@ -172,7 +173,7 @@ final class WatchPartyClientSession {
     }
 #endif
 
-    private static let betaBuild = 306
+    private static let betaBuild = 307
 
     static func supportsBeta(version: String?, build: String?, enabled: Bool) -> Bool {
         enabled && version == "0.5.8" && build == String(betaBuild)
@@ -411,7 +412,7 @@ final class WatchPartyClientSession {
                         }, show: { [weak self] view in
                             guard let self, self.isCurrent(operation), self.socket === task else { return }
                             self.onPhoneView?(view)
-                        })
+                        }, tv: readPhoneTV)
                 }
             }
             if let count = proof.memberCount { onMemberCount?(count) }

@@ -1,7 +1,10 @@
 package com.vortx.android.config
 
 import android.content.Context
+import com.vortx.android.communityjs.CommunityJsProviderStore
 import com.vortx.android.net.VortXEdgeAuth
+import com.vortx.android.usenet.RepairOptIn
+import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -66,17 +69,31 @@ object RemoteConfig {
     /** The current snapshot (baked until [bootstrap] loads a cached / fetched config). Read lock-free. */
     fun current(): Snapshot = snapshot
 
+    // The storage load runs on another thread. Publish it under the same policy
+    // as a concurrent refresh so a late startup read cannot undo a revocation.
+    private val releasePolicyLock = Any()
+
+    internal fun installReleaseMemory(memory: UsenetReleaseMemory) = synchronized(releasePolicyLock) {
+        memory.setReleaseOutcomes(snapshot.isFeatureOn("releaseOutcomes", true))
+        UsenetReleaseMemory.install(memory)
+    }
+
     /** Unrelated config fields never retire an authenticated Source Index context. */
     private fun installSnapshot(next: Snapshot) {
         val changed = snapshot.isFeatureOn("sourceIndex", true) != next.isFeatureOn("sourceIndex", true)
-        val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", false) &&
-            !next.isFeatureOn("protectedUsenetControl", false)
-        snapshot = next
+        val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", true) &&
+            !next.isFeatureOn("protectedUsenetControl", true)
+        val communityChanged = snapshot.isFeatureOn(CommunityJsProviderStore.FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_JS_PLUGINS) !=
+            next.isFeatureOn(CommunityJsProviderStore.FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_JS_PLUGINS)
+        synchronized(releasePolicyLock) {
+            snapshot = next
+            UsenetReleaseMemory.installed()?.setReleaseOutcomes(next.isFeatureOn("releaseOutcomes", true))
+        }
+        if (communityChanged) CommunityJsProviderStore.rolloutChanged()
         com.vortx.android.engine.ServerEditionTrial.local.policy(
             next.isFeatureOn(com.vortx.android.engine.ServerEditionTrial.FLAG, true)
         )
-        if (!next.isFeatureOn(com.vortx.android.usenet.RepairOptIn.FLAG, true))
-            com.vortx.android.usenet.RepairOptIn.local.revoke()
+        if (!RepairOptIn.enabled(next)) RepairOptIn.local.revoke()
         if (revokeLocal) com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
         // Fence after the visible fact: an authorization issued during the write cannot miss closure.
         if (changed) com.vortx.android.singularity.SourceIndexLifecycle.invalidateDeferred()
@@ -92,10 +109,10 @@ object RemoteConfig {
      * (1) Synchronously load the last-good cached JSON and build the snapshot (else all-baked).
      * (2) Kick a single background refresh on [scope]. Never throws; safe to call once at process start.
      */
-    fun bootstrap(context: Context, scope: CoroutineScope) {
+    fun bootstrap(context: Context, scope: CoroutineScope): kotlinx.coroutines.Job {
         val appContext = context.applicationContext
         loadCachedSnapshot(appContext)?.let(::installSnapshot)
-        scope.launch { runCatching { refresh(appContext) } }
+        return scope.launch { runCatching { refresh(appContext) } }
     }
 
     /**

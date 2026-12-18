@@ -14,20 +14,17 @@ enum PlayerSkipChromeTests {
             check(PlayerSkipChromePolicy.showsPrompt(controlsVisible: visible, sharesChrome: false) == !visible,
                   "Touch prompt visibility unchanged")
         }
-        for height in [0.0, 160, 280, 420] {
-            check(PlayerSkipChromePolicy.bottomPadding(controlsVisible: true, sharesChrome: true,
-                                                       chromeHeight: height) == max(40, height + 12),
-                  "Mac prompt clears actual timeline, editor and toolbar height")
-            check(PlayerSkipChromePolicy.bottomPadding(controlsVisible: false, sharesChrome: true,
-                                                       chromeHeight: height) == 40,
-                  "Hidden chrome returns Skip to watching position")
-            check(PlayerSkipChromePolicy.bottomPadding(controlsVisible: true, sharesChrome: false,
-                                                       chromeHeight: height) == 40,
+        // Visibility changes when the pointer moves. The mounted bar is the
+        // same height before, during and after reveal, so the target stays put.
+        for height in [0.0, 20, 28, 28.5, 90, 132, 160, 166, 210, 280, 420] {
+            let mac = PlayerSkipChromePolicy.bottomPadding(sharesChrome: true, chromeHeight: height)
+            check(mac == max(40, height + 12), "Mac prompt reserves the timeline and toolbar")
+            check(mac >= height + 12, "Skip never enters the revealed bar")
+            check(PlayerSkipChromePolicy.bottomPadding(sharesChrome: false, chromeHeight: height) == 40,
                   "Touch layout unchanged")
         }
         for invalid in [Double.nan, .infinity, -.infinity] {
-            check(PlayerSkipChromePolicy.bottomPadding(controlsVisible: true, sharesChrome: true,
-                                                       chromeHeight: invalid) == 40,
+            check(PlayerSkipChromePolicy.bottomPadding(sharesChrome: true, chromeHeight: invalid) == 40,
                   "Invalid measurement does not corrupt layout")
         }
         // The pointer leaves with the auto-hidden chrome in exactly one scene: this app in front, no menu or

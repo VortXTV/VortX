@@ -15,6 +15,7 @@ const diagnosticRef = '11d350f90dd78ae7304afb3b6f57d291f352ea43';
 const at = ref => cp.execFileSync('git', ['-C', process.cwd(), 'show', ref + ':' + path], {encoding: 'utf8', maxBuffer: 2 * 1024 * 1024});
 const baseline = at(baselineRef), diagnostics = at(diagnosticRef);
 const current = fs.readFileSync(path, 'utf8');
+const tv = fs.readFileSync('app/SourcesTV/DetailView.swift', 'utf8');
 const fixture = fs.readFileSync('app/Tests/AppleSourceListLagTests.swift', 'utf8');
 function block(source, marker) {
   const begin = source.indexOf(marker);
@@ -45,6 +46,14 @@ for (const [label, source] of [['Baseline', baseline], ['Current', current]]) {
   if (label === 'Current') {
     const button = block(source, 'private func showMoreButton(');
     const list = block(source, 'private var groupedList:');
+    const label = block(source, 'private struct SourceLoadingLabel:');
+    const inputs = block(source, 'extension iOSSourceList: @MainActor Equatable');
+    if (!label.includes('@VisibleCore private var core') || !label.includes('core.streamLoadProgress(forStreamId: $0)')
+        || !label.includes('?? core.streamLoadProgress()') || !list.includes('SourceRowContent {')
+        || !inputs.includes('lhs.progressStreamID == rhs.progressStreamID') || inputs.includes('lhs.progress ==')
+        || !inputs.includes('lhs.groups == rhs.groups') || !inputs.includes('lhs.sourceRows == rhs.sourceRows')
+        || !inputs.includes('lhs.sourcesSettled == rhs.sourcesSettled'))
+      throw new Error('Progress must redraw only its label and retain exact source updates');
     if (!source.includes('private typealias SourceRow = SourceQuickFilterPolicy.Row') ||
         !source.includes('private static let sourceWindowInitial = 100\n') ||
         !source.includes('private static let sourceWindowStep = 100\n') ||
@@ -57,12 +66,17 @@ for (const [label, source] of [['Baseline', baseline], ['Current', current]]) {
     const body = block(source, marker);
     const match = body.match(/states:\s*([^\n]+),\s*\n\s*sourcesSettled:/);
     if (!match || !body.includes('sourcesSettled: sourceList.isSettled')) throw new Error(`Missing ${name} production states/settlement wiring`);
+    if (label === 'Current' && !body.includes('progressStreamID: ' + (name === 'episode' ? 'shownVideo.id' : 'nil')))
+      throw new Error('Wrong loading scope for ' + name);
     if (!body.includes('.equatable()')) throw new Error(`Missing ${name} Equatable publication gate`);
     return `func ${name}States(_ suspended: Bool) -> [CoreBridge.StreamAddonState] { return ${match[1]} }`;
   });
   const rows = [label === 'Baseline' ? block(source, 'private struct SourceRow:') : source.match(/^private typealias SourceRow = SourceQuickFilterPolicy\.Row$/m)[0],
     block(source, 'private struct WindowedGroup:')];
+  const tvMethods = label === 'Current' ? ['private struct SourcePage:', 'private struct SourceDisplay {',
+    'private func sourceDisplay(_ visible:'].map(marker => block(tv, marker)) : [];
   const combined = fixture.replace('// PRODUCTION_ROWS', rows.join('\n'))
+    .replace('// PRODUCTION_TV_DISPLAY', tvMethods.join('\n'))
     .replace('// PRODUCTION_METHODS', methods.join('\n'))
     .replace('// PRODUCTION_CONSUMERS', expressions.join('\n'));
   fs.writeFileSync(`${out}/${label}.swift`, combined);
@@ -81,7 +95,7 @@ node scripts/extract-source-quick-filter-models.cjs "$PWD" > "$source_list_dir/M
 printf 'Retained source-list fixture %s\n' "$source_list_dir"
 if [[ "$source_list_mode" == --prepare-only ]]; then exit 0; fi
 models=("$source_list_dir/Models.swift" app/SourcesShared/UsenetStreamValidation.swift)
-policy=(app/SourcesShared/SourceSearch.swift app/SourcesShared/SourceQuickFilterPolicy.swift)
+policy=(app/SourcesShared/SourceSortPolicy.swift app/SourcesShared/CloudSourceOrder.swift app/SourcesShared/SourceSearch.swift app/SourcesShared/SourceQuickFilterPolicy.swift)
 xcrun swiftc -j 2 -swift-version 6 -strict-concurrency=complete -parse-as-library -warnings-as-errors \
     -D PINNED_BASELINE "${models[@]}" "$source_list_dir/Baseline.swift" -o "$source_list_dir/baseline"
 set +e

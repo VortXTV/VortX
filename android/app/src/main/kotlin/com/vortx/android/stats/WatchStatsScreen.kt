@@ -137,7 +137,7 @@ private fun ScopePicker(selectedYear: Int?, availableYears: List<Int>, onSelect:
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
             modifier = Modifier
                 .clip(VortXShapes.pill)
-                .background(VortXTheme.colors.surface2)
+                .background(VortXTheme.colors.control)
                 .clickable { expanded = true }
                 .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
         ) {
@@ -228,7 +228,7 @@ private fun StatTile(value: String, label: String, icon: ImageVector, modifier: 
         modifier = modifier
             .heightIn(min = 96.dp)
             .clip(VortXShapes.card)
-            .background(VortXTheme.colors.surface1)
+            .background(VortXTheme.colors.control)
             .padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
@@ -420,7 +420,7 @@ private fun Card(title: String, icon: ImageVector, content: @Composable () -> Un
         modifier = Modifier
             .fillMaxWidth()
             .clip(VortXShapes.card)
-            .background(VortXTheme.colors.surface1)
+            .background(VortXTheme.colors.control)
             .padding(VortXTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
     ) {

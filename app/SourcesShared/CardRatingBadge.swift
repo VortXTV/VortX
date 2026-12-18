@@ -109,7 +109,7 @@ struct RatingBadgePlate: View {
                     fillAlpha: VortXGlass.badgeFillAlpha,
                     highlight: 0.20,
                     shadow: .disc,
-                    tone: .scrim)
+                    tone: .scrim, role: .badge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Ratings: " + tokens.map { "\($0.label) \($0.value)" }.joined(separator: ", "))
     }

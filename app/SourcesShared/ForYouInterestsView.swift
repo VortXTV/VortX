@@ -67,7 +67,7 @@ struct ForYouInterestsView: View {
             .frame(maxWidth: Theme.Space.readableColumn + 200, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         // A profile, sign-in or credential change retires the session: close rather than keep another
         // profile's draft on screen.
         .onReceive(ForYouStore.shared.$interestsEditID) { id in if id != session.id { onFinish() } }

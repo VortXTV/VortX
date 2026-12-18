@@ -2,9 +2,12 @@ package com.vortx.android.skip
 
 import com.vortx.android.player.extras.SkipEditPolicy.Submission
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URL
 
@@ -34,15 +37,15 @@ object SkipDBClient {
             fun configured() = Destinations(SkipConfig.skipDBKey(), CustomSkipProvider.baseURL(), SkipConfig.customSkipKey())
         }
 
+        val customIsCommunity = customBase?.let { runCatching { URL(it) }.getOrNull() }?.let { endpoint ->
+            endpoint.host.trimEnd('.').equals("api.skipdb.tv", ignoreCase = true) &&
+                (endpoint.port == -1 || endpoint.port == 443) && endpoint.path.all { it == '/' }
+        } == true
+
         val enabled = buildList {
             add(Destination.PRIMARY)
             if (communityKey != null) add(Destination.COMMUNITY)
-            if (customBase != null) {
-                val endpoint = runCatching { URL(customBase) }.getOrNull()
-                val community = endpoint != null && endpoint.host.trimEnd('.').equals("api.skipdb.tv", ignoreCase = true) &&
-                    (endpoint.port == -1 || endpoint.port == 443) && endpoint.path.all { it == '/' }
-                if (communityKey == null || !community) add(Destination.CUSTOM)
-            }
+            if (customBase != null && (communityKey == null || !customIsCommunity)) add(Destination.CUSTOM)
         }
 
         fun summary(edit: Submission): String =
@@ -100,8 +103,9 @@ object SkipDBClient {
         destinations: Destinations,
         current: () -> Boolean,
         configured: () -> Destinations = { Destinations.configured() },
+        cache: SkipTimestampStore? = SkipTimestampService.storeOrNull(),
         transport: suspend (String, Map<String, String>, String, () -> Boolean) -> SkipHttp.Result = { url, headers, body, allowed ->
-            SkipHttp.request("POST", url, headers, body, SkipHttp.SUBMIT_TIMEOUT_MS, submissionAllowed = allowed)
+            SkipHttp.requestOnIO("POST", url, headers, body, SkipHttp.SUBMIT_TIMEOUT_MS, submissionAllowed = allowed)
         },
     ): Report = supervisorScope {
         suspend fun send(leg: Destination): Outcome {
@@ -117,22 +121,38 @@ object SkipDBClient {
             val endpoint = runCatching { URL(url) }.getOrNull() ?: return Outcome.INVALID
             if (endpoint.userInfo != null || endpoint.ref != null || endpoint.query != null) return Outcome.INVALID
             val headers = if (key == null) emptyMap() else mapOf("Authorization" to "Bearer $key")
-            return try {
-                outcome(transport(url, headers, edit.body(primary), allowed))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // A timed-out POST may have arrived. Never retry it implicitly or surface raw errors.
-                Outcome.UNCERTAIN
+            // Consume the response on IO before cancellation can discard a queued UI continuation.
+            return withContext(Dispatchers.IO) {
+                val reply = try {
+                    outcome(transport(url, headers, edit.body(primary), allowed))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A timed-out POST may have arrived. Never retry it implicitly or surface raw errors.
+                    Outcome.UNCERTAIN
+                }
+                if (cache != null && (reply == Outcome.SUBMITTED || reply == Outcome.APPROVED || reply == Outcome.DUPLICATE)) {
+                    // Complete only this local cache change if the editor closed after the reply.
+                    withContext(NonCancellable) { invalidate(cache, edit, leg, destinations) }
+                }
+                reply
             }
         }
         Report(destinations.enabled.map { leg -> async { Receipt(leg, send(leg)) } }.awaitAll())
     }
 
-    /// Remove the cached VortX skip entry for an episode so the next fetch picks up the submission. Mirrors
-    /// Apple `SkipDBClient.invalidateCache`.
-    suspend fun invalidateCache(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double) {
-        val key = SkipTimestampService.vortxCacheKey(imdbId, season, episode, durationSeconds)
-        SkipTimestampService.storeOrNull()?.invalidate(key)
+    private suspend fun invalidate(cache: SkipTimestampStore, edit: Submission, leg: Destination, to: Destinations) {
+        val duration = (edit.durationMs ?: 0L) / 1000.0
+        if (leg == Destination.PRIMARY) {
+            cache.invalidate(SkipTimestampService.vortxCacheKey(edit.imdbId, edit.season, edit.episode, duration))
+            return
+        }
+        // A public endpoint set as the custom provider has two read keys but one submission.
+        val bases = if (to.customIsCommunity) listOf(null, to.customBase)
+            else listOf(if (leg == Destination.COMMUNITY) null else to.customBase)
+        for (base in bases) {
+            val key = SkipTimestampService.directCacheKey(edit.imdbId, edit.season, edit.episode, duration, base)
+            if (key != null) cache.invalidate(key)
+        }
     }
 }

@@ -28,6 +28,7 @@ check() {
   printf 'type-checked: %s\n' "$target"
 }
 check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" -D NEXTCLOUD_TV_SHARE_VIEWS \
+  app/SourcesShared/Keychain.swift app/SourcesTV/NextcloudTVAccess.swift \
   app/SourcesShared/QRCodeImage.swift app/SourcesTV/NextcloudTVSession.swift app/SourcesTV/NextcloudTVWire.swift \
   app/SourcesTV/NextcloudTVView.swift app/SourcesTV/TVNetworkSharesView.swift
 check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSNetworkSharesView.swift

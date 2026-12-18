@@ -12,17 +12,16 @@
 // minimal stubs, so the test exercises transport suppression, publication ownership, and merge fencing without
 // an account, a network request, or an Xcode test target.
 
+import Combine
 import Foundation
 
-@propertyWrapper
-struct Published<Value> {
-    var wrappedValue: Value
-    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
-}
-
-protocol ObservableObject: AnyObject {}
+typealias Published<Value> = Combine.Published<Value>
+typealias ObservableObject = Combine.ObservableObject
 
 struct CoreStream: Codable, Equatable {
+    var waitingObservedAt: Date?
+    var waitingSeeders: Int?
+    var waitingAgeSeconds: Int?
     var name: String?
     var description: String?
     var infoHash: String?
@@ -50,8 +49,39 @@ struct CoreStreamSourceGroup {
 enum DebridService { case torBox }
 
 @MainActor
+enum LegacyWatchOwnership {
+    static var epoch = UUID()
+    static func captureApplicationEpoch() -> UUID? { epoch }
+}
+
+@MainActor
+final class ProfileStore {
+    static let shared = ProfileStore()
+    struct Profile {
+        var id = UUID()
+        var isKids = false
+        var pin: String?
+    }
+    @Published var profiles = [Profile()]
+    @Published var pickedThisLaunch = true
+    var activeID: UUID?
+    var needsPicker: Bool { !pickedThisLaunch }
+    init() { activeID = profiles[0].id }
+}
+
+@MainActor
+final class CredentialScopeRegistry {
+    struct Capture: Equatable, Sendable { let scope: Int; let generation: Int }
+    static let shared = CredentialScopeRegistry()
+    var generation = 0
+    func capture() -> Capture { Capture(scope: 1, generation: generation) }
+}
+
+@MainActor
 final class DebridKeys {
     static let shared = DebridKeys()
+    var owner = 1
+    var revision: UInt64 = 0
     func isConfigured(_ service: DebridService) -> Bool { true }
     func key(for service: DebridService) -> String { "test-key" }
 }
@@ -285,7 +315,50 @@ struct TorBoxIdentityBoundaryTests {
     }
 
     @MainActor
+    static func waitingMeasurements() {
+        let hash = String(repeating: "a1", count: 20)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func decode(_ extras: String, checked: Bool = true, flags: String = "") -> CoreStream? {
+            let data = Data("""
+            {\(flags)"data":{"torrents":[{"hash":"\(hash)","raw_title":"Film",\(extras)}]}}
+            """.utf8)
+            return TorBoxSearch.decodeStreams(data, imdbId: "tt1", checkedTorrents: checked, now: now)?.first
+        }
+        for field in ["behaviorHints", "requestHeaders"] {
+            let item = decode(#""cached":false,"last_known_seeders":7,"\#(field)":{"other":"selector"}"#)
+            expect(item != nil && item?.waitingObservedAt == nil, "a mixed transport drops the count but keeps the row")
+        }
+        let row = decode(#""cached":false,"last_known_seeders":0,"age":"P7DT1M""#)
+        expect(row?.waitingSeeders == 0 && row?.waitingAgeSeconds == 604_860 && row?.waitingObservedAt == now,
+               "a checked miss records only the explicit seed count and age")
+        expect(decode(#""cached":false,"age":"2023-11-14T22:12:20Z""#)?.waitingAgeSeconds == 60,
+               "an explicit UTC timestamp proves age")
+        for flags in [#""success":false,"#, #""error":"denied","#, #""ok":"true","#, #""status":"failed","#] {
+            expect(decode(#""cached":false,"last_known_seeders":0"#, flags: flags)?.waitingObservedAt == nil,
+                   "an error envelope cannot attest to waiting status")
+        }
+        for extras in [#""cached":true,"last_known_seeders":0"#, #""cached":"false","last_known_seeders":2"#,
+                       #""cached":false,"last_known_seeders":0.5,"age":"6 days""#,
+                       #""cached":false,"last_known_seeders":-1,"age":"PT""#,
+                       #""cached":false,"last_known_seeders":1,"magnet":"magnet:?xt=urn:btih:bad""#,
+                       #""cached":false,"last_known_seeders":0,"servers":["conflicting"]"#,
+                       #""cached":false,"last_known_seeders":0,"fileMustInclude":"other""#,
+                       #""cached":false,"last_known_seeders":0,"vortxProvider":"other""#,
+                       #""cached":false,"age":"2040-01-01T00:00:00Z""#] {
+            expect(decode(extras)?.waitingObservedAt == nil, "uncertain data stays visible without measurements")
+        }
+        let missing = Data("""
+        {"data":{"torrents":[{"hash":"\(hash)","raw_title":" ","title":"Fallback title","size":1e40}]}}
+        """.utf8)
+        let fallback = TorBoxSearch.decodeStreams(missing, imdbId: "tt1", checkedTorrents: true, now: now)?.first
+        expect(fallback?.name == "Fallback title", "invalid sizes do not lose usable routes or fallback titles")
+        expect(decode(#""cached":false,"last_known_seeders":0"#, checked: false)?.waitingObservedAt == nil,
+               "an unchecked result cannot supply evidence")
+    }
+
+    @MainActor
     static func main() async {
+        waitingMeasurements()
         let probe = ControlledSearch()
         let source = TorBoxSearchSource(
             fetchStreams: { target, key in await probe.run(target: target, apiKey: key) },
@@ -380,6 +453,99 @@ struct TorBoxIdentityBoundaryTests {
         expect(source.merged(into: ordinary, for: targetB).last?.streams == [rowB],
                "rows merge only for their exact publication target")
 
+        let ownerProbe = CacheHitRevisitSearch()
+        let scoped = TorBoxSearchSource(
+            fetchStreams: { target, key in await ownerProbe.run(target: target, apiKey: key) },
+            hasKey: { true }, keyProvider: { "test-key" }
+        )
+        var privateRow = rowA
+        privateRow.waitingSeeders = 2
+        let checked = Date()
+        privateRow.waitingObservedAt = checked
+        let content = targetA.target!.contentID
+        scoped.refresh(target: targetA)
+        await waitUntil { await ownerProbe.requestIDs(for: content).count == 1 }
+        if let first = await ownerProbe.requestIDs(for: content).first {
+            await ownerProbe.release(first, streams: [privateRow])
+        }
+        await waitUntil { scoped.streams == [privateRow] }
+        expect(scoped.merged(into: [], for: targetA).first?.streams == [privateRow], "current owner gets measured rows")
+        expect(scoped.currentSwarmCounts(now: checked.addingTimeInterval(119)) == [String(repeating: "a", count: 40): 2],
+               "current viewer can use a live count")
+        expect(scoped.currentSwarmCounts(now: checked.addingTimeInterval(-1)).isEmpty &&
+               scoped.currentSwarmCounts(now: checked.addingTimeInterval(120)).isEmpty, "no future or expired counts")
+        // An account hit supersedes an earlier miss. Another episode can replace the account's
+        // snapshot, but a title-cache revisit must never restore the old count or issue a search.
+        let sample = privateRow
+        let measuredHash = String(repeating: "a", count: 40)
+        for change in ["hit", "child", "pin", "picker"] {
+            var calls = 0
+            let measured = TorBoxSearchSource(
+                fetchStreams: { _, _ in calls += 1; return (streams: [sample], failure: nil) },
+                hasKey: { true }, keyProvider: { "test-key" }
+            )
+            measured.refresh(target: targetA)
+            await waitUntil { measured.streams == [sample] }
+            expect(measured.currentSwarmCounts()[measuredHash] == 2, "live before \(change)")
+            switch change {
+            case "hit":
+                measured.retireSwarmCounts([String(repeating: "b", count: 40)])
+                expect(measured.currentSwarmCounts()[measuredHash] == 2, "a different hit preserves a valid count")
+                measured.retireSwarmCounts([measuredHash])
+                expect(measured.currentSwarmCounts().isEmpty, "a verified cache hit retires the measured miss")
+                measured.retireSwarmCounts([])
+            case "child":
+                ProfileStore.shared.profiles[0].isKids = true
+                expect(measured.currentSwarmCounts().isEmpty, "same ID with a new audience has no old count")
+                ProfileStore.shared.profiles[0].isKids = false
+            case "pin":
+                ProfileStore.shared.profiles[0].pin = "fixture"
+                ProfileStore.shared.profiles[0].pin = nil
+            default:
+                ProfileStore.shared.pickedThisLaunch = false
+                ProfileStore.shared.pickedThisLaunch = true
+            }
+            expect(measured.currentSwarmCounts().isEmpty, "no restored count after \(change)")
+            measured.clearResults()
+            measured.refresh(target: targetA)
+            expect(measured.streams == [sample] && measured.currentSwarmCounts().isEmpty && calls == 1,
+                   "a title revisit after \(change) keeps the source without a count or new search")
+        }
+
+        DebridKeys.shared.revision += 1
+        expect(scoped.currentSwarmCounts().isEmpty, "rotated key retires the count immediately")
+        expect(scoped.merged(into: [], for: targetA).isEmpty, "rotated provider keys immediately retire previous rows")
+        scoped.clearResults()
+        scoped.refresh(target: targetA)
+        await waitUntil { await ownerProbe.requestIDs(for: content).count == 2 }
+        let callsAfterRotation = await ownerProbe.requestIDs(for: content)
+        expect(scoped.streams.isEmpty && callsAfterRotation.count == 2, "a previous account's cached miss cannot reappear")
+        CredentialScopeRegistry.shared.generation += 1
+        if callsAfterRotation.count == 2 {
+            await ownerProbe.release(callsAfterRotation[1], streams: [privateRow])
+        }
+        await waitUntil { !scoped.ownerStateForTesting.hasTask }
+        expect(scoped.streams.isEmpty && scoped.publishedTarget == nil, "a late response cannot cross an account generation")
+        scoped.refresh(target: targetA)
+        await waitUntil { await ownerProbe.requestIDs(for: content).count == 3 }
+        if let last = await ownerProbe.requestIDs(for: content).last {
+            await ownerProbe.release(last, streams: [privateRow])
+        }
+        await waitUntil { scoped.streams == [privateRow] }
+        let profile = ProfileStore.shared.activeID
+        ProfileStore.shared.pickedThisLaunch = false
+        expect(scoped.currentSwarmCounts().isEmpty, "the profile picker has no viewer")
+        ProfileStore.shared.pickedThisLaunch = true
+        ProfileStore.shared.activeID = UUID()
+        LegacyWatchOwnership.epoch = UUID()
+        expect(scoped.currentSwarmCounts().isEmpty, "a different viewer cannot see the previous count")
+        expect(scoped.merged(into: [], for: targetA).isEmpty, "a new viewer cannot inherit a waiting observation")
+
+        ProfileStore.shared.activeID = profile
+        expect(scoped.currentSwarmCounts().isEmpty, "switching back cannot restore the old sample")
+        scoped.clearResults()
+        scoped.refresh(target: targetA)
+        expect(scoped.currentSwarmCounts().isEmpty, "a title cache hit cannot rebind the old viewer")
         let revisitProbe = CacheHitRevisitSearch()
         let revisitSource = TorBoxSearchSource(
             fetchStreams: { target, key in await revisitProbe.run(target: target, apiKey: key) },

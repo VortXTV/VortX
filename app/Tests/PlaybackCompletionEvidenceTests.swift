@@ -79,6 +79,34 @@ private enum PlaybackCompletionEvidenceTests {
                    "known premature end outside tolerance is rejected at duration \(duration)")
         }
 
+        // An EOF signal in the normal 1% tail can arrive before an upcoming story.
+        for end in [1_498.0, .infinity] {
+            var guarded = Evidence()
+            guarded.begin(owner: 7, mountGeneration: 0)
+            guarded.recordDuration(1_500, owner: 7)
+            guarded.recordPosition(1_490, owner: 7)
+            expect(guarded.consumeEOF(owner: 7, isLive: false, isTrailer: false, protectedUntil: end)
+                   == .premature(position: 1_490, duration: 1_500), "a short source cannot complete before the last scene")
+            expect(guarded.consumeEOF(owner: 7, isLive: false, isTrailer: false, protectedUntil: end) == .ignore,
+                   "an early EOF is consumed only once")
+            guarded.begin(owner: 7, mountGeneration: 1)
+            guarded.recordDuration(1_500, owner: 7)
+            guarded.recordPosition(1_499.5, owner: 7)
+            expect(guarded.consumeEOF(owner: 7, isLive: false, isTrailer: false, protectedUntil: end) == .allowCompletion,
+                   "a genuine terminal receipt can follow an open-ended story")
+        }
+        var noFrame = Evidence()
+        noFrame.begin(owner: 7, mountGeneration: 1)
+        noFrame.recordDuration(1_500, owner: 7)
+        expect(noFrame.consumeEOF(owner: 7, isLive: false, isTrailer: false, protectedUntil: .infinity)
+               == .premature(position: 0, duration: 1_500), "an unwitnessed end cannot consume the protected tail")
+        var after = Evidence()
+        after.begin(owner: 9, mountGeneration: 0)
+        after.recordDuration(1_500, owner: 9)
+        after.recordPosition(1_490, owner: 9)
+        expect(after.consumeEOF(owner: 9, isLive: false, isTrailer: false, protectedUntil: 1_490) == .allowCompletion,
+               "after a known scene the normal tail still applies")
+
         func canWrite(_ duration: Double?, expected: Double? = nil, online: Bool = true) -> Bool {
             ShortTitlePlaybackPolicy.allowsAutomaticHistory(
                 durationSeconds: duration, expectedRuntimeSeconds: expected, isOnlineTitle: online
@@ -217,6 +245,15 @@ private enum PlaybackCompletionEvidenceTests {
                    "early EOF guard returns before completion ownership/side effects: \(path)")
             let rejection = source.components(separatedBy: "private func rejectPrematureEOFIfNeeded(")[1]
                 .components(separatedBy: "private func handleMidPlayFailure(")[0]
+            expect(rejection.contains("protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending)") &&
+                   source.contains("SkipTimeline(segments: [], protectedUntil: skipTimeline.protectedUntil)") &&
+                   source.contains("invalidateSkipLookup(retiringSource: true)"),
+                   "terminal scene guard survives a duration clear but cannot follow a source change: \(path)")
+            let retire = source.components(separatedBy: "private func retireUnusableSkipLookupDuration(")[1]
+                .components(separatedBy: "private func fetchSkipTimestamps(")[0]
+            let freeze = retire.range(of: "skipTimeline = skipTimeline.retiringDuration(pending: skipTimingPending)")
+            expect(freeze.map { $0.lowerBound < retire.range(of: "invalidateSkipLookup()")!.lowerBound } ?? false,
+                   "a final duration clear must freeze the hold before cancelling the refresh: \(path)")
             expect(rejection.contains("kind: .error") && rejection.contains("resumeOverride: position")
                    && !rejection.contains("suppressedResumeFloor") && !rejection.contains("markWatched"),
                    "early EOF uses error ownership and raw position, never a watched action: \(path)")

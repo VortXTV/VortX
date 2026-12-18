@@ -22,7 +22,7 @@ struct NextEpisodePreloadPolicyTests {
         warmFailureGetsOneRefresh()
         expiredValueGetsOneCreditsRefresh()
         expiryIsOwnedByTheReadyTarget()
-        preparationAndWarmGatesStayAtFortyAndSeventyFive()
+        preparationAndMediaWindows()
         transportWarmEligibilityBoundaries()
         creditsPreemptAnInFlightAttempt()
         timedOutAttemptCannotOwnThePolicyForever()
@@ -90,7 +90,18 @@ struct NextEpisodePreloadPolicyTests {
                 expect(gate.map { position in firstIO.map { position < $0 } ?? false } ?? false,
                        "TV checks speculative admission before \(name)")
             }
+            let video = body("private func updateNextVideo(position: Double, accepted: Bool)")
+            expect(video.contains("preloadPolicy.isReady(for:") && !video.contains("warmedID")
+                    && !video.contains("speculativeURL"),
+                   "approved buffer relies on ready selection, independent of the unused legacy warmer")
             let prepare = body("private func preloadNextIfNeeded()")
+            expect(prepare.contains("PreparedEpisodeAttemptPolicy.needsNewSelection("),
+                   "replace a selection that cannot last through the end before fetching media")
+            if let decision = prepare.range(of: ".evaluate("), let registries = prepare.range(of: "EpisodeSourceOwner("),
+               let catalog = prepare.range(of: "allEpisodes.map") {
+                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < catalog.lowerBound,
+                       "idle TV clock ticks do not rebuild provider registries or walk the catalogue")
+            } else { expect(false, "owned attempt still checks registries and successor") }
             expect(prepare.contains("if completion == .ready, let selected"),
                    "TV publication requires a ready completion, including the deadline check")
             expect(body("private func play(episode").contains("resolvedPlaybackRef("),
@@ -193,7 +204,7 @@ struct NextEpisodePreloadPolicyTests {
     }
 
     /// A value older than thirty minutes (the viewer paused, the box slept) is never consumed. Its replacement is
-    /// prepared once, in the credits window where it will be used, so a long pause costs one attempt per expiry
+    /// prepared once, in the final six minutes, so a long pause costs one attempt per expiry
     /// rather than an attempt per tick.
     private static func expiredValueGetsOneCreditsRefresh() {
         var policy = NextEpisodePreloadPolicy()
@@ -208,8 +219,10 @@ struct NextEpisodePreloadPolicyTests {
             }
         }
         expect(earlyLaunches == 0, "mid-episode ticks after an expiry do not start a fetch storm")
-        let refresh = policy.evaluate(target: target(), position: 1_920, duration: 2_000, now: 200)
-        expect(refresh?.kind == .nearCredits, "the expired value is prepared again in the credits window")
+        expect(policy.evaluate(target: target(), position: 1_639, duration: 2_000, now: 199) == nil,
+               "expired pick waits until six minutes remain")
+        let refresh = policy.evaluate(target: target(), position: 1_640, duration: 2_000, now: 200)
+        expect(refresh?.kind == .nearCredits, "expired pick gets one replacement with six minutes remaining")
         var repeated = 0
         // Ticks while the refresh is in flight (inside its own deadline), then after it has timed out.
         for tick in 0..<40 {
@@ -238,62 +251,29 @@ struct NextEpisodePreloadPolicyTests {
         expect(policy.isReady(for: target()), "a refused expiry leaves the ready value alone")
     }
 
-    /// The owner's gates stay where they are: preparation starts at forty percent, the transport warm at
-    /// seventy-five percent (or three minutes left).
-    private static func preparationAndWarmGatesStayAtFortyAndSeventyFive() {
+    /// Early ranking and late file I/O are independent.
+    private static func preparationAndMediaWindows() {
         expect(NextEpisodePreloadPolicy.halfwayFraction == 0.4, "preparation starts at forty percent")
-        expect(NextEpisodePreloadPolicy.transportWarmFraction == 0.75, "the transport warm starts at seventy-five percent")
         var early = NextEpisodePreloadPolicy()
         expect(early.evaluate(target: target(), position: 3_999, duration: 10_000, now: 0) == nil,
                "nothing is prepared just before forty percent")
+        var short = NextEpisodePreloadPolicy()
+        expect(short.evaluate(target: target(), position: 120, duration: 480, now: 0) != nil,
+               "an eight-minute episode can start preparing with six minutes to go")
         var atGate = NextEpisodePreloadPolicy()
         expect(atGate.evaluate(target: target(), position: 4_000, duration: 10_000, now: 0)?.kind == .regular,
                "preparation starts at forty percent")
     }
 
     private static func transportWarmEligibilityBoundaries() {
-        expect(
-            !NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 749, duration: 1_000
-            ),
-            "transport warm waits below the seventy-five percent boundary"
-        )
-        expect(
-            NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 750, duration: 1_000
-            ),
-            "transport warm starts at the seventy-five percent boundary"
-        )
-        expect(
-            !NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 419.999, duration: 600
-            ),
-            "transport warm waits just outside the one-hundred-eighty-second window"
-        )
-        expect(
-            NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 420, duration: 600
-            ),
-            "transport warm starts at exactly one hundred eighty seconds remaining"
-        )
-        expect(
-            NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 0, duration: 180
-            ),
-            "short episodes warm immediately because their whole runtime is within the warm window"
-        )
-        expect(
-            !NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 239.999, duration: 0
-            ),
-            "durationless playback waits just below the bounded warm threshold"
-        )
-        expect(
-            NextEpisodePreloadPolicy.isTransportWarmEligible(
-                position: 240, duration: 0
-            ),
-            "durationless playback warms at the bounded fallback threshold"
-        )
+        for (position, duration, allowed) in [
+            (7_500.0, 10_000.0, false), (639.999, 1_000, false), (640, 1_000, true),
+            (240, 600, true), (0, 180, false), (1, 180, true),
+            (301, 0, false), (1_000, 1_000, false), (1_001, 1_000, false)
+        ] {
+            expect(NextEpisodePreloadPolicy.isTransportWarmEligible(position: position, duration: duration) == allowed,
+                   "only playing within the final six minutes at \(position)/\(duration)")
+        }
         let invalidPairs: [(position: Double, duration: Double)] = [
             (-0.001, 1_000),
             (100, -0.001),

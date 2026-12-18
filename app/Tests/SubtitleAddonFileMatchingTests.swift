@@ -52,6 +52,17 @@ private final class SubtitleFixture: URLProtocol, @unchecked Sendable {
             body = "{invalid-json"
         } else if host == "127.0.0.24" {
             body = #"{"error":"fixture-unavailable"}"#
+        } else if host == "127.0.0.25" {
+            body = #"""
+            {"subtitles":[
+              {"url":"signs.srt","lang":"en","subtitleFileName":"Signs.srt","forced":true},
+              {"url":"dialogue.srt","lang":"fr","subtitleFileName":"Full","forced":false},
+              {"url":"bad.srt","lang":"en","subtitleFileName":"Text","forced":"true"},
+              {"url":"number.srt","lang":"en","subtitleFileName":"Number","forced":1},
+              {"url":"implicit.srt","lang":"en","subtitleFileName":"English_FORCED","forced":false},
+              {"url":"unlabelled.srt","lang":"en","forced":true}
+            ]}
+            """#
         } else if host == "127.0.0.16" {
             body = #"{"subtitles":[{"url":"../captions/en.srt"},{"url":"//127.0.0.99/foreign.srt"},{"url":"file:///private/invalid.srt"},{"url":"bad.srt#fragment"}]}"#
         } else if host == "127.0.0.20" {
@@ -114,6 +125,13 @@ private final class SubtitleFixture: URLProtocol, @unchecked Sendable {
         precondition(SubtitleRequestMetadata(filename: "é 日.mkv").resourcePath(type: "movie", videoID: "id/with?query#fragment")
                      == "subtitles/movie/id%2Fwith%3Fquery%23fragment/filename=%C3%A9%20%E6%97%A5.mkv.json")
         let fixtures = AddonURLGuard.TestURLProtocolClasses([SubtitleFixture.self])
+        let roles = await SubtitleAddonService.fetch(
+            sources: [.init(baseUrl: "https://127.0.0.25", name: "Fixture")],
+            type: "movie", videoId: "tt123", testURLProtocolClasses: fixtures)
+        precondition(roles.map(\.forced) == [true, false, false, false, false, true],
+                     "Only an explicit Boolean forced flag marks a row")
+        precondition(roles.first?.displayTitle == "Fixture · Signs.srt" && roles.last?.displayTitle == "Fixture",
+                     "Preserve all manual options and their original labels")
         let sources = [SubtitleAddonSource(baseUrl: "https://127.0.0.1/", name: "Test Add-on")]
         let exact = await SubtitleAddonService.fetch(sources: sources, type: "series", videoId: "tt123:1:9",
                                                      metadata: metadata, testURLProtocolClasses: fixtures)

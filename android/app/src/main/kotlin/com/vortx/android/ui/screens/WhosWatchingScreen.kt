@@ -2,6 +2,7 @@ package com.vortx.android.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -109,8 +110,6 @@ internal fun WhosWatchingScreen(
     var pinTarget by remember { mutableStateOf<PickerPinRequest?>(null) }
     var editorRequest by remember { mutableStateOf<PickerEditorRequest?>(null) }
     var pickerError by remember { mutableStateOf<String?>(null) }
-    var rosterRevision by remember { mutableStateOf(0) }
-    @Suppress("UNUSED_VARIABLE") val rosterRedraw = rosterRevision
 
     fun requestPin(profile: UserProfile, purpose: PickerPinPurpose): PickerPinRequest =
         ContinueWatchingOwnerGate.serialized { revision ->
@@ -201,7 +200,7 @@ internal fun WhosWatchingScreen(
             store = store,
             original = editing.profile,
             isNew = editing.isNew,
-            onDone = { editorRequest = null; rosterRevision++ },
+            onDone = { editorRequest = null },
             onCancel = { editorRequest = null },
             modifier = modifier,
         )
@@ -313,7 +312,7 @@ internal fun WhosWatchingScreen(
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black.copy(alpha = 0.58f))
+                        .background(VortXTheme.colors.control)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
@@ -407,7 +406,7 @@ private fun ProfilePickerActionTile(
             modifier = Modifier
                 .size(sideDp.dp)
                 .clip(shape)
-                .background(Color.White.copy(alpha = 0.14f)),
+                .background(VortXTheme.colors.control),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -457,8 +456,8 @@ private fun ProfileChoice(
         ) {
             Text(profile.avatar, style = VortXTheme.type.hero)
             when {
-                profile.hasPin -> PickerBadge(VortXIcons.lock, "Locked", colors.surface1, colors.textSecondary)
-                isActive -> PickerBadge(VortXIcons.checkmarkCircle, "Active profile", Color.Black.copy(alpha = 0.72f), colors.accentBright)
+                profile.hasPin -> PickerBadge(VortXIcons.lock, "Locked", colors.control, colors.textSecondary)
+                isActive -> PickerBadge(VortXIcons.checkmarkCircle, "Active profile", colors.control, colors.accentBright)
             }
         }
         Text(
@@ -474,7 +473,7 @@ private fun ProfileChoice(
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(colors.accentSoft)
+                    .background(colors.control)
                     .padding(horizontal = 8.dp, vertical = 2.dp),
             ) {
                 Text("Kids", style = VortXTheme.type.eyebrow.copy(color = colors.accentBright))
@@ -519,7 +518,7 @@ private fun PinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> 
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(20.dp))
-                .background(colors.surface1)
+                .background(colors.control)
                 .clickable(onClick = {}) // consume panel taps so they cannot bubble to the outside cancel scrim
                 .padding(VortXTheme.spacing.xl),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -568,20 +567,16 @@ private fun GateButton(
     modifier: Modifier = Modifier,
 ) {
     val colors = VortXTheme.colors
-    val container = when {
-        !enabled -> colors.surface2
-        prominent -> colors.accent
-        else -> colors.surface3
-    }
     val labelColor = when {
         !enabled -> colors.textTertiary
-        prominent -> colors.onAccent
+        prominent -> colors.accentBright
         else -> colors.textPrimary
     }
     Box(
         modifier = modifier
             .clip(CircleShape)
-            .background(container)
+            .background(colors.control)
+            .then(if (enabled && prominent) Modifier.border(1.dp, colors.accentBright, CircleShape) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(vertical = VortXTheme.spacing.sm, horizontal = VortXTheme.spacing.lg),
         contentAlignment = Alignment.Center,

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -28,7 +27,7 @@ import com.vortx.android.metadata.ArtworkPreferences
 import com.vortx.android.ui.components.DefaultPosterArt
 import com.vortx.android.ui.components.PosterCard
 import com.vortx.android.ui.prefs.PosterStylePreferences
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 
 /**
@@ -68,7 +67,7 @@ fun PosterStyleScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             androidx.compose.foundation.layout.Box(
                 modifier = Modifier.clickable(onClick = onBack),
             ) {
-                Icon(VortXIcons.back, contentDescription = "Back", tint = colors.textPrimary)
+                NavigationBackIcon(contentDescription = "Back", tint = colors.textPrimary)
             }
             Text("Poster Style", style = VortXTheme.type.screenTitle)
         }

@@ -60,11 +60,7 @@ struct RandomPickPreviewCard: View {
             .padding(Theme.Space.lg)
             .frame(maxWidth: 620, alignment: .leading)
         }
-        #if os(iOS) || os(macOS)
         .vortxDialogSurface()
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        #endif
     }
 }
 

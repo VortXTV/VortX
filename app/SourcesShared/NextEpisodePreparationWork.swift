@@ -227,6 +227,12 @@ enum PreloadProviderRotation {
 
 /// Shared source and phase budgets for tvOS and iOS/macOS next-episode preparation.
 enum NextEpisodePreparationBudget {
+    /// Source discovery can run earlier. Video bytes need a known end time
+    /// and an active predecessor in the last six minutes.
+    static func inVideoWindow(position: Double, duration: Double) -> Bool {
+        duration.isFinite && position > 0 && position < duration && duration - position <= 6 * 60
+    }
+
     /// Background preparation's window for the remembered add-on, inside its attempt deadline.
     static let wantedAddonFetchBudget: TimeInterval = 40
     static let attemptTimeout = wantedAddonFetchBudget + wantedAddonResolutionReserve

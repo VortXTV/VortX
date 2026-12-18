@@ -60,7 +60,14 @@ enum ContextEngine { case libmpv }
 struct Deadline { var isPaused = true }
 struct Recovery { var freshLinkInFlight = false }
 // @source:handoffPolicy
+@MainActor final class RecentPlayback {
+    enum Event { case load }
+    static let shared = RecentPlayback()
+    var screens: [UUID] = []
+    func record(_ event: Event, screen: UUID) { screens.append(screen) }
+}
 @MainActor class Fixture {
+    let screen = UUID()
     let coordinator = Coordinator()
     let url = URL(string: "https://example.invalid/active.mkv")!
     var curURL: URL?, curHeaders: [String:String]? = ["Synthetic": "header"]
@@ -133,11 +140,13 @@ struct Recovery { var freshLinkInFlight = false }
     func startLoadTimeout() { watchdogs += 1 }
 }
 @MainActor final class MacFixture: Fixture {
+    var playbackGateToken: UUID { screen }
 // @source:macHandoff
 // @source:macMount
     func begin() { switchAVPlayerToAether() }
 }
 @MainActor final class TVFixture: Fixture {
+    var progressUploadHoldToken: UUID { screen }
 // @source:tvHandoff
 // @source:tvMount
     func begin() { switchAVPlayerToAether() }
@@ -148,8 +157,10 @@ struct Recovery { var freshLinkInFlight = false }
         precondition(result,message); checks += 1; print("PASS \(message)")
     }
     static func exercise(_ fixture: Fixture, begin: () -> Void, invalidation: Int?) async {
+        RecentPlayback.shared.screens = []
         let owner = fixture.outgoing.activeLoadToken!
         begin(); await fixture.outgoing.gate.awaitStart()
+        check(RecentPlayback.shared.screens.isEmpty, "no load while the outgoing engine is retiring")
         check(fixture.mounts == 0 && fixture.avToMPVHandoff != nil && fixture.outgoing.stops == 1,
               "outgoing producer is retired once and black barrier precedes any Aether mount")
         if let invalidation {
@@ -169,6 +180,8 @@ struct Recovery { var freshLinkInFlight = false }
         }
         fixture.outgoing.gate.finish(invalidation == 7 ? false : true)
         await fixture.avToMPVHandoffTask?.value
+        check(RecentPlayback.shared.screens == (invalidation == nil ? [fixture.screen] : []),
+              "only an accepted handoff records one load for the current screen")
         if let invalidation {
             check(fixture.mounts == 0 && fixture.watchdogs == 0, "failed/stale handoff cannot mount or arm successor work")
             if invalidation >= 8 {

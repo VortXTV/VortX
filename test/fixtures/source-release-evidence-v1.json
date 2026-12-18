@@ -1,0 +1,982 @@
+{
+  "schemaVersion": 1,
+  "conventions": {
+    "input": "One add-on, two direct streams in one group. Set only name (Android title) to text. Give each row a distinct HTTPS MP4 link on media.invalid ending in its id. Keep each id and object with its text when reversing.",
+    "preferences": "Start with neutral filters, ranking on, no pin, no continuity, no cache overrides and no language preference. Use the normal title source list, with no title-match restriction.",
+    "filter": "all keeps neutral settings. known sets hideUnknownResolution. min1080 sets minResolution to 1080 and retains unknown quality. hdrOnly selects HDR, including Dolby Vision.",
+    "quality": "Read the displayed quality label, including Other for unknown. Compare the resolution step separately from the quality-picker group.",
+    "tier": "Map 2160 to 4, 1440 and 1080 to 3, 720 to 2, 576, 540 and 480 to 1, and unknown to 0.",
+    "source": "Read the first displayed Remux, BluRay or WEB tag, otherwise the empty string. HDTV has no class tag. The dv and hevc fields check the DV and HEVC display tags.",
+    "eligibility": "eligible is the set of stream ids retained after filtering. Labels are checked on both raw rows, including any filtered row.",
+    "order": "order and best use input [a,b]. reverseOrder and reverseBest use [b,a]. A tied pair keeps input order. Compare ids, including when both labels are identical.",
+    "browser": "In a browser with navigator available, webBest and webReverseBest override only the automatic pick. Prefer a ready peer when one exists, otherwise retain the best eligible option."
+  },
+  "cases": [
+    {
+      "id": "height.bare-disc", "filter": "all",
+      "a": {"text": "1080 BluRay", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "720p BluRay", "quality": "720p", "tier": 2, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.bare-periods", "filter": "all",
+      "a": {"text": "Film.2026.1440.WEB-DL", "quality": "1440p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "Film.2026.1080p.WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.bare-bracketed", "filter": "all",
+      "a": {"text": "[720] HDTV", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "[480p] HDTV", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.bare-underscore", "filter": "all",
+      "a": {"text": "Film_576_x264", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Film_540p_x264", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.bare-uhd", "filter": "all",
+      "a": {"text": "Film [2160] H264", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Film 1440p H264", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.bare-half-hd", "filter": "all",
+      "a": {"text": "Release 540", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Release 576p", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.bare-sd", "filter": "all",
+      "a": {"text": "Edition.480.H264", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Edition.H264", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.uppercase", "filter": "all",
+      "a": {"text": "1080P.WEBRip", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720P.WEBRip", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.same-tier", "filter": "all",
+      "a": {"text": "540p BluRay", "quality": "540p", "tier": 1, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "576p BluRay", "quality": "576p", "tier": 1, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.same-tier-hd", "filter": "all",
+      "a": {"text": "1080p HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p HDTV", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.bounded-prefix", "filter": "known",
+      "a": {"text": "x1080p SDR", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p SDR", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.bounded-suffix", "filter": "all",
+      "a": {"text": "720pPlus", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "540p", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.long-number", "filter": "known",
+      "a": {"text": "Release 12160p", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Edition 480p", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.alphanumeric", "filter": "all",
+      "a": {"text": "S02160E03 720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "S02E03 1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.repeated", "filter": "all",
+      "a": {"text": "720p.720p.720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.unknown-filter", "filter": "min1080",
+      "a": {"text": "Feature.H264", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Feature.720p.H264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.unknown-hidden", "filter": "known",
+      "a": {"text": "Unlabelled.WEB-DL", "quality": "Other", "tier": 0, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "480p HDTV", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "height.minimum-exact", "filter": "min1080",
+      "a": {"text": "1080 WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720p Remux", "quality": "720p", "tier": 2, "source": "Remux", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.minimum-both", "filter": "min1080",
+      "a": {"text": "1440p SDR", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "height.minimum-unknown", "filter": "min1080",
+      "a": {"text": "Unknown Edition", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.uhd", "filter": "all",
+      "a": {"text": "Film.3840x2160.BluRay", "quality": "4K", "tier": 4, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "Film.1440p.BluRay", "quality": "1440p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.qhd", "filter": "all",
+      "a": {"text": "2560x1440 H264", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p H264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.full-hd", "filter": "min1080",
+      "a": {"text": "1920x1080 WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720p WEB-DL", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.hd", "filter": "known",
+      "a": {"text": "1280x720.WEBRip", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p.WEBRip", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.pal", "filter": "all",
+      "a": {"text": "1024x576", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "540p", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.half-hd", "filter": "all",
+      "a": {"text": "960x540", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.sd", "filter": "known",
+      "a": {"text": "854x480", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Original", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.capital-x", "filter": "all",
+      "a": {"text": "1920X1080P Blu-Ray", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "1440p Blu-Ray", "quality": "1440p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.times-sign", "filter": "all",
+      "a": {"text": "2560×1440 WEB", "quality": "1440p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.spaced", "filter": "all",
+      "a": {"text": "1920 x 1080 SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p SDR", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.spaced-times", "filter": "all",
+      "a": {"text": "720 × 576 PAL", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p NTSC", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.p-suffix", "filter": "all",
+      "a": {"text": "3840x2160p HEVC", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "1080p x265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.height-not-width", "filter": "all",
+      "a": {"text": "2160x1080", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.width-720", "filter": "all",
+      "a": {"text": "720x480", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "576p", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.large-width", "filter": "all",
+      "a": {"text": "10240x2160 SDR", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p SDR", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "dimension.in-word", "filter": "known",
+      "a": {"text": "PartA1920x1080", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "576p H264", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.trailing-word", "filter": "all",
+      "a": {"text": "1280x720wide", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p H264", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.mixed-count", "filter": "all",
+      "a": {"text": "1280x720 2160 seeders", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1920x1080", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "dimension.eq-explicit", "filter": "all",
+      "a": {"text": "3840x2160", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "2160p", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.uhd-encode", "filter": "all",
+      "a": {"text": "UHD.1080p.BluRay", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "1440p.BluRay", "quality": "1440p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.4k-encode", "filter": "all",
+      "a": {"text": "4K 720p WEB-DL", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.reversed", "filter": "all",
+      "a": {"text": "576p.Source.UHD", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.uhd-bare", "filter": "all",
+      "a": {"text": "UHD 1080 SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p SDR", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.4k-qhd", "filter": "all",
+      "a": {"text": "4K.2560x1440.x264", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "2160p.x264", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.hd-dimension", "filter": "all",
+      "a": {"text": "UHD 1920×1080", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.width-not-height", "filter": "all",
+      "a": {"text": "4K.720x480", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "540p", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.uhd-alone", "filter": "all",
+      "a": {"text": "Film.UHD.WEB-DL", "quality": "4K", "tier": 4, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1440p.WEB-DL", "quality": "1440p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "marketing.4k-alone", "filter": "all",
+      "a": {"text": "Feature 4k Blu-ray", "quality": "4K", "tier": 4, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "Feature 1080p Blu-ray", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "marketing.4k-boundary", "filter": "known",
+      "a": {"text": "Block4K", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "SD 480p", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.uhd-boundary", "filter": "all",
+      "a": {"text": "UHDTV", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p HDTV", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.count-only", "filter": "all",
+      "a": {"text": "UHD 1080 seeds", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "marketing.explicit-equals", "filter": "all",
+      "a": {"text": "UHD 1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "marketing.4k-capital", "filter": "all",
+      "a": {"text": "[4K] 540P", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "[720P]", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.seeds", "filter": "all",
+      "a": {"text": "720p 2160 seeds", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.seeders", "filter": "all",
+      "a": {"text": "720p 2160 seeders", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.prefixed", "filter": "min1080",
+      "a": {"text": "720p Seeders: 2160", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.compact", "filter": "all",
+      "a": {"text": "480p Seeds:1440", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "540p", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.icon", "filter": "all",
+      "a": {"text": "1080p 👤 2160", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.icon-variation", "filter": "all",
+      "a": {"text": "576p 👤️: 1080", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.wrapped-icon", "filter": "all",
+      "a": {"text": "720p 👤\n2160", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.wrapped-label", "filter": "all",
+      "a": {"text": "720p Seeders:\n2160", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.suffix-pair", "filter": "all",
+      "a": {"text": "720p 2160 seeders 7 peers", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.suffix-peers", "filter": "all",
+      "a": {"text": "720p 7 seeders 2160 peers", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.suffix-leechers", "filter": "all",
+      "a": {"text": "540p 1080 leechers", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "576p", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.peer-label", "filter": "all",
+      "a": {"text": "720p Peers: 2160", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.leech-label", "filter": "all",
+      "a": {"text": "480p Leechers 720", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "540p", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.fields-with-bare", "filter": "all",
+      "a": {"text": "1080 Seeds 2160 | Peers 7", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.fields-peer-height", "filter": "all",
+      "a": {"text": "720p Seeds 42 | Peers 2160", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.fields-with-slash", "filter": "all",
+      "a": {"text": "720p Seeders 2160 / Leechers 9", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.near-number", "filter": "all",
+      "a": {"text": "720p 👤 12160", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.missing-height", "filter": "known",
+      "a": {"text": "Seeders: 1080", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.size-space", "filter": "all",
+      "a": {"text": "720p 2160 MB", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p 2160 MB", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.size-decimal", "filter": "all",
+      "a": {"text": "720p 1440.5 MiB", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p 1440.5 MiB", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.wrapped-size", "filter": "all",
+      "a": {"text": "720p 2160\nMB", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.size-only", "filter": "known",
+      "a": {"text": "2160 MB", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "count.size-same-quality", "filter": "all",
+      "a": {"text": "720p 2160 MiB", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p 2160 MB", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "count.mixed-labels", "filter": "min1080",
+      "a": {"text": "1080 2160 seeders", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "noise.template-height", "filter": "all",
+      "a": {"text": "720p {2160p}", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.template-number", "filter": "all",
+      "a": {"text": "576p {1080}", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.template-marketing", "filter": "known",
+      "a": {"text": "{4K} Edition", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "480p", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.template-uhd", "filter": "all",
+      "a": {"text": "UHD {720p}", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "noise.nested", "filter": "all",
+      "a": {"text": "{if({2160p})} 720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.template-class", "filter": "all",
+      "a": {"text": "1080p {Remux} WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p BluRay", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.template-range", "filter": "hdrOnly",
+      "a": {"text": "720p {DV}", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p HDR10", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.template-codec", "filter": "all",
+      "a": {"text": "1080p {x265}", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p H264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "noise.template-title", "filter": "all",
+      "a": {"text": "{WEB-DL} 1080p HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEBRip", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.count-and-template", "filter": "all",
+      "a": {"text": "480p 1080 seeds {2160p}", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "noise.file-extension", "filter": "all",
+      "a": {"text": "Film.1080p.H264.mp4", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Film.720p.H264.mp4", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "noise.file-with-seven", "filter": "all",
+      "a": {"text": "Series.S01E07.1920x1080.WEB-DL.mp4", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "Series.S01E07.720p.WEB-DL.mp4", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-title", "filter": "all",
+      "a": {"text": "The Web 2024 1080p HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.web-title-rip", "filter": "all",
+      "a": {"text": "The Web HDTV 720p", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p WEBRip", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.web-title-dotted", "filter": "all",
+      "a": {"text": "The.Web.2026.1080p.HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p H264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.web-after", "filter": "all",
+      "a": {"text": "4K HDTV Web", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "2160p WEBRip", "quality": "4K", "tier": 4, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.webster", "filter": "all",
+      "a": {"text": "Webster 2024 720p HDTV x264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p WEB-DL x264", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.embedded-web", "filter": "all",
+      "a": {"text": "Cobweb.1080p.HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p H264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.web-context", "filter": "all",
+      "a": {"text": "Film.2024.1080p.AMZN.WEB", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEBRip", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-context-suffix", "filter": "all",
+      "a": {"text": "Film.720p.AMZN.WEB.x264", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720p HDTV x264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-bare", "filter": "all",
+      "a": {"text": "1080p WEB", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p HDTV", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-dl", "filter": "all",
+      "a": {"text": "720p WEB-DL", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720p WEBRip", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-dotted", "filter": "all",
+      "a": {"text": "1080p WEB.DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB.Rip", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-underscore", "filter": "all",
+      "a": {"text": "576p WEB_DL", "quality": "576p", "tier": 1, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "576p web-rip", "quality": "576p", "tier": 1, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-spaced", "filter": "all",
+      "a": {"text": "1440p Web DL", "quality": "1440p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1440p Web Rip", "quality": "1440p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.web-rip-over-air", "filter": "all",
+      "a": {"text": "480p webrip", "quality": "480p", "tier": 1, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "480p HDTV", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.webhd", "filter": "all",
+      "a": {"text": "1080p WEBHD", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720p WEBHD", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.webcap", "filter": "all",
+      "a": {"text": "720p WEBCap", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEBCap", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.disc-over-web", "filter": "all",
+      "a": {"text": "1080p BluRay", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.disc-after-web", "filter": "all",
+      "a": {"text": "1080p WEB-DL Blu-Ray", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.disc-before-web", "filter": "all",
+      "a": {"text": "720p BluRay WEBRip", "quality": "720p", "tier": 2, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "720p WEB-DL", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.remux-over-disc", "filter": "all",
+      "a": {"text": "2160p BluRay Remux", "quality": "4K", "tier": 4, "source": "Remux", "dv": false, "hevc": false},
+      "b": {"text": "2160p BluRay", "quality": "4K", "tier": 4, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.remux-first", "filter": "all",
+      "a": {"text": "720p REMUX Blu-Ray", "quality": "720p", "tier": 2, "source": "Remux", "dv": false, "hevc": false},
+      "b": {"text": "720p BluRay", "quality": "720p", "tier": 2, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.remux-over-web", "filter": "all",
+      "a": {"text": "1080p WEB-DL REMUX", "quality": "1080p", "tier": 3, "source": "Remux", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.conflicting", "filter": "all",
+      "a": {"text": "1440p WEBRip BluRay REMUX", "quality": "1440p", "tier": 3, "source": "Remux", "dv": false, "hevc": false},
+      "b": {"text": "1440p WEBRip BluRay", "quality": "1440p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "class.same-disc", "filter": "all",
+      "a": {"text": "1080p Blu-Ray", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "1080p BluRay", "quality": "1080p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "class.resolution-over-class", "filter": "all",
+      "a": {"text": "720p REMUX", "quality": "720p", "tier": 2, "source": "Remux", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "class.quality-before-weight", "filter": "all",
+      "a": {"text": "UHD BluRay 1080p Remux", "quality": "1080p", "tier": 3, "source": "Remux", "dv": false, "hevc": false},
+      "b": {"text": "2160p WEB-DL", "quality": "4K", "tier": 4, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "range.dv", "filter": "all",
+      "a": {"text": "1080p DV", "quality": "1080p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dv-only", "filter": "hdrOnly",
+      "a": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p DV", "quality": "720p", "tier": 2, "source": "", "dv": true, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "range.dovi", "filter": "all",
+      "a": {"text": "720p DoVi", "quality": "720p", "tier": 2, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "720p SDR", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.spaced", "filter": "hdrOnly",
+      "a": {"text": "1080p Dolby Vision", "quality": "1080p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dotted", "filter": "hdrOnly",
+      "a": {"text": "720p Dolby.Vision", "quality": "720p", "tier": 2, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.joined", "filter": "all",
+      "a": {"text": "1440p DolbyVision", "quality": "1440p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dv-p8", "filter": "hdrOnly",
+      "a": {"text": "2160p DV.P8 WEB-DL", "quality": "4K", "tier": 4, "source": "WEB", "dv": true, "hevc": false},
+      "b": {"text": "1080p HDR10 WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dvhdr", "filter": "all",
+      "a": {"text": "1080p DVHDR", "quality": "1080p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "720p HDR", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dv-plus-hdr", "filter": "all",
+      "a": {"text": "1080p DV HDR10+", "quality": "1080p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.hdr", "filter": "hdrOnly",
+      "a": {"text": "576p HDR", "quality": "576p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p SDR", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.hdr10", "filter": "all",
+      "a": {"text": "1080p HDR10", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p SDR", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.plus", "filter": "hdrOnly",
+      "a": {"text": "720p HDR10+", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p SDR", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dvb", "filter": "hdrOnly",
+      "a": {"text": "1080p DVB", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p HDR10", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "range.dvd", "filter": "hdrOnly",
+      "a": {"text": "1080p DVD", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p DolbyVision", "quality": "720p", "tier": 2, "source": "", "dv": true, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "range.profile-alone", "filter": "all",
+      "a": {"text": "1080p P5", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "range.fel", "filter": "all",
+      "a": {"text": "2160p P7 FEL", "quality": "4K", "tier": 4, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.rpu", "filter": "all",
+      "a": {"text": "1440p BL+RPU", "quality": "1440p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "range.dv-alias", "filter": "all",
+      "a": {"text": "720p DOVI", "quality": "720p", "tier": 2, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "720p Dolby Vision", "quality": "720p", "tier": 2, "source": "", "dv": true, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "range.hdr-tie", "filter": "all",
+      "a": {"text": "720p HDR10", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p HDR10", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "codec.x265", "filter": "all",
+      "a": {"text": "2160p x265", "quality": "4K", "tier": 4, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "1080p x264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.x265-reversed", "filter": "all",
+      "a": {"text": "720p H.264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p X265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b", "webBest": "a", "webReverseBest": "a"
+    },
+    {
+      "id": "codec.h265", "filter": "all",
+      "a": {"text": "1440p H265", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "1080p AVC", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.dotted", "filter": "all",
+      "a": {"text": "1080p H.265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "720p H.264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.hevc", "filter": "all",
+      "a": {"text": "1080p HEVC", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "720p x264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.fallback", "filter": "all",
+      "a": {"text": "1080p x265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "720p HEVC", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": true},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "codec.filtered-ready", "filter": "min1080",
+      "a": {"text": "1080p x265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "720p x264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a"], "order": ["a"], "reverseOrder": ["a"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "codec.filtered-hevc", "filter": "min1080",
+      "a": {"text": "720p HEVC", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "1080p H.264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["b"], "order": ["b"], "reverseOrder": ["b"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "codec.equal", "filter": "all",
+      "a": {"text": "1080p x265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "1080p x264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.equal-reversed", "filter": "all",
+      "a": {"text": "720p AAC H.264", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p AAC H.265", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": true},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b", "webBest": "a", "webReverseBest": "a"
+    },
+    {
+      "id": "codec.equal-hevc", "filter": "all",
+      "a": {"text": "1080p HEVC", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "1080p x265", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": true},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "codec.hdr-hevc", "filter": "all",
+      "a": {"text": "2160p DV x265", "quality": "4K", "tier": 4, "source": "", "dv": true, "hevc": true},
+      "b": {"text": "1080p SDR H264", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.unknown", "filter": "all",
+      "a": {"text": "Original HEVC", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": true},
+      "b": {"text": "480p H264", "quality": "480p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["b", "a"], "reverseOrder": ["b", "a"], "best": "b", "reverseBest": "b"
+    },
+    {
+      "id": "codec.same-source", "filter": "all",
+      "a": {"text": "1080p WEB-DL x265", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": true},
+      "b": {"text": "720p WEB-DL AVC", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.container", "filter": "all",
+      "a": {"text": "1440p.WEB-DL.H264.mkv", "quality": "1440p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p.WEB-DL.H264.mp4", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "codec.container-fallback", "filter": "all",
+      "a": {"text": "1440p.BluRay.H264.mkv", "quality": "1440p", "tier": 3, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "1080p.WEB-DL.x265", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": true},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a"
+    },
+    {
+      "id": "codec.surround", "filter": "all",
+      "a": {"text": "1080p AC3", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "720p AAC", "quality": "720p", "tier": 2, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["a", "b"], "best": "a", "reverseBest": "a", "webBest": "b", "webReverseBest": "b"
+    },
+    {
+      "id": "tie.identical", "filter": "all",
+      "a": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "1080p WEB-DL", "quality": "1080p", "tier": 3, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.unlabelled", "filter": "all",
+      "a": {"text": "Cut A", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "Cut B", "quality": "Other", "tier": 0, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.quality", "filter": "all",
+      "a": {"text": "1440", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1440p", "quality": "1440p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.dimension", "filter": "all",
+      "a": {"text": "960x540", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "540p", "quality": "540p", "tier": 1, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.marketing", "filter": "all",
+      "a": {"text": "4K BluRay", "quality": "4K", "tier": 4, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "UHD BluRay", "quality": "4K", "tier": 4, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.web-dl", "filter": "all",
+      "a": {"text": "720p WEB.DL", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "b": {"text": "720p WEB_DL", "quality": "720p", "tier": 2, "source": "WEB", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.disc", "filter": "all",
+      "a": {"text": "576p BLURAY", "quality": "576p", "tier": 1, "source": "BluRay", "dv": false, "hevc": false},
+      "b": {"text": "576p Blu-Ray", "quality": "576p", "tier": 1, "source": "BluRay", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.count", "filter": "all",
+      "a": {"text": "1080p 2160 seeds", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.hdr-only", "filter": "hdrOnly",
+      "a": {"text": "1080p DV", "quality": "1080p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "b": {"text": "1080p DV", "quality": "1080p", "tier": 3, "source": "", "dv": true, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    },
+    {
+      "id": "tie.lower-bound", "filter": "min1080",
+      "a": {"text": "1080p", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "b": {"text": "1920x1080", "quality": "1080p", "tier": 3, "source": "", "dv": false, "hevc": false},
+      "eligible": ["a", "b"], "order": ["a", "b"], "reverseOrder": ["b", "a"], "best": "a", "reverseBest": "b"
+    }
+  ]
+}

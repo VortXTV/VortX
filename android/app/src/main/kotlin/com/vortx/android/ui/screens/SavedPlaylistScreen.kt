@@ -13,10 +13,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -54,7 +52,8 @@ import com.vortx.android.playlists.SavedPlaylistStatus
 import com.vortx.android.playlists.SavedPlaylistStore
 import com.vortx.android.playlists.SavedPlaylistSummary
 import com.vortx.android.playlists.SavedPlaylistWriteResult
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.GlassButton
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -195,7 +194,7 @@ internal fun SavedPlaylistScreen(
                 navigationIcon = {
                     IconButton(onClick = {
                         if (selectedHandle != null || selectedDraftHandle != null) backFromDetail() else onBack()
-                    }) { Icon(VortXIcons.back, contentDescription = "Back") }
+                    }) { NavigationBackIcon(contentDescription = "Back") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
             )
@@ -329,7 +328,7 @@ internal fun SavedPlaylistScreen(
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {
                 Text(loadError ?: "Saved playlists are unavailable.")
-                Button(onClick = { store.requestReload() }) { Text("Try again") }
+                GlassButton(onClick = { store.requestReload() }) { Text("Try again") }
             }
             else -> Column(
                 Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge),
@@ -406,7 +405,7 @@ private fun PlaylistLibrary(
                 Text("Playlists are saved for this profile. They contain catalog titles only.")
                 OutlinedTextField(value = newName, onValueChange = onNameChange,
                     label = { Text("Playlist name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Button(onClick = onSaveQueue, enabled = queueReady && !newName.isBlank()) {
+                GlassButton(onClick = onSaveQueue, enabled = queueReady && !newName.isBlank()) {
                     Text(if (queueCount == null) "Save current queue" else "Save current queue ($queueCount titles)")
                 }
                 if (localOrder) {
@@ -477,12 +476,12 @@ private fun SupportedPlaylistDetail(
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                 ) {
-                    Button(onClick = onRename, enabled = editedName.isNotBlank() && editedName != detail.name) { Text("Save name") }
+                    GlassButton(onClick = onRename, enabled = editedName.isNotBlank() && editedName != detail.name) { Text("Save name") }
                     TextButton(onClick = onReplace, enabled = queueReady && !localOrder) { Text("Replace from queue") }
                     TextButton(onClick = onDelete) { Text("Delete") }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                    Button(onClick = onImport, enabled = queueReady) { Text("Add all to queue") }
+                    GlassButton(onClick = onImport, enabled = queueReady) { Text("Add all to queue") }
                     TextButton(onClick = onOpenQueue, enabled = queueReady) { Text("Open queue") }
                 }
                 Text("Open the queue to shuffle, repeat or choose Play. Adding titles does not start playback.",

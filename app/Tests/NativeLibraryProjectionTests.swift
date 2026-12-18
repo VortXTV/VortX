@@ -429,6 +429,23 @@ private final class BaselineProjection {
         check(index.item(for: "same") == first && index.item(for: "missing") == nil,
               "membership keeps first eligible literal-id row and all opaque values")
         check(VortxLibraryMembership().item(for: "same") == nil, "empty/retired membership has no rows")
+        func unit(_ type: String, _ video: String, _ offset: Int64) -> VortxJSON {
+            .object(["type": .string(type), "metaId": .string("same"), "videoId": .string(video),
+                     "offsetMs": .integer(offset), "durationMs": .integer(120_000)])
+        }
+        let positions = VortxLibraryMembership([watchedOnly], playback: .object([
+            "continueWatching": .array([unit("movie", "film", 10_000), unit("series", "first", 30_000),
+                                         unit("series", "second", 60_000), unit("anime", "finished", 100)]),
+            "resumeById": .object(["finished": .null])
+        ]))
+        check(positions.item(for: "same") == nil, "progress on an unsaved title never grants saved membership")
+        check(positions.episodePosition(id: "same", type: "series")?.videoId == "first"
+              && positions.episodePosition(id: "same", type: "series")?.progress == 0.25,
+              "first active unit wins within the requested title and type")
+        check(positions.episodePosition(id: "same", type: "anime") == nil
+              && positions.episodePosition(id: "other", type: "series") == nil
+              && VortxLibraryMembership().episodePosition(id: "same", type: "series") == nil,
+              "explicitly finished, unrelated and retired entries return no resume")
         print("PASS filtered Library/resource metadata: current publish ticket, full membership, first-wins/opaque fields and acknowledged replacement")
         let recorder = PublicationRecorder()
         let receiptProjection = CurrentProjection(playback: playback, recorder: recorder)

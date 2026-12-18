@@ -52,7 +52,7 @@ enum GlassTierTests {
                 check(tier(glass: "on", rt: true, hardware, liquidOS: liquidOS) == .solid, "Reduce Transparency beats Glass On on \(hardware)")
                 check(tier(ic: true, hardware, liquidOS: liquidOS) == .solid, "Increase Contrast is Solid on \(hardware)")
                 check(tier(glass: "on", ic: true, hardware, liquidOS: liquidOS) == .solid, "Increase Contrast beats Glass On on \(hardware)")
-                check(tier(reduced: true, hardware, liquidOS: liquidOS) == .solid, "reduced Auto is Solid on \(hardware)")
+                check(tier(reduced: true, hardware, liquidOS: liquidOS) == .tint, "reduced Auto keeps lightweight tint on \(hardware)")
             }
         }
         check(tier(.liquidCapable) == .liquid, "Auto on capable hardware with OS 26 is Liquid")
@@ -86,7 +86,10 @@ enum GlassTierTests {
     private static func roleCaps() {
         check(VortXGlassGate.roleCap(.chrome) == .liquid && VortXGlassGate.roleCap(.primaryAction) == .liquid,
               "floating chrome and the primary action may reach Liquid")
-        for role in [VortXGlassRole.panel, .toast, .field, .content, .badge, .strip] {
+        for role in [VortXGlassRole.panel, .toast, .field] {
+            check(VortXGlassGate.roleCap(role) == .liquid, "\(role) can use clear Liquid Glass")
+        }
+        for role in [VortXGlassRole.content, .badge, .strip] {
             check(VortXGlassGate.roleCap(role) == .frost, "\(role) is capped at Frost")
         }
         for device in VortXGlassTier.allCases {
@@ -103,80 +106,31 @@ enum GlassTierTests {
         check(VortXGlassGate.roleCap(nil) == .frost, "an un-roled surface is capped at Frost")
     }
 
-    /// Liquid (r2 C10): the system glass is always tinted with the scrim, never below the floor for the ink
-    /// the surface carries, whatever tone or alpha the caller declared. Checked as fill-alone contrast over a
-    /// pure white backdrop with the real Apple colours.
     private static func liquidTints() {
+        check(VortXGlass.normalTint == 0.10, "all faces use 10%")
         for ink in VortXGlass.Ink.allCases {
-            for declared in [0.0, 0.28, 0.50, 0.55, 0.62] {
-                let alpha = VortXGlass.liquidTintAlpha(declared, ink: ink)
-                let ratio = contrast(ink: inkRGB(ink), over: composite([(scrimRGB, alpha)]))
-                check(ratio >= 4.5, "Liquid \(ink) ink at declared \(declared) gets \(alpha), \(String(format: "%.2f", ratio)):1 over white")
-            }
-            check(VortXGlass.liquidTintAlpha(0.95, ink: ink) == 0.95, "a heavier role alpha is kept on Liquid (\(ink))")
-        }
-        check(VortXGlass.liquidTintAlpha(0, ink: .secondary) >= 0.7813,
-              "Apple secondary ink (#BCB1A1) takes its own floor, not the 0.70 that #D4CFC1 needs")
-        for role in [nil] + VortXGlassRole.allCases.map(Optional.some) {
-            if VortXGlassGate.roleCap(role) == .liquid {
-                check(VortXGlassGate.overMedia(role), "every role that reaches Liquid is treated as over media (\(String(describing: role)))")
+            for declared in [0.0, 0.10, 0.5, 0.95] {
+                check(VortXGlass.liquidTintAlpha(declared, ink: ink) == 0.10,
+                      "ink and legacy values cannot increase the liquid tint")
             }
         }
-        check(VortXGlassGate.defaultInk(nil) == .secondary && VortXGlassGate.defaultInk(.chrome) == .secondary,
-              "a surface whose ink is unknown is held to the secondary-ink floor")
-
-        // The profile control: neutral scrim at the secondary floor; an active control adds the selection wash
-        // inside the glass and carries primary ink, which must still clear 4.5:1 under every accent.
-        let control = VortXGlass.controlLiquidTintAlpha
-        check(contrast(ink: inkRGB(.secondary), over: composite([(scrimRGB, control)])) >= 4.5,
-              "a resting control's secondary ink clears 4.5:1 on Liquid")
-        for accent in ThemeManager.accents {
-            let wash = (rgb(accent.base), VortXGlass.controlSelectedWashAlpha)
-            let ratio = contrast(ink: inkRGB(.primary), over: composite([(scrimRGB, control), wash]))
-            check(ratio >= 4.5, "an active control's primary ink clears 4.5:1 under the \(accent.id) wash (\(String(format: "%.2f", ratio)):1)")
-        }
+        check(VortXGlass.controlLiquidTintAlpha == 0.10, "controls obey the common standard")
     }
 
-    /// Tint (T1, constrained devices with Glass On): no blur sits under the fill, so a surface that can float
-    /// over media takes the scrim at no less than the r2 4.3 T1 alpha for its ink (glyph 0.62, label 0.66,
-    /// text 0.74, bar 0.76) and clears 4.5:1 over white with Apple's real inks. Surfaces on VortX's own
-    /// canvas keep the tone and alpha they declare.
     private static func tintFills() {
-        let spec: [VortXGlass.Ink: Double] = [.glyph: 0.62, .primary: 0.66, .secondary: 0.74]
         for role in [nil] + VortXGlassRole.allCases.map(Optional.some) {
-            let name = role.map(\.rawValue) ?? "un-roled"
             for ink in VortXGlass.Ink.allCases {
                 for tone in [VortXGlass.Tone.lift, .scrim] {
-                    for declared in [0.20, 0.50, 0.55, 0.62, 0.66] {
-                        let face = VortXGlass.tintFill(declared, tone: tone, role: role, ink: ink)
-                        guard VortXGlassGate.overMedia(role) else {
-                            check(face.alpha == declared && face.tone == tone, "\(name) on VortX's canvas keeps its own Tint fill")
-                            continue
-                        }
-                        let ratio = contrast(ink: inkRGB(ink), over: composite([(scrimRGB, face.alpha)]))
-                        check(face.tone == .scrim, "\(name) takes the scrim on Tint (declared \(tone))")
-                        check(face.alpha >= spec[ink] ?? 1, "\(name) \(ink) ink on Tint is at least the T1 alpha (got \(face.alpha))")
-                        check(!VortXGlassGate.isBar(role) || face.alpha >= 0.76, "\(name) is a bar, so at least 0.76 on Tint")
-                        check(ratio >= 4.5, "\(name) \(ink) ink on Tint clears 4.5:1 over white (\(String(format: "%.2f", ratio)):1)")
+                    for alpha in [0.10, 0.5, 0.55, 0.62, 0.83, 1] {
+                        let face = VortXGlass.tintFill(alpha, tone: tone, role: role, ink: ink)
+                        check(face.tone == .scrim && face.alpha == 0.10,
+                              "constrained hardware keeps a single profile layer")
                     }
                 }
             }
         }
-        // The player overlays on Apple TV HD: un-roled vortxGlass at the bar alpha with the default lift tone.
-        let overlay = VortXGlass.tintFill(VortXGlass.barFillAlpha, tone: .lift, role: nil)
-        check(overlay.tone == .scrim && overlay.alpha >= 0.76, "an un-roled player overlay is a scrim of at least 0.76 on Tint")
-        check(VortXGlass.tintAlphaFloor(.secondary) >= 0.8225,
-              "Apple secondary ink (#BCB1A1) keeps the T1 text margin (5.24:1) the spec gives #D4CFC1 at 0.74")
-
-        // The profile control on Tint: neutral scrim at the text alpha, accent only as the selection wash.
-        let control = VortXGlass.controlTintAlpha
-        check(contrast(ink: inkRGB(.secondary), over: composite([(scrimRGB, control)])) >= 4.5,
-              "a resting control's secondary ink clears 4.5:1 on Tint")
-        for accent in ThemeManager.accents {
-            let ratio = contrast(ink: inkRGB(.primary),
-                                 over: composite([(scrimRGB, control), (rgb(accent.base), VortXGlass.controlSelectedWashAlpha)]))
-            check(ratio >= 4.5, "an active control's primary ink clears 4.5:1 on Tint under the \(accent.id) wash")
-        }
+        check(VortXGlass.sheenTopAlpha == 0 && VortXGlass.controlTintAlpha == 0.10,
+              "no second paint layer")
     }
 
     /// r2 L6 and 2.4: VortX draws a shadow or glow of its own only on the tiers whose shadow layer is ours.
@@ -189,37 +143,7 @@ enum GlassTierTests {
         check(!VortXGlassGate.ownsShadow(.liquid), "Liquid owns the shadow at the shared glass layer")
     }
 
-    // MARK: Contrast (WCAG, sRGB)
-
-    private static let scrimRGB = [VortXGlass.scrimRGB.r, VortXGlass.scrimRGB.g, VortXGlass.scrimRGB.b]
-
-    private static func rgb(_ color: Color) -> [Double] {
-        guard let srgb = NSColor(color).usingColorSpace(.sRGB) else { return [1, 1, 1] }
-        return [Double(srgb.redComponent), Double(srgb.greenComponent), Double(srgb.blueComponent)]
-    }
-
-    private static func inkRGB(_ ink: VortXGlass.Ink) -> [Double] {
-        switch ink {
-        case .glyph: return [1, 1, 1]
-        case .primary: return rgb(Theme.Palette.textPrimary)
-        case .secondary: return rgb(Theme.Palette.textSecondary)
-        }
-    }
-
-    /// Layers (colour, alpha) composited in order over pure white.
-    private static func composite(_ layers: [([Double], Double)]) -> [Double] {
-        layers.reduce([1, 1, 1]) { below, layer in zip(layer.0, below).map { layer.1 * $0 + (1 - layer.1) * $1 } }
-    }
-
-    private static func contrast(ink: [Double], over backdrop: [Double]) -> Double {
-        func luminance(_ c: [Double]) -> Double {
-            let l = c.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-            return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
-        }
-        let (a, b) = (luminance(ink), luminance(backdrop))
-        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
-    }
-
+    // Contrast is checked on actual glyph edges in PlayerAccentControlsReduceTransparencyTests.
     // MARK: Source contracts
 
     private static func sourceContracts(root: URL) {
@@ -229,50 +153,33 @@ enum GlassTierTests {
             return check(false, "production glass sources are unreadable")
         }
         let source = glass + "\n" + theme
-        let solid = bodies(of: "var solidLayer: some View", in: source)
-        let tint = bodies(of: "var tintLayer: some View", in: source)
-        let liquid = bodies(of: "func liquidLayer(", in: source)
-        check(solid.count >= 5, "every glass modifier has a Solid layer (found \(solid.count))")
-        check(liquid.count >= 4, "every Liquid-capable modifier has a Liquid layer (found \(liquid.count))")
-        for body in solid {
-            for banned in ["compositingGroup", ".shadow(", "Material", "material", "glassEffect", "liquidGlass", "sheen", "GlassEffectContainer"] {
-                check(!body.contains(banned), "a Solid layer must not use \(banned)")
-            }
-        }
-        for body in tint {
-            for banned in ["compositingGroup", "Material", "material", "glassEffect", "liquidGlass"] {
-                check(!body.contains(banned), "a Tint layer must not use \(banned)")
-            }
-            // r2 4.2/4.3: a Tint fill goes through the over-media rule (scrim at the T1 alpha), never the
-            // caller's tone and role alpha as they stand.
-            if body.contains("VortXGlass.fill(") {
-                check(body.contains("VortXGlass.tintFill(")
-                        || (body.contains("tone: .scrim") && body.range(of: "TintAlpha", options: .caseInsensitive) != nil),
-                      "a Tint layer takes the scrim at the T1 alpha for over-media roles")
-            }
-        }
-        for body in liquid {
-            check(body.contains("VortXGlass.liquidGlass(") || body.contains(".glassEffect("), "a Liquid layer applies the system glass")
-            for banned in ["strokeBorder", "compositingGroup", ".shadow(", "sheen", "highlight(", "shape.fill(VortXGlass.fill("] {
-                check(!body.contains(banned), "a Liquid layer must not add our own \(banned)")
-            }
-            // r2 C10: the system glass over media carries the scrim at the ink floor. Only the primary action
-            // tints it with the accent (its onAccent ink is measured against the accent itself).
-            let accentPrimary = body.contains("glassTint: tint)")
-            check(accentPrimary || (body.contains("tone: .scrim") && body.range(of: "liquidTint", options: .caseInsensitive) != nil),
-                  "a Liquid layer tints the system glass with the scrim at the ink floor")
-            check(!body.contains("tone: tone") && !body.contains("tone: .lift") && !body.contains(".glassEffect(.regular, in:"),
-                  "a Liquid layer never takes a lift or untinted system glass")
-        }
         let system = bodies(of: "static func liquidGlass<", in: glass)
         check(system.count == 1, "one shared system-glass helper")
         for body in system {
-            check(body.components(separatedBy: ".shadow(").count == 2 && body.contains("#if os(macOS)"),
-                  "Mac controls share a single surface shadow")
-            check(body.contains(".environment(\\.colorScheme, .dark)"), "the system glass is always dark")
+            check(body.contains("material: Glass = interactive ? .clear.interactive() : .clear"),
+                  "only the clear material is interactive on iOS")
+            check(body.contains("#if os(iOS)") && body.contains("let material: Glass = .clear"),
+                  "Mac and TV avoid per-control pointer tracking")
+            check(body.components(separatedBy: ".overlay { shape.fill(tint ?? fill()) }").count == 2,
+                  "exactly one profile tint on clear glass")
             check(body.contains("#available(iOS 26.0, tvOS 26.0, macOS 26.0, *)"), "the system glass is OS 26 only")
         }
-        check(!glass.contains("static func blurLayer"), "the old always-glass blur layer is gone")
+        check(!source.contains("glassEffect(.regular") && !source.contains(".clear.tint("),
+              "no tinted or regular material beneath the profile tint")
+        check(!glass.contains("fillAlpha == VortXGlass.badgeFillAlpha"), "role cannot be inferred by opacity")
+        let modifier = bodies(of: "private struct VortXGlassModifier<", in: glass).first ?? ""
+        check(modifier.contains("if resolved == .solid") && modifier.contains("VortXGlass.solidFace(opaqueTVFill)"),
+              "the solid path preserves contrast and accessibility")
+        check(modifier.contains("min(materialOpacity, VortXGlass.frostOpacity)"),
+              "fallback material opacity is capped")
+        check(modifier.contains("case .tint:") && modifier.contains("shape.fill(surfaceTint ?? VortXGlass.fill(face.alpha, tone: face.tone))"),
+              "constrained mode skips backdrop sampling")
+        let control = bodies(of: "private struct VortXGlassControlModifier<", in: glass).first ?? ""
+        check(control.contains(".vortxGlassInk(!active)") && control.contains("shape.strokeBorder(")
+              && control.contains("faceTint: active ? VortXGlass.selectedFace(selection)")
+              && control.contains("selectedFace: active") && control.contains(".contentShape(shape)")
+              && !control.contains("shape.fill(") && !control.contains("|| !enabled"),
+              "selection uses a single profile face, a rim and a hit target matching the visible shape")
         let eligibility = bodies(of: "struct GlassEligibility: DynamicProperty", in: theme)
         check(eligibility.first?.contains("contrast != .increased") == true, "the native bars go opaque under Increase Contrast")
         let canvas = bodies(of: "struct VortXProfileGlassCanvas: View", in: glass)
@@ -312,10 +219,10 @@ enum GlassTierTests {
                   "\(style.name) draws its glow only where VortX owns the shadow")
         }
         // The presets the styles mirror: the row is content and the disc is an un-roled tight surface.
-        let row = bodies(of: "func vortxGlassRow(focused: Bool)", in: glass).first ?? ""
+        let row = bodies(of: "func vortxGlassRow(focused: Bool, source: Bool = false)", in: glass).first ?? ""
         check(row.contains("role: .content") && !row.contains("hugsTightly"), "vortxGlassRow is a content surface")
         let disc = bodies(of: "func vortxGlassDisc<", in: glass).first ?? ""
-        check(disc.contains("hugsTightly: true") && !disc.contains("role:"), "vortxGlassDisc is an un-roled tight surface")
+        check(disc.contains("VortXGlassControlModifier("), "discs share the control material")
         let discLabel = bodies(of: "struct CircleIconDisc: View", in: theme).first ?? ""
         check(discLabel.contains(".vortxGlassDisc("), "CircleIconButtonStyle's label is the disc preset")
 
@@ -456,12 +363,13 @@ enum GlassTierTests {
             check(faceDark == faceBright, "Effects Off face is opaque (\(faceDark) vs \(faceBright))")
             check(belowBright == [255, 255, 255], "Effects Off draws no shadow (\(belowBright) under the shape)")
         } else {
-            check(belowBright != [255, 255, 255], "control: a glass panel does draw its shadow (\(belowBright))")
+            check(zip(faceBright, faceDark).allSatisfy { $0 - $1 >= 185 },
+                  "the centre of the panel must transmit the backdrop (\(faceBright) vs \(faceDark))")
+            check(belowBright != [255, 255, 255], "a glass panel still casts a shadow (\(belowBright))")
         }
     }
 
-    /// HeroPlayButtonStyle wraps the prominent preset in its own resting accent glow. Effects Off (Solid)
-    /// must leave no shadow under the button: the band under it stays exactly the white backdrop. On Frost
+    /// Check the compact downward lift on the solid accent and keep the wide glow off that path. On Frost
     /// and Tint the glow stays. The control proves the band does catch a glow of that size when one is
     /// drawn. ImageRenderer does not draw the system glass, so a glow around it would only be cast by the
     /// label and the band says nothing on Liquid; there `ownsShadow` and the source contract cover it.
@@ -493,7 +401,11 @@ enum GlassTierTests {
         let tier = VortXGlassGate.effective(device: device, role: .primaryAction, hugsTightly: false)
         if expectSolid {
             check(tier == .solid, "Effects Off puts the hero Play button on Solid (got \(tier))")
-            check(heroBand.allSatisfy { $0 == white }, "Effects Off: the hero Play button draws no shadow (\(heroBand.filter { $0 != white }.prefix(3)))")
+            let above = sample(hero, Int(margin + width / 2), Int(margin) - 4)
+            let below = sample(hero, Int(margin + width / 2), Int(margin + height) + 3)
+            check(below[0] < above[0] && below[0] >= 200 && below.max() == below.min(),
+                  "solid primary uses a soft downward lift over white (\(above), \(below))")
+            check(heroBand.suffix(9).allSatisfy { $0 == white }, "no wide glow on the solid face")
             return
         }
         let reference = render(Color.clear.frame(width: width, height: height)

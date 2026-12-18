@@ -66,6 +66,35 @@ class WatchPartyWireTest {
         assertTrue(paused.copy(action = "seek").needsSeek(1_234, 1_234))
     }
 
+    @Test fun aDifferentCutNeverSeeksToEndAndIgnoresUnplayablePositions() {
+        fun request(ms: Long, action: String = "seek") = WatchPartyWire.Control(action, "title", ms)
+        for (action in listOf("seek", "play", "pause")) {
+            for (ms in listOf(-1L, 100_000L, 101_000L, Long.MAX_VALUE)) {
+                assertNull(request(ms, action).adjustment(60_000, 100_000))
+            }
+            assertNull(request(0, action).adjustment(0, 0))
+            assertNull(request(86_400_001, action).adjustment(1, 90_000_000))
+        }
+        assertNull(request(0, "select").adjustment(0, 100_000))
+        assertEquals(95_000L, request(99_000).adjustment(99_000, 100_000)?.seekToMs)
+        assertEquals(95_000L, request(99_000, "play").adjustment(60_000, 100_000)?.seekToMs)
+        assertNull(requireNotNull(request(99_000, "play").adjustment(99_000, 100_000)).seekToMs)
+        assertNull(requireNotNull(request(99_000, "pause").adjustment(95_000, 100_000)).seekToMs)
+        assertEquals(29_987L, request(29_987).adjustment(0, 30_000)?.seekToMs)
+        assertEquals(25_001L, request(29_987).adjustment(0, 30_001)?.seekToMs)
+        assertEquals(0L, request(0).adjustment(1, 30_001)?.seekToMs)
+    }
+
+    @Test fun followTheHostOnlyBeyondTheDriftAllowanceForBothSafeAndRequestedPositions() {
+        for ((action, tolerance) in listOf("pause" to 250L, "play" to 1_500L)) {
+            val control = WatchPartyWire.Control(action, "title", 99_000L)
+            for (aligned in listOf(99_000L, 95_000L)) {
+                assertNull(requireNotNull(control.adjustment(aligned - tolerance, 100_000)).seekToMs)
+                assertEquals(95_000L, control.adjustment(aligned - tolerance - 1L, 100_000)?.seekToMs)
+            }
+        }
+    }
+
     @Test fun exactVideoIdAndEpisodeAreNeverCollapsedOrTruncated() {
         assertNotEquals(WatchPartyWire.titleToken("tt123:3:22"), WatchPartyWire.titleToken("tt123:3:23"))
         assertNotEquals(WatchPartyWire.titleToken("tt123"), WatchPartyWire.titleToken("TT123"))

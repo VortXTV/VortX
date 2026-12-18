@@ -162,6 +162,7 @@ final class WatchPartyPanelModel: ObservableObject {
     private var phonePlayer: Playback?
     private var selectedNotice: WatchPartyWire.Control = .browse
     private var selectionForPlayer: @MainActor () -> WatchPartyWire.Selection? = { nil }
+    private var phoneTV: @MainActor () -> WatchPartyPhone.TV? = { nil }
     private var performPhoneControl: @MainActor (WatchPartyPhone.Command) -> Bool
     private var performControl: @MainActor (WatchPartyWire.Control) -> Bool
 
@@ -286,13 +287,15 @@ final class WatchPartyPanelModel: ObservableObject {
             return self.phonePlayer == self.playback()
         }
         client.performPhoneControl = { [weak self] command in
-            guard let self, self.canUseRoom, self.isHost, !self.isBusy, self.preview == nil,
-                  self.chatForeground, !self.chatPictureInPicture, self.visibleChat?.mode == .on,
-                  let reservation = self.activeHost, reservation.deadline > Date(),
-                  let context = self.inviteContext(), context.auth == self.sessionAuth else { return false }
-            guard let player = self.playback(), player == self.phonePlayer else { return false }
+            guard let self, self.hasPhonePlayer else { return false }
             return self.performPhoneControl(command)
         }
+        #if os(tvOS)
+        client.readPhoneTV = { [weak self] in
+            guard let self, self.hasPhonePlayer else { return nil }
+            return self.phoneTV()
+        }
+        #endif
         client.onRoomEnded = { [weak self] in
             guard let self, let active = self.activeHost else { return }
             self.reservations.clear(ifMatching: active)
@@ -345,6 +348,13 @@ final class WatchPartyPanelModel: ObservableObject {
         client.onLeaseProof = { [weak self] in self?.drainInitialStateReplay() }
     }
 
+    private var hasPhonePlayer: Bool {
+        guard canControlFromPhone, !isBusy, preview == nil, chatForeground, !chatPictureInPicture,
+              visibleChat?.mode == .on, let context = inviteContext(), context.auth == sessionAuth,
+              let player = playback(), player == phonePlayer else { return false }
+        return true
+    }
+
     /// Attach the currently accepted load. A disappearing old window may only remove its
     /// own binding. Neither a load nor its callbacks own the socket, chat or room proof.
     func attach(_ id: UUID, current: @escaping @MainActor () -> Playback?,
@@ -352,7 +362,8 @@ final class WatchPartyPanelModel: ObservableObject {
                 title: @escaping @MainActor () -> String?,
                 selection: @escaping @MainActor () -> WatchPartyWire.Selection?,
                 performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool,
-                performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool) {
+                performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool,
+                phoneTV: @escaping @MainActor () -> WatchPartyPhone.TV? = { nil }) {
         guard let live = current(), live.auth == currentAuth(), live.localOwnerGeneration == id,
               live.target.stillOwnsCurrentContext(core: .shared), attachment != id else { return }
         if let old = attachment { detach(old) }
@@ -363,6 +374,7 @@ final class WatchPartyPanelModel: ObservableObject {
         self.selectionForPlayer = selection
         self.performControl = performControl
         self.performPhoneControl = performPhoneControl
+        self.phoneTV = phoneTV
         playbackChanged()
     }
 
@@ -377,6 +389,7 @@ final class WatchPartyPanelModel: ObservableObject {
         selectionForPlayer = { nil }
         performControl = { _ in false }
         performPhoneControl = { _ in false }
+        phoneTV = { nil }
         // A live PiP session may outlast the player view. Keep its privacy observer through
         // the final transition so chat can be offered again after PiP actually closes.
         if !chatPictureInPicture { chatPrivacyObserver = nil }
@@ -384,6 +397,7 @@ final class WatchPartyPanelModel: ObservableObject {
     }
 
     func playbackChanged() {
+        client.phone?.forgetTV()
         followingTitle = nil
         // Only an explicitly approved phone follows accepted player changes. Discard an
         // unconfirmed QR or approval rather than granting it against another load.
@@ -1258,6 +1272,8 @@ struct WatchPartyRoomPanel: View {
             if !model.isPairingChatPhone, model.connected, let chat = model.visibleChat, model.isAvailable || chat.mode != .off {
                 Divider()
                 WatchPartyChatSection(model: model, chat: chat)
+                    .padding(chat.mode == .on ? 12 : 0)
+                    .vortxPartyChatPanel(active: chat.mode == .on)
                     .id(chat.ticket)
                     .privacySensitive()
             }
@@ -1592,14 +1608,11 @@ private struct TVPartyButtonStyle: ButtonStyle {
             configuration.label
                 .font(Theme.Typography.cardTitle)
                 .multilineTextAlignment(.center)
-                .foregroundStyle(focused ? (destructive ? Color.white : Theme.Palette.onAccent) : Theme.Palette.textPrimary)
+                .foregroundStyle(Theme.Palette.textPrimary)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, minHeight: 60)
-                .background {
-                    if focused { shape.fill(tint) }
-                    else { Color.clear.vortxGlassControl(in: shape) }
-                }
+                .vortxGlassControl(in: shape)
                 .overlay(shape.strokeBorder(focused ? tint : .clear, lineWidth: 3).padding(-4))
                 .opacity(!enabled ? 0.5 : configuration.isPressed ? 0.75 : 1)
                 .contentShape(shape)
@@ -1639,8 +1652,13 @@ private struct WatchPartyPhoneSetup: View {
                         .accessibilityLabel(Text(verbatim: code.map(String.init).joined(separator: " ")))
                 }
                 if phone.host && model.canControlFromPhone {
+                    #if os(tvOS)
+                    Text("This phone can see playback time, play, pause, skip and change TV audio and subtitles during this party, including future episodes. Controls wait while you browse.")
+                        .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                    #else
                     Text("Allow this phone to play, pause and skip during this party, including future episodes. Controls wait while you browse.")
                         .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                    #endif
                 }
                 Button(phone.host ? "Chat only" : "Allow chat") {
                     model.approveChatPhone(ticket: phone.ticket, remote: false)
@@ -1658,7 +1676,12 @@ private struct WatchPartyPhoneSetup: View {
         .task {
             guard model.chatPhone === phone else { return }
             if let url = phone.url {
-                guard let result = QRCodeImage.make(url.absoluteString) else { model.cancelChatPhone(); return }
+                // Only the displayed QR carries this colour. It stays in the local fragment.
+                let colour = SourceBadgeColours.resolved(Theme.Palette.accent).dropFirst()
+                guard let result = QRCodeImage.make(url.absoluteString + "&accent=" + colour) else {
+                    model.cancelChatPhone()
+                    return
+                }
                 image = result
             }
             focusChat = phone.state == .confirming
@@ -1690,7 +1713,7 @@ struct WatchPartyPlayerChat: View {
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 #endif
-                .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .vortxPartyChatPanel()
                 .accessibilityIdentifier("watch-party.chat.sidebar")
         }
     }
@@ -1985,13 +2008,13 @@ private struct WatchPartyChatSection: View {
             }
             .id(line.id)
             .accessibilityElement(children: .combine)
+            .vortxGlassInk()
             #if os(tvOS)
             .frame(maxWidth: .infinity, alignment: .leading)
             .font(PartyPanelStyle.detail)
             .fixedSize(horizontal: false, vertical: true)
             .padding(hideChat == nil ? 14 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.Palette.textPrimary.opacity(hideChat == nil ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 16))
             .overlay {
                 if focusedMessage == line.id {
                     RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.Palette.accent, lineWidth: 3)
@@ -2006,7 +2029,7 @@ private struct WatchPartyChatSection: View {
 
     private var chatTitle: some View {
         Label("Party chat", systemImage: "bubble.left.and.bubble.right")
-            .font(PartyPanelStyle.heading).accessibilityAddTraits(.isHeader)
+            .font(PartyPanelStyle.heading).vortxGlassInk().accessibilityAddTraits(.isHeader)
     }
 
     @ViewBuilder private var chatToggle: some View {

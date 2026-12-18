@@ -104,7 +104,9 @@ enum TrickplayTimeline {
         let gapFenceInterval = gapFenceInterval ?? nominalInterval
         guard !captureTimes.isEmpty, nominalInterval.isFinite, nominalInterval > 0,
               gapFenceInterval.isFinite, gapFenceInterval > 0,
-              cols > 0, tileW > 0, tileH > 0 else { return nil }
+              cols > 0, tileW > 0, tileH > 0,
+              min(cols, captureTimes.count) <= Int.max / tileW,
+              (captureTimes.count - 1) / cols < Int.max / tileH else { return nil }
         for index in captureTimes.indices {
             let time = captureTimes[index]
             guard time.isFinite, time >= 0,
@@ -171,7 +173,9 @@ enum TrickplayTimeline {
         ) else { return nil }
         var lines = ["WEBVTT", ""]
         for cue in cues {
-            lines.append("\(vttTime(cue.start)) --> \(vttTime(cue.end))")
+            guard let start = milliseconds(cue.start), let end = milliseconds(cue.end),
+                  start < end else { return nil }
+            lines.append("\(vttTime(start)) --> \(vttTime(end))")
             lines.append("sprite#xywh=\(cue.x),\(cue.y),\(cue.width),\(cue.height)")
             lines.append("")
         }
@@ -266,40 +270,28 @@ enum TrickplayTimeline {
     ) -> TrickplayTimelineCue? {
         guard time.isFinite, time >= 0 else { return nil }
         if let parsedCues {
-            var lower = 0
-            var upper = parsedCues.count
-            while lower < upper {
-                let middle = lower + (upper - lower) / 2
-                if parsedCues[middle].start <= time {
-                    lower = middle + 1
-                } else {
-                    upper = middle
-                }
-            }
-            guard lower > 0 else { return nil }
-            let candidate = parsedCues[lower - 1]
+            let next = firstCue(after: time, in: parsedCues)
+            guard next > 0 else { return nil }
+            let candidate = parsedCues[next - 1]
             return candidate.contains(time) ? candidate : nil
         }
-
-        guard frameCount > 0, cols > 0, tileW > 0, tileH > 0,
-              legacyInterval.isFinite, legacyInterval > 0 else { return nil }
-        let coverageEnd = Double(frameCount) * legacyInterval
-        guard coverageEnd.isFinite, time < coverageEnd else { return nil }
-        let tileIndex = Int((time / legacyInterval).rounded(.down))
-        return TrickplayTimelineCue(
-            start: Double(tileIndex) * legacyInterval,
-            end: Double(tileIndex + 1) * legacyInterval,
-            x: (tileIndex % cols) * tileW,
-            y: (tileIndex / cols) * tileH,
-            width: tileW,
-            height: tileH,
-            tileIndex: tileIndex
-        )
+        return legacyCue(at: time, nearest: false, frameCount: frameCount, interval: legacyInterval,
+                         cols: cols, tileW: tileW, tileH: tileH)
     }
 
-    /// Nearest tile to `time` for a fallback preview: the tile whose coverage is closest when no tile
-    /// genuinely covers `time` (a gap, or an out-of-bounds scrub). Complements `cue(at:)`, which returns nil
-    /// there. Returns nil only when the sheet describes no usable tiles.
+    // The parser rejects overlaps and out-of-order cues. Only the two neighbours can border a gap.
+    private static func firstCue(after time: Double, in cues: [TrickplayTimelineCue]) -> Int {
+        var lower = 0
+        var upper = cues.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if cues[middle].start <= time { lower = middle + 1 }
+            else { upper = middle }
+        }
+        return lower
+    }
+
+    /// Approximate preview only. Keep a real gap out of exact coverage, even when we can show a nearby tile.
     static func nearestCue(
         at time: Double,
         parsedCues: [TrickplayTimelineCue]?,
@@ -309,31 +301,36 @@ enum TrickplayTimeline {
         tileW: Int,
         tileH: Int
     ) -> TrickplayTimelineCue? {
-        let clamped = (time.isFinite && time >= 0) ? time : 0
+        guard time.isFinite, time >= 0 else { return nil }
         if let parsedCues {
-            guard !parsedCues.isEmpty else { return nil }
-            var best = parsedCues[0]
-            var bestDistance = Double.greatestFiniteMagnitude
-            for cue in parsedCues {
-                let distance = clamped < cue.start ? cue.start - clamped
-                    : (clamped >= cue.end ? clamped - cue.end : 0)
-                if distance < bestDistance { bestDistance = distance; best = cue }
-            }
-            return best
+            let next = firstCue(after: time, in: parsedCues)
+            guard next > 0 else { return parsedCues.first }
+            let before = parsedCues[next - 1]
+            guard next < parsedCues.count else { return before }
+            let after = parsedCues[next]
+            return time - before.end <= after.start - time ? before : after
         }
+        return legacyCue(at: time, nearest: true, frameCount: frameCount, interval: legacyInterval,
+                         cols: cols, tileW: tileW, tileH: tileH)
+    }
+
+    private static func legacyCue(at time: Double, nearest: Bool, frameCount: Int, interval: Double,
+                                  cols: Int, tileW: Int, tileH: Int) -> TrickplayTimelineCue? {
         guard frameCount > 0, cols > 0, tileW > 0, tileH > 0,
-              legacyInterval.isFinite, legacyInterval > 0 else { return nil }
-        let rawIndex = Int((clamped / legacyInterval).rounded(.down))
-        let tileIndex = min(max(0, rawIndex), frameCount - 1)
-        return TrickplayTimelineCue(
-            start: Double(tileIndex) * legacyInterval,
-            end: Double(tileIndex + 1) * legacyInterval,
-            x: (tileIndex % cols) * tileW,
-            y: (tileIndex / cols) * tileH,
-            width: tileW,
-            height: tileH,
-            tileIndex: tileIndex
-        )
+              interval.isFinite, interval > 0 else { return nil }
+        let coverageEnd = Double(frameCount) * interval
+        guard coverageEnd.isFinite, nearest || time < coverageEnd else { return nil }
+        // A finite time divided by a tiny positive interval can overflow before the clamp.
+        let rawIndex = (time / interval).rounded(.down)
+        let index = rawIndex >= Double(frameCount) ? frameCount - 1 : Int(rawIndex)
+        let col = index % cols
+        let row = index / cols
+        guard col < Int.max / tileW, row < Int.max / tileH else { return nil }
+        let start = Double(index) * interval
+        let end = Double(index + 1) * interval
+        guard start < end else { return nil }
+        return TrickplayTimelineCue(start: start, end: end, x: col * tileW, y: row * tileH,
+                                    width: tileW, height: tileH, tileIndex: index)
     }
 
     private static func parseCoordinates(
@@ -372,8 +369,12 @@ enum TrickplayTimeline {
         return result.isFinite ? result : nil
     }
 
-    private static func vttTime(_ seconds: Double) -> String {
-        let totalMilliseconds = Int64((seconds * 1000).rounded())
+    static func milliseconds(_ seconds: Double) -> Int64? {
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        return Int64(exactly: (seconds * 1000).rounded())
+    }
+
+    private static func vttTime(_ totalMilliseconds: Int64) -> String {
         let milliseconds = totalMilliseconds % 1000
         let totalSeconds = totalMilliseconds / 1000
         let hours = totalSeconds / 3600
@@ -622,7 +623,7 @@ enum CommunityTrickplay {
     /// floor(duration/10)*10, matching the Worker's durationBucket.
     static func durationBucket(_ duration: Double) -> Int {
         guard duration.isFinite, duration > 0 else { return 0 }
-        return Int(floor(duration / 10) * 10)
+        return Int(exactly: floor(duration / 10) * 10) ?? 0
     }
 
     // MARK: - Coverage floor (mirrors the Worker, so a doomed upload is never POSTed)
@@ -643,9 +644,9 @@ enum CommunityTrickplay {
     /// buildAndUpload will POST, so it never skips a sheet the Worker would keep. Guarded like the Worker (0 on any
     /// non-positive input).
     static func coverage(frameCount: Int, intervalS: Double, durationBucket: Int) -> Double {
-        guard frameCount > 0, intervalS > 0, durationBucket > 0 else { return 0 }
-        let expected = max(1, Int((Double(durationBucket) / intervalS).rounded()))
-        return min(1, max(0, Double(frameCount) / Double(expected)))
+        guard frameCount > 0, intervalS.isFinite, intervalS > 0, durationBucket > 0 else { return 0 }
+        let expected = max(1, (Double(durationBucket) / intervalS).rounded())
+        return min(1, Double(frameCount) / expected)
     }
 
     /// Whether the client should spend a POST on this capture. Returns false ONLY when we can positively
@@ -793,20 +794,11 @@ enum CommunityTrickplay {
                 tileW: tileW,
                 tileH: tileH
             ) else { return nil }
-            let rect = CGRect(x: cue.x, y: cue.y, width: cue.width, height: cue.height)
-            guard let sub = cgImage.cropping(to: rect) else { return nil }
-            #if canImport(AppKit)
-            return NSImage(cgImage: sub, size: NSSize(width: cue.width, height: cue.height))
-            #else
-            return UIImage(cgImage: sub)
-            #endif
+            return crop(cue)
         }
 
-        /// The exact tile covering `time`, or when `time` lands in a gap or outside both bounds, the nearest
-        /// tile by time. Lets a scrub position always resolve to an approximate frame. nil only when the sheet
-        /// has no usable tiles.
+        /// An approximate fallback. The search already prefers the covering tile when there is one.
         func nearestCrop(at time: Double) -> ScrubImage? {
-            if let exact = crop(at: time) { return exact }
             guard let cue = TrickplayTimeline.nearestCue(
                 at: time,
                 parsedCues: cues,
@@ -816,6 +808,10 @@ enum CommunityTrickplay {
                 tileW: tileW,
                 tileH: tileH
             ) else { return nil }
+            return crop(cue)
+        }
+
+        private func crop(_ cue: TrickplayTimelineCue) -> ScrubImage? {
             let rect = CGRect(x: cue.x, y: cue.y, width: cue.width, height: cue.height)
             guard let sub = cgImage.cropping(to: rect) else { return nil }
             #if canImport(AppKit)

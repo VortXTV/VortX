@@ -9,6 +9,7 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -n
   -parse-as-library -D VORTX_AETHER_ENGINE \
   app/SourcesAetherBridge/VortXAetherBridging.swift \
   app/Sources/Player/PlaybackMetadataFacts.swift \
+  app/Sources/Player/AetherEngine/AetherPlaybackTrace.swift \
   app/Sources/Player/AetherEngine/AetherEngineController.swift \
   app/Tests/AetherSubtitleControllerFixtures.swift \
   app/Tests/AetherEngineControllerBehaviorTests.swift -o "$build_dir/controller-behavior"
@@ -22,6 +23,7 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -n
   -parse-as-library -D VORTX_AETHER_ENGINE \
   app/SourcesAetherBridge/VortXAetherBridging.swift \
   app/Sources/Player/PlaybackMetadataFacts.swift \
+  app/Sources/Player/AetherEngine/AetherPlaybackTrace.swift \
   app/Sources/Player/AetherEngine/AetherEngineController.swift \
   app/Tests/AetherSubtitleControllerFixtures.swift \
   app/SourcesAetherKit/VortXAetherBridgePlayer.swift \
@@ -76,6 +78,7 @@ chromes = {
 for path, calls in chromes.items():
     source = Path(path).read_text()
     issue = body(source, '    private func issueSeek(to target: Double, reason: String) {')
+    assert issue.index('let handlerStart') < issue.index('noteSeekInput(reason, since: handlerStart)') < issue.index(routing)
     assert issue.count(routing) == 1, f'{path}: issueSeek must pick the exact seek from the shared policy'
     assert issue.count('coordinator.player?.seek') == 2, f'{path}: issueSeek issues exactly one engine seek per branch'
     for call in calls:

@@ -5,6 +5,7 @@
 // (the :root gold theme in app.css is just the default; every control reads var(--accent*) / var(--bg) /
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
+import { contrastRatio, hexColor, mixToward, parseHexColor, TEXT_CONTRAST_FLOOR, type Rgb } from "./themeFile";
 import { BADGE_DEFAULTS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
 import { DEFAULT_AUTO_SKIP_DELAY_SECONDS, parseAutoSkipDelay } from "./autoSkip";
@@ -370,11 +371,45 @@ export function accentById(id: string): Accent {
   return ACCENTS.find((a) => a.id === id) ?? ACCENTS[0];
 }
 
+/** A selection can sit on anything from black to white as a movie plays. Check both
+ *  extremes, including channel rounding. Change the ink first. Only if neither ink
+ *  passes, move the accent the fewest theme steps toward light or dark. */
+function actionColours(base: Rgb, preferred: Rgb, alpha: number): { fill: string; ink: string } {
+  const black: Rgb = [0, 0, 0], white: Rgb = [255, 255, 255];
+  function reads([r, g, b]: Rgb, ink: Rgb): boolean {
+    const low = (v: number) => Math.floor(v * alpha);
+    const high = (v: number) => Math.ceil(v * alpha + 255 * (1 - alpha));
+    return contrastRatio([low(r), low(g), low(b)], ink) >= TEXT_CONTRAST_FLOOR &&
+      contrastRatio([high(r), high(g), high(b)], ink) >= TEXT_CONTRAST_FLOOR;
+  }
+  for (const ink of [preferred, black, white]) {
+    if (reads(base, ink)) return { fill: hexToRgba(hexColor(base), alpha), ink: hexColor(ink) };
+  }
+  for (let step = 1; step < 50; step++) {
+    for (const lighten of [true, false]) {
+      const fill = mixToward(base, lighten, step);
+      const ink = lighten ? black : white;
+      if (reads(fill, ink)) return { fill: hexToRgba(hexColor(fill), alpha), ink: hexColor(ink) };
+    }
+  }
+  return { fill: hexToRgba("#ffffff", alpha), ink: "#000000" };
+}
+
 /** Both presets and the viewer's local palette use the same fixed colour tokens. */
 export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent">, surfaces?: typeof OLED): void {
   const root = document.documentElement;
   root.style.setProperty("--accent", accent.base);
   root.style.setProperty("--accent-bright", accent.bright);
+  root.style.setProperty("--accent-glass", hexToRgba(accent.base, 0.10));
+  root.style.setProperty("--accent-navigation", hexToRgba(accent.base, 0.24));
+  root.style.setProperty("--accent-source", hexToRgba(accent.base, 0.24));
+  const base = parseHexColor(accent.base)!;
+  const preferred = parseHexColor(accent.onAccent)!;
+  for (const [role, alpha] of [["selected", 0.84], ["primary", 0.94], ["segment", 0.90]] as const) {
+    const { fill, ink } = actionColours(base, preferred, alpha);
+    root.style.setProperty("--accent-" + role, fill);
+    root.style.setProperty("--on-" + role, ink);
+  }
   root.style.setProperty("--accent-soft", hexToRgba(accent.base, 0.18));
   root.style.setProperty("--accent-tint", hexToRgba(accent.base, 0.22));
   root.style.setProperty("--on-accent", accent.onAccent);

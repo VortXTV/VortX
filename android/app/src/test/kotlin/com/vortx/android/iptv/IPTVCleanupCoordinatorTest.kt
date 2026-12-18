@@ -104,7 +104,7 @@ class IPTVCleanupCoordinatorTest {
                     revokeCalls += 1
                     false
                 },
-            ),
+            ).copy(installedAddons = { Result.success(emptyList()) }),
         ).complete(registration, playlist, credentials)
 
         assertEquals(0, installCalls)
@@ -126,7 +126,7 @@ class IPTVCleanupCoordinatorTest {
                 installCalls += 1
                 Result.success(Unit)
             },
-            cleanupActions = actions(revoke = { true }),
+            cleanupActions = actions(revoke = { true }).copy(installedAddons = { Result.success(emptyList()) }),
         ).complete(registration, playlist, credentials)
 
         assertEquals(0, installCalls)
@@ -276,7 +276,7 @@ class IPTVCleanupCoordinatorTest {
                         revokeCalls += 1
                         true
                     },
-                ),
+                ).copy(installedAddons = { Result.success(emptyList()) }),
             ).resume(playlist.id),
         )
         assertEquals(1, removeCalls)
@@ -465,12 +465,13 @@ class IPTVCleanupCoordinatorTest {
                     revokeCalls += 1
                     true
                 },
-            ),
+            ).copy(installedAddons = { Result.success(emptyList()) }),
         ).complete(registration, playlist, credentials)
 
         assertTrue(outcome is IPTVAddOutcome.Failed)
         assertEquals(0, installCalls)
-        assertEquals(1, revokeCalls)
+        assertEquals(0, revokeCalls)
+        assertEquals(IPTVCleanupFailureState.UNCONFIRMED, (outcome as IPTVAddOutcome.Failed).cleanupState)
         assertEquals("""[{"slug":"missing-fields"}]""", persistence.cleanupJson)
     }
 
@@ -587,16 +588,117 @@ class IPTVCleanupCoordinatorTest {
         assertEquals(IPTVPendingCleanupRead.Absent, IPTVPlaylistStore(persistence).pendingCleanupState())
     }
 
+    @Test
+    fun mismatchedSavedRouteAndAliasesCannotStartRemoval() = runBlocking {
+        for (variant in listOf(playlist.transportUrl + "#copy", playlist.transportUrl + "?a=1",
+            playlist.transportUrl.replace(".tv/", ".tv:443/"), playlist.transportUrl.replace("slug1", "%73lug1"),
+            playlist.transportUrl.replace("/c/", "/archive/%2e%2e/c/"),
+            playlist.transportUrl.replace("slug1", "another"))) {
+            val store = IPTVPlaylistStore(FakePersistence())
+            assertTrue(store.add(playlist, credentials))
+            val mismatch = variant.endsWith("/another/manifest.json")
+            val entry = IPTVPendingCleanup(playlist.id, if (mismatch) variant else playlist.transportUrl,
+                IPTVCleanupOrigin.REMOVE, ownerDigest = ownerDigest)
+            assertTrue(store.beginCleanup(entry))
+            val actor = actions(removeAddon = { error("unrelated installation") }, revoke = { error("another row still needs this feed") })
+                .copy(installedAddons = { Result.success(listOf(addon, addon.copy(transportUrl = variant))) })
+            assertFalse(IPTVCleanupCoordinator(store, actor).resume(playlist.id))
+            assertEquals(listOf(playlist), store.playlists())
+            assertEquals(listOf(entry), (store.pendingCleanupState() as IPTVPendingCleanupRead.Available).cleanups)
+        }
+    }
+
+    @Test
+    fun alreadyRemovedAddonRequiresCurrentAbsenceOnRetry() = runBlocking {
+        for (restored in listOf("same", "alias", "ambiguous", "local", "unavailable", "unrelated")) {
+            val store = IPTVPlaylistStore(FakePersistence())
+            val entry = IPTVPendingCleanup(playlist.id, playlist.transportUrl, IPTVCleanupOrigin.REMOVE,
+                localRemoved = true, addonRemoved = true, ownerDigest = ownerDigest)
+            assertTrue(store.beginCleanup(entry))
+            if (restored == "local") assertTrue(store.add(playlist, credentials))
+            var revokes = 0
+            val actor = actions(removeAddon = { error("never uninstall twice") }, revoke = { revokes++; true }).copy(
+                installedAddons = {
+                    when (restored) {
+                        "same" -> Result.success(listOf(addon))
+                        "alias" -> Result.success(listOf(addon.copy(transportUrl = playlist.transportUrl + "#copy")))
+                        "ambiguous" -> Result.success(listOf(addon.copy(
+                            transportUrl = playlist.transportUrl.replace("/c/", "/archive/%2e%2e/c/"))))
+                        "local" -> Result.success(emptyList())
+                        "unavailable" -> Result.failure(IllegalStateException("no current inventory"))
+                        else -> Result.success(listOf(addon.copy(transportUrl = playlist.transportUrl.replace("slug1", "other"))))
+                    }
+                },
+            )
+            val allowed = restored == "unrelated"
+            assertEquals(restored, allowed, IPTVCleanupCoordinator(store, actor).resume(playlist.id))
+            assertEquals(if (allowed) 1 else 0, revokes)
+            if (!allowed) assertEquals(listOf(entry), (store.pendingCleanupState() as IPTVPendingCleanupRead.Available).cleanups)
+        }
+    }
+
+    @Test
+    fun aReinstallDuringNativeRemovalCannotLoseItsPlaylist() = runBlocking {
+        for (local in listOf(false, true)) {
+            val store = IPTVPlaylistStore(FakePersistence())
+            assertTrue(store.add(playlist, credentials))
+            assertTrue(store.beginCleanup(IPTVPendingCleanup(playlist.id, playlist.transportUrl,
+                IPTVCleanupOrigin.REMOVE, ownerDigest = ownerDigest)))
+            var nativeRows = listOf(addon)
+            var revokes = 0
+            val actor = actions(removeAddon = {
+                if (local) {
+                    assertTrue(store.add(playlist, credentials))
+                    nativeRows = emptyList()
+                } else {
+                    nativeRows = listOf(addon.copy(transportUrl = playlist.transportUrl + "?other"))
+                }
+                Result.success(Unit)
+            }, revoke = { revokes++; true }).copy(installedAddons = { Result.success(nativeRows) })
+            assertFalse(IPTVCleanupCoordinator(store, actor).resume(playlist.id))
+            assertEquals(0, revokes)
+            if (local) assertEquals(listOf(playlist), store.playlists())
+            val saved = (store.pendingCleanupState() as IPTVPendingCleanupRead.Available).cleanups.single()
+            assertTrue(saved.addonRemoved)
+            assertFalse(saved.workerRevoked)
+        }
+    }
+
+    @Test
+    fun failedJournalCannotRevokeAnExistingInstallation() = runBlocking {
+        for (case in listOf("exact", "alias", "unavailable", "restored")) {
+            val store = IPTVPlaylistStore(FakePersistence().apply { rejectCleanupWrites = true })
+            var revokes = 0
+            val actor = actions(revoke = { revokes++; true }).copy(installedAddons = {
+                when (case) {
+                    "exact" -> Result.success(listOf(addon))
+                    "alias" -> Result.success(listOf(addon.copy(transportUrl = playlist.transportUrl + "#copy")))
+                    "unavailable" -> Result.failure(IllegalStateException("no current inventory"))
+                    else -> {
+                        assertTrue(store.add(playlist, credentials))
+                        Result.success(emptyList())
+                    }
+                }
+            })
+            val outcome = IPTVAddCoordinator(store, { error("no journal") }, actor).complete(registration, playlist, credentials)
+            assertEquals(case, 0, revokes)
+            assertEquals(IPTVCleanupFailureState.UNCONFIRMED, (outcome as IPTVAddOutcome.Failed).cleanupState)
+        }
+    }
+
     private fun actions(
         removeAddon: suspend (InstalledAddon) -> Result<Unit> = { Result.success(Unit) },
         revoke: suspend (String) -> Boolean = { true },
-    ) = IPTVCleanupActions(
-        ownerDigest = ownerDigest,
-        isCurrent = { true },
-        installedAddons = { Result.success(listOf(addon)) },
-        removeAddon = removeAddon,
-        revoke = revoke,
-    )
+    ): IPTVCleanupActions {
+        var inventory = listOf(addon)
+        return IPTVCleanupActions(
+            ownerDigest = ownerDigest,
+            isCurrent = { true },
+            installedAddons = { Result.success(inventory) },
+            removeAddon = { row -> removeAddon(row).onSuccess { inventory = emptyList() } },
+            revoke = revoke,
+        )
+    }
 
     private class FakePersistence : IPTVPersistence {
         var playlistsJson: String? = null

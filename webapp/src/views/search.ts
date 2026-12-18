@@ -1,9 +1,9 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { fetchSearchPage, searchableRefs, type CatalogRef } from "../lib/addon";
+import { catalogPages, distinctTitles, fetchSearchPage, searchableRefs } from "../lib/addon";
 import { discoverTypes } from "./discover";
 import { escapeHtml } from "../lib/dom";
-import { posterCard } from "./board";
+import { posterCard, updatePageAction } from "./board";
 import { addRecentSearch, recentSearches } from "../lib/store";
 
 // Search: query the searchable catalogs across installed add-ons and show a merged poster grid. The
@@ -30,22 +30,69 @@ export function renderSearchShell(host: HTMLElement, query: string): void {
     </div>`;
 }
 
-// Paging across the searchable catalogs for the active query, mirroring views/discover: each catalog
-// advances its own skip (so there are no gaps regardless of page size), a catalog is exhausted on an
-// empty page OR when it returns the same first item as its previous page (a search add-on that ignores
-// `skip` would otherwise loop), `seen` de-dupes across pages + catalogs, and a new query (or any new
-// loadSearch) bumps the token + replaces the object so a stale in-flight page is discarded.
-let searchReqToken = 0;
-interface SearchRefPage {
-  ref: CatalogRef;
-  skip: number;
-  done: boolean;
-  lastFirstId?: string;
+/** Live search and typeahead share the same form, viewer and installed add-ons.
+ * A queued timer from a replaced form must never use its replacement's providers. */
+export function bindSearchForm(getAddons: () => Addon[], submit: (query: string) => void): void {
+  const form = document.getElementById("search-form");
+  const input = document.getElementById("search-input") as HTMLInputElement | null;
+  if (!form || !input) return;
+  const addons = getAddons(), viewer = addonOrder(addons, "search").current;
+  const mounted = () => document.getElementById("search-form") === form &&
+    document.getElementById("search-input") === input && getAddons() === addons && viewer();
+  let timer = 0, revision = 0;
+  const cancel = () => {
+    window.clearTimeout(timer);
+    revision++;
+    suggestToken++;
+  };
+  const defer = (ms: number, perform: () => void) => {
+    if (!mounted()) return;
+    cancel();
+    const token = revision, route = location.hash;
+    timer = window.setTimeout(() => {
+      if (token === revision && location.hash === route && mounted()) perform();
+    }, ms);
+  };
+  form.addEventListener("submit", ev => {
+    ev.preventDefault();
+    if (!mounted()) return;
+    cancel();
+    hideSuggestions();
+    submit(input.value.trim());
+  });
+  input.addEventListener("input", () => {
+    const q = input.value.trim();
+    defer(220, () => {
+      if (q !== input.value.trim()) return;
+      try {
+        history.replaceState(null, "", q ? `#/search/${encodeURIComponent(q)}` : "#/search/");
+      } catch {
+        /* hash routing still works without replaceState */
+      }
+      void updateSearchSuggestions(addons, q);
+      if (q) void loadSearch(addons, q, false);
+    });
+  });
+  input.addEventListener("focus", () => {
+    if (!mounted()) return;
+    cancel();
+    void updateSearchSuggestions(addons, input.value.trim());
+  });
+  input.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape" || !mounted()) return;
+    cancel();
+    hideSuggestions();
+  });
+  // Allow the suggestion's click to land before hiding the panel.
+  input.addEventListener("blur", () => defer(150, hideSuggestions));
 }
+
+// A repeated provider page ends only that source. Merge titles across sources separately.
+let searchReqToken = 0;
 interface SearchPaging {
   token: number;
   query: string;
-  refs: SearchRefPage[];
+  refs: ReturnType<typeof catalogPages>[];
   seen: Set<string>;
   loading: boolean;
   current: () => boolean;
@@ -63,36 +110,22 @@ function searchOrder(addons: Addon[]) {
   return { ...order, refs };
 }
 
-/** Fetch the next page from every not-yet-exhausted searchable catalog; return only the fresh metas. */
-async function fetchPage(p: SearchPaging): Promise<MetaItem[]> {
-  const active = p.refs.filter((r) => !r.done);
-  const results = await Promise.all(
-    active.map(async (r) => ({ r, metas: await fetchSearchPage(r.ref, p.query, r.skip) })),
-  );
-  if (p !== paging || p.token !== searchReqToken) return []; // superseded by a newer query
-  const fresh: MetaItem[] = [];
-  for (const { r, metas } of results) {
-    const firstId = metas[0]?.id;
-    if (!metas.length || (firstId !== undefined && firstId === r.lastFirstId)) {
-      r.done = true;
-      continue;
-    }
-    r.lastFirstId = firstId;
-    r.skip += metas.length;
-    for (const m of metas) {
-      if (p.seen.has(m.id)) continue;
-      p.seen.add(m.id);
-      fresh.push(m);
-    }
-  }
-  return fresh;
+/** Keep healthy cursors independent of an unavailable catalog and its pending offset. */
+async function fetchPage(p: SearchPaging, retry: boolean, action?: HTMLElement): Promise<MetaItem[]> {
+  const active = p.refs.filter((page, index) => !page.done && page.failed === retry &&
+    (!retry || !action || action.dataset.provider === String(index)));
+  const results = await Promise.all(active.map(page => page.read(p.current)));
+  if (!p.current()) return [];
+  return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
 
-/** A "Load more" button while any searchable catalog still has pages; empty once all are exhausted. */
 function moreButton(p: SearchPaging): string {
-  return p.refs.some((r) => !r.done)
-    ? `<button class="chip search-more" data-action="search-more">Load more</button>`
-    : "";
+  const more = p.refs.some(page => !page.done && !page.failed);
+  return [
+    more ? '<button class="chip search-more" data-action="search-more">Load more</button>' : "",
+    ...p.refs.map((page, index) => page.failed ?
+      `<button class="chip search-more" data-action="search-retry" data-provider="${index}">${escapeHtml(page.label)} · ${escapeHtml(page.issue)} · Retry</button>` : ""),
+  ].filter(Boolean).join(" ");
 }
 
 /** Run the search and STREAM merged results in as each catalog responds (fast add-ons like Cinemeta
@@ -107,13 +140,15 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
   const { refs, custom, current } = searchOrder(addons);
+  const route = globalThis.location?.hash;
   const p: SearchPaging = {
     token,
     query,
-    refs: refs.map((ref) => ({ ref, skip: 0, done: false })),
+    refs: refs.map(ref => catalogPages(ref, query)),
     seen: new Set<string>(),
     loading: true,
-    current,
+    current: () => token === searchReqToken && document.getElementById("search-grid") === grid &&
+      globalThis.location?.hash === route && current(),
     grid,
   };
   paging = p;
@@ -129,30 +164,12 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   let next = 0;
   await Promise.all(
     p.refs.map(async (r, index) => {
-      let metas: MetaItem[] = [];
-      try {
-        metas = await fetchSearchPage(r.ref, p.query, 0);
-      } catch {
-        metas = [];
-      }
-      if (p !== paging || token !== searchReqToken || document.getElementById("search-grid") !== grid) return;
-      if (!p.current()) {
-        grid.textContent = "Add-ons changed. Search again to refresh.";
-        return;
-      }
-      if (!metas.length) r.done = true;
-      else {
-        r.lastFirstId = metas[0]?.id;
-        r.skip += metas.length;
-      }
+      const metas = await r.read(p.current);
+      if (!metas || !p.current()) return;
       ready.set(custom ? index : next, metas);
       const fresh: MetaItem[] = [];
       while (ready.has(next)) {
-        for (const meta of ready.get(next)!) {
-          if (p.seen.has(meta.id)) continue;
-          p.seen.add(meta.id);
-          fresh.push(meta);
-        }
+        for (const item of distinctTitles(ready.get(next)!, p.seen)) fresh.push(item);
         ready.delete(next++);
       }
       if (fresh.length) {
@@ -163,27 +180,36 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
         grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
       }
       settled++;
-      if (settled === p.refs.length && !painted) {
+      if (settled === p.refs.length && !painted && !p.refs.some(page => page.failed)) {
         grid.innerHTML = `<p class="muted">No results for “${escapeHtml(query)}”.</p>`;
       }
-      if (settled === p.refs.length) p.loading = false;
+      if (settled === p.refs.length) {
+        p.loading = false;
+        if (!painted && p.refs.some(page => page.failed)) grid.textContent = "Could not load search results.";
+      }
       if (wrap && !p.loading) wrap.innerHTML = moreButton(p);
     }),
   );
 }
 
 /** Append the next page across the active query's catalogs (the Load more click handler). */
-export async function loadMoreSearch(): Promise<void> {
+export async function loadMoreSearch(retry = false, action?: HTMLElement): Promise<void> {
   const p = paging;
+  if (action && !document.getElementById("search-more-wrap")?.contains(action)) return;
   if (!p || p.loading || p.token !== searchReqToken || document.getElementById("search-grid") !== p.grid || !p.current()) return;
   p.loading = true;
-  const fresh = await fetchPage(p);
+  const fresh = await fetchPage(p, retry, action);
   p.loading = false;
   if (p !== paging || p.token !== searchReqToken || !p.current()) return; // a new query superseded this page
   if (document.getElementById("search-grid") !== p.grid) return;
-  if (fresh.length) p.grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
+  if (fresh.length) {
+    if (!p.grid.querySelector("a.poster")) p.grid.innerHTML = "";
+    p.grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
+  } else if (!p.seen.size && p.refs.every(page => page.done)) {
+    p.grid.textContent = "No results.";
+  }
   const wrap = document.getElementById("search-more-wrap");
-  if (wrap) wrap.innerHTML = moreButton(p);
+  if (wrap) updatePageAction(wrap, moreButton(p), p.grid, fresh.length, action);
 }
 
 // --- As-you-type suggestions --------------------------------------------------------------------
@@ -195,8 +221,9 @@ let suggestToken = 0;
 
 /** Top title suggestions for `query` from the first one or two searchable catalogs (fast; suggestions do
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
-async function fetchSuggestions(addons: Addon[], query: string, limit = 6): Promise<MetaItem[] | null> {
-  const { refs, current } = searchOrder(addons);
+async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, limit = 6): Promise<MetaItem[] | null> {
+  const { refs, current: owner } = searchOrder(addons);
+  const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();
   const out: MetaItem[] = [];
@@ -204,7 +231,7 @@ async function fetchSuggestions(addons: Addon[], query: string, limit = 6): Prom
     if (!current()) return null;
     let metas: MetaItem[] = [];
     try {
-      metas = await fetchSearchPage(ref, query, 0);
+      metas = await fetchSearchPage(ref, query, 0, current);
     } catch {
       metas = [];
     }
@@ -245,6 +272,7 @@ function paintSuggest(html: string): void {
 
 /** Hide + clear the suggestions panel (on submit, escape, blur, or navigation). */
 export function hideSuggestions(): void {
+  suggestToken++;
   paintSuggest("");
 }
 
@@ -261,7 +289,8 @@ export async function updateSearchSuggestions(addons: Addon[], query: string): P
   paintSuggest(recentHtml); // instant: recents first
   if (!q) return;
   const panel = document.getElementById("search-suggest");
-  const titles = await fetchSuggestions(addons, q);
+  if (!panel) return;
+  const titles = await fetchSuggestions(addons, q, () => token === suggestToken && document.getElementById("search-suggest") === panel);
   if (!titles || token !== suggestToken || document.getElementById("search-suggest") !== panel) return; // a newer keystroke superseded this lookup
   paintSuggest(recentHtml + titles.map(titleRow).join(""));
 }

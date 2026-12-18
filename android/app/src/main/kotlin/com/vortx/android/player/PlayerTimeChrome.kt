@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,6 +38,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.os.ConfigurationCompat
 import com.vortx.android.R
 import com.vortx.android.player.extras.SkipBand
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassFill
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -85,8 +89,8 @@ internal object PlayerTimeChrome {
     }
 
     /** The Settings choices for the hold speed, each named as the pill names it ("2x"). */
-    fun holdSpeedOptions(): List<Pair<String, String>> =
-        PlayerTimeLabel.HOLD_SPEED_CHOICES.map { it.toString() to PlayerTimeLabel.holdPill(it).text }
+    fun holdSpeedOptions(words: PlayerTimeLabel.Words = PlayerTimeLabel.english): List<Pair<String, String>> =
+        PlayerTimeLabel.HOLD_SPEED_CHOICES.map { it.toString() to PlayerTimeLabel.holdPill(it, words).text }
 }
 
 /**
@@ -147,7 +151,8 @@ internal fun PlayerTimeLabelButton(
         playerTimeWords(),
     )
     if (label == null) {
-        Text(text = formatTime(durationMs.coerceAtLeast(0L)), color = Color.White, fontSize = 12.sp,
+        Text(style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+            text = formatTime(durationMs.coerceAtLeast(0L)), color = Color.White, fontSize = 12.sp,
             modifier = Modifier.width(52.dp))
         return
     }
@@ -167,7 +172,7 @@ internal fun PlayerTimeLabelButton(
         modifier = modifier
             .widthIn(min = 52.dp)
             .clip(shape)
-            .background(if (focused) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+            .background(if (focused) VortXTheme.colors.glassFill(VortXGlass.playerControlFillAlpha) else Color.Transparent)
             .then(if (focused) Modifier.border(2.dp, accent, shape) else Modifier)
             // The click semantics (a button, "Double-tap to switch the time shown") come from clickable; the
             // texts below are replaced by one spoken label and the mode as the button's state.
@@ -180,9 +185,11 @@ internal fun PlayerTimeLabelButton(
             }
             .padding(horizontal = 4.dp, vertical = 2.dp),
     ) {
-        Text(text = label.text, color = Color.White, fontSize = 12.sp, maxLines = 1)
+        Text(style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+            text = label.text, color = Color.White, fontSize = 12.sp, maxLines = 1)
         label.credits?.let { credits ->
-            Text(text = credits, color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp, maxLines = 1)
+            Text(style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+                text = credits, color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp, maxLines = 1)
         }
     }
 }
@@ -198,6 +205,7 @@ internal fun PlayerClock(modifier: Modifier = Modifier) {
         playerTimeWords())
     Text(
         text = clock.text,
+        style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
         color = Color.White.copy(alpha = 0.9f),
         fontSize = 14.sp,
         fontWeight = FontWeight.Medium,

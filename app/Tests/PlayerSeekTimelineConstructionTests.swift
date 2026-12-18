@@ -23,7 +23,13 @@ struct ProbeValue<Value>: Sendable {
     }
 }
 
-struct PlaybackMeta { var type = "series"; var libraryId = "tt-probe"; var season: Int? = 1; var episode: Int? = 2 }
+struct PlaybackMeta {
+    var type = "series"
+    var libraryId = "tt1234567"
+    var videoId = "tt1234567:1:2"
+    var season: Int? = 1
+    var episode: Int? = 2
+}
 enum ProbePanel: String { case speed, subtitles, audio, video, quality, sources, episodes, chapters, sleep, playerSettings }
 final class ProbeEffects {
     var events: [String] = []
@@ -47,9 +53,35 @@ final class ProbeThumbnails: ObservableObject {
 final class ProbeWatchedDwell { private(set) var resets = 0; func reset() { resets += 1 } }
 
 /// Signature stand-ins for the engine models the extracted controls name (CoreModels.swift is app-bound).
-struct CoreStream {}
+struct CoreStream { var needsMovieFile = false }
 struct CoreStreamSourceGroup { var streams: [CoreStream] = [] }
-struct PlayerLoadToken: Equatable {}
+struct PlayerLoadToken: Hashable, Sendable {}
+
+@MainActor
+enum SkipTimestampService {
+    static var recordedEndMs: Int? = 60_000
+    static func cachedIntroEnd(for owner: SkipLookupRequestOwner<PlayerLoadToken>) async -> Int? {
+        recordedEndMs
+    }
+}
+
+enum SkipDBClient {
+    struct Editor {
+        let id = UUID()
+        let meta = PlaybackMeta()
+        let destinations = ["primary", "community"]
+    }
+    struct Report {
+        let stored = false
+        let message = "Primary rejected, community accepted"
+    }
+    @MainActor static func submit(_ request: SkipEditPolicy.Submission, to destinations: [String],
+                                  current: () -> Bool, lookupDuration: Double) async -> Report {
+        precondition(current() && request.issue == nil)
+        SkipTimestampService.recordedEndMs = nil
+        return Report()
+    }
+}
 
 /// Watch Party ships dark: these probes join no party and the remote flag keeps its default (off), so the
 /// control bar must omit the Watch Party button exactly as a production build does.
@@ -119,6 +151,10 @@ struct PlayerScreen {
     var sleepArmed = false
     var sleepLabel = "Sleep"
     var curMeta: PlaybackMeta? = PlaybackMeta()
+    typealias EpisodeRow = (id: String, season: Int?, episode: Int?)
+    var recordMeta: PlaybackMeta?
+    var episodes: [EpisodeRow] = []
+    var authoritativeSeriesEpisodes: (id: String, type: String, rows: [EpisodeRow])?
     @ProbeValue var showSkipDBEdit = false
     @ProbeValue var skipDBEditStart = 10.0
     @ProbeValue var skipDBEditEnd = 30.0
@@ -133,9 +169,21 @@ struct PlayerScreen {
     @ProbeValue var skipDBPreviewReturnPosition: Double? = nil
     @ProbeValue var skipDBPreviewWasPaused = false
     @ProbeValue var skipDBPreviewOwner: UUID? = nil
-    var skipDBSubmitting = false
-    var skipDBSubmittedKeys: Set<String> = []
-    var skipDBIntroEstimateMs: Int? = 60_000
+    @ProbeValue var skipDBSubmitting = false
+    @ProbeValue var skipDBSubmittedKeys: Set<String> = []
+    @ProbeValue var skipDBIntroEndMs: Int? = 60_000
+    @ProbeValue var skipDBEditor: SkipDBClient.Editor? = .init()
+    let skipFetchOwner = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 2,
+                                                durationSeconds: 2700, sourceGeneration: 1, loadToken: PlayerLoadToken())
+    var currentSkipLookupOwner: SkipLookupRequestOwner<PlayerLoadToken>? { skipFetchOwner }
+    let skipFetchAttempt: UUID? = UUID()
+    let skipSubmissionFallbackRuntimeSeconds: Double? = nil
+    let downloadedPlayback: Bool? = nil
+    func skipDBCurrent(_ editor: SkipDBClient.Editor) -> Bool {
+        showSkipDBEdit && skipDBEditor?.id == editor.id
+    }
+    func invalidateSkipLookup() { effects.events.append("invalidate") }
+    func fetchSkipTimestamps() { effects.events.append("fetch") }
     func timeString(_ time: Double) -> String { "\(Int(time))" }
     func speedLabel(_ speed: Double) -> String { "\(speed)x" }
     func issueSeek(to time: Double, reason: String) { effects.seek(to: time); effects.events.append(reason) }
@@ -164,7 +212,6 @@ struct PlayerScreen {
     func restartFromBeginning() { effects.events.append("restart") }
     func seedSkipDBEditor() { effects.events.append("seed-editor") }
     func engageLock() { effects.events.append("lock") }
-    func doSkipDBSubmit(meta: PlaybackMeta) { effects.events.append("submit") }
     func trickplayPopup(time: Double) -> some View { Text("\(time)") }
     func trickplayBubbleOffset(sliderWidth: CGFloat) -> CGFloat { 0 }
 }
@@ -192,6 +239,25 @@ enum PlayerBottomBarConstructionProbe {
         controller.view.setNeedsLayout()
         controller.view.layoutIfNeeded()
         #endif
+    }
+
+    static func verifyCommunityEditRetiresOffer() async {
+        let screen = PlayerScreen()
+        screen.showSkipDBEdit = true
+        precondition(screen.skipDBIntroEndMs == 60_000)
+        screen.doSkipDBSubmit(meta: screen.curMeta!)
+        for _ in 0..<200 where screen.skipDBSubmitting { await Task.yield() }
+        precondition(screen.skipDBReceipt == "Primary rejected, community accepted")
+        screen.skipDBReceipt = nil
+        guard screen.skipDBIntroEndMs == nil, screen.effects.events.isEmpty else {
+            print("FAIL community edit retained the old intro or retried a provider")
+            exit(1)
+        }
+        screen.toggleSkipDBEditor()
+        screen.skipDBIntroEndMs = 60_000
+        screen.toggleSkipDBEditor()
+        precondition(screen.skipDBIntroEndMs == nil)
+        print("PASS community edit and fresh opening retire stale timestamps")
     }
 
     static func run() {
@@ -252,7 +318,7 @@ enum PlayerBottomBarConstructionProbe {
                     screen.skipDBSubmitting = status == 1
                     screen.skipDBSubmitResult = status == 2 ? true : nil
                     screen.skipDBSubmitError = status == 0 ? "Probe submit error" : nil
-                    screen.skipDBSubmittedKeys = ["tt-probe:1:2:\(type.rawValue)"]
+                    screen.skipDBSubmittedKeys = ["tt1234567:1:2:\(type.rawValue)"]
                     let editor = screen.bottomSkipEditor!
                     host(editor.typeControls()); host(editor.timeControls()); host(editor.actions())
                     host(screen.bottomBar)
@@ -331,25 +397,30 @@ enum PlayerBottomBarConstructionProbe {
     }
 
     static func verifyPinchPolicy() {
-        for current in ["original", "fill", "stretch"] {
-            for scale: CGFloat in [0.7, 0.92, 1, 1.08, 1.4, .nan, .infinity, -1] {
-                for enabled in [false, true] {
-                    for locked in [false, true] {
-                        for panelOpen in [false, true] {
-                            let mode = PlayerVideoSizeGesturePolicy.mode(scale: scale, current: current,
-                                enabled: enabled, locked: locked, panelOpen: panelOpen)
-                            if !enabled || locked || panelOpen || !scale.isFinite || scale <= 0 || scale == 1 {
-                                precondition(mode == nil)
-                            } else if scale > 1 {
-                                precondition(mode == (current == "fill" ? nil : "fill"))
-                            } else {
-                                precondition(mode == (current == "original" ? nil : "original"))
-                            }
-                        }
-                    }
-                }
-            }
+        var zoom = PlayerVideoSizeGesturePolicy<Int>()
+        precondition(zoom.update(1.2, for: 1) == nil)
+        zoom.begin(for: 1)
+        precondition(zoom.update(1.25, for: 1) == 1.25)
+        precondition(zoom.update(1.5, for: 1) == 1.5)
+        precondition(zoom.update(8, for: 1) == 3)
+        precondition(zoom.update(2, for: 1, commit: true) == 2)
+        precondition(zoom.update(2, for: 1, commit: true) == nil)
+        zoom.begin(for: 1)
+        precondition(zoom.update(0.75, for: 1) == 1.5)
+        precondition(zoom.cancel()?.scale == 2)
+        precondition(zoom.cancel() == nil)
+        for invalid in [CGFloat.nan, .infinity, 0, -1] {
+            zoom.begin(for: 1)
+            precondition(zoom.update(invalid, for: 1) == nil)
+            precondition(zoom.cancel()?.scale == 2)
         }
+        zoom.begin(for: 1)
+        precondition(zoom.update(0.25, for: 1, commit: true) == 1)
+        zoom.begin(for: 1)
+        precondition(zoom.update(1.5, for: 2) == nil)
+        precondition(zoom.update(2, for: 1, commit: true) == 2)
+        zoom.begin(for: 2)
+        precondition(zoom.update(1.25, for: 2, commit: true) == 1.25)
     }
 
     static func verifyPreviewExit() {
@@ -406,12 +477,16 @@ enum PlayerBottomBarConstructionProbe {
             precondition(PlayerTransportToolbar.inlineCount(width: width, count: 9) == 0)
         }
         precondition(PlayerTransportToolbar.inlineCount(width: .greatestFiniteMagnitude, count: 9) == 9)
-        for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812] {
+        for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812, 880, 956] {
             for count in 1...9 {
                 let shown = PlayerTransportToolbar.inlineCount(width: width, count: count)
                 let slots = shown + (shown < count ? 1 : 0)
                 precondition(shown >= min(2, count) && shown <= count)
-                precondition(CGFloat(slots * 44 + (slots - 1) * 6) <= width)
+                let gap = PlayerTransportToolbar.buttonGap(width: width, slots: slots)
+                let used = CGFloat(slots * 44) + CGFloat(slots - 1) * gap
+                precondition(slots == 1 ? gap == 0 : (6...16).contains(gap))
+                precondition(used <= width + 0.001)
+                if slots > 1 && width >= 812 { precondition(min(width, 880) - used > 250) }
                 precondition(shown == count || CGFloat((slots + 1) * 44 + slots * 6) > width)
             }
         }
@@ -514,8 +589,9 @@ struct ProbeTouchChrome: View {
 #if os(macOS)
 @main
 struct PlayerSeekTimelineConstructionTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         _ = NSApplication.shared
+        await PlayerBottomBarConstructionProbe.verifyCommunityEditRetiresOffer()
         PlayerBottomBarConstructionProbe.run()
     }
 }
@@ -532,6 +608,12 @@ final class PlayerBottomBarProbeDelegate: NSObject, UIApplicationDelegate {
                 var screen = PlayerScreen()
                 screen.currentWatchPartyContext = WatchPartyApplyContext()
                 screen.playerChatTicket = 3
+                screen.audioTracks = [1]
+                screen.hasMultipleQualities = true
+                screen.isEpisodePlaybackContext = true
+                screen.hasAlternateSources = true
+                screen.currentSourceGroups = [CoreStreamSourceGroup(streams: [CoreStream(), CoreStream()])]
+                screen.hasChapters = true
                 screen.timePosClock.position = 900
                 PlayerBottomBarConstructionProbe.host(ProbeTouchChrome(screen: screen),
                     width: UIScreen.main.bounds.width, height: UIScreen.main.bounds.height)

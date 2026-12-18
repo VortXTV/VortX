@@ -1,10 +1,6 @@
 // Standalone contract tests for the Trakt Continue Watching fold.
 //
-// Run with:
-//   swiftc -o /tmp/trakt-cw-fold \
-//     app/SourcesShared/TraktArtworkPolicy.swift \
-//     app/SourcesShared/TraktContinueWatchingFold.swift \
-//     app/Tests/TraktContinueWatchingFoldTests.swift && /tmp/trakt-cw-fold
+// Run with bash scripts/test-apple-parity-contracts.sh
 
 import Foundation
 
@@ -150,6 +146,35 @@ func testMergesAliasesAcrossDuplicateRows() {
 }
 
 @MainActor
+func testPausesUseInstantsAndKeepAliasOrder() {
+    let rows = jsonRows("""
+    [
+      {"type":"episode","paused_at":"2026-11-08T12:00:01Z","progress":11,
+       "episode":{"season":1,"number":1},"show":{"title":"Series","ids":{"tmdb":42}}},
+      {"type":"episode","paused_at":"2026-11-08T12:00:01.961Z","progress":21,
+       "episode":{"season":1,"number":2},"show":{"title":"Series","ids":{"imdb":"tt1234567"}}},
+      {"type":"episode","paused_at":"2026-11-08T15:15:00+05:30","progress":31,
+       "episode":{"season":1,"number":3},"show":{"title":"Series","ids":{"tmdb":42,"imdb":"tt1234567"}}},
+      {"type":"episode","paused_at":"unknown","progress":41,
+       "episode":{"season":1,"number":4},"show":{"title":"Series","ids":{"tmdb":42}}},
+      {"type":"movie","paused_at":"2026-11-08T11:00:01Z","progress":51,
+       "movie":{"title":"Different","ids":{"tmdb":42}}}
+    ]
+    """)
+    for sample in [rows, Array(rows.reversed()), Array(rows.prefix(3)), [rows[1], rows[2]]] {
+        let seeds = TraktContinueWatchingFold.fold(sample)
+        expectEqual(seeds.first?.videoID, "tt1234567:1:2", "newest instant survives fractions, offsets and missing dates")
+        expectEqual(seeds.first?.aliases, ["tmdb:tv:42", "tmdb:42"], "secondary identity order remains stable")
+        expectEqual(seeds.count, sample.count == 5 ? 2 : 1, "type scopes the identity union")
+    }
+    var seconds = rows[1]
+    seconds["paused_at"] = "2026-11-08T12:00:01Z"
+    seconds["progress"] = 5
+    expectEqual(TraktContinueWatchingFold.fold([seconds, rows[1]]).first?.progress, 21,
+                "milliseconds inside the same second are significant")
+}
+
+@MainActor
 func testRejectsUnusableAndFinishedRows() {
     let rows = jsonRows("""
     [
@@ -201,6 +226,7 @@ struct TraktContinueWatchingFoldTestRunner {
         testKeepsOnlyNewestEpisodePerShow()
         testMergesAliasesAcrossDuplicateRows()
         testRejectsUnusableAndFinishedRows()
+        testPausesUseInstantsAndKeepAliasOrder()
         testTracksMovieAndEpisodeActivitySeparately()
 
         if failures.isEmpty {

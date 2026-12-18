@@ -110,13 +110,22 @@ internal object NativeNzbInputs {
             rows.none { it.enabled && savedEndpoint(it) != null }
 
     /** Only a negotiated saved create can carry this complete, ordered set. Never prune or deduplicate it. */
-    class RestrictedSaved private constructor(val servers: List<String>, val usage: List<UsenetAutomaticUse>) {
+    class RestrictedSaved private constructor(
+        val servers: List<String>, val usage: List<UsenetAutomaticUse>, val fingerprint: String,
+    ) {
+        val requiredFlags = if (UsenetAutomaticUse.BACKUP in usage) 3 else 1
+
         companion object {
             fun from(rows: List<UsenetProviderServer>): RestrictedSaved? {
                 val enabled = rows.filter { it.enabled }
                 if (enabled.size !in 1..MAX_SERVERS || enabled.none { it.restricted } ||
                     enabled.none { it.automaticUse == UsenetAutomaticUse.UNMETERED }) return null
-                return RestrictedSaved(enabled.map { endpoint(it) ?: return null }, enabled.map { it.automaticUse })
+                val urls = enabled.map { endpoint(it) ?: return null }
+                val fields = enabled.flatMap {
+                    listOf(it.id, it.host, it.port.toString(), it.username, it.maxConnections.toString(), it.automaticUse.wire)
+                }
+                return RestrictedSaved(urls, enabled.map { it.automaticUse },
+                    com.vortx.android.downloads.ServerDownloads.digest("limits", *fields.toTypedArray()))
             }
         }
     }

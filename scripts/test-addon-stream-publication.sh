@@ -93,6 +93,13 @@ const origin = name => ref === 'working-tree' || harness.has(name) ? 'working-tr
 // Capture every input ONCE. Compiler and source checks use only conserved bytes.
 const captured = new Map(inputs.map(name => [name, origin(name) === 'working-tree'
   ? fs.readFileSync(name) : cp.execFileSync('git', ['show', `${ref}:${name}`])]));
+// Earlier model snapshots predate per-install permissions. Capture their own
+// dependency only where CoreModels uses it, never substituting another revision.
+if (captured.get('app/SourcesShared/CoreModels.swift').includes('InstalledDebridAccess')) {
+  const access = 'app/SourcesShared/InstalledDebridAccess.swift';
+  captured.set(access, origin(access) === 'working-tree'
+    ? fs.readFileSync(access) : cp.execFileSync('git', ['show', `${ref}:${access}`]));
+}
 const manifest = [];
 for (const [name, bytes] of captured) {
   const retained = path.join(out, 'inputs', name);
@@ -369,9 +376,11 @@ nice -n 15 node "$publication_supervisor" run 15 "$publication_test_dir/extracto
   > "$publication_test_dir/extractor-tests.log" 2>&1
 nice -n 15 node "$publication_supervisor" check "$publication_test_dir/extractor-tests-process.json" 0 normal-exit
 publication_guarded_flags=()
+publication_access="$publication_test_dir/inputs/app/SourcesShared/InstalledDebridAccess.swift"
 if [[ "$(<"$publication_test_dir/guarded-mode.txt")" == 1 ]]; then
   publication_guarded_flags=(-D VORTX_GUARDED_METADATA_PRESENTATION)
 fi
+if [[ -f "$publication_access" ]]; then publication_guarded_flags+=("$publication_access"); fi
 publication_phase=compile
 mkdir "$publication_test_dir/module-cache"
 set +e

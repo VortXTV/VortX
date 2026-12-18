@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ COMMON = [SOURCE / name for name in (
 HELPERS = [TESTS / "PlaybackFacades.swift", TESTS / "ControlledTransport.swift"]
 CHAT_TESTS = Path("app/Tests/WatchPartyChatTests.swift")
 PHONE_TESTS = Path("app/Tests/WatchPartyPhoneTests.swift")
-WATCHED = COMMON + HELPERS + [CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
+WATCHED = COMMON + HELPERS + [Path("app/project.yml"), CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
     SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift", SOURCE / "WatchPartyLobby.swift",
     SOURCE / "EpisodeSourceCollection.swift", Path("app/Tests/EpisodeSourceCollectionTests.swift"),
     Path("app/SourcesiOS/iOSRootView.swift"), Path("app/SourcesTV/RootTabView.swift"),
@@ -72,6 +73,19 @@ def prefix(data, start, end, declarations):
                          "afterFenceSHA256": digest(data[stop:stop + 128])}
 
 
+def app_release(project):
+    targets = project.decode().split("\ntargets:\n", 1)[1].split("\nschemes:\n", 1)[0]
+    versions = set()
+    for name in ("VortXiOSNative", "VortXMac", "VortXTV", "VortXTVLite"):
+        block, = re.findall(rf"^  {name}:\n((?:    .*\n|\n|  #.*\n)*)", targets, re.M)
+        version, = re.findall(r'^ +MARKETING_VERSION: "([0-9.]+)"$', block, re.M)
+        build, = re.findall(r'^ +CURRENT_PROJECT_VERSION: "([0-9]+)"$', block, re.M)
+        versions.add((version, build))
+    if len(versions) != 1:
+        raise RuntimeError("Watch Party app targets disagree on the release version")
+    return versions.pop()
+
+
 def verify_player_entries(sources):
     player = sources["app/Sources/PlayerScreen.swift"]
     tv = sources["app/SourcesTV/TVPlayerView.swift"]
@@ -111,7 +125,7 @@ def verify_player_entries(sources):
     unique(sources["app/SourcesiOS/iOSRootView.swift"], b"WatchPartyShellBar()")
     tv_root = sources["app/SourcesTV/RootTabView.swift"]
     bar = tv_root[unique(tv_root, b'private func applyTabBarAccent()'):unique(tv_root, b'private func retintTabBars(')]
-    native = bar[unique(bar, b'case .liquid:'):unique(bar, b'case .frost:')]
+    native = bar[unique(bar, b'case .liquid:'):unique(bar, b'case .frost, .tint:')]
     for key in (b'backgroundColor', b'backgroundEffect', b'backgroundImage'):
         if native.count(key) != 1 or key + b' = nil' not in native or b'configureWith' in native:
             raise RuntimeError("the native tvOS glass bar must remain free of a second UIKit backdrop")
@@ -274,12 +288,12 @@ def verify_player_entries(sources):
         unique(panel, marker)
     if b'Pasteboard.general' in panel or b'Text(invite.absoluteString)' in panel:
         raise RuntimeError("only explicit system paste and private sharing are allowed")
-    for marker in (b'controlButton("person.2.fill", "Watch Party") { beginWatchParty() }',
+    for marker in (b'controlButton("person.2.fill", PlayerTimeChrome.control("Watch Party")) { beginWatchParty() }',
                    b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
                    b'guard room.owns(watchPartyOwnerGeneration) else { return }'):
         unique(player, marker)
     for marker in (b'if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }',
-                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return "Watch Party"',
+                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return PlayerTimeChrome.control("Watch Party")',
                    b'if canOpenWatchParty { c.append(.watchParty) }', b'case .watchParty: return "watch-party"',
                    b'controls.append(contentsOf: buttonRow)', b'let phone = model.phoneCodeURL'):
         unique(tv, marker)
@@ -356,6 +370,8 @@ def main():
                   "steps": [], "exit": 1}
         try:
             verify_player_entries(before)
+            version, build = app_release(before["app/project.yml"])
+            environment.update(PARTY_TEST_APP_VERSION=version, PARTY_TEST_APP_BUILD=build)
             auth, auth_record = prefix(before[str(SOURCE / "VortXSyncManager.swift")],
                 b"import Foundation\nimport CoreFoundation\n#if !CREDENTIAL_RETRY_COORDINATOR_STANDALONE\n",
                 b"#if !CREDENTIAL_RETRY_COORDINATOR_STANDALONE\n\n/// Bridges the thread-agnostic",

@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.vortx.android.ratings.CardRatingStore
 import com.vortx.android.ratings.MdbListRatings
+import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
@@ -33,9 +34,8 @@ import com.vortx.android.ui.theme.vortxGlass
  * formatted once in [RatingsFormat]), as many as fit the card's width ([maxScores] caps it outright).
  * Values are looked up by id from VortX's own keyless ratings service (the SAME numbers the baker
  * uses), async and fail-soft via the process-memoized
- * [CardRatingStore]: nothing shows until a rating resolves, a miss (non-`tt` id, offline, or no rating)
- * shows nothing, and a title carrying only IMDb shows only IMDb. Results are memoized per id so scrolling a
- * rail never refetches.
+ * [CardRatingStore]: a supplied IMDb score can render immediately and survive a partial reply.
+ * Results are reused across cards for the same media type and ID.
  */
 @Composable
 fun CardRatingBadge(
@@ -44,18 +44,19 @@ fun CardRatingBadge(
     active: Boolean = true,
     textSize: Int = 10,
     maxScores: Int? = null,
+    fallbackIMDb: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    var ratings by remember(id) { mutableStateOf<MdbListRatings?>(null) }
+    var ratings by remember(id, type, active) { mutableStateOf<MdbListRatings?>(null) }
 
-    // Key on id AND active so the lookup (re)runs when the card recycles to a new id and when `active` flips
+    // Key on route and active so the lookup (re)runs when the card recycles to a new id and when `active` flips
     // true after the art resolves; skips the network entirely while inactive or for a non-`tt` id.
-    LaunchedEffect(id, active) {
+    LaunchedEffect(id, type, active) {
         ratings = if (active && id.startsWith("tt")) CardRatingStore.ratings(id, type) else null
     }
 
-    val resolved = ratings
-    if (!active || resolved == null) return
+    if (!active) return
+    val resolved = RatingPresentation.merged(ratings, fallbackIMDb = fallbackIMDb) ?: return
     val tokens = RatingsFormat.tokens(resolved, limit = maxScores)
     if (tokens.isEmpty()) return
     RatingBadgePlate(tokens = tokens, textSize = textSize, modifier = modifier)

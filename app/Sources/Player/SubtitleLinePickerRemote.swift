@@ -17,6 +17,8 @@ enum SubtitleLinePickerRemote {
         /// The tool's own pause, or its resume.
         case playPause
         case pick(Int)
+        case focusComparison(UUID, Bool)
+        case finishComparison(UUID, Bool)
         /// The system keyboard over the player, holding the words already typed.
         case openSearch(String)
         case clearSearch
@@ -28,7 +30,7 @@ enum SubtitleLinePickerRemote {
 
     /// A search can be typed once the lines are listed: not while the picker waits for a pause or reads its lines.
     static func canSearch(_ picker: SubtitleLinePicker) -> Bool {
-        !picker.waitsForPause && picker.list != nil
+        !picker.waitsForPause && picker.list != nil && picker.comparison == nil
     }
 
     /// The hint under the lines for the remote's way into the search, while one can be typed.
@@ -37,6 +39,15 @@ enum SubtitleLinePickerRemote {
     }
 
     static func action(for press: Press, in picker: SubtitleLinePicker) -> Action {
+        if let preview = picker.comparison {
+            switch press {
+            case .up, .left: return .focusComparison(preview.id, false)
+            case .down, .right: return .focusComparison(preview.id, true)
+            case .select: return .finishComparison(preview.id, preview.applyFocused)
+            case .back: return .finishComparison(preview.id, false)
+            case .playPause: return .playPause
+            }
+        }
         switch press {
         case .up: return .moveFocus(-1)
         case .down: return .moveFocus(1)
@@ -71,9 +82,25 @@ enum SubtitleLinePickerRemote {
     private static let noMatchID = "line.none"
     private static let linePrefix = "line."
 
+    private static func decisionID(_ preview: SubtitleLineComparison, _ apply: Bool) -> String {
+        "line.compare." + preview.id.uuidString + (apply ? ".apply" : ".cancel")
+    }
+
     /// The question; then the prompt and Pause while waiting for a pause; or, once listed, the search control, a
     /// notice when a search matches nothing, and every listed line with the one in focus selected.
     static func elements(_ picker: SubtitleLinePicker) -> [Element] {
+        if let preview = picker.comparison {
+            return [
+                Element(id: titleID, label: SubtitleLineComparison.title, role: .heading),
+                Element(id: "line.compare.text", label: preview.text, role: .text),
+                Element(id: "line.compare.current", label: preview.currentText, role: .text),
+                Element(id: "line.compare.adjusted", label: preview.adjustedText, role: .text),
+                Element(id: decisionID(preview, false), label: SubtitleLineComparison.cancelTitle,
+                        role: .button, selected: !preview.applyFocused),
+                Element(id: decisionID(preview, true), label: SubtitleLineComparison.applyTitle,
+                        role: .button, selected: preview.applyFocused),
+            ]
+        }
         typealias C = SubtitleTimingContract
         var elements = [Element(id: titleID, label: C.T_LINE_TITLE.text, role: .heading)]
         if picker.waitsForPause {
@@ -97,12 +124,19 @@ enum SubtitleLinePickerRemote {
 
     /// Where VoiceOver rests: Pause while waiting, else the line in focus, else the search control.
     static func focusedElement(_ picker: SubtitleLinePicker) -> String? {
+        if let preview = picker.comparison { return decisionID(preview, preview.applyFocused) }
         if picker.waitsForPause { return pauseID }
         guard picker.list != nil else { return titleID }
         return picker.focus.map(lineID) ?? searchID
     }
 
     static func activate(_ id: String, in picker: SubtitleLinePicker) -> Action {
+        if let preview = picker.comparison {
+            for apply in [false, true] where id == decisionID(preview, apply) {
+                return .finishComparison(preview.id, apply)
+            }
+            return .none
+        }
         switch id {
         case pauseID: return picker.waitsForPause ? .playPause : .none
         case searchID: return canSearch(picker) ? .openSearch(picker.query) : .none
@@ -115,6 +149,12 @@ enum SubtitleLinePickerRemote {
     /// VoiceOver reached a listed line: the remote's focus moves there by the steps `moveFocus` counts (listed
     /// lines under a search, every line otherwise).
     static func focus(_ id: String, in picker: SubtitleLinePicker) -> Action {
+        if let preview = picker.comparison {
+            for apply in [false, true] where id == decisionID(preview, apply) && apply != preview.applyFocused {
+                return .focusComparison(preview.id, apply)
+            }
+            return .none
+        }
         guard canSearch(picker), let target = listedLine(id, in: picker), let current = picker.focus else {
             return .none
         }

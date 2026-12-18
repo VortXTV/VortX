@@ -6,12 +6,21 @@ import com.vortx.android.profile.PlaybackPrefs
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sync.VortXSyncDoc
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.File
 
 /** Runs the fixtures the Apple twin also runs, so both platforms score every case the same way (#172). */
 class SourceTitleMatchTest {
+    private val previousReading = StreamRanking.reading()
+
+    @After
+    fun restoreReading() {
+        // assemble installs its 2160p exclusion for later lookups in the same process.
+        StreamRanking.installReading(previousReading)
+    }
+
     @Test
     fun `scores match the shared fixtures`() {
         val fixture = fixture()
@@ -61,6 +70,29 @@ class SourceTitleMatchTest {
     fun `the source filter never leaves a title without sources`() {
         val groups = listOf(StreamGroup("A", listOf(stream("wrong", filename = "Severance.S02E03.1080p.mkv"))))
         assertEquals(groups, StreamRanking.titleMatched(groups, SourceTitleMatch.Target("The Bear", season = 2, episode = 3), 90))
+    }
+
+    @Test
+    fun `archive notices do not suppress the normal all-missed fallback`() {
+        val context = SourceListModel.Context(
+            prefs = SourcePrefsSnapshot.DEFAULT, titleMatch = SourceTitleMatch.Target("Example Movie", year = 2024),
+            titleMatchThreshold = 90,
+        )
+        val archive = EngineState.parseStreamGroups("""{"streams":[{"content":{"type":"Ready","content":[
+            {"rarUrls":[["opaque",4]]}]}}]}""").single().streams.single()
+        val other = stream("other", title = "Different.Film.2024.1080p.mkv").copy(url = "https://fixture.invalid/other.mp4")
+        val exact = stream("exact", title = "Example.Movie.2024.1080p.mkv").copy(url = "https://fixture.invalid/exact.mp4")
+        for (rows in listOf(listOf(other, archive), listOf(archive, other))) {
+            val groups = listOf(StreamGroup("A", rows))
+            val restored = SourceListModel.displayGroups(groups, context)
+            assertEquals(rows, restored.flatMap { it.streams })
+            assertEquals(other, StreamRanking.best(restored))
+            val matched = SourceListModel.displayGroups(groups + StreamGroup("B", listOf(exact)), context)
+            assertEquals(listOf(archive, exact), matched.flatMap { it.streams })
+            assertEquals(exact, StreamRanking.best(matched))
+        }
+        val split = listOf(StreamGroup("A", listOf(archive)), StreamGroup("B", listOf(other)))
+        assertEquals(split, SourceListModel.displayGroups(split, context))
     }
 
     @Test

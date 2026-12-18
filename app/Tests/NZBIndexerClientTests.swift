@@ -61,6 +61,7 @@ import Foundation
         }
         let config = NZBIndexerConfig(id: "one", name: "One", endpoint: endpoint.absoluteString)
         try await checkModes(config, movie, series)
+        try await checkAutoEpisodes(config)
         try await checkRequestOwnership(config, movie)
         try await checkActivity(config, movie)
         let scope = NZBIndexerStore.captureScope()
@@ -213,6 +214,102 @@ import Foundation
                   "stale editor cannot fetch, overwrite or delete the new key")
         }
     }
+    /// Scripted RSS only. Record the action rather than a URL containing the request key.
+    private actor EpisodeReplies {
+        let first: String
+        let second: String
+        private(set) var actions: [String] = []
+
+        init(_ first: String, _ second: String = "") {
+            self.first = first
+            self.second = second
+        }
+
+        func send(_ url: URL) -> Data {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            actions.append(query?.first(where: { $0.name == "t" })?.value ?? "")
+            return Data((actions.count == 1 ? first : second).utf8)
+        }
+    }
+
+    static func checkAutoEpisodes(_ config: NZBIndexerConfig) async throws {
+        let episode = NZBIndexerClient.Search(title: "Example", imdbID: "tt123", season: 2, episode: 3, isSeries: true)
+        func rss(_ titles: [String]) -> String {
+            let items = titles.enumerated().map { index, title in
+                "<item><title>\(title)</title><enclosure url='https://index.example/\(index)'/></item>"
+            }
+            return "<rss><channel>\(items.joined())</channel></rss>"
+        }
+        let wrong = rss(["Other.S02E04", "Other.S02E030", "Other.2x05", "Other.Season 3.Complete",
+            "Example.Season 2 Episode 4", "Example.S02E04-E06", "Example.S02E02E04", "Example.E04",
+            "Example.2x4", "Example.S02E01-720.WEB", "Example.S02E02.S02E04", "Other.S03-S05.Complete"])
+        let text = rss(["Example.S02E03", "Other.S02E030", "Example.S02.Pack", "Unmarked", "Other.2x3D",
+            "Example.S01-S03.Complete", "Other.S02E01-720.WEB", "Other.S02E02.S02E04", "Example.S02E02-S02E04"])
+        let retry = EpisodeReplies(wrong, text)
+        let result = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
+            await retry.send($0)
+        }
+        check(await retry.actions == ["tvsearch", "search"] && result.usedFallback &&
+              result.releases.map(\.title) == ["Example.S02E03", "Example.S02E02-S02E04"], "wrong episodes cannot suppress the one strict title fallback")
+
+        let keep = ["Example.S02E03", "Example.2x03", "Example.S02.Complete", "Example.1920x1080",
+            "Example.2x4K.WEB", "Example.2x720p",
+            "Example.Season 2 Episode 3", "Example.S02E02-E04", "Example.S02E01E03", "Example.S02E01-04",
+            "Example.S02-S03.Complete", "Example.S01-S03.Complete", "Example.2x3", "Example.S02E02-S02E04"]
+        let mixed = EpisodeReplies(rss(["Other.S02E04", "Other.S03.Pack"] + keep))
+        let rows = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
+            await mixed.send($0)
+        }
+        check(await mixed.actions == ["tvsearch"] && rows.releases.map(\.title) == keep,
+              "automatic typed results retain the matching season and unknown labels without admitting conflicting coordinates")
+
+        let changed = EpisodeReplies(wrong, text)
+        var current = true
+        do {
+            _ = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode, isCurrent: { current }) {
+                let body = await changed.send($0)
+                await MainActor.run { current = false }
+                return body
+            }
+            check(false, "withdrawn lookup must not proceed")
+        } catch is CancellationError {
+            check(await changed.actions == ["tvsearch"], "withdrawal after a conflicting result stops the fallback")
+        }
+
+        var restricted = config
+        restricted.searchPlan = NZBSearchPlan(mode: .auto, support: .init(episodeID: true))
+        let unsupported = EpisodeReplies(wrong, text)
+        let none = try await NZBIndexerClient.searchResponses(config: restricted, apiKey: "fixture", search: episode) {
+            await unsupported.send($0)
+        }
+        check(await unsupported.actions == ["tvsearch"] && none.releases.isEmpty,
+              "an explicitly unsupported title search cannot follow an episode mismatch")
+
+        let invalid = "<rss><channel><item><title>Other.S02E04</title></item></channel></rss>"
+        let mixedError = wrong.replacingOccurrences(of: "</channel>",
+            with: "<newznab:error xmlns:newznab='urn:test' code='100'/></channel>")
+        for body in [mixedError, "<error code='100'/>", "<error code='0203'/>", "<rss><channel/>",
+            "<rss><channel><error code='203'/></channel></rss>", invalid, "<rss><"] {
+            let replies = EpisodeReplies(body, text)
+            let answer = try? await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
+                await replies.send($0)
+            }
+            check(await replies.actions == ["tvsearch"] && answer?.releases.isEmpty != false,
+                  "refused, malformed or unusable episode responses cannot authorise another request")
+        }
+        let denied = EpisodeReplies("<error code='203'/>", text)
+        let refusal = try? await NZBIndexerClient.searchResponses(config: restricted, apiKey: "fixture", search: episode) {
+            await denied.send($0)
+        }
+        check(await denied.actions == ["tvsearch"] && refusal == nil, "203 cannot override a disabled title operation")
+        let unavailable = EpisodeReplies("<error code='203'/>", text)
+        let titleOnly = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
+            await unavailable.send($0)
+        }
+        check(await unavailable.actions == ["tvsearch", "search"] && titleOnly.releases.map(\.title) == ["Example.S02E03", "Example.S02E02-S02E04"],
+              "an unsupported typed operation keeps the original title fallback")
+    }
+
     private actor Replies {
         var calls: [[String: String]] = []
         func send(_ url: URL) throws -> Data {

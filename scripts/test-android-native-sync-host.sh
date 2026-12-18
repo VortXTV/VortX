@@ -88,6 +88,7 @@ expected = {
         "profile switch during inventory lookup cannot mark either profile",
         "action acknowledgments without a matching watched projection cannot commit",
         "validated addon replacement keeps order disabled intent and unchanged peers atomically",
+        "direct removal honours the exact reviewed installation and keeps configured peers",
         "invalid failed protected and stale addon replacements preserve original state",
         "queued visibility action rejects switched and ABA profile before any mutation",
         "visibility acknowledges full installed list and retained row can turn back on",

@@ -87,7 +87,7 @@ internal fun DownloadReplacementAction(record: DownloadRecord, tv: Boolean = fal
         }
         val colors = VortXTheme.colors
         Dialog(onDismissRequest = { if (!saving) dismiss() }) {
-            Surface(shape = VortXShapes.card, color = colors.surface1, contentColor = colors.textPrimary) {
+            Surface(shape = VortXShapes.card, color = colors.control, contentColor = colors.textPrimary) {
                 Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(record.displayTitle, style = VortXTheme.type.cardTitle, maxLines = 2)
                     val choice = selected

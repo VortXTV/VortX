@@ -6,13 +6,27 @@ import Foundation
 @MainActor final class ApiKeys {
     static let shared = ApiKeys()
     @Published var mdblist = "KEY"
+    var owner = FixtureOwner()
     static func mdblistKey() -> String { shared.mdblist }
+}
+
+struct FixtureOwner {
+    var storageNamespace = "viewer"
 }
 
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
-    @Published var activeID = "adult"
-    static func activeIsKids() -> Bool { false }
+    @Published var activeID: UUID? = UUID()
+    @Published var pickedThisLaunch = true
+    @Published var profiles: [Bool] = [false]
+    var needsPicker: Bool { !pickedThisLaunch }
+    var kids: Bool {
+        get { profiles.first == true }
+        set { profiles = [newValue] }
+    }
+    struct Viewer { let id: UUID; let isKids: Bool }
+    var active: Viewer? { activeID.map { Viewer(id: $0, isKids: kids) } }
+    static func activeIsKids() -> Bool { shared.kids }
 }
 
 struct RawListEntry: Sendable {

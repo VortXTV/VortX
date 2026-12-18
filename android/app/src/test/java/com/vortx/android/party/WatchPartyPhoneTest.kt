@@ -1,5 +1,6 @@
 package com.vortx.android.party
 
+import androidx.compose.ui.graphics.Color
 import com.vortx.android.sync.VortXCrypto
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -10,7 +11,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WatchPartyPhoneTest {
-    private class Fixture(val host: Boolean = true) {
+    private class Fixture(val host: Boolean = true, television: Boolean = false) {
         var time = 100L
         var grant: Any? = Any()
         var result = true
@@ -22,9 +23,38 @@ class WatchPartyPhoneTest {
         val ticket = "t".repeat(32)
         lateinit var pair: String
         lateinit var key: ByteArray
+        var snapshot: WatchPartyPhone.TV? = null
+        val selections = mutableListOf<WatchPartyPhone.Choice>()
+        var admitted: (() -> Boolean)? = null
+        fun mount(load: String = "one", audio: List<WatchPartyPhone.Track>? = null) {
+            snapshot = WatchPartyPhone.TV(load, WatchPartyPhone.TV.State.PLAYING, 81000L, 3605000L,
+                audio ?: listOf(WatchPartyPhone.Track(74219, "EN-us", "Main", true),
+                    WatchPartyPhone.Track(75219, "en", "Commentary https://private.test/file", false)),
+                listOf(WatchPartyPhone.Track(81234, "https://private.test", "Forced", true)), false) { choice, current ->
+                selections += choice
+                admitted = current
+                current()
+            }
+        }
+        fun read(seq: Long): JSONObject {
+            time += 750
+            subject.receive(command(seq, "tvStatus"))
+            val reply = sent.last()
+            assertTrue(reply.getBoolean("ok"))
+            assertEquals(6, reply.length())
+            val box = reply.getString("box")
+            assertTrue(box.length <= 1024)
+            val sealed = java.util.Base64.getUrlDecoder().decode(box)
+            assertEquals(box, WatchPartyWire.encodeUrl(sealed))
+            val aad = "vortx/watch-party/phone/status/v1\n${SessionValues.generation}\n$phone\n$seq".toByteArray()
+            assertNull(VortXCrypto.aesGcmOpenCombined(SessionValues.key, sealed, aad))
+            val clear = requireNotNull(VortXCrypto.aesGcmOpenCombined(key, sealed, aad)).decodeToString()
+            assertFalse("private" in clear || "74219" in clear || "81234" in clear)
+            return JSONObject(clear)
+        }
         val subject = WatchPartyPhone(SessionValues.roomId, SessionValues.generation, SessionValues.key, host,
             now = { time }, access = { grant }, send = { check(!failSend); sent += it },
-            control = { commands += it; result }, show = { view = it })
+            control = { commands += it; result }, show = { view = it }, tv = if (television) ({ snapshot }) else null)
         init { subject.update() }
 
         fun request() {
@@ -129,6 +159,96 @@ class WatchPartyPhoneTest {
             assertTrue(runCatching { unwrap(!remote) }.isFailure)
             assertFalse(f.sent.any { it.toString().contains(WatchPartyWire.encodeUrl(f.key)) })
         }
+    }
+
+    @Test fun unavailableTvReturnsNoStatusWithoutBreakingThePhoneGrant() {
+        val f = Fixture()
+        f.linked()
+        f.subject.receive(f.command(1, "tvStatus"))
+        assertEquals("chat.phone.result", f.sent.last().optString("kind"))
+        assertFalse(f.sent.last().getBoolean("ok"))
+        assertFalse(f.sent.last().has("box"))
+        assertTrue(f.commands.isEmpty())
+        assertEquals(WatchPartyPhone.Phase.LINKED, f.view?.phase)
+    }
+
+    @Test fun onlyAnApprovedTvCanReturnASealedMenuOrApplyOneChoiceLocally() {
+        for ((label, choice) in listOf("a01" to WatchPartyPhone.Choice.Audio(75219),
+            "s00" to WatchPartyPhone.Choice.Subtitle(81234), "off" to WatchPartyPhone.Choice.Off)) {
+            val f = Fixture(television = true)
+            f.mount()
+            f.linked()
+            assertEquals("chat.phone.tv", f.sent.last().getString("kind"))
+            val status = f.read(1)
+            assertEquals("playing", status.getString("state"))
+            assertEquals(81000, status.getInt("position"))
+            assertEquals(3605000, status.getInt("duration"))
+            assertEquals("""[["en",1],["en",2]]""", status.getJSONArray("audio").toString())
+            assertEquals("""[["und",5]]""", status.getJSONArray("subtitles").toString())
+            assertFalse(status.getBoolean("off"))
+            val menu = status.getString("menu")
+            assertEquals(16, WatchPartyWire.decodeUrl(menu)?.size)
+            val pick = "pick:$menu:$label"
+            f.time += 750
+            f.subject.receive(f.command(2, pick))
+            assertTrue(f.sent.last().getBoolean("ok"))
+            assertTrue(f.commands.isEmpty())
+            assertEquals(listOf(choice), f.selections)
+            assertTrue(f.admitted?.invoke() == true)
+            f.time += 750
+            f.subject.receive(f.command(3, pick))
+            assertFalse(f.sent.last().getBoolean("ok"))
+            assertEquals(listOf(choice), f.selections)
+            assertFalse(f.admitted?.invoke() == true)
+        }
+        for (host in listOf(true, false)) {
+            val f = Fixture(host = host, television = true)
+            f.mount()
+            f.linked(remote = false)
+            f.subject.receive(f.command(1, "tvStatus"))
+            assertFalse(f.sent.any { it.optString("kind") in setOf("chat.phone.tv", "chat.phone.result") })
+        }
+    }
+
+    @Test fun staleMenusAndLateMountsCannotSelectOnAnotherLoadOrAfterRevocation() {
+        for (reason in listOf("load", "inventory", "expired", "revoked", "off", "empty", "fresh", "index", "gap", "late", "detached", "role")) {
+            val f = Fixture(television = true)
+            f.mount()
+            f.linked()
+            val menu = f.read(1).getString("menu")
+            when (reason) {
+                "load" -> f.mount("two")
+                "inventory" -> f.mount(audio = listOf(WatchPartyPhone.Track(74219, "de", "Changed", true)))
+                "expired" -> f.time += 15000
+                "revoked" -> f.grant = null
+                "off" -> f.subject.receive(f.frame("off"))
+                "empty" -> f.snapshot = null
+                "fresh" -> f.read(2)
+                "role" -> f.grant = Any()
+            }
+            f.time += 750
+            val row = if (reason == "index") "a99" else "s00"
+            f.subject.receive(f.command(if (reason == "fresh" || reason == "gap") 3 else 2, "pick:$menu:$row"))
+            if (reason == "late" || reason == "detached") {
+                assertTrue(f.admitted?.invoke() == true)
+                if (reason == "late") f.grant = null else f.subject.forgetTV()
+                assertFalse(f.admitted?.invoke() == true)
+            } else assertTrue(reason, f.selections.isEmpty())
+        }
+    }
+
+    @Test fun capsThePrivateListAndKeepsTheConfirmedTrackWithoutGuessingDuplicateIds() {
+        val f = Fixture(television = true)
+        f.mount(audio = (0..49).map { WatchPartyPhone.Track(it, "en", "", it == 49) })
+        f.linked()
+        val data = f.read(1)
+        val audio = data.getJSONArray("audio")
+        assertEquals(20, audio.length())
+        assertEquals(1, audio.getJSONArray(19).getInt(1))
+        assertTrue(data.getBoolean("more"))
+        val duplicate = WatchPartyPhone.Track(3, "en", "", false)
+        f.mount(audio = listOf(duplicate, duplicate))
+        assertEquals(0, f.read(2).getJSONArray("audio").length())
     }
 
     @Test fun onlyPairedHostCanMovePlaybackAndResultsContainNoPlayerData() {
@@ -286,6 +406,23 @@ class WatchPartyPhoneTest {
         assertNull(phoneSeekTarget("forward10", 0L, 0L))
     }
 
+    @Test fun onlyTheDisplayedChatQrIncludesTheResolvedRgbFragment() {
+        val fixture = Fixture()
+        fixture.scan()
+        val original = checkNotNull(fixture.view?.qr)
+        val accent = Color(0x400AB5EC)
+        val displayed = original.withChatAccent(accent)
+        assertTrue(displayed == original + "&accent=0AB5EC")
+        assertTrue(original == fixture.view?.qr)
+        assertTrue(displayed == displayed.withChatAccent(Color.White))
+        assertNull(null.withChatAccent(accent))
+        for (other in listOf("/invite#", "/join#")) {
+            val link = original.replace("/chat#", other)
+            assertTrue(link == link.withChatAccent(accent))
+        }
+        assertFalse(fixture.sent.any { it.has("accent") })
+    }
+
     @Test fun actualPhoneButtonsAndAuthenticatedCommandsReachTheSameBoundPlayerPaths() {
         fun source(relative: String): String {
             val path = "src/main/kotlin/com/vortx/android/$relative.kt"
@@ -294,9 +431,17 @@ class WatchPartyPhoneTest {
         val panel = source("party/WatchPartyPanel").substringAfter("private fun PartyChatPhone(").substringBefore("private fun PartyQrDialog(")
         for (fragment in listOf("session.openPhone(view.ticket)", "session.approvePhone(view.ticket, controls = false)",
             "if (view.host)", "session.approvePhone(view.ticket, controls = true)", "session.disconnectPhone(view.ticket)",
-            "PartyQrDialog(view.qr", "properties = secureDialog", "Chat only", "Allow chat", "Deny")) assertTrue(panel.contains(fragment))
+            "PartyQrDialog(view.qr.withChatAccent(VortXTheme.colors.accent)", "properties = secureDialog", "Chat only", "Allow chat", "Deny")) assertTrue(panel.contains(fragment))
         assertFalse(panel.contains("ClipboardManager"))
         assertFalse(panel.contains("rememberSaveable"))
+        val status = source("player/PlayerScreen").substringAfter("partyPlayer.tv = read@").substringBefore("DisposableEffect(")
+        for (fragment in listOf("!television", "currentPartyOwner() != original", "WatchPartyChat.Device.TV",
+            "controlsLocked", "stillWatchingPrompt", "partyPanelOpen", "engineHolder.get() !== engine",
+            "current.audioTracks != playerState.audioTracks", "current.subtitleTracks != playerState.subtitleTracks",
+            "intent.blockers.isNotEmpty()", "if (!admitted())", "selectPlaybackAudio(choice.id)",
+            "selectPrimarySubtitle(choice.id, admitted)", "selectPrimarySubtitle(null, admitted)")) {
+            assertTrue(fragment, status.contains(fragment))
+        }
         val player = source("player/PlayerScreen").substringAfter("val applyPhoneCommand by").substringBefore("val currentSleepParty by")
         for (fragment in listOf("currentPartyOwner() == original", "currentChatAccess(original) != null", "!stillWatchingPrompt",
             "!controlsLocked", "!partyPanelOpen", "controlSheet.value == ControlSheet.NONE", "intent.blockers.isNotEmpty()",

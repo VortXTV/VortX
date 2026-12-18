@@ -19,6 +19,15 @@ private func section(_ source: String, from start: String, to end: String) -> St
     return String(source[startRange.lowerBound..<endRange.lowerBound])
 }
 
+private func ordered(_ text: String, _ fragments: String...) -> Bool {
+    var rest = text[...]
+    for fragment in fragments {
+        guard let match = rest.range(of: fragment) else { return false }
+        rest = rest[match.upperBound...]
+    }
+    return true
+}
+
 private struct ResumeWatchdogModel {
     var target: Int?
     var owner: String?
@@ -54,6 +63,9 @@ private let controller = try String(
 private let crashReporter = try String(
     contentsOf: app.appendingPathComponent("SourcesShared/VortXCrashReporter.swift"), encoding: .utf8)
 
+private let integrity = try String(
+    contentsOf: app.appendingPathComponent("SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift"), encoding: .utf8)
+
 private let seekSettlement = section(
     player,
     from: "lastRawTimePos = d",
@@ -62,25 +74,32 @@ private let seekSettlement = section(
 check("resume settlement computes positive landing evidence",
       seekSettlement.contains("let landedNearTarget = abs(d - target) <= inFlightSeekSnapRadius"))
 check("a proven landing cancels and releases the resume watchdog",
-      seekSettlement.contains("if landedNearTarget {")
-        && seekSettlement.contains("settlePostFrameResumeSeekIfOwned(")
-        && seekSettlement.contains("loadToken: event.loadToken"))
+      ordered(seekSettlement, "if landedNearTarget && event.transportSettled {",
+              "settlePostFrameResumeSeekIfOwned(", "target: target", "loadToken: event.loadToken"))
 
 check("tvOS resume seek bypasses the manual absolute-seek cache hold",
       player.contains("coordinator.player?.seekForResume(to: t)")
         && controller.contains("func seekForResume(to seconds: Double)")
         && !section(controller, from: "func seekForResume(to seconds: Double)", to: "func seek(by seconds: Double)")!.contains("armSeekCacheHold()"))
 
+private let absoluteSeek = section(player, from: "private func issueSeek(to target: Double", to: "\n    }") ?? ""
+private let relativeSeek = section(player, from: "private func seek(_ delta: Double)", to: "\n    }") ?? ""
 check("tvOS user seeks resolve the deferred logical target before ordinary seek cancellation",
       player.contains("private func cancelPendingLibmpvResumeForUserSeek()")
         && player.contains("pendingLibmpvResumeSeek = nil")
         && player.contains("inFlightSeekTarget = nil")
-        && section(player, from: "private func issueSeek(to target: Double", to: "private func seek(_ delta: Double)")?.contains("if handleDeferredResumeUserSeek(.absolute(target)) { return }") == true
-        && section(player, from: "private func seek(_ delta: Double)", to: "private func restart()")?.contains("if handleDeferredResumeUserSeek(.relative(delta))") == true)
+        && ordered(absoluteSeek, "let handled = handleDeferredResumeUserSeek(.absolute(target))",
+                   "if handled {", "return", "cancelPendingLibmpvResumeForUserSeek()")
+        && ordered(relativeSeek, "if handleDeferredResumeUserSeek(.relative(delta)) {",
+                   "return", "cancelPendingLibmpvResumeForUserSeek()"))
 
+private let tvCommands = section(player, from: "NowPlayingCenter.wireCommands(", to: "stepSeconds:") ?? ""
+private let appleCommands = section(playerScreen, from: "NowPlayingCenter.wireCommands(", to: "stepSeconds:") ?? ""
 check("Now Playing seek closures share the deferred logical-target policy on both Apple surfaces",
-      section(player, from: "NowPlayingCenter.wireCommands(", to: "refreshNowPlaying(at: d")?.contains("handleDeferredResumeUserSeek(.relative(delta))") == true
-        && section(playerScreen, from: "NowPlayingCenter.wireCommands(", to: "stepSeconds:")?.contains("handleDeferredResumeUserSeek(.relative(delta))") == true)
+      ordered(tvCommands, "seekBy: { delta in seek(delta) }",
+              "seekTo: { position in issueSeek(to: position, reason: \"system-seek\") }")
+        && ordered(appleCommands, "seekBy: { delta in", "handleDeferredResumeUserSeek(.relative(delta))",
+                   "seekTo: { position in", "handleDeferredResumeUserSeek(.absolute(position))"))
 
 for surface in [player, playerScreen] {
     check("both surfaces update the exact active retry owner for positive and zero user targets",
@@ -117,12 +136,22 @@ newerSeekModel.cancelUserSeek()
 check("model: newer explicit in-flight seek is preserved",
       newerSeekModel.inFlight == 1200 && newerSeekModel.pending == nil && !newerSeekModel.preFrameWatchdog)
 
+private let carry = section(player, from: "private func switchStream(to stream:", to: "\n    }") ?? ""
+private let rawPosition = section(player, from: "private func confirmedRawPosition(", to: "\n    }") ?? ""
+private let verifiedPosition = section(integrity, from: "static func confirmedPosition<", to: "\n    }") ?? ""
 check("an unresolved source replacement carries raw decoder time while retaining the old resume floor",
-      player.contains("let confirmedCarry = lastRawTimePos.isFinite && lastRawTimePos >= 0 ? lastRawTimePos : nil")
-        && player.contains("let carryFloor = unresolvedResumeTarget.map")
-        && player.contains("? (confirmedCarry ?? 0)")
-        && player.contains("if let carryFloor {")
-        && player.contains("suppressedResumeFloor = carryFloor"))
+      ordered(verifiedPosition, "positionOwner == currentOwner", "positionMountGeneration == currentMountGeneration",
+              "seconds.isFinite, seconds >= 0 else { return .nan }", "return seconds")
+        && ordered(rawPosition, "DeferredResumeSeekReconciliationPolicy.confirmedPosition(",
+                   "seconds: lastRawTimePos, positionOwner: lastRawTimePosOwner, currentOwner: owner",
+                   "positionMountGeneration: lastRawTimePosMountGeneration", "currentMountGeneration:")
+        && ordered(carry, "let unresolvedResumeTarget = sameEpisode ? inFlightSeekTarget : nil",
+                   "let confirmed = confirmedRawPosition(owner: coordinator.player?.activeLoadToken)",
+                   "let confirmedCarry = confirmed.isFinite ? confirmed : nil",
+                   "let carryFloor = DeferredResumeSeekReconciliationPolicy.persistenceFloorForSourceReplacement(",
+                   "currentFloor: unresolvedResumeTarget.map { max(suppressedResumeFloor ?? 0, $0) }",
+                   "unresolvedResumeTarget != nil", "? (confirmedCarry ?? 0)",
+                   "if edition != .restart, let carryFloor {", "suppressedResumeFloor = carryFloor"))
 
 check("tvOS watchdog ownership includes target and exact load token, and cleanup clears all three fields",
       player.contains("postFrameResumeSeekWatchdogTarget == target")
@@ -139,15 +168,17 @@ for (name, boundary, end) in [
           body.contains("clearPostFrameResumeSeekWatchdog()"))
 }
 
-private let loadIssuer = section(player, from: "private func loadIntoPlayer(", to: "/// Switch the playing source") ?? ""
-// Admission cleanup may also retire other load-owned work. Require the watchdog
-// retirement inside the accepted-token block, before binding any new attempt,
-// rather than requiring it to be the block's first source line.
-private let acceptedLoadCleanup = loadIssuer.range(
-    of: #"if let issuedToken \{[^{}]*?clearPostFrameResumeSeekWatchdog\(\)\s+beginAssetSanityAttemptIfNeeded\("#,
-    options: .regularExpression)
+private let loadIssuer = section(player, from: "private func loadIntoPlayer(", to: "\n    }") ?? ""
+// A pause may introduce a nested block before cleanup. Keep the check within
+// one accepted-token block, excluding refusal and shared code after the block.
+private let acceptedLoadCleanup = loadIssuer.components(separatedBy: "\n        if let issuedToken {").dropFirst().contains {
+    guard let end = $0.range(of: "\n        }") else { return false }
+    // The clear is unconditional, even when the recovered player should not pause.
+    return ordered(String($0[..<end.lowerBound]), "\n            clearPostFrameResumeSeekWatchdog()\n",
+                   "\n            beginAssetSanityAttemptIfNeeded(", "loadToken: issuedToken")
+}
 check("every accepted load retires the old watchdog before queued native events; refusal preserves it",
-      acceptedLoadCleanup != nil
+      acceptedLoadCleanup
         && loadIssuer.components(separatedBy: "clearPostFrameResumeSeekWatchdog()").count == 2)
 
 private let retryBody = section(player, from: "private func retryLoad(resetAutoRetries", to: "/// Live HLS providers") ?? ""
@@ -182,13 +213,12 @@ check("land then user backward-seek leaves no old watchdog able to act", !staleW
 private let appleResumeSettlement = section(
     playerScreen,
     from: "lastRawTimePos = d",
-    to: "if d > 0, !hasStartedPlaying"
+    to: "if ApplePlaybackStartPolicy.hasStarted("
 ) ?? ""
 
 check("Apple resume landing retires only its exact watchdog owner before later manual seeks",
-      appleResumeSettlement.contains("postFrameResumeSeekWatchdogOwner == event.loadToken")
-        && appleResumeSettlement.contains("abs(d - target) <= 5")
-        && appleResumeSettlement.contains("cancelPostFrameResumeSeekWatchdog()"))
+      ordered(appleResumeSettlement, "postFrameResumeSeekWatchdogOwner == event.loadToken",
+              "event.transportSettled", "abs(d - target) <= 5", "cancelPostFrameResumeSeekWatchdog()"))
 check("Apple watchdog retirement clears task target and owner together across load boundaries",
       playerScreen.contains("postFrameResumeSeekWatchdog = nil")
         && playerScreen.contains("postFrameResumeSeekWatchdogTarget = nil")
@@ -198,8 +228,8 @@ check("Apple watchdog retirement clears task target and owner together across lo
 
 private let enhancementProbe = section(
     controller,
-    from: "private func probeEnhancementLayer()",
-    to: "/// Read the current audio/subtitle/video tracks") ?? ""
+    from: "func probeEnhancementLayer(handle:",
+    to: "\n    }") ?? ""
 
 check("multiple unpaired tracks are reported as unproven rather than discarded",
       enhancementProbe.contains("FEL pairing unproven:")

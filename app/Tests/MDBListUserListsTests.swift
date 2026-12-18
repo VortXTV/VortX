@@ -37,6 +37,7 @@ private final class FixtureTransport: MDBListTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var queue: [Result<MDBListHTTPResponse, URLError>]
     private var asked: [URL] = []
+    @MainActor var beforeReply: ((URL) -> Void)?
 
     init(_ responses: [MDBListHTTPResponse]) { queue = responses.map { .success($0) } }
     init(failing: URLError) { queue = [.failure(failing)] }
@@ -50,6 +51,7 @@ private final class FixtureTransport: MDBListTransport, @unchecked Sendable {
             return queue.isEmpty ? nil : queue.removeFirst()
         }()
         guard let next else { throw URLError(.cannotConnectToHost) }
+        await MainActor.run { beforeReply?(url) }
         return try next.get()
     }
 }
@@ -281,6 +283,54 @@ private enum MDBListUserListsTests {
             expect(model.rowFailure == .dailyLimit && model.quota?.remaining == 0, "an exhausted quota is visible")
             expect(ImportedCatalogs.shared.published.count == (atList ? 0 : 1), "the last allowed response is used")
         }
+        let lastAllowed = MDBListHTTPResponse(status: 200, headers: ["X-RateLimit-Remaining": "0"], body: pages[0].body)
+        for (partial, failure) in [([lastAllowed], MDBListFailure.dailyLimit),
+                                   ([pages[0], pages[0]], .badResponse), ([pages[0], response(errors[4])], .unavailable)] {
+            defaults.set("[101]", forKey: MDBListUserLists.shownListsKey)
+            let transport = FixtureTransport([response(my)] + pages + [response(my)] + partial)
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            model.refreshNow()
+            await settled(model)
+            let complete = ImportedCatalogs.shared.published.first?.items.map(\.imdbID)
+            model.refreshNow()
+            for _ in 0..<1000 where transport.requests.count < 4 + partial.count || !model.loadingRows.isEmpty {
+                await Task.yield()
+            }
+            expect(model.rowFailure == failure, "a partial refresh reports its cause")
+            expect(complete?.count == expectedEntries.count && ImportedCatalogs.shared.published.first?.items.map(\.imdbID) == complete,
+                   "a partial refresh keeps the last complete row")
+        }
+        for hidden in [101, 102] {
+            defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
+            let transport = FixtureTransport([response(my)] + pages + [pages[1]])
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            transport.beforeReply = { [weak model] url in
+                if url.path == "/lists/101/items" { model?.setShown(hidden, false) }
+            }
+            model.refreshNow()
+            for _ in 0..<1000 where transport.requests.count < 3 || !model.loadingRows.isEmpty {
+                await Task.yield()
+            }
+            let requests = transport.requests.filter { $0.path == "/lists/\(hidden)/items" }
+            expect(requests.count == (hidden == 101 ? 1 : 0), "hiding a list cancels its queued pages")
+            expect(ImportedCatalogs.shared.published.count == 1 && model.loadingRows.isEmpty, "other rows still finish")
+        }
+        for (reply, limit) in [(lastAllowed, MDBListFailure.dailyLimit), (response(errors[1]), .dailyLimit),
+                               (response(errors[7]), .rateLimited), (response(errors[0]), .invalidKey),
+                               (response(errors[3]), .forbidden)] {
+            defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
+            let transport = FixtureTransport([response(my), reply, pages[1]])
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            transport.beforeReply = { [weak model] url in
+                if url.path == "/lists/101/items" { model?.setShown(101, false) }
+            }
+            model.refreshNow()
+            for _ in 0..<1000 where model.rowFailure == nil && transport.requests.count < 3 { await Task.yield() }
+            expect(transport.requests.count == 2 && model.rowFailure == limit, "a hidden row retains account limits and revocation")
+            if limit == .invalidKey || limit == .forbidden {
+                expect(model.lists.isEmpty && model.shownIDs.isEmpty, "a late refusal clears the other list too")
+            }
+        }
         let stale = Array(901...910)
         defaults.set(MDBListUserLists.encodeShownLists(stale), forKey: MDBListUserLists.shownListsKey)
         let model = MDBListMyListsModel(transport: FixtureTransport([response(errors[4]), response(my)]), defaults: defaults)
@@ -292,6 +342,52 @@ private enum MDBListUserListsTests {
         await settled(model, afterFailure: true)
         expect(model.remainingSlots == 10, "successful key switch releases stale slots")
         expect(defaults.string(forKey: MDBListUserLists.shownListsKey) == "[]", "removed selections stay removed")
+        ApiKeys.shared.mdblist = "KEY"
+        let firstProfile = ProfileStore.shared.activeID
+        let scopedTransport = FixtureTransport([response(my), pages[0], pages[1], response(errors[3])])
+        let scoped = MDBListMyListsModel(transport: scopedTransport, defaults: defaults)
+        scoped.loadForPicker()
+        await settled(scoped)
+        scoped.setShown(404, true)
+        expect(scoped.shownIDs.isEmpty, "a stale or unknown picker selection is refused")
+        scoped.setShown(101, true)
+        for _ in 0..<1000 where ImportedCatalogs.shared.published.isEmpty { await Task.yield() }
+        expect(scoped.shownIDs == [101] && ImportedCatalogs.shared.published.count == 1, "a chosen list paints its own row")
+        ProfileStore.shared.activeID = UUID()
+        let other = MDBListMyListsModel(transport: FixtureTransport([]), defaults: defaults)
+        expect(other.shownIDs.isEmpty, "a second profile must opt in even with the same key")
+        ProfileStore.shared.activeID = firstProfile
+        let restored = MDBListMyListsModel(transport: FixtureTransport([]), defaults: defaults)
+        expect(restored.shownIDs == [101], "returning to the same profile restores its choices")
+        scoped.refreshNow()
+        for _ in 0..<1000 {
+            await Task.yield()
+            if case .failed = scoped.phase { break }
+        }
+        expect(scoped.lists.isEmpty && scoped.shownIDs.isEmpty && ImportedCatalogs.shared.published.isEmpty,
+               "a refused key clears private list names, choices and art")
+        ProfileStore.shared.kids = true
+        scoped.setShown(101, true)
+        expect(scoped.shownIDs.isEmpty, "a stale tap on Kids cannot opt into a list")
+        ProfileStore.shared.kids = false
+
+        defaults.set("[101]", forKey: MDBListUserLists.shownListsKey)
+        let switching = FixtureTransport([response(my)] + pages + [response(my)] + pages)
+        let active = MDBListMyListsModel(transport: switching, defaults: defaults)
+        active.start()
+        await settled(active)
+        expect(ImportedCatalogs.shared.published.count == 1, "an admitted adult has their own row")
+        ProfileStore.shared.pickedThisLaunch = false
+        for _ in 0..<1000 where !active.lists.isEmpty { await Task.yield() }
+        expect(active.lists.isEmpty && ImportedCatalogs.shared.published.isEmpty,
+               "the picker retires the old viewer before a new selection")
+        ProfileStore.shared.pickedThisLaunch = true
+        for _ in 0..<1000 where ImportedCatalogs.shared.published.isEmpty { await Task.yield() }
+        expect(ImportedCatalogs.shared.published.count == 1, "the same adult can return to their rows")
+        ProfileStore.shared.kids = true
+        for _ in 0..<1000 where !active.lists.isEmpty { await Task.yield() }
+        expect(active.lists.isEmpty && active.shownIDs.isEmpty && ImportedCatalogs.shared.published.isEmpty,
+               "changing the same profile to Kids clears the screen")
         #endif
 
         // The key only ever goes to the MDBList API host.

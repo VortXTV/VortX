@@ -43,7 +43,7 @@ const texts = new Map();
 for (const path of inputs) texts.set(path, await readFile(resolve(repo, path), 'utf8'));
 const read = path => assert(texts.has(prefix + path)) || texts.get(prefix + path);
 const media = read('main/kotlin/com/vortx/android/model/Media.kt');
-const from = media.indexOf('data class StreamSource(');
+const from = media.indexOf('class SourceInstallation internal constructor(');
 const to = media.indexOf('/// A resolved, directly-playable handle', from);
 assert(from >= 0 && to > from && media.slice(from, to).includes('data class StreamGroup('), 'actual full stream models required');
 const models = media.slice(from, to);
@@ -72,8 +72,8 @@ ${search}
 ${cases}
 ${contracts}
 fun main() {
-    check(sourceQuickFilterPolicyCases() == 21)
-    println("PASS: 21 actual-source model/policy case groups")
+    check(sourceQuickFilterPolicyCases() == 22)
+    println("PASS: 22 actual-source model/policy case groups")
     val contracts = SourceQuickFilterCallerContractTest()
 ${methods.map(name => `    contracts.\`${name}\`()` ).join('\n')}
     println("PASS: 9 actual caller/source contract groups")

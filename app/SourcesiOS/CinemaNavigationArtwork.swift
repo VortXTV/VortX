@@ -97,10 +97,9 @@ private struct CinemaNavigationBackdrop: View {
     var body: some View {
         Group {
             if reduceTransparency {
-                Theme.Palette.canvas.opacity(0.94)
+                Theme.Palette.canvas
             } else {
-                Rectangle().fill(.ultraThinMaterial)
-                    .overlay(Theme.Palette.canvas.opacity(0.35))
+                Color.clear.vortxGlassStrip(edge: .top)
                     .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.7),
                                                  .init(color: .clear, location: 1)],
                                          startPoint: .top, endPoint: .bottom))

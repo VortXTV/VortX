@@ -22,8 +22,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
+import com.vortx.android.ui.theme.vortxPlayerGlass
 
 /**
  * The "Still watching?" idle / binge guard, the Android port of Apple's PlayerScreen.swift
@@ -116,7 +119,7 @@ fun StillWatchingOverlay(
                     fontSize = 15.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .background(Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
+                        .vortxPlayerGlass(RoundedCornerShape(999.dp), emberAccent)
                         .clickable(onClick = onStop)
                         .padding(horizontal = 22.dp, vertical = 12.dp),
                 )
@@ -128,15 +131,16 @@ fun StillWatchingOverlay(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val ink = VortXTheme.colors.glassAction(tint = emberAccent).ink
                     Icon(
                         imageVector = Icons.Filled.PlayArrow,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = ink,
                         modifier = Modifier.padding(0.dp),
                     )
                     Text(
                         text = "Continue",
-                        color = Color.White,
+                        color = ink,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 15.sp,
                     )

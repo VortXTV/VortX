@@ -28,33 +28,43 @@ fun VortXTheme(
     isSystemInDarkTheme()
     val accent = if (materialYou) materialYouAccent() else VortXAccents.byId(accentId)
     val local = if (useProfileTheme && !materialYou) rememberProfileTheme() else null
-    val colors = local?.palette?.colors ?: vortxColors(accent, oled)
+    val effects = com.vortx.android.ui.prefs.rememberVisualEffects()
+    val opaque = VortXGlass.opaque(rememberReduceTransparency(), effects.glass)
+    val palette = local?.palette?.colors ?: vortxColors(accent, oled)
+    val colors = palette.copy(control = VortXGlass.control(opaque, palette.surface1, palette.accent))
     val typeScale = vortxTypeScale(colors)
 
     val materialColorScheme = darkColorScheme(
         primary = colors.accent,
         onPrimary = colors.onAccent,
-        primaryContainer = colors.accentSoft,
+        primaryContainer = colors.control,
         onPrimaryContainer = colors.accentBright,
         secondary = colors.accentBright,
         onSecondary = colors.onAccent,
         background = colors.canvas,
         onBackground = colors.textPrimary,
-        surface = colors.surface1,
+        surface = colors.control,
         onSurface = colors.textPrimary,
-        surfaceVariant = colors.surface2,
+        surfaceVariant = colors.control,
         onSurfaceVariant = colors.textSecondary,
-        surfaceContainerHighest = colors.surface3,
+        surfaceContainerLowest = colors.control,
+        surfaceContainerLow = colors.control,
+        surfaceContainer = colors.control,
+        surfaceContainerHigh = colors.control,
+        surfaceContainerHighest = colors.control,
+        secondaryContainer = colors.control,
+        onSecondaryContainer = colors.accentBright,
         outline = colors.hairline,
         outlineVariant = colors.hairline,
         error = colors.danger,
         onError = colors.textPrimary,
     )
 
-    val effects = com.vortx.android.ui.prefs.rememberVisualEffects()
     val context = androidx.compose.ui.platform.LocalContext.current
     CompositionLocalProvider(
         LocalProfileTheme provides local,
+        LocalGlassOpaque provides opaque,
+        androidx.compose.material3.LocalTonalElevationEnabled provides false,
         LocalVortXColors provides colors,
         LocalVortXTypeScale provides typeScale,
         com.vortx.android.ui.prefs.LocalVisualEffects provides effects,

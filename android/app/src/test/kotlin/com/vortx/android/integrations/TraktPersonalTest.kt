@@ -83,6 +83,8 @@ class TraktPersonalTest {
         val ui = source("ui/components/TraktPersonalActions")
         val rating = ui.substringAfter("private fun RatingDialog(").substringBefore("internal fun TraktListsAction(")
         assertTrue(rating.contains("title.remove()"))
+        assertTrue(rating.contains("onClick = { perform(title.rating()) }"))
+        assertTrue(rating.contains("is TraktPersonal.Rating"))
         assertTrue(rating.contains("title.rate("))
         assertTrue(rating.contains("onClick = submit"))
         assertFalse(rating.contains("LaunchedEffect("))
@@ -126,6 +128,66 @@ class TraktPersonalTest {
         val row = JSONObject(remove.body!!).getJSONArray("shows").getJSONObject(0)
         assertEquals(12, row.getJSONObject("ids").getInt("tmdb"))
         assertFalse(row.has("rating"))
+    }
+
+    @Test fun aFreshDialogReadsTheObservedScoreWithNoAutomaticOrRepeatedWrite() = runBlocking {
+        val receipt = """{"added":{"movies":1},"not_found":{"movies":[]}}"""
+        val response = """[{"type":"movie","movie":{"ids":{"imdb":"tt1234567"}},"rating":8}]"""
+        val sent = mutableListOf<String>()
+        val writeGate = TraktPersonal.Gate { true }
+        val saved = checkNotNull(movie.rate(8))
+        writeGate.run({
+            sent.add("POST " + saved.path)
+            saved.read(201, receipt)
+        }) { assertSame(TraktPersonal.Saved, it) }
+        writeGate.run({ fail("A completed write cannot be repeated"); TraktPersonal.Saved }) {}
+        assertEquals(listOf("POST /sync/ratings"), sent)
+        val reopened = checkNotNull(TraktPersonal.title(MediaType.MOVIE, "tt1234567"))
+        val check = reopened.rating()
+        assertNull(check.body)
+        val readGate = TraktPersonal.Gate { true }
+        for (score in listOf(8, 4)) {
+            readGate.run({ current ->
+                assertTrue(current())
+                sent.add("GET " + check.path)
+                check.read(200, response.replace(":8}", ":$score}"))
+            }) { assertEquals(score, (it as TraktPersonal.Rating).score) }
+        }
+        assertEquals(listOf("POST /sync/ratings", "GET /sync/ratings", "GET /sync/ratings"), sent)
+    }
+
+    @Test fun ratingRequiresOneExactTitleAndIntegerScoreAndNeverInfersRemoval() {
+        val findMovie = movie.rating()
+        val findShow = show.rating()
+        val film = """{"type":"movie","movie":{"ids":{"imdb":"tt1234567","tmdb":12}},"rating":10}"""
+        val series = """{"type":"show","show":{"ids":{"tmdb":12,"imdb":"tt1234567"}},"rating":1}"""
+        val episode = """{"type":"episode","show":{"ids":{"tmdb":12}},"episode":{"number":2},"rating":6}"""
+        val mixed = "[$episode,$series,$film]"
+        assertEquals(10, (findMovie.read(200, mixed) as TraktPersonal.Rating).score)
+        assertEquals(1, (findShow.read(200, mixed) as TraktPersonal.Rating).score)
+        assertSame(TraktPersonal.Unavailable, findShow.read(200, "[$episode,$film]"))
+        assertSame(TraktPersonal.Unavailable, findShow.read(200, "[" + episode.replaceFirst("\"episode\"", "\"show\"") + "]"))
+        assertSame(TraktPersonal.Unavailable, findMovie.read(403, mixed))
+        assertSame(TraktPersonal.Unavailable, findMovie.read(200, " ".repeat(TraktPersonal.MAX_BYTES) + mixed))
+        for (rows in listOf("[]", "[$film,$film]", "[$series]", "[{}]", "[$film] trailing",
+            "[" + film.replace("tt1234567", "tt1234568") + "]") +
+            listOf("null", "true", "\"8\"", "0", "11", "3.0", "4,\"rating\":5").map { "[" + film.replace(":10}", ":$it}") + "]" }) {
+            assertSame(TraktPersonal.Unavailable, findMovie.read(200, rows))
+        }
+        assertTrue(runCatching { TraktPersonal.Request("/sync/ratings?user=other") { _, _ -> TraktPersonal.Saved } }.isFailure)
+    }
+
+    @Test fun ratingReadDoesNotPublishAfterViewerOrConsentLoss() = runBlocking {
+        var admitted = true
+        val gate = TraktPersonal.Gate { admitted }
+        val read = show.rating()
+        gate.run({ current ->
+            admitted = false
+            assertFalse(current())
+            admitted = true
+            read.read(200, """[{"type":"show","show":{"ids":{"tmdb":12}},"rating":4}]""")
+        }) { fail("Retired ratings cannot return to the next viewer") }
+        gate.run({ fail("A new dialog must establish permission"); TraktPersonal.Unavailable }) {}
     }
 
     @Test fun anHttpSuccessAloneCannotConfirmARatingOrItsRemoval() {

@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -26,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
@@ -188,6 +190,33 @@ class NativeNzbSourcesTest {
         nzbSourceAggregator = source.aggregator(), sessionProvider = session,
     )
 
+    @Test fun liveRewindRequiresTheExactPublishedStreamAndClock() = runBlocking {
+        val transport = Transport()
+        var fraction = ".000"
+        transport.contentOverride = { request, _ ->
+            if (request.getString("resource") != "meta") null else JSONObject().put("meta",
+                JSONObject().put("id", "fixture").put("name", "Local news").put("type", "tv").put("videos", JSONArray()
+                    .put(JSONObject().put("id", "news").put("released", "2027-01-15T08:00:00" + fraction + "Z"))
+                    .put(JSONObject().put("id", "sport").put("released", "2027-01-15T09:00:00Z"))))
+        }
+        open(transport).use { session ->
+            val repo = NativeCatalogRepository(sessionProvider = { session },
+                playbackResolver = NativePlaybackResolver { source, _ ->
+                    Playable(checkNotNull(source.url), "Live", headers = source.requestHeaders)
+                })
+            suspend fun direct() = repo.streams(MediaType.TV, "fixture", null, forceRefresh = true)
+                .getOrThrow().single().streams.single()
+            val row = direct()
+            assertNotNull(repo.resolve(row, null).getOrThrow().liveProgramme)
+            for (other in listOf(row.copy(url = "https://other.invalid/live.m3u8"),
+                row.copy(sourceInstallation = SourceInstallation()), row.copy(requestHeaders = mapOf("Referer" to "different")))) {
+                assertNull(repo.resolve(other, null).getOrThrow().liveProgramme)
+            }
+            fraction = ".0001"
+            assertNull(repo.resolve(direct(), null).getOrThrow().liveProgramme)
+        }
+    }
+
     @Test fun serverResumeRequiresAnAcceptedReportFromTheExactForegroundMount() = runBlocking {
         val base = Runtime()
         var stamp = 4L
@@ -254,15 +283,16 @@ class NativeNzbSourcesTest {
             val other = fixture.play(repo, alternative)
             try { assertEquals(0L, other.startPositionMs) } finally { other.playbackLease?.close() }
             repo.endPlaybackSession(switched, 30800, 100000).getOrThrow()
-            val picker = mount(0)
+            // Resolving another revision without starting it must not retire the playing edition.
+            val picker = mount(30800)
             repo.endPlaybackSession(picker, 31000, 100000).getOrThrow()
             fixture.access = Any() // Reconfirmed the same viewer, native profile and revision.
             val disabled = mount(0)
             repo.reportProgress(disabled, 32000, 100000).getOrThrow()
             enabled = false
-            assertEquals(2, editionQueries)
+            assertEquals(3, editionQueries)
             mount(0)
-            assertEquals(2, editionQueries)
+            assertEquals(3, editionQueries)
         }
     }
 
@@ -1040,8 +1070,21 @@ class NativeNzbSourcesTest {
             val (older, ticket) = receipts.first(); val latest = receipts.last().first
             assertNull(session.publishIfLatestReceipt("streams", owner, older.pages, ticket) { "outdated" })
             assertEquals("latest", session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "latest" })
+            // A first-result collector can finish before the coordinator checks the final receipt.
+            session.retireResourceSlot("streams", ticket)
+            var cancelled: Throwable? = null
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                cancel()
+                cancelled = runCatching {
+                    session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "retired" }
+                }.exceptionOrNull()
+            }.join()
+            assertTrue("Expected collector cancellation, got $cancelled", cancelled is CancellationException)
             session.loadProviders("streams", owner, emptyList()) { _, _ -> }
-            assertTrue(runCatching { session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "replaced" } }.isFailure)
+            val replaced = runCatching {
+                session.publishIfLatestReceipt("streams", owner, latest.pages, ticket) { "replaced" }
+            }.exceptionOrNull()
+            assertTrue(replaced is IllegalStateException && replaced !is CancellationException)
         }
     }
 
@@ -1123,6 +1166,37 @@ class NativeNzbSourcesTest {
         }
         assertNull(detail.copy(videos = listOf(ep, opaque)).serverEpisode(ep.id))
         assertNull(detail.copy(videos = listOf(ep, ep.copy(episode = 3))).serverEpisode(ep.id))
+    }
+
+    @Test fun onlyAnExplicitUnambiguousSeasonZeroCanReachTheServerResolver() = runBlocking {
+        val special = Episode("tt123456:0:2", "Special", 0, 2)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(special))
+        val tmdb = special.copy(id = "tmdb:9876:0:2")
+        assertEquals(tmdb, detail.copy(id = "tmdb:9876", videos = listOf(tmdb)).serverEpisode(tmdb.id))
+        for (invalid in listOf(special.copy(id = "opaque"), special.copy(id = "tt123456:00:2"),
+            special.copy(id = "tt123456:0:02"), special.copy(id = "tt123456:1:2"),
+            special.copy(id = "tt999999:0:2"), special.copy(hasExplicitSeason = false),
+            special.copy(hasExplicitEpisode = false), special.copy(id = "tt123456:0:0", episode = 0))) {
+            assertNull(detail.copy(videos = listOf(invalid)).serverEpisode(invalid.id))
+        }
+        assertNull(detail.copy(videos = listOf(special, special.copy(id = "other"))).serverEpisode(special.id))
+        open().use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            var requested = 0
+            repo.mediaServerStreams(detail, special.id) { id, season, episode, _, _ ->
+                assertEquals("tt123456", id)
+                assertEquals(0, season)
+                assertEquals(2, episode)
+                requested++
+                emptyList()
+            }.collect {}
+            assertEquals(1, requested)
+            val absent = detail.copy(videos = listOf(special.copy(hasExplicitSeason = false)))
+            var groups = emptyList<StreamGroup>()
+            repo.mediaServerStreams(absent, special.id) { _, _, _, _, _ -> error("Missing season") }
+                .collect { groups = it.groups }
+            assertTrue(groups.flatMap { it.streams }.any { !it.isMediaServer })
+        }
     }
 
     @Test fun contradictoryEpisodeSkipsPrivateLookupButKeepsOrdinarySources() = runBlocking {

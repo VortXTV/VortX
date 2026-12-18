@@ -30,14 +30,16 @@ class ServerSkipPolicyTest {
         }
         assertEquals(AutoSkipSegmentKey(span), state.activeSegment)
         assertFalse(state.isSuppressed(span))
-        assertEquals(5.0, SegmentResolver.resolve(listOf(estimate), 900.0).single().automaticDelaySeconds(5), 0.0)
+        assertEquals(0.0, SegmentResolver.resolve(listOf(estimate), 900.0).single().automaticDelaySeconds(5), 0.0)
+        val matched = estimate.copy(releaseMatched = true)
+        assertEquals(5.0, SegmentResolver.resolve(listOf(matched), 900.0).single().automaticDelaySeconds(5), 0.0)
     }
 
     @Test fun invalidServerIntervalsCannotDisplaceAnExistingEstimate() {
         for (bad in listOf(server.copy(start = -1.0), server.copy(start = Double.NaN),
             server.copy(end = Double.POSITIVE_INFINITY), server.copy(end = 24.0),
             server.copy(end = 700.0), server.copy(kind = Kind.CREDITS, start = 500.0, end = 901.0))) {
-            assertEquals(listOf(SkipSegment(Kind.INTRO, 5.0, 60.0)),
+            assertEquals(listOf(SkipSegment(Kind.INTRO, 5.0, 60.0, manualOnly = true)),
                 SegmentResolver.resolve(listOf(bad, estimate), 900.0))
         }
     }

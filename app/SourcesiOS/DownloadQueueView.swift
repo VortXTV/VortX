@@ -51,6 +51,22 @@ struct ReadyDownloadsViewer: Hashable {
     }
 }
 
+struct PeerDownloadLink: View {
+    let selection: DownloadManager.PeerReturn
+
+    var body: some View {
+        NavigationLink(value: iOSLibraryView.LibraryRoute.peerSource(selection)) {
+            Image(systemName: "list.bullet.rectangle")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Choose a new source")
+    }
+}
+
 struct DownloadQueueView: View {
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var store = DownloadStore.shared
@@ -323,6 +339,8 @@ struct DownloadQueueView: View {
                     iconButton("arrow.clockwise", LocalizedStringKey(action.rawValue)) {
                         manager.perform(action, for: record)
                     }
+                } else if let selection = manager.peerReturn(for: record) {
+                    PeerDownloadLink(selection: selection)
                 }
             case .completed:
                 EmptyView()

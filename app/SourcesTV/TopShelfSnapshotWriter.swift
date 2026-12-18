@@ -81,9 +81,20 @@ enum TopShelfSnapshotWriter {
     /// write them again with the wide files on disk now, without selecting anything.
     @MainActor private static var lastComposition: ShelfParts?
     @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
+    @MainActor private static var lastEmptyIntent: HomeContinueWatchingSelection.Intent?
+    @MainActor private static var lastPublicationID: TopShelfSnapshot.PublicationID?
     @MainActor private static var verifiedLocalSettings: ShelfSettings?
-    @MainActor private static var syncRefresh: UUID?
-    @MainActor private static var lastAttemptResult: TopShelfSnapshot.WriteResult?
+    static let statusDidChange = Notification.Name("TopShelfSnapshotWriter.statusDidChange")
+    @MainActor private static var syncRefresh: UUID? {
+        didSet {
+            if syncRefresh != nil { NotificationCenter.default.post(name: statusDidChange, object: nil) }
+        }
+    }
+    @MainActor private static var lastAttemptResult: TopShelfSnapshot.WriteResult? {
+        didSet {
+            if lastAttemptResult != nil { NotificationCenter.default.post(name: statusDidChange, object: nil) }
+        }
+    }
 
     /// The For You titles Home last offered, and the profile it offered them for.
     @MainActor private static var forYouOffer: TopShelfPlan.Freshness = .pending
@@ -324,7 +335,7 @@ enum TopShelfSnapshotWriter {
 
     /// Publishes again when the stored settings would decide the shelf differently, while the app runs: a setting
     /// changed on another Apple TV and synced here, a PIN added or removed, a profile made Kids. It compares the whole
-    /// gate input and the layout with what the last publication was decided under, and publishes only on a change, so
+    /// gate input, layout and any catalog access with what the last publication used. It publishes only on a change, so
     /// a write that changes neither, such as the one store of a derived Hide, wakes nothing and cannot loop. The
     /// comparison runs once per burst of writes, in the next turn of the main queue, never nested in a publication.
     @MainActor
@@ -342,7 +353,8 @@ enum TopShelfSnapshotWriter {
                     MainActor.assumeIsolated { () -> Void in
                         settingsCheckPending = false
                         forgetStalePinOptIns()
-                        guard let used = lastSettings, used != currentSettings() else { return }
+                        guard let used = lastSettings,
+                              used != currentSettings() || lastComposition?.catalogAccess?.isCurrent == false else { return }
                         publishCurrent()
                     }
                 }
@@ -397,35 +409,44 @@ enum TopShelfSnapshotWriter {
     /// A user-requested refresh can wake the extension again even if the titles
     /// are unchanged. Normal Home updates still suppress duplicate notifications.
     @MainActor
-    static func refreshFromSettings() -> String {
-        contentNotification = TopShelfSnapshot.ContentNotification()
-        lastAttemptResult = nil
-        publishCurrent()
+    static func refreshFromSettings(publish: Bool = true) -> String {
+        if publish {
+            contentNotification = TopShelfSnapshot.ContentNotification()
+            lastAttemptResult = nil
+            publishCurrent()
+        }
         if let result = lastAttemptResult, result != .written && result != .unchanged && result != .noContainer {
-            return "The Home screen update failed. Try again before returning to the Home screen."
+            return "Couldn’t update the shelf. Earlier titles may remain on Apple TV Home. Try Refresh again."
         }
-        if syncRefresh != nil { return "Waiting for the profile to finish syncing." }
-        guard lastAttemptResult != nil else { return "The Home screen update is still pending. Try again shortly." }
-        let last = TopShelfSnapshot.lastProviderOutput()
-        let status = TopShelfSnapshot.readResult().status
-        DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.rawValue ?? "unknown")")
-        switch status {
-        case .noContainer:
-            return "Shared storage is unavailable. Sign the app and its Top Shelf extension with the same App Group."
-        case .empty:
-            return "There are no visible titles for this profile. Check the Home screen and PIN options above."
-        case .ready:
-            switch last {
-            case .rows, .spotlight:
-                return "Titles are ready. The extension last prepared titles in the past day. Return to the Home screen and focus VortX in the top row."
-            case .empty, .unavailable:
-                return "Titles are ready. The extension last found no usable titles. Return to the Home screen and focus VortX again."
-            case nil:
-                return "Titles are ready. No recent extension response here. Keep VortX in the top row and focus it on the Home screen."
-            }
-        default:
-            return "The Home screen titles couldn’t be read. Check that the app and extension share storage."
+        let input = gateInput(profiles: .shared)
+        if let issue = TopShelfPlan.settingsIssue(input, source: TopShelfSnapshot.appGroupResolutionSource,
+                                                  decision: TopShelfSnapshot.appGroupResolutionDecision) {
+            return issue
         }
+        if syncRefresh != nil || CoreBridge.shared.hasUnappliedTopShelfProfile {
+            return "Waiting for this profile to finish syncing."
+        }
+        if lastAttemptResult == .noContainer {
+            return TopShelfPlan.settingsPublication(.noContainer, last: nil)
+        }
+        let currentEmpty = lastEmptyIntent?.isCurrent() == true
+        guard lastAttemptResult != nil, currentSettings() == lastSettings,
+              currentEmpty || lastComposition.map(ownsComposition) == true else {
+            return "No current update for this profile. Choose Refresh to try again."
+        }
+        let result = TopShelfSnapshot.readResult()
+        guard result.status == .ready || result.status == .empty else {
+            return TopShelfPlan.settingsPublication(result.status, last: nil)
+        }
+        guard result.publicationID == lastPublicationID, !currentEmpty || result.status == .empty else {
+            return "This shelf has changed. Choose Refresh to update it for this profile."
+        }
+        let status: TopShelfSnapshot.ReadStatus = result.items.isEmpty && result.recommended.isEmpty ? .empty : .ready
+        let last = TopShelfSnapshot.lastProviderReceipt()
+        if publish {
+            DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.output.rawValue ?? "unknown")")
+        }
+        return TopShelfPlan.settingsPublication(status, last: last, written: lastPublicationID, read: result.publicationID)
     }
 
     /// Rebuild and publish the shelf from the CURRENT engine + profile state.
@@ -463,6 +484,7 @@ enum TopShelfSnapshotWriter {
         }
         guard !CoreBridge.shared.hasUnappliedTopShelfProfile else { publishEmpty(.staleIntent); return }
         syncRefresh = nil
+        lastEmptyIntent = nil
         selectedIntent = snapshot.intent
         verifiedLocalSettings = nil
         // Continue Watching hidden: no rows and no poster pass. Recommended titles follow their own gate.
@@ -737,6 +759,22 @@ enum TopShelfSnapshotWriter {
 
     // MARK: Composition
 
+    /// Visibility can change while a wide pass is fetching, including on the same profile.
+    private struct CatalogAccess: Sendable {
+        let publication: CoreBridge.ShelfCatalogPublication?
+        let hidden: Set<String>
+
+        @MainActor init() {
+            publication = CoreBridge.shared.shelfCatalogPublication
+            hidden = CatalogPrefsStore.hidden()
+        }
+
+        @MainActor var isCurrent: Bool {
+            publication != nil && publication == CoreBridge.shared.shelfCatalogPublication
+                && hidden == CatalogPrefsStore.hidden() && !HomeRailPreferences.shared.isHidden(.addonCatalogs)
+        }
+    }
+
     /// One composition before the wide files on disk are looked up: both parts with their text, the spotlight
     /// slots with the addresses each may be asked from, the section titles, whether the Continue Watching part
     /// may be a spotlight's, and the profile and gate it was composed for.
@@ -748,6 +786,7 @@ enum TopShelfSnapshotWriter {
         let continueWatchingIsLocal: Bool
         let profileID: UUID?
         let gate: TopShelfPlan.Gate
+        let catalogAccess: CatalogAccess?
     }
 
     /// One spotlight slot, as a key into the wide files found on disk.
@@ -781,6 +820,7 @@ enum TopShelfSnapshotWriter {
         // A part with no rows is no service's rows. A service part is not decorated and gets no wide art.
         let isLocal = source == nil || source == .local || shown.isEmpty
         let watching = isLocal ? decorate(shown, rows: rows) : shown
+        let catalogAccess = gate.recommendations == .none ? nil : CatalogAccess()
         let picked = recommendedCandidates(gate: gate, continueWatching: watching)
         let titles: [TopShelfSnapshot.Item]
         switch gate.recommendations {
@@ -800,7 +840,8 @@ enum TopShelfSnapshotWriter {
             pruneSignerWideFolder(keeping: wideFilesNamed(by: slots))
         }
         let parts = ShelfParts(continueWatching: watching, recommended: titles, slots: slots, labels: shelfLabels(),
-                               continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate)
+                               continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate,
+                               catalogAccess: picked.source == .catalogs ? catalogAccess : nil)
         lastComposition = parts
         wideFolderOwner = owner
         composeAndPublish(parts, ignoreCooldown: false)
@@ -839,7 +880,7 @@ enum TopShelfSnapshotWriter {
                                             requested: requested, remoteSpotlightOn: remoteOn,
                                             continueWatchingIsLocal: parts.continueWatchingIsLocal,
                                             anySlotUndecided: anySlotUndecided)
-        guard !CoreBridge.shared.hasUnappliedTopShelfProfile else {
+        guard !CoreBridge.shared.hasUnappliedTopShelfProfile, parts.catalogAccess?.isCurrent != false else {
             queueFreshPublication()
             return
         }
@@ -880,6 +921,7 @@ enum TopShelfSnapshotWriter {
     private static func ownsComposition(_ parts: ShelfParts) -> Bool {
         ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
             && selectedIntent?.isCurrent() == true && !CoreBridge.shared.hasUnappliedTopShelfProfile
+            && parts.catalogAccess?.isCurrent != false
     }
 
     /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
@@ -922,15 +964,13 @@ enum TopShelfSnapshotWriter {
     }
 
     /// The built-in catalog as one raw list: its first visible film row and first visible series row,
-    /// interleaved. Pending while the board has no rows at all, which is a board that has not loaded yet; an
-    /// answer, possibly empty, once it has.
+    /// interleaved. A retained list has no proof that its source is still enabled or visible.
     @MainActor
     private static func builtInCatalogs() -> TopShelfPlan.Freshness {
         let core = CoreBridge.shared
-        guard !core.boardRows.isEmpty else { return .pending }
         // A catalog hidden since the board was built is left out at once.
         let hidden = CatalogPrefsStore.hidden()
-        let rows = core.builtInCatalogRows().filter { (row: CoreBoardRow) -> Bool in !hidden.contains(row.id) }
+        let rows = core.builtInCatalogRows().filter { !hidden.contains($0.id) }
         let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
         let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
         return .answered(TopShelfPlan.interleave(films: films.map(catalogCandidate), series: series.map(catalogCandidate)))
@@ -1301,7 +1341,7 @@ enum TopShelfSnapshotWriter {
               ProfileStore.shared.activeID == profileID else { return false }
         let gate = currentGate()
         guard let slots else { return gate.continueWatching && isPrivateGroup }
-        return !gate.isClosed && lastWideSlots == slots
+        return !gate.isClosed && lastWideSlots == slots && lastComposition?.catalogAccess?.isCurrent != false
     }
 
     /// Whether `generation` is still the fence of its kind of task: the pass's, or with `prefetch` the prefetch's.
@@ -1723,7 +1763,7 @@ enum TopShelfSnapshotWriter {
               HomeContinueWatchingSelection.awaitsRecapture(intent),
               let settings = verifiedLocalSettings, settings == currentSettings(),
               let parts = lastComposition, parts.profileID == profile.id, parts.continueWatchingIsLocal,
-              !parts.gate.isClosed, parts.gate == currentGate() else { return nil }
+              !parts.gate.isClosed, parts.gate == currentGate(), parts.catalogAccess?.isCurrent != false else { return nil }
         return target
     }
 
@@ -1771,6 +1811,8 @@ enum TopShelfSnapshotWriter {
     private static func publishEmpty(_ reason: TopShelfPlan.EmptyReason) {
         syncRefresh = nil
         if reason == .staleIntent && retainDuringLocalSync() { return }
+        // A valid empty selection is distinct from clearing on lock, sign-out or stale data.
+        lastEmptyIntent = reason == .nothingToShow ? selectedIntent : nil
         selectedIntent = nil
         verifiedLocalSettings = nil
         cancelWarm(clearArtwork: true)
@@ -1809,6 +1851,7 @@ enum TopShelfSnapshotWriter {
         let outcome = TopShelfSnapshot.writeOutcome(content)
         let result = outcome.result
         recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)
+        lastPublicationID = outcome.publicationID
         lastAttemptResult = result
         if result != .written, reportedWriteResults.insert(result).inserted {
             // Fixed first-seen status, not an error string or a claim about the signer.

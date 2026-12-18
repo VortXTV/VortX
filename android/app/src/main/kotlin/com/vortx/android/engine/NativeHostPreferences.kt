@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.sources.SHARED_PATTERN_FIELD
 import com.vortx.android.backup.SettingsBackup
 import com.vortx.android.library.NativeWatchlistCodec
 import com.vortx.android.library.WatchlistEntry
@@ -238,7 +239,7 @@ internal object NativeHostPreferences {
         for (id in nextProfiles.keys().asSequence().filter { it != "modifiedSeconds" }.sorted()) {
             val old = oldProfiles.optJSONObject(id) ?: JSONObject(); val next = nextProfiles.getJSONObject(id)
             for (field in (old.keys().asSequence().toSet() + next.keys().asSequence().toSet()).sorted()) {
-                if (field in nativeFields || field.startsWith(NativeWatchlistCodec.PREFIX) ||
+                if (field in nativeFields || field == SHARED_PATTERN_FIELD || field.startsWith(NativeWatchlistCodec.PREFIX) ||
                     field.startsWith(NativePlaylist.PREFIX) || field.startsWith(rawImportPrefix) || equal(old.opt(field), next.opt(field))) continue
                 val bucket = profiles.optJSONObject(id) ?: JSONObject().put("fields", JSONObject()).also { profiles.put(id, it) }
                 record(result, bucket.getJSONObject("fields"), field, next.opt(field))
@@ -303,7 +304,7 @@ internal object NativeHostPreferences {
         // Remove obsolete DTO copies from older sessions as well as suppressing new projection.
         result.keys().asSequence().filter { it != "modifiedSeconds" }.toList().forEach { id ->
             result.optJSONObject(id)?.let { profile -> profile.keys().asSequence()
-                .filter { it.startsWith(rawImportPrefix) }.toList().forEach(profile::remove) }
+                .filter { it == SHARED_PATTERN_FIELD || it.startsWith(rawImportPrefix) }.toList().forEach(profile::remove) }
         }
         val profiles = canonicalGroups(local.getJSONObject("document").getJSONObject("profiles"))
         val nativeRoster = canonicalGroups(roster)
@@ -315,7 +316,7 @@ internal object NativeHostPreferences {
             // ledger-only bucket never materializes a DTO stub: its first register is not a
             // profile preference change and must not invalidate the native owner.
             val projectable = fields.keys().asSequence().filterNot { field ->
-                field.startsWith(NativeWatchlistCodec.PREFIX) || field.startsWith(NativePlaylist.PREFIX) ||
+                field == SHARED_PATTERN_FIELD || field.startsWith(NativeWatchlistCodec.PREFIX) || field.startsWith(NativePlaylist.PREFIX) ||
                     field.startsWith(rawImportPrefix)
             }.toList()
             if (projectable.isEmpty()) continue

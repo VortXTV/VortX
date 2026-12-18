@@ -242,17 +242,19 @@ internal class CinemetaCuratedCatalogSource(
             }
         }
 
-    private fun parseMetas(metas: JSONArray?): List<MetaItem> {
+    internal fun parseMetas(metas: JSONArray?): List<MetaItem> {
         if (metas == null) return emptyList()
         return buildList {
             for (index in 0 until metas.length()) {
                 val row = metas.optJSONObject(index) ?: continue
                 val id = row.optString("id").takeIf(String::isNotBlank) ?: continue
                 val name = row.optString("name").takeIf(String::isNotBlank) ?: continue
+                val type = MediaType.fromId(row.optString("type", "movie"))
                 add(
                     MetaItem(
                         id = id,
-                        type = MediaType.fromId(row.optString("type", "movie")),
+                        type = type,
+                        inferredEditorialType = row.opt("type") != type.id,
                         name = name,
                         poster = row.optString("poster").takeIf(String::isNotBlank),
                         year = row.optString("releaseInfo").take(4).takeIf { it.length == 4 },

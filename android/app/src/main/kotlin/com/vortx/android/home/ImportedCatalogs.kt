@@ -145,7 +145,10 @@ internal class ImportedCatalogs internal constructor(private val prefs: SharedPr
                 ).also { instance = it }
             }
             // Paint the viewer's chosen MDBList lists (no request at all until one is chosen). Idempotent.
-            MdbListMyListsModel.shared(context).start(com.vortx.android.metadata.MetadataProviderKeys.credentialRevision)
+            MdbListMyListsModel.shared(context).start(
+                com.vortx.android.metadata.MetadataProviderKeys.credentialRevision,
+                ProfileStore.sharedOrNull()?.pickerRoster,
+            )
             return created
         }
     }

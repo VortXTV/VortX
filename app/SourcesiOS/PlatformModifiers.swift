@@ -30,9 +30,9 @@ extension View {
     @ViewBuilder func platformFullScreenCover<Item: Identifiable, C: View>(
         item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> C) -> some View {
         #if os(iOS)
-        self.fullScreenCover(item: item, content: content)
+        self.fullScreenCover(item: item) { content($0).vortxDialogSurface() }
         #else
-        self.sheet(item: item, content: content)
+        self.sheet(item: item) { content($0).vortxDialogSurface() }
         #endif
     }
 
@@ -43,7 +43,7 @@ extension View {
         #if os(iOS)
         self.fullScreenCover(isPresented: isPresented, content: content)
         #else
-        self.sheet(isPresented: isPresented, content: content)
+        self.sheet(isPresented: isPresented) { content().vortxDialogSurface() }
         #endif
     }
 

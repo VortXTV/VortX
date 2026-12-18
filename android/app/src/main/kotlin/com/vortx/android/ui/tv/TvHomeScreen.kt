@@ -71,6 +71,7 @@ import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.posterMenuFor
 import com.vortx.android.ui.prefs.PosterStylePreferences
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.delay
@@ -246,14 +247,12 @@ private fun TvHomeContent(
     var hasReceivedFocus by remember(contentOwnerGeneration, catalogLayout) { mutableStateOf(false) }
     // Remote CW is already privately enriched behind its immutable source receipt; never send it into
     // the generic identity-only hero cache (including same-title source/account replacements).
-    val heroItems = remember(visibleCatalogs) {
-        com.vortx.android.home.continueWatchingHeroCatalogs(visibleCatalogs).flatMap { it.items }
+    val heroRows = remember(visibleCatalogs) {
+        com.vortx.android.home.continueWatchingHeroCatalogs(visibleCatalogs)
     }
-    // The hero follows focus once it settles (Apple's 150 ms), so holding the D-pad across a rail no longer
-    // starts a backdrop crossfade and a full-screen artwork load for every card it passes.
-    val focusedItem = rememberSettledHeroFocus(focusState.focusedItem(), contentOwnerGeneration, catalogLayout)
-    val heroItem = heroItems.firstOrNull { focusedItem != null && it.type == focusedItem.type && it.id == focusedItem.id &&
-        it.continueWatchingPermit == focusedItem.continueWatchingPermit } ?: heroItems.firstOrNull()
+    // Hold the row key during a swipe. Always read its current card, including its lookup permission.
+    val heroFocus = rememberSettledHeroFocus(focusState.focused, contentOwnerGeneration, catalogLayout)
+    val heroItem = tvHomeFocusedHero(heroRows, heroFocus)
 
     // Seed D-pad focus on the first tile of the first row so a fresh TV entry lands somewhere actionable
     // instead of nowhere (a TV has no touch to bootstrap focus). Guarded: requestFocus throws if the node
@@ -287,7 +286,8 @@ private fun TvHomeContent(
 
     // Enrich the focused item post-focus (backdrop + clearlogo + synopsis/rating/genres + the trailer id
     // that lights the ambient trailer) through the existing engine meta route -- see TvHeroEnrichment.kt.
-    val enrichedHeroItem = if (heroItem != null && !com.vortx.android.home.continueWatchingMayUseGenericEnrichment(heroItem))
+    val enrichedHeroItem = if (heroItem != null && (heroItem.serverTitleOnly ||
+        !com.vortx.android.home.continueWatchingMayUseGenericEnrichment(heroItem)))
         heroItem else rememberEnrichedHeroItem(heroItem)
     Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
     Column(modifier = Modifier.fillMaxSize().focusProperties { canFocus = browseCatalogId == null }) {
@@ -470,8 +470,8 @@ private fun TvCatalogRow(
         TvCatalogHeader(catalog, onSeeAll = { onBrowseCatalog(catalog, seeAllFocus) }, seeAllFocus = seeAllFocus)
         catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = TvDimens.edge)) }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
-            androidx.compose.material3.Button(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
-                Text("Continue catalog")
+            GlassButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
+                Text(catalog.pagePrompt?.label ?: "Continue catalog")
             }
         }
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -482,7 +482,7 @@ private fun TvCatalogRow(
                 horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
             ) {
                 itemsIndexed(visibleItems, key = { _, it -> tvHomeItemKey(it) }) { i, item ->
-                    if (onEndReached != null && i == visibleItems.lastIndex) {
+                    if (onEndReached != null && catalog.pagePrompt == null && i == visibleItems.lastIndex) {
                         LaunchedEffect(catalog.engineIndex, visibleItems.size, tvHomeItemKey(item)) {
                             onEndReached()
                         }
@@ -599,7 +599,7 @@ private fun TvCatalogWall(
                         val seeAllFocus = remember(catalog.id) { FocusRequester() }
                         TvCatalogHeader(catalog, edgePadding = false, onSeeAll = { onBrowseCatalog(catalog, seeAllFocus) }, seeAllFocus = seeAllFocus)
                         if (showEmptyCatalogContinuation(catalog)) {
-                            androidx.compose.material3.Button(onClick = { onLoadRowPage(catalog) }) { Text("Continue catalog") }
+                            GlassButton(onClick = { onLoadRowPage(catalog) }) { Text(catalog.pagePrompt?.label ?: "Continue catalog") }
                         }
                     }
                     val visibleItems = tvHomeItems(catalog.items)
@@ -607,7 +607,7 @@ private fun TvCatalogWall(
                         items = visibleItems,
                         key = { _, item -> "wall|${catalog.id}|${tvHomeItemKey(item)}" },
                     ) { itemIndex, item ->
-                        if (catalog.hasNextPage && itemIndex == visibleItems.lastIndex) {
+                        if (catalog.hasNextPage && catalog.pagePrompt == null && itemIndex == visibleItems.lastIndex) {
                             LaunchedEffect(catalog.engineIndex, visibleItems.size, tvHomeItemKey(item)) {
                                 onLoadRowPage(catalog)
                             }
@@ -789,7 +789,7 @@ internal fun tvHomeHeroSelection(
 /// [item] once focus has rested on it for [HERO_SETTLE_MS]; the first focus lands at once. Keyed on the
 /// content owner and layout like the focus state itself, so a replaced owner never sees the old hero.
 @Composable
-private fun rememberSettledHeroFocus(item: MetaItem?, ownerGeneration: Any?, layout: Any?): MetaItem? {
+private fun rememberSettledHeroFocus(item: TvHomeFocusKey?, ownerGeneration: Any?, layout: Any?): TvHomeFocusKey? {
     val settled = remember(ownerGeneration, layout) { mutableStateOf(item) }
     LaunchedEffect(item, ownerGeneration, layout) {
         if (settled.value != null) delay(HERO_SETTLE_MS)
@@ -799,6 +799,9 @@ private fun rememberSettledHeroFocus(item: MetaItem?, ownerGeneration: Any?, lay
 }
 
 private const val HERO_SETTLE_MS = 150L
+
+internal fun tvHomeFocusedHero(rows: List<Catalog>, focused: TvHomeFocusKey?): MetaItem? =
+    TvHomeFocusState(rows, focused).focusedItem() ?: rows.firstNotNullOfOrNull { it.items.firstOrNull() }
 
 internal fun TvHomeFocusState.focusedItem(): MetaItem? {
     val key = focused ?: return null

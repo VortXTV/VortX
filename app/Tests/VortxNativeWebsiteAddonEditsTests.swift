@@ -193,6 +193,48 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         check(installed["nativeSync"]?["schemaVersion"] == .integer(5))
         check(try await session.resourceRegistry().map(\.transportUrl) == [url])
         check(try await session.websiteEditOutcome()["addonConflicts"] == .array([]))
+        check(try await session.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .applied, hasRejected: false))
+        check(try await session.websiteAddonStatus(profileID: UUID().uuidString) == nil)
+        check(try json(await session.stateJSON()) == installed)
+        let journal = try VortxNativeHostPreferences(scope: scope, actor: actor, sealed: store.readHostPreferences(scope: scope))
+        var statusLocal = journal.local
+        func status(in state: VortxJSON) -> VortxNativeWebsiteAddonEdits.Status? {
+            VortxNativeWebsiteAddonEdits.status(profileID: scope.ownerProfileID, scope: scope, state: state, local: statusLocal)
+        }
+        let owner = scope.ownerProfileID
+        let roster = installed["roster"]!, profiles = roster["profiles"]!, profile = profiles[owner]!
+        func state(with value: VortxJSON) -> VortxJSON {
+            replacing(installed, "roster", replacing(roster, "profiles", replacing(profiles, owner, value)))
+        }
+        check(status(in: replacing(installed, "activeProfileId", .string(UUID().uuidString))) == nil)
+        check(status(in: state(with: replacing(profile, "deleted", .bool(true)))) == nil)
+        check(status(in: state(with: replacing(profile, "parental", .object(["kids": .bool(true)])))) == nil)
+        statusLocal.websiteAddonPending = [replacing(first, "profileId", .string(UUID().uuidString)),
+            replacing(first, "scope", .string("account.foreign")), replacing(first, "ownerProfileId", .string(UUID().uuidString)),
+            replacing(first, "expectedBinding", replacing(binding, "revision", .integer(10)))]
+        statusLocal.websiteAddonConflicts = [.init(eventId: String(format: "%032x", 200), code: "native_addon_state_changed", paths: [])]
+        check(status(in: installed) == .init(outcome: .applied, hasRejected: false))
+        statusLocal.websiteAddonConflicts = [.init(eventId: String(format: "%032x", 1), code: "unsupported_or_invalid_addon_event", paths: [])]
+        check(status(in: installed) == .init(outcome: .applied, hasRejected: false))
+        statusLocal.websiteAddonPending = [first, event(2)]
+        check(status(in: installed) == .init(outcome: .waiting, hasRejected: true))
+        statusLocal.websiteAddonPending = []
+        statusLocal.websiteAddonReceipts = nil
+        check(status(in: installed) == nil)
+        let id = String(format: "%032x", 1), secondID = String(format: "%032x", 2)
+        statusLocal.websiteAddonReceipts = [id: String(repeating: "d", count: 64)]
+        check(status(in: installed) == nil)
+        let sync = installed["nativeSync"]!, records = sync["websiteAddonReceipts"]!, accepted = records[id]!
+        statusLocal.websiteAddonReceipts = journal.local.websiteAddonReceipts
+        statusLocal.websiteAddonReceipts?[secondID] = journal.local.websiteAddonReceipts?[id]
+        let tie = replacing(accepted, "eventId", .string(secondID))
+        let notices = replacing(records, secondID, tie)
+        check(status(in: replacing(installed, "nativeSync", replacing(sync, "websiteAddonReceipts", notices))) == nil)
+        let newer = replacing(notices, secondID, replacing(tie, "counter", .string("10")))
+        statusLocal.websiteAddonConflicts = [.init(eventId: id, code: "native_addon_state_changed", paths: [])]
+        check(status(in: replacing(installed, "nativeSync", replacing(sync, "websiteAddonReceipts", newer))) == .init(outcome: .applied, hasRejected: false))
+        print("Website add-on status rejects retired viewers, foreign queue rows, stale bindings and ambiguous receipts")
+
         let receipt = installed["nativeSync"]?["websiteAddonReceipts"]?[String(format: "%032x", 1)]
         check(receipt != nil)
         let expectedFingerprint = SHA256.hash(data: Data(("vortx.website-addon.v1\n" + (try VortxNativeProfileEditHost.canonicalJSON(first))).utf8))
@@ -207,12 +249,15 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         check(try await session.websiteEditOutcome()["addonConflicts"]?.array?.first?["code"] == .string("native_addon_state_changed"))
         let local = try JSONDecoder().decode(VortxNativeHostPreferences.Local.self, from: store.readHostPreferences(scope: scope)!)
         check(local.websiteAddonPending == [] && local.websiteAddonConflicts?.isEmpty == false)
+        check(try await session.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .keptDevice, hasRejected: false))
+        check(try json(await session.stateJSON()) == removed)
         await session.close()
         let cold = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: VortxCABI(), store: store,
             transport: VortxCResourceTransport(), hostActor: actor)
         _ = try await cold.dispatch([], now: 1003)
         check(try json(await cold.stateJSON()) == removed)
         let observed = removed["nativeSync"]?["addons"]?[scope.ownerProfileID] ?? empty
+        check(try await cold.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .keptDevice, hasRejected: false))
         let reinstall = event(2, observed: observed, mutations: [mutation(url), mutation(otherURL)], order: [otherURL, url])
         let wrongScope = replacing(event(3, observed: observed), "scope", .string("account.foreign"))
         let unknown = replacing(event(4, observed: observed), "schemaVersion", .integer(2))
@@ -222,8 +267,11 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         let good = try json(await cold.stateJSON())
         check(good["nativeSync"]?["websiteAddonReceipts"]?[String(format: "%032x", 2)] != nil)
         for id in 3...5 { check(good["nativeSync"]?["websiteAddonReceipts"]?[String(format: "%032x", id)] == nil) }
+        check(try await cold.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .applied, hasRejected: true))
         let altered = replacing(reinstall, "counter", .string("200"))
         _ = try await cold.dispatch([], now: 1005, websiteAddonEvents: [altered])
+        check(try await cold.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: nil, hasRejected: true))
+        print("Website add-on status reflects current acceptance, replay, cold reopen and unresolved work without mutation")
         check(try json(await cold.stateJSON()) == good)
         let retired = ImportAuthority(); retired.invalidate()
         do {
@@ -237,7 +285,11 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
             _ = try await cold.dispatch([], now: 1006, websiteAddonEvents: [event(6, observed: good["nativeSync"]!["addons"]![scope.ownerProfileID]!, mutations: [mutation(otherURL, present: false)])])
             fatalError("failed checkpoint published")
         } catch VortxNativeError.checkpointUncertain {}
-        check(try await cold.stateJSON() == stable)
+        // The failed route can no longer serve any read. Verify the last committed state on disk.
+        do { _ = try await cold.stateJSON(); fatalError("failed checkpoint served state") }
+        catch VortxNativeError.checkpointUncertain {}
+        do { _ = try await cold.websiteAddonStatus(profileID: scope.ownerProfileID); fatalError("failed checkpoint served status") }
+        catch VortxNativeError.checkpointUncertain {}
         check(try store.read(scope: scope) == stable && store.readHostPreferences(scope: scope) == stableHost)
         await cold.close()
         try await explicitImportBatch(directory: directory.appendingPathComponent("explicit-import"))
@@ -275,6 +327,12 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         check(before.inventories[scope.ownerProfileID]?.map { $0["transportUrl"]! } == [.string(tiedURL), .string(unrelated)])
         check(try await session.resourceRegistry().map(\.transportUrl) == [tiedURL])
         let facade = try await VortxNativeCoreFacade.create(session: session, registry: session.resourceRegistry(), changed: { _ in })
+        let viewer = facade.captureAcceptedNavigation(expected: facade.watchlistBinding!)!
+        check(await facade.websiteAddonStatus(for: viewer) == .init(outcome: .applied, hasRejected: false))
+        try await facade.rebindRegistry(session.resourceRegistry(), expected: viewer.registry)
+        check(await facade.websiteAddonStatus(for: viewer) == nil)
+        let renewed = facade.captureAcceptedNavigation(expected: facade.watchlistBinding!)!
+        check(await facade.websiteAddonStatus(for: renewed) == .init(outcome: .applied, hasRejected: false))
         let duplicate: VortxJSON = .object(["action": .string("Ctx"), "args": .object(["action": .string("InstallAddonLocal"), "args": mutation(tiedURL)["addon"]!])])
         check(!facade.dispatch(data: try JSONEncoder().encode(duplicate), field: "ctx"))
         try await facade.importOwnerAddons([mutation(url)["addon"]!, mutation(otherURL)["addon"]!], expectedProfileID: scope.ownerProfileID,
@@ -302,7 +360,7 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         // Cancel the original operation before releasing its final source-authority checkpoint.
         while !gate.isStarted { await Task.yield() }
         cancelledImport.cancel(); gate.release()
-        do { try await cancelledImport.value; fatalError("cancelled caller's import committed") }
+        do { _ = try await cancelledImport.value; fatalError("cancelled caller's import committed") }
         catch VortxNativeError.superseded {}
         check(try await session.stateJSON() == current)
         check(try store.read(scope: importScope) == checkpointBeforeCancellation && store.readHostPreferences(scope: importScope) == hostBeforeCancellation)
@@ -329,6 +387,7 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         try store.commit(merged, scope: scope, hostPreferences: host.encoded())
         let cold = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: VortxCABI(), store: store,
             transport: VortxCResourceTransport(), hostActor: actor)
+        check(try await cold.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .waiting, hasRejected: false))
         _ = try await cold.dispatch([], now: 1003)
         check(try await cold.stateJSON() == merged)
         check(try await cold.resourceRegistry().isEmpty)
@@ -336,6 +395,7 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         check(replayed.local.websiteAddonPending == [] && replayed.local.websiteAddonReceipts?[String(format: "%032x", 20)] != nil)
         let wrong = replacing(event(21), "scope", .string("account.foreign"))
         _ = try await cold.dispatch([], now: 1004, websiteAddonEvents: [wrong])
+        check(try await cold.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .keptDevice, hasRejected: false))
         let aliasURL = "https://fixture.invalid/Alias/manifest.json"
         let aliasMutation = replacing(mutation(aliasURL), "addon", replacing(mutation(aliasURL)["addon"]!, "transportUrl", .string("HTTPS://FIXTURE.INVALID/Alias/manifest.json")))
         let alias = event(22, observed: remote["addons"]![scope.ownerProfileID]!, mutations: [aliasMutation], order: [aliasURL])
@@ -345,6 +405,7 @@ private final class AddonCheckpointStore: VortxCheckpointStore, @unchecked Senda
         check(applied["nativeSync"]?["websiteAddonReceipts"]?[String(format: "%032x", 22)] != nil)
         let journal = try VortxNativeHostPreferences(scope: scope, actor: actor, sealed: store.readHostPreferences(scope: scope))
         check(journal.local.websiteAddonPending == [wrong, event(21)])
+        check(try await cold.websiteAddonStatus(profileID: scope.ownerProfileID) == .init(outcome: .applied, hasRejected: true))
         check(journal.local.websiteAddonConflicts?.contains(where: { $0.eventId == String(format: "%032x", 22) }) == false)
         let stable = try await cold.stateJSON(), stableHost = try store.readHostPreferences(scope: scope)
         do {

@@ -169,6 +169,43 @@ enum NZBIndexerClient {
         }
     }
 
+    // Groups 1 to 4 cover S02E03 and 2x03, 5 ends a range, 6 and 7 describe a season pack,
+    // and 8 is an episode number without a season.
+    // A range can repeat the same season. Bare ends allow two digits to exclude labels like -720.
+    // A partial label or a pack may disprove a typed result, but cannot prove a text result.
+    private static let episodeLabels = try? NSRegularExpression(pattern:
+        #"(?i)(?:s(?:eason)?[ ._-]*([0-9]{1,5})[ ._-]*e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}(?:e[0-9]{1,6})*+)(?![0-9])"# +
+        #"|(?<![a-z0-9])([0-9]{1,2})x([0-9]{1,3})(?![a-z0-9]))"# +
+        #"(?:-((?:s\1)?e[0-9]{1,6}|[0-9]{1,2})(?![a-z0-9]))?"# +
+        #"|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,5})(?:-s?([0-9]{1,2}))?|e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}))(?![a-z0-9])"#)
+
+    private static func matchesEpisode(_ title: String, season: Int, episode: Int, allowUnmarked: Bool) -> Bool {
+        guard let episodeLabels else { return false }
+        let label = title as NSString
+        var possible = allowUnmarked
+        for hit in episodeLabels.matches(in: title, range: NSRange(location: 0, length: label.length)) {
+            func field(_ index: Int) -> String? {
+                let range = hit.range(at: index)
+                return range.location == NSNotFound ? nil : label.substring(with: range)
+            }
+            if let start = field(6).flatMap(Int.init) {
+                let end = field(7).flatMap(Int.init) ?? start
+                if season < start || season > end { possible = false }
+            } else if let partial = field(8) {
+                if Int(partial) != episode { possible = false }
+            } else {
+                possible = false
+                guard let number = field(1) ?? field(3), Int(number) == season,
+                      let values = field(2) ?? field(4) else { continue }
+                let episodes = values.lowercased().split(separator: "e").compactMap { Int($0) }
+                if episodes.contains(episode) { return true }
+                if let suffix = field(5)?.lowercased().split(separator: "e").last, let end = Int(suffix),
+                   let start = episodes.last, start < episode && episode <= end { return true }
+            }
+        }
+        return possible
+    }
+
     /// One shared deadline, at most two searches. An explicit mode never falls through to Auto.
     static func searchResponses(config: NZBIndexerConfig, apiKey: String, search: Search,
                                 isCurrent: @MainActor @Sendable () -> Bool = { true },
@@ -184,22 +221,26 @@ enum NZBIndexerClient {
         if mode == .auto && primary == nil { throw Failure.invalidRequest }
         var releases: [Release] = []
         var unlinked = 0
-        func matchingEpisode(_ rows: [Release]) -> [Release] {
+        let titleAllowed = config.searchPlan?.support.title != false
+        func matchingEpisode(_ rows: [Release], allowUnmarked: Bool = false) -> [Release] {
             guard search.isSeries, let season = search.season, let episode = search.episode else { return rows }
-            let token = String(format: "(?i)s%02de%02d(?![0-9])", season, episode)
-            return rows.filter { $0.title.range(of: token, options: .regularExpression) != nil }
+            return rows.filter { matchesEpisode($0.title, season: season, episode: episode, allowUnmarked: allowUnmarked) }
         }
         if let primary {
             guard await isCurrent() else { throw CancellationError() }
             try Task.checkCancellation()
             do {
                 (releases, unlinked) = try parseCounting(data: await send(primary), indexerHost: endpoint.host)
-                if mode != .auto { releases = matchingEpisode(releases) }
-            } catch Failure.api(203) where mode == .auto || mode == .both {
+                // Retry only when every usable episode row explicitly conflicts.
+                if mode == .auto && search.isSeries && releases.isEmpty { return ([], unlinked, false, true) }
+                releases = matchingEpisode(releases, allowUnmarked: mode == .auto)
+            } catch Failure.api(203) where titleAllowed && (mode == .auto || mode == .both) {
                 // Newznab reports that this function is unavailable. Only these modes permit text.
             }
         }
-        if mode == .id || (mode == .auto && !releases.isEmpty) { return (releases, unlinked, false, primary != nil) }
+        if mode == .id || (mode == .auto && (!titleAllowed || !releases.isEmpty)) {
+            return (releases, unlinked, false, primary != nil)
+        }
         guard let titleURL = requestURL(endpoint: endpoint, apiKey: apiKey, search: search, fallback: true) else {
             throw Failure.invalidRequest
         }
@@ -387,7 +428,16 @@ private final class NewznabXMLParser: NSObject, XMLParserDelegate {
                 type: String?, defaultValue: String?) { refuseDeclaration(parser) }
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String : String] = [:]) {
         let n = name.lowercased()
-        if !sawRoot { sawRoot = true; validRoot = n == "rss" || n == "error" }
+        if !sawRoot {
+            sawRoot = true
+            if name == "error", let raw = attributes["code"], raw.utf8.count == 3,
+               raw.utf8.allSatisfy({ (48...57).contains($0) }) { errorCode = Int(raw) }
+            validRoot = n == "rss" || errorCode != nil
+        } else if n == "error" || n.hasSuffix(":error") || errorCode != nil {
+            validRoot = false
+            parser.abortParsing()
+            return
+        }
         if n == "item" { inItem = true; itemTitle = nil; itemURL = nil; itemSize = nil; readingTitle = false; itemLink = nil; readingLink = false }
         if n == "item" { itemTitle = attributes["title"] }
         if inItem, n == "title", itemTitle == nil { itemTitle = ""; readingTitle = true }
@@ -396,7 +446,6 @@ private final class NewznabXMLParser: NSObject, XMLParserDelegate {
             itemURL = url
             if let length = Int64(attributes["length"] ?? ""), length >= 0 { itemSize = length }
         }
-        if n == "error", let raw = attributes["code"], let code = Int(raw) { errorCode = code }
     }
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if readingLink, var link = itemLink, link.utf8.count < 8_192 {

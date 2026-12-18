@@ -159,6 +159,58 @@ class MediaServerEditionsTest {
         assertNull(original(config, requireNotNull(provider.findByImdb("tt123", null, null))))
     }
 
+    @Test fun downloadOfferKeepsTheChosenJellyfinVersionItem() = runBlocking {
+        val ids = listOf("a".repeat(32), "b".repeat(32))
+        val linked = config.copy(userId = "c".repeat(32))
+        present(item(ids.map(::cut)).put("Id", ids.first()))
+        val second = JellyfinProvider(linked, http).editionsByImdb("tt123", null, null)
+            .single { it.mediaSourceId == ids.last() }
+        val offer = requireNotNull(original(linked, second))
+        assertEquals(ids.last(), offer.hit.mediaSourceId)
+        assertNull(original(linked, second.copy(canDownload = false)))
+        assertNull(original(linked, second.copy(streamUrl = second.streamUrl.replace(ids.last(), ids.first()))))
+        assertNull(original(linked, second.copy(durationTicks = null)))
+    }
+
+    @Test fun embyOfferNeedsAnIndependentGrantAndAnUnambiguousItem() = runBlocking {
+        val linked = config.copy(kind = MediaServerKind.EMBY, userId = "c".repeat(32))
+        present(item(listOf(cut("77"))).put("Id", "77"))
+        val selected = JellyfinProvider(linked, http).editionsByImdb("tt123", null, null).single()
+        assertNotNull(original(linked, selected))
+        assertEquals("revision", selected.itemVersion)
+        assertNull(original(linked, selected.copy(mediaSourceCount = 2)))
+        assertNull(original(linked, selected.copy(canDownload = null)))
+        assertNull(original(linked, selected.copy(itemVersion = null)))
+    }
+
+    @Test fun plexOfferBindsOnlyTheChosenPartPendingDownloadAuthorization() = runBlocking {
+        val linked = config.copy(kind = MediaServerKind.PLEX)
+        plex(listOf(movie("1", listOf(media(51, 101), media(52, 102).put("container", "mkv")))))
+        val selected = PlexProvider(linked, "fixture", http).editionsByImdb("tt123", null, null)
+            .single { it.partId == "102" }
+        assertNull(selected.canDownload)
+        assertNotNull(original(linked, selected))
+        assertNull(original(linked, selected.copy(partId = "101")))
+        assertNull(original(linked, selected.copy(streamUrl = selected.streamUrl.replace(base, "https://foreign.invalid"))))
+        assertNull(original(linked, selected.copy(streamUrl = selected.streamUrl + "&download=1")))
+        assertNull(original(linked, selected.copy(canDownload = false)))
+    }
+
+    @Test fun plexDiscoveryRefusalSurvivesEvenWhenALaterResponseOmitsTheFlag() = runBlocking {
+        val linked = config.copy(kind = MediaServerKind.PLEX)
+        val provider = PlexProvider(linked, "fixture", http)
+        for (level in 0..2) {
+            val version = media(52, 102).put("container", "mkv")
+            val item = movie("1", listOf(version))
+            listOf(item, version, version.getJSONArray("Part").getJSONObject(0))[level].put("canDownload", false)
+            plex(listOf(item))
+            val hit = provider.editionsByImdb("tt123", null, null).single()
+            assertEquals(false, hit.canDownload)
+            assertNull(original(linked, hit))
+            assertEquals("102", hit.partId)
+        }
+    }
+
     @Test fun invalidOrDuplicateEditionsNeverBecomeAnImplicitFirstFile() = runBlocking {
         val provider = JellyfinProvider(config, http)
         val lone = listOf(cut("single"))

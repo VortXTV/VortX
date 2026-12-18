@@ -2,6 +2,7 @@ package com.vortx.android.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -58,13 +59,16 @@ import com.vortx.android.iptv.LiveGuideSegment
 import com.vortx.android.iptv.LiveGuideWindow
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.key
+import com.vortx.android.iptv.legacyKey
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
 import com.vortx.android.ui.components.rememberDueReminder
 import com.vortx.android.ui.components.rememberLiveGuideLoader
 import com.vortx.android.ui.components.rememberLiveTVPreferences
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
@@ -91,6 +95,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     val timeFormat = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+    val current = LocalLiveBoardCurrent.current
     val live = rememberLiveTVPreferences()
     val state by live.state.collectAsStateWithLifecycle()
     val loader = rememberLiveGuideLoader(channels, live, state)
@@ -98,13 +103,13 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
     val due = rememberDueReminder(live)
     var favouritesOnly by remember { mutableStateOf(false) }
     val numbers = remember(channels) { LiveChannelNumbers.numbers(channels) }
-    val shown = if (favouritesOnly) channels.filter { it.key in state.favourites } else channels
-    val previous = state.previousKey?.let { key -> channels.firstOrNull { it.key == key } }
+    val shown = if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
+    val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("TV guide", style = VortXTheme.type.screenTitle) },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(VortXIcons.back, "Back") } },
+            navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = VortXTheme.spacing.edge),
@@ -129,7 +134,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
                 available = available) {
                 if (available) {
                     Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                        live.watchReminder(reminder) { channels.firstOrNull { reminder.matches(it) } }?.let(onOpen)
+                        live.watchReminder(reminder) { channels.singleOrNull { reminder.matches(it) }?.takeIf { current() } }?.let(onOpen)
                     })
                 }
                 Chip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
@@ -160,8 +165,8 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
                 }
                 Box {
                     LazyColumn(contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(shown, key = { "${it.type}|${it.id}" }) { channel ->
-                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel) }
+                        items(shown, key = { it.key }) { channel ->
+                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
                             GuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }
@@ -191,7 +196,7 @@ private fun GuideRow(
     onOpen: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        val favourite = channel.key in state.favourites
+        val favourite = state.favouriteKey(channel) in state.favourites
         val favouriteLabel = stringResource(R.string.live_favourite)
         val numberLabel = number?.let { stringResource(R.string.live_channel_number_description, it) }
         Row(
@@ -258,8 +263,8 @@ private fun GuideCell(
 ) {
     val colors = VortXTheme.colors
     var menuOpen by remember(state.binding, channel.stationKey, programme) { mutableStateOf(false) }
-    val reminded = programme != null && state.reminded(channel.key, programme)
-    val actions = liveChannelActions(channel.key, channel.name, state, live, programme, now)
+    val reminded = programme != null && state.reminded(state.reminderKey(channel, programme), programme)
+    val actions = liveChannelActions(channel, state, live, programme, now)
     val reminderSet = stringResource(R.string.live_reminder_set)
     Column(
         modifier = Modifier
@@ -267,7 +272,8 @@ private fun GuideCell(
             .height(ROW_HEIGHT)
             .padding(horizontal = 1.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (onAir) colors.accent.copy(alpha = 0.24f) else colors.surface1)
+            .background(colors.control)
+            .then(if (onAir) Modifier.border(1.dp, colors.accent, RoundedCornerShape(8.dp)) else Modifier)
             .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
             .semantics(mergeDescendants = true) {
                 customActions = actions
@@ -276,7 +282,7 @@ private fun GuideCell(
             .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now,
+        LiveChannelMenu(menuOpen, { menuOpen = false }, channel, state, live, programme, now,
             preview = if (menuOpen && schedule != null) LiveGuidePolicy.preview(channel, schedule, now) else null,
             onWatch = onClick)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {

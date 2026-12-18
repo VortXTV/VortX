@@ -69,8 +69,7 @@ struct TraktNextEpisodeHomeRow: View {
                                 .foregroundStyle(Theme.Palette.textPrimary)
                                 .frame(width: tileWidth, alignment: .leading)
                                 .padding(Theme.Space.md)
-                                .background(Theme.Palette.surface1,
-                                            in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+                                .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card))
                             }
                             .buttonStyle(CardFocusStyle())
                             .accessibilityElement(children: .ignore)

@@ -1,0 +1,116 @@
+#if VORTX_AETHER_ENGINE
+import Foundation
+
+/// Opt-in, one physical load and one pending observation. Times use monotonic uptime.
+/// No URLs, absolute media times, account, title or arbitrary strings enter the rolling log.
+@MainActor
+final class AetherPlaybackTrace {
+    struct Input {
+        let start: UInt64
+        let reason: String
+    }
+    private struct Seek {
+        let id: UInt64
+        let start: UInt64
+        let issued: UInt64
+        var began: UInt64?
+        var landing: (time: UInt64, position: Double)?
+        var advanced = false
+        var stall: UInt64?
+        var bufferEnded = false
+    }
+
+    private let mount = UUID().uuidString
+    private var startup: UInt64?
+    private var seek: Seek?
+    private let now: () -> UInt64
+    private static let window: UInt64 = 20_000_000_000
+
+    init(atLoad: Bool, now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+        self.now = now
+        if atLoad { startup = now() }
+    }
+
+    private static func milliseconds(_ later: UInt64, _ start: UInt64) -> UInt64 {
+        later >= start ? (later - start) / 1_000_000 : 0
+    }
+
+    private func report(_ stage: String, _ fields: String) {
+        VXProbe.log("aether", "mount=\(mount) seek=\(seek?.id ?? 0) stage=\(stage) \(fields)")
+    }
+
+    func firstFrame(route: String) {
+        guard let start = startup else { return }
+        startup = nil
+        let safe = ["software", "remoteBypass", "loopback", "audio"].contains(route) ? route : "unknown"
+        report("first-frame", "route=\(safe) mount_ms=\(Self.milliseconds(now(), start))")
+    }
+
+    func retire(_ stage: String) {
+        if let seek, seek.landing == nil { report(stage, "elapsed_ms=\(Self.milliseconds(now(), seek.start))") }
+        seek = nil
+    }
+
+    func issue(_ id: UInt64, input: Input?, exact: Bool, target: Double, frontier: Double) {
+        retire("replaced")
+        let issued = now(), start = input?.start ?? issued
+        let reason: String
+        switch input?.reason {
+        case "skip", "skip-intro", "skip-recap", "skip-credits", "skip-preview": reason = "skip"
+        case "automatic-skip": reason = "auto-skip"
+        case "chapter", "chapter-previous", "chapter-next": reason = "chapter"
+        case "watch-party", "watch-party-sync": reason = "party"
+        case "scrub": reason = "scrub"
+        case "restart": reason = "restart"
+        case "relative": reason = "relative"
+        default: reason = "other"
+        }
+        // The reported frontier is only an estimate. It cannot prove the target is resident.
+        let range = frontier.isFinite && frontier > 0 ? (target > frontier ? "beyond" : "below") : "unknown"
+        seek = Seek(id: id, start: start, issued: issued)
+        report("issue", "kind=\(reason) exact=\(exact) frontier=\(range) handler_ms=\(Self.milliseconds(issued, start))")
+    }
+
+    func observe(_ phase: VortXAetherSeekPhase, target: Double, rendered: Double) {
+        guard let current = seek, current.landing == nil else { return }
+        let stamp = now()
+        switch phase {
+        case .began:
+            guard current.began == nil else { return }
+            seek?.began = stamp
+            report("began", "queue_ms=\(Self.milliseconds(stamp, current.issued))")
+        case .rejected: retire("rejected")
+        case .superseded: retire("superseded")
+        case .stalled:
+            report("seek-stalled", "elapsed_ms=\(Self.milliseconds(stamp, current.start))")
+        case .landed:
+            let delta = (rendered - target) * 1000
+            guard let began = current.began, rendered >= 0, delta.isFinite else { return }
+            let offset = abs(delta) <= 86_400_000 ? String(Int(delta.rounded())) : "unknown"
+            seek?.landing = (stamp, rendered)
+            report("rendered", "elapsed_ms=\(Self.milliseconds(stamp, current.start)) engine_ms=\(Self.milliseconds(stamp, began)) offset_ms=\(offset)")
+        }
+    }
+
+    func advancing(_ seconds: Double) {
+        guard let landing = seek?.landing, seek?.advanced == false, seconds > landing.position else { return }
+        seek?.advanced = true
+        report("advancing", "after_land_ms=\(Self.milliseconds(now(), landing.time))")
+    }
+
+    /// Separate the first buffer interval beginning within 20 s *after* rendering.
+    /// This records proximity, not causation. Loading or waiting for a seek never qualifies.
+    func buffering(_ waiting: Bool) {
+        guard let landing = seek?.landing, startup == nil, seek?.bufferEnded == false else { return }
+        let stamp = now()
+        if let start = seek?.stall {
+            guard !waiting else { return }
+            report("post-land-buffer-end", "buffer_ms=\(Self.milliseconds(stamp, start))")
+            seek?.bufferEnded = true
+        } else if waiting, stamp >= landing.time, stamp - landing.time <= Self.window {
+            seek?.stall = stamp
+            report("post-land-buffer", "after_land_ms=\(Self.milliseconds(stamp, landing.time))")
+        }
+    }
+}
+#endif

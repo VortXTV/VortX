@@ -96,6 +96,35 @@ class NativeProviderBatchTest {
         release.complete(Unit); job.join(); assertEquals(2, peakMeta.get()); assertEquals(8, peakStream.get())
     }
 
+    @Test fun `result budget matches UTF8 through accents pairs and invalid UTF16 at exact limits`() {
+        val leg = legs(1).single()
+        for (suffix in listOf("ascii", "é", "字幕", "🎧", "\u0000", "\uD800", "\uDC00", "\uD800x\uDC00", "é🎧\n")) {
+            val content = """{"streams":[],"extra":"$suffix"}"""
+            val expected = content.toByteArray(Charsets.UTF_8).size.toLong()
+            val page = page(leg, content)
+            val budget = NativeProviderResultBudget(expected)
+            assertEquals("response_budget_exceeded", NativeProviderResultBudget(expected - 1).admit(page).groups.single().errorCode)
+            assertSame(content, budget.admit(page).groups.single().contentJson)
+            assertEquals("response_budget_exceeded", budget.admit(page).groups.single().errorCode)
+        }
+    }
+
+    @Test fun `charging a large reply does not allocate another copy of its contents`() {
+        // Host JVM only. Unsupported VMs still run the byte boundary checks above.
+        val meter = java.lang.management.ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean ?: return
+        if (!meter.isThreadAllocatedMemorySupported || !meter.isThreadAllocatedMemoryEnabled) return
+        val leg = legs(1).single()
+        val page = page(leg, "字幕🎧" + "x".repeat(2_097_152))
+        val budget = NativeProviderResultBudget()
+        repeat(3) { budget.admit(page) }
+        val thread = Thread.currentThread().id
+        val before = meter.getThreadAllocatedBytes(thread)
+        val admitted = budget.admit(page)
+        val allocated = meter.getThreadAllocatedBytes(thread) - before
+        assertEquals("ready", admitted.groups.single().status)
+        assertTrue("Counting one 2 MiB reply allocated $allocated bytes", allocated in 0 until 524_288L)
+    }
+
     @Test fun `each provider keeps eight MiB body and each resource keeps thirty two MiB aggregate`() {
         val budget = NativeProviderResultBudget()
         val body = "{\"streams\":[],\"extension\":\"${"x".repeat(2_097_024)}\"}"

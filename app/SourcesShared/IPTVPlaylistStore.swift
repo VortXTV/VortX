@@ -30,6 +30,18 @@ struct IPTVPlaylist: Codable, Identifiable, Equatable {
     let kind: IPTVKind
     let transportUrl: String  // the installed https://iptv.vortx.tv/c/<slug>/manifest.json
     let createdAt: Date
+
+    enum RemovalPhase: String { case requested, uninstalled, revoked }
+
+    // A retry is local to this exact account, installation and playlist revision. Neither the
+    // account nor the playlist capability belongs in the name or contents of the receipt.
+    func removalKey(owner: Data) -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard !owner.isEmpty, let bytes = try? encoder.encode(self) else { return nil }
+        let digest = SHA256.hash(data: Data(SHA256.hash(data: owner)) + bytes)
+        return "vortx.iptv.removal." + Data(digest).base64EncodedString()
+    }
 }
 
 /// The credential-bearing fields for one playlist. Kept in the Keychain only. Optional throughout: an M3U
@@ -105,13 +117,68 @@ final class IPTVPlaylistStore: ObservableObject {
         save()
     }
 
-    /// Forget a playlist locally: drop its Keychain credentials and its metadata. The caller is responsible for
-    /// uninstalling the add-on from the engine and calling the worker's /revoke first.
-    func remove(slug: String) {
-        Keychain.set(nil, for: credAccount(slug))
-        playlists.removeAll { $0.id == slug }
-        stampRemovedTombstone(slug)
-        save()
+    func removalPhase(_ playlist: IPTVPlaylist, owner: Data) -> IPTVPlaylist.RemovalPhase? {
+        guard let key = playlist.removalKey(owner: owner),
+              case .value(let raw) = receivedSettlementIO().credential(key) else { return nil }
+        return IPTVPlaylist.RemovalPhase(rawValue: raw)
+    }
+
+    /// Mark the native acknowledgement before contacting the converter. A request by itself
+    /// never authorises a revoke. Keep the successful service reply until local storage settles.
+    func markRemoval(_ phase: IPTVPlaylist.RemovalPhase, for playlist: IPTVPlaylist,
+                     owner: Data, isCurrent: () -> Bool) -> Bool {
+        let io = receivedSettlementIO()
+        guard isCurrent(), playlists.filter({ $0.id == playlist.id }) == [playlist],
+              let key = playlist.removalKey(owner: owner),
+              let observation = io.confirmedRead(key, isCurrent) else { return false }
+        switch (phase, observation.result) {
+        case (.requested, .missing), (.requested, .value): break
+        case (.uninstalled, .value(IPTVPlaylist.RemovalPhase.requested.rawValue)),
+             (.revoked, .value(IPTVPlaylist.RemovalPhase.uninstalled.rawValue)): break
+        default: return false
+        }
+        return io.compare(observation, phase.rawValue, key, isCurrent) == .success && isCurrent()
+            && removalPhase(playlist, owner: owner) == phase
+    }
+
+    /// Settle one local removal only. A received sync union can contain unrelated pending
+    /// tombstones, so it must not be applied as a side effect of the user's removal here.
+    func finishRemoval(_ playlist: IPTVPlaylist, owner: Data, isCurrent: () -> Bool) -> Bool {
+        guard isCurrent(), let key = playlist.removalKey(owner: owner),
+              CredentialPublicationOutbox.acquireBoundary() == .acquired else { return false }
+        defer { CredentialPublicationOutbox.endBoundary() }
+        let io = receivedSettlementIO(), slot = credAccount(playlist.id)
+        let before = playlists, remaining = before.filter { $0.id != playlist.id }
+        guard before.filter({ $0.id == playlist.id }) == [playlist], Set(before.map(\.id)).count == before.count,
+              AccountProviderSyncBlob.validDate(playlist.createdAt), io.synchronize(), isCurrent(),
+              let receipt = io.confirmedRead(key, isCurrent), case .value(let phase) = receipt.result,
+              phase == IPTVPlaylist.RemovalPhase.revoked.rawValue else { return false }
+        do {
+            guard let bytes = try io.list(), let credential = io.confirmedRead(slot, isCurrent) else { return false }
+            let stored = try JSONDecoder().decode([IPTVPlaylist].self, from: bytes)
+            let removed = try io.removed(), created = playlist.createdAt.timeIntervalSince1970 * 1000
+            var expected = removed
+            if stored == before {
+                guard isCurrent(), playlists == before else { return false }
+                if credential.result != .missing {
+                    guard io.compare(credential, nil, slot, isCurrent) == .success else { return false }
+                }
+                expected[playlist.id] = max(removed[playlist.id] ?? 0, Date().timeIntervalSince1970 * 1000, created + 1)
+                guard io.confirmedRead(slot, isCurrent)?.result == .missing, isCurrent(),
+                      playlists == before, try io.list() == bytes, try io.removed() == removed,
+                      io.persist(try JSONEncoder().encode(remaining), expected, isCurrent) else { return false }
+            } else {
+                // set() can succeed before synchronize() fails. A retry may publish that exact
+                // settled deletion, but must never delete a re-added credential or a sibling.
+                guard stored == remaining, let stamp = removed[playlist.id], stamp > created else { return false }
+            }
+            guard let result = try io.list(), try JSONDecoder().decode([IPTVPlaylist].self, from: result) == remaining,
+                  try io.removed() == expected, io.confirmedRead(slot, isCurrent)?.result == .missing,
+                  removalPhase(playlist, owner: owner) == .revoked, isCurrent(), playlists == before else { return false }
+            playlists = remaining
+            _ = io.compare(receipt, nil, key, isCurrent)
+            return true
+        } catch { return false }
     }
 
     // MARK: Removal tombstones (last-writer-wins across devices)
@@ -121,12 +188,6 @@ final class IPTVPlaylistStore: ObservableObject {
     /// blob exists to fix). Mirrors `MediaServerStore`'s removal map exactly.
     private static func loadRemoved() -> [String: Double] {
         (UserDefaults.standard.dictionary(forKey: removedKey) as? [String: Double]) ?? [:]
-    }
-
-    private func stampRemovedTombstone(_ slug: String) {
-        var map = Self.loadRemoved()
-        map[slug] = Date().timeIntervalSince1970 * 1000
-        UserDefaults.standard.set(map, forKey: Self.removedKey)
     }
 
     private func clearRemovedTombstone(_ slug: String) {

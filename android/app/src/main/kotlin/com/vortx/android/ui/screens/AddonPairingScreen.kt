@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -37,7 +36,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.qrBitmap
-import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 
@@ -51,7 +50,7 @@ fun AddonPairingScreen(viewModel: AddonPairingViewModel, viewerToken: Any, onBac
         TopAppBar(
             title = { Text("Install by QR", style = VortXTheme.type.screenTitle) },
             navigationIcon = {
-                IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
+                IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
             },
         )
         AddonPairingSession(viewModel, viewerToken, Modifier.fillMaxSize())

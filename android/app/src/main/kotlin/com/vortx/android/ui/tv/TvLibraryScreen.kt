@@ -340,7 +340,7 @@ private fun TvLibraryEntry(title: String, subtitle: String, icon: ImageVector, o
         onClick = onClick,
         modifier = modifier,
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
-        colors = ClickableSurfaceDefaults.colors(containerColor = colors.surface1.copy(alpha = 0.88f), focusedContainerColor = colors.surface3),
+        colors = ClickableSurfaceDefaults.colors(containerColor = colors.control, focusedContainerColor = colors.control, disabledContainerColor = colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.025f),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, colors.hairline), shape = VortXShapes.card),

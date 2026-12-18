@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.debrid.DebridService
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.ui.tv.TvAddonActionButton
 import com.vortx.android.ui.viewmodel.AddonsViewModel
@@ -65,12 +66,12 @@ internal fun AddonUsenetRouteAction(viewModel: AddonsViewModel, addon: Installed
             }
         }
     }
-    if (tv) TvAddonActionButton("Usenet routes", open, Modifier.padding(top = 6.dp))
-    else TextButton(onClick = open) { Text("Usenet routes") }
+    if (tv) TvAddonActionButton("Playback services", open, Modifier.padding(top = 6.dp))
+    else TextButton(onClick = open) { Text("Playback services") }
     if (error) {
         AlertDialog(
             onDismissRequest = { error = false },
-            title = { Text("Usenet settings unavailable") },
+            title = { Text("Playback services unavailable") },
             text = { Text("Check device storage and reopen this add-on. If saving failed, all routes stay off for this session until you retry.") },
             confirmButton = { TextButton(onClick = { error = false }) { Text("Close") } },
         )
@@ -79,17 +80,25 @@ internal fun AddonUsenetRouteAction(viewModel: AddonsViewModel, addon: Installed
     val selected = original ?: return
     AlertDialog(
         onDismissRequest = { if (!saving) original = null },
-        title = { Text("Usenet routes") },
+        title = { Text("Playback services") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("For NZB links from this add-on, on this device and profile. Changing its URL creates a separate setting.")
+                Text("Choose which debrid accounts VortX can use for this add-on on this device and profile. Reopen the title after changing these settings.")
+                Text("Links resolved by the add-on itself use its own settings.")
                 if (selected.replacingDamagedRecord) {
                     Text("The saved settings are damaged. All routes are off. Save to replace these settings or cancel to leave them unchanged.")
                 }
+                DebridService.entries.forEach { service ->
+                    RouteToggle(service.displayName, service in draft.services, !saving) { enabled ->
+                        draft = draft.copy(services = if (enabled) draft.services + service else draft.services - service)
+                    }
+                }
+                Text("Usenet routes")
                 RouteToggle("Add-on servers", draft.addon, !saving) { draft = draft.copy(addon = it) }
                 RouteToggle("My saved servers and backups", draft.saved, !saving) { draft = draft.copy(saved = it) }
-                RouteToggle("TorBox", draft.torBox, !saving) { draft = draft.copy(torBox = it) }
-                Text(if (!draft.addon && !draft.saved && !draft.torBox) "NZB playback will be off for this add-on."
+                RouteToggle("TorBox for NZBs", draft.torBox, !saving && DebridService.TOR_BOX in draft.services) { draft = draft.copy(torBox = it) }
+                if (DebridService.TOR_BOX !in draft.services) Text("TorBox is off for all sources, including NZBs.")
+                Text(if (!draft.addon && !draft.saved && !draft.permitsCloudNzb) "NZB playback will be off for this add-on."
                     else "Existing sign-in and download permissions still apply.")
             }
         },

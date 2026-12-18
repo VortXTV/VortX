@@ -15,12 +15,17 @@ import org.json.JSONObject
 object CastMediaRequest {
 
     internal const val LOAD_ID_KEY = "vortxLoad"
-    private const val SUBTITLE_TRACK_ID = 1L
+    internal const val SUBTITLE_TRACK_ID = 1L
 
     /// Build the receiver load request for [playable], resuming at [startPositionMs] (clamped to >= 0).
-    fun build(playable: Playable, startPositionMs: Long, loadId: String, approvedCaptionKey: String? = null): MediaLoadRequestData {
-        val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
-            putString(MediaMetadata.KEY_TITLE, playable.title)
+    internal fun build(playable: Playable, startPositionMs: Long, loadId: String,
+              approvedCaptionKey: String?, autoplay: Boolean, destination: CastMediaProbe.Destination): MediaLoadRequestData {
+        val episode = CastEligibility.episode(playable)
+        val type = if (episode != null) MediaMetadata.MEDIA_TYPE_TV_SHOW else MediaMetadata.MEDIA_TYPE_MOVIE
+        val metadata = MediaMetadata(type).apply {
+            putString(MediaMetadata.KEY_TITLE, CastEligibility.catalogueTitle(playable) ?: "VortX")
+            episode?.season?.let { putInt(MediaMetadata.KEY_SEASON_NUMBER, it) }
+            episode?.number?.let { putInt(MediaMetadata.KEY_EPISODE_NUMBER, it) }
         }
 
         val caption = approvedCaptionKey?.let { key ->
@@ -33,9 +38,9 @@ object CastMediaRequest {
                 .build()
         }
 
-        val mediaInfo = MediaInfo.Builder(playable.url)
-            .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(CastEligibility.receiverContentType(playable))
+        val mediaInfo = MediaInfo.Builder(destination.url)
+            .setStreamType(if (playable.isLive) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
+            .setContentType(destination.contentType)
             .setMetadata(metadata)
             .setCustomData(JSONObject().put(LOAD_ID_KEY, loadId))
             .apply { if (caption != null) setMediaTracks(listOf(caption)) }
@@ -44,8 +49,8 @@ object CastMediaRequest {
         return MediaLoadRequestData.Builder()
             .setMediaInfo(mediaInfo)
             .apply { if (caption != null) setActiveTrackIds(longArrayOf(SUBTITLE_TRACK_ID)) }
-            .setAutoplay(true)
-            .setCurrentTime(startPositionMs.coerceAtLeast(0L))
+            .setAutoplay(autoplay)
+            .apply { if (!playable.isLive) setCurrentTime(startPositionMs.coerceAtLeast(0L)) }
             .build()
     }
 }

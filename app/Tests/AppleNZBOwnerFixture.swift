@@ -1,9 +1,14 @@
 // Inert native installation/profile environment for the mechanically extracted production owner check.
 import Foundation
+import Combine
 import os
 
 enum RemoteConfig {
     #if VORTX_PROTECTED_CONTROL_TEST
+    static let repair = OSAllocatedUnfairLock<UUID?>(initialState: UUID())
+    static var verifiedArchiveRepairGate: UUID? {
+        protectedUsenetGate == nil ? nil : repair.withLock { $0 }
+    }
     static var protectedUsenetGate: UUID? {
         MobileProbe.enabled.withLock { $0 } ? MobileProbe.gate.withLock { $0 } : nil
     }
@@ -14,11 +19,13 @@ enum RemoteConfig {
             #if VORTX_PROTECTED_CONTROL_TEST
             if key == "protectedUsenetControl" { return MobileProbe.enabled.withLock { $0 } }
             #endif
-            precondition(key == "usenetSegmentHealth" && !fallback)
+            if key == "releaseOutcomes" { return fallback }
+            precondition(key == "usenetSegmentHealth" && fallback)
             return RemoteConfig.segment.withLock { $0 }
         }
     }
     static let snapshot = Snapshot()
+    static let serverSnapshot = Snapshot()
 }
 enum DiagnosticsLog {
     static let warnings = OSAllocatedUnfairLock(initialState: [String]())
@@ -28,7 +35,11 @@ enum DiagnosticsLog {
 }
 
 final class CredentialScopeRegistry: @unchecked Sendable {
-    struct Capture: Sendable, Equatable { let generation: UUID }
+    enum Scope: Equatable, Sendable { case signedOutDevice, account(UUID) }
+    struct Capture: Sendable, Equatable {
+        let generation: UUID
+        var scope: Scope = .account(UUID(uuidString: "10000000-0000-0000-0000-000000000000")!)
+    }
     static let shared = CredentialScopeRegistry()
     private let lock = NSLock()
     private var generation = UUID()
@@ -38,12 +49,50 @@ final class CredentialScopeRegistry: @unchecked Sendable {
 }
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
-    var activeID: UUID? = UUID()
+    struct Profile {
+        var id = UUID()
+        var isKids = false
+        var disabledAddons: [String]?
+        var isOwner = false
+        var usesOwnAccount = false
+        #if VORTX_PROTECTED_CONTROL_TEST
+        var addonPreferences: ProfileAddonPreferences? = .init()
+        #endif
+    }
+    @Published var profiles: [Profile] = [Profile()]
+    @Published var activeID: UUID? {
+        didSet { if let activeID { profiles[0].id = activeID } }
+    }
+    @Published var pickedThisLaunch = true
+    init() { activeID = profiles[0].id }
+    var active: Profile? {
+        get { profiles.first }
+        set { profiles = newValue.map { [$0] } ?? [] }
+    }
+    private var manualPicker = false
+    var needsPicker: Bool {
+        get { !pickedThisLaunch && (manualPicker || profiles.count > 1) }
+        set {
+            manualPicker = newValue
+            pickedThisLaunch = !newValue
+        }
+    }
 }
+#if VORTX_PROTECTED_CONTROL_TEST
+typealias UserProfile = ProfileStore.Profile
+#endif
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
     var generation = UUID()
     var resolveJob = UUID()
+    #if NZB_OPERATION_FIXTURE
+    var indexerRevision = 1
+    func indexerRefusalScope(for titleID: String) -> Data? {
+        guard let profile = ProfileStore.shared.activeID else { return nil }
+        return UsenetIndexerRefusals.scope(owner: CredentialScopeRegistry.shared.capture().generation.uuidString,
+                                           profile: profile, revision: indexerRevision, title: titleID)
+    }
+    #endif
 }
 struct PlaybackMutationTarget: Sendable {
     let generation: UUID
@@ -63,7 +112,7 @@ actor FixtureWarmGate {
     }
     func release() { continuation?.resume(); continuation = nil }
 }
-enum DebridService: String, Sendable { case torBox }
+enum DebridService: String, Sendable, CaseIterable { case torBox }
 enum DebridError: Error, Equatable { case noKey, sessionChanged, notReady, notCached, providerError(String) }
 enum DebridPlaybackAvailability {
     struct Availability { let canResolveUsenetRemotely = true }
@@ -144,6 +193,8 @@ actor ProviderCircuitBreaker {
     func recordSuccess(provider: String, sourceID: String) {}
 }
 struct FixtureStream: Sendable, Equatable {
+    var installedServiceID: UUID? = nil
+    var indexerEvidence: IndexerEvidence?
     let usenetURLs: [String]
     let servers: [String]?
     var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }

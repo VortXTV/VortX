@@ -11,8 +11,9 @@ struct PlaybackMetadataPills: View {
                     Text(pill.text).lineLimit(1)
                 }
                 .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
+                .vortxGlassInk()
+                .vortxGlass(in: RoundedRectangle(cornerRadius: 6), fillAlpha: VortXGlass.badgeFillAlpha,
+                            shadow: .flat, role: .badge)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(pill.accessibilityLabel)
             }

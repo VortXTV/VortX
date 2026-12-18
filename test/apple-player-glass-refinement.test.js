@@ -19,22 +19,23 @@ function section(source, from, to) {
 test("large bottom scrims are one policy with existing accessibility and reduced-effects fallbacks", () => {
     const policy = section(glass, "enum VortXPlayerChromePolicy", "/// The actual large video backplate");
     for (const value of [
-        "case .touch: return requiresContrast ? 0.75 : 0.38",
-        "case .desktop: return requiresContrast ? 0.38 : 0.24",
-        "case .television: return requiresContrast ? 0.90 : 0\n",
+        "case .touch: return 0.75",
+        "case .desktop: return 0.38",
+        "case .television: return 0.90",
+        "guard requiresContrast else { return 0 }",
         "reduceTransparency || highContrast || !glassEnabled"
     ]) assert(policy.includes(value), `central scrim contract: ${value}`);
     assert(player.includes("VortXPlayerBackdrop(platform: .touch)"));
     assert(player.includes("VortXPlayerBackdrop(platform: .desktop)"));
     assert(tv.includes(".background(VortXPlayerBackdrop(platform: .television))"));
-    const backdrop = section(glass, "struct VortXPlayerBackdrop:", "/// Desktop's additional rounded bottom container");
+    const backdrop = section(glass, "struct VortXPlayerBackdrop:", "private struct VortXPlayerBottomBackplateModifier:");
     for (const value of ["@Environment(\\.accessibilityReduceTransparency)",
-        "@Environment(\\.colorSchemeContrast)", "VisualEffects.reducedForAuto",
+        "@Environment(\\.colorSchemeContrast)", "VisualEffects.glass(stored: glassChoice, reduced: false)",
         ".allowsHitTesting(false)", ".accessibilityHidden(true)"])
         assert(backdrop.includes(value), `backdrop contract: ${value}`);
-    assert(backdrop.includes("reduced: platform != .television && VisualEffects.reducedForAuto"),
-        "Auto Reduced must not request a high-contrast TV overlay");
-    assert(backdrop.includes("if platform != .television || requiresContrast {"),
+    assert(glass.includes('if reducedForAuto && glassChoice != "on" { return .tint }'),
+        "Auto Reduced keeps the transparent tint without live blur on every platform");
+    assert(backdrop.includes("if requiresContrast {"),
         "normal TV playback creates no gradient behind controls");
     assert(!backdrop.includes("glassEffect") && !backdrop.includes("Material"),
         "thinner TV gradient must not add backdrop material work");
@@ -65,7 +66,7 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
         "TV elapsed-time protection must hug text before its fixed layout width");
     assert(!tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                .frame(maxHeight: .infinity'),
         "do not paint the entire timeline or expanding preview row");
-    const protection = section(glass, "private struct VortXPlayerTimeLabelProtectionModifier:", '/// VortX "liquid glass"');
+    const protection = section(glass, "private struct VortXPlayerTimeLabelProtectionModifier:", "enum VortXGlass {");
     assert(protection.includes("content.background {"));
     assert(protection.includes(".padding(.horizontal, -6).padding(.vertical, -2)"));
     assert(protection.includes(".allowsHitTesting(false)"));
@@ -83,7 +84,7 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
         "the ordinary clock has no rectangular backing or dark capsule");
 });
 
-test("desktop changes the actual rounded bottom backplate without moving its content", () => {
+test("desktop keeps the grouped backplate only for contrast and preserves control geometry", () => {
     const layout = section(player, "private struct PlayerBottomBarLayout:", "/// Pinch is a mode change");
     assert(layout.includes(".vortxPlayerBottomBackplate()"));
     for (const geometry of ["VStack(spacing: 10)", "VStack(spacing: 14)",
@@ -92,12 +93,13 @@ test("desktop changes the actual rounded bottom backplate without moving its con
         ".padding(.horizontal, 16).padding(.bottom, 16)"])
         assert(layout.includes(geometry), `retained bottom geometry: ${geometry}`);
     const plate = section(glass, "private struct VortXPlayerBottomBackplateModifier:", "extension View {");
+    assert.match(plate, /if requiresContrast \{\s*content\.modifier\(VortXGlassModifier\([\s\S]*\} else \{\s*content\s*\}/);
     for (const value of ["RoundedRectangle(cornerRadius: 22, style: .continuous)",
         "highlightTop: 0.14, shadow: .bar", "forceOpaque: requiresContrast", "tone: .scrim"])
         assert(plate.includes(value), `backplate contract: ${value}`);
 });
 
-test("Crimson gets a player-only tint and non-Crimson profile selections pass through", () => {
+test("the player uses a brighter profile fill on selected actions and retains the focus rim", () => {
     assert(manager.includes('accentID = UserDefaults.standard.string(forKey: Self.accentKey) ?? "vortx"'));
     assert(manager.includes('var playerGlassUsesCrimson: Bool { imported == nil && accentID == "crimson" }'));
     const tint = section(manager, "var playerGlassAccent: Color {", "/// Ink that sits ON the accent fill");
@@ -108,28 +110,26 @@ test("Crimson gets a player-only tint and non-Crimson profile selections pass th
     assert(manager.includes('AccentOption(id: "crimson", label: "Crimson", base: themeRGB(0.886, 0.310, 0.357)'));
     assert(read("app/SourcesShared/Theme.swift").includes("static let danger = rgb(0.871, 0.282, 0.337)"));
     const surface = section(player, "private struct PlayerControlSurfaceModifier", "private struct PlayerControlButton:");
-    // Keep the opaque fallback's existing profile tint and white enabled glyph; only normal glass changes.
-    assert(surface.includes("if isEnabled { shape.fill(Theme.Palette.accent.opacity(active ? 0.22 : 0.12)) }"));
+    assert(surface.includes("@Environment(\\.hasGlassAncestor)"));
+    assert.match(surface, /if opaque \{\s*shape\.fill\(neutral\)\s*\} else if onGlass \|\| [^{]+\{\s*shape\.fill\(tint\)/);
+    assert(surface.includes("let selected = active && isEnabled && !opaque"));
+    assert(surface.includes("selected ? VortXGlass.selectedFace(Theme.Palette.accent)"));
+    assert(surface.includes("Theme.Palette.accent.opacity(VortXGlass.playerControlTint)"));
+    assert(surface.includes("active && isEnabled ? Theme.Palette.playerGlassAccent : Color.white"));
     assert(surface.includes("isEnabled ? .white : .white.opacity"));
-    assert(surface.includes("|| contrast == .increased || !isEnabled"));
-    assert(surface.includes("VortXPlayerChromePolicy.controlTintAlpha("));
-    assert(surface.includes("VortXPlayerChromePolicy.controlVeilAlpha("));
-    assert(tv.includes("Theme.Palette.playerGlassUsesCrimson ? Color.white : Theme.Palette.canvas"));
+    assert.doesNotMatch(surface, /controlTintAlpha|controlVeilAlpha|shape\.fill\(Theme.Palette/);
 });
 
-test("normal Crimson face has less total paint and retains a conservative white-face contrast bound", () => {
-    // Analytic source-token contract only: the actual material, refraction, font and device still need renders.
-    const policy = section(glass, "enum VortXPlayerChromePolicy", "/// The actual large video backplate");
-    assert(policy.includes("crimson ? (active ? 0.68 : 0.52) : (active ? 0.62 : 0.46)"));
-    assert(policy.includes("crimson ? 0.48 : 0.58"));
-    const linear = c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    for (const [oldTint, newTint] of [[0.46, 0.52], [0.62, 0.68]]) {
-        const oldPaint = 1 - (1 - oldTint) * (1 - 0.58);
-        const newPaint = 1 - (1 - newTint) * (1 - 0.48);
-        assert(newPaint < oldPaint, "richer Crimson must not be obtained with a more opaque face");
-        const face = [0.706, 0.075, 0.208].map(c =>
-            (c * newTint + (1 - newTint)) * (1 - 0.48) + 0.08 * 0.48);
-        const luminance = face.map(linear).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
-        assert(1.05 / (luminance + 0.05) >= 4.5, "white control faces retain 4.5:1 over an SDR-white material bound");
-    }
+test("clear glass tints only the background and keeps the toolbar split around the centre", () => {
+    const helper = section(glass, "static func liquidGlass<", "static func solidFace");
+    assert.match(helper, /content\.background\s*\{/);
+    assert.match(helper, /\.clear\.interactive\(\) : \.clear/);
+    assert.doesNotMatch(helper, /\.regular|\.tint\(/);
+    assert.equal(helper.split(".overlay { shape.fill(tint ?? fill()) }").length, 2);
+    assert(glass.includes("static let normalTint = 0.10"));
+    const transport = section(player, "private struct PlayerTouchTransport:", "/// One provider refresh");
+    assert.match(transport, /alignment: \.leading[\s\S]*Button\(action: toggle\)[\s\S]*alignment: \.trailing/);
+    const row = section(player, "private struct PlayerTransportToolbar:", "private struct PlayerBottomBarLayout:");
+    assert(row.includes("Self.buttonGap(width:") && row.includes("Spacer(minLength: gap)"));
+    assert(row.includes("controls.dropFirst(inline)") && row.includes("More playback controls"));
 });

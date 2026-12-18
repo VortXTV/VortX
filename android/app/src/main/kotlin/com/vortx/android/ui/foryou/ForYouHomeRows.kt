@@ -51,7 +51,7 @@ fun ForYouInvitePhone(onTune: () -> Unit) {
     val colors = VortXTheme.colors
     Row(
         modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth()
-            .background(colors.surface1, VortXShapes.card)
+            .background(colors.control, VortXShapes.card)
             .clickable(role = Role.Button, onClick = onTune)
             .padding(VortXTheme.spacing.md),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),

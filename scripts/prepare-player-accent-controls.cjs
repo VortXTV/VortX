@@ -21,7 +21,7 @@ const production = read('app/Sources/PlayerScreen.swift');
 const themeManager = read('app/SourcesShared/ThemeManager.swift');
 const theme = read('app/SourcesShared/Theme.swift');
 const eligibilityStart = theme.indexOf('@propertyWrapper\nstruct GlassEligibility:');
-const eligibilityEnd = theme.indexOf("/// Apple's Liquid Glass belongs", eligibilityStart);
+const eligibilityEnd = theme.indexOf("struct GlassChromeModifier<", eligibilityStart);
 if (eligibilityStart < 0 || eligibilityEnd <= eligibilityStart) throw new Error('Missing source glass eligibility');
 const glassEligibility = theme.slice(eligibilityStart, eligibilityEnd);
 const glass = read('app/SourcesShared/GlassStyle.swift');
@@ -89,6 +89,7 @@ const palette = `
 // This RAM-only shell does not construct the persistent application ThemeManager.
 @MainActor private final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
+    let imported: Bool? = nil
 }
 
 private struct AccentSpec {

@@ -50,7 +50,10 @@ internal data class VortxResourceAddon(val id: String, val transportUrl: String,
     }
 }
 
-internal data class VortxResourceGroup(val addonId: String, val status: String, val contentJson: String?, val errorCode: String?) {
+internal data class VortxResourceGroup(
+    val addonId: String, val status: String, val contentJson: String?, val errorCode: String?,
+    val httpStatus: Int? = null,
+) {
     /** Exact protocol objects; includes every source/subtitle option and unknown provider extension. */
     fun items(resource: VortxResourceRequest.Resource): List<JSONObject> {
         if (status != "ready") return emptyList()
@@ -62,6 +65,28 @@ internal data class VortxResourceGroup(val addonId: String, val status: String, 
         }
         val array = content.getJSONArray(resource.contentKey)
         return (0 until array.length()).map(array::getJSONObject)
+    }
+}
+
+/** Describe a failed request only when all its receipts agree. Never display provider text. */
+internal fun List<VortxResourceGroup>.resourceFailureMessage(fallback: String = "Native resources unavailable"): String {
+    val first = firstOrNull() ?: return fallback
+    if (any { it.contentJson != null || it.status != first.status || it.errorCode != first.errorCode ||
+            it.httpStatus != first.httpStatus }) return fallback
+    if (first.status == "timeout" && first.errorCode == "timeout") return "Add-on request timed out."
+    if (first.status != "error") return fallback
+    return when (first.errorCode) {
+        "http" -> when (val code = first.httpStatus) {
+            429 -> "Add-on rate limited (HTTP 429). Try again later."
+            null -> "Add-on returned an HTTP error."
+            else -> "Add-on returned HTTP $code."
+        }
+        "network" -> "Add-on network request failed."
+        "malformed" -> "Could not read the add-on response."
+        "body_too_large", "response_budget_exceeded" -> "Reached the data limit for add-on results."
+        "invalid_request", "invalid_source" -> "Add-on configuration could not be used."
+        "unsupported_resource" -> "The add-on does not support this request."
+        else -> fallback
     }
 }
 
@@ -250,8 +275,14 @@ internal class VortxResourceBridge(
                             val group = array.getJSONObject(index)
                             val status = group.getString("status")
                             require(status in setOf("ready", "error", "timeout", "cancelled"))
+                            val error = group.optJSONObject("error")
+                            // A failure cannot also contain a payload, including a non-object value.
+                            val code = error?.getString("code")?.takeIf { status == "ready" || group.isNull("content") }
+                            val httpStatus = if (status == "error" && code == "http") {
+                                (error.opt("status") as? Int)?.takeIf { it in 100..599 && it !in 200..299 }
+                            } else null
                             VortxResourceGroup(group.getString("addonId"), status, group.optJSONObject("content")?.toString(),
-                                group.optJSONObject("error")?.getString("code"))
+                                code, httpStatus)
                         }
                         require(groups.map { it.addonId }.toSet().size == groups.size)
                         require(groups.all { group -> capturedAddons.any { it.id == group.addonId } })

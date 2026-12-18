@@ -28,18 +28,18 @@ private extension View {
     @ViewBuilder func profileCover<Item: Identifiable, C: View>(
         item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> C) -> some View {
         #if os(macOS)
-        self.sheet(item: item, content: content)
+        self.sheet(item: item) { content($0).vortxDialogSurface() }
         #else
-        self.fullScreenCover(item: item, content: content)
+        self.fullScreenCover(item: item) { content($0).vortxDialogSurface() }
         #endif
     }
 
     @ViewBuilder func profileCover<C: View>(
         isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> C) -> some View {
         #if os(macOS)
-        self.sheet(isPresented: isPresented, content: content)
+        self.sheet(isPresented: isPresented) { content().vortxDialogSurface() }
         #else
-        self.fullScreenCover(isPresented: isPresented, content: content)
+        self.fullScreenCover(isPresented: isPresented) { content().vortxDialogSurface() }
         #endif
     }
 
@@ -634,7 +634,20 @@ struct ProfilePickerView: View {
         let admission = core.captureNativeProfileActionAdmission()
         // Keep the parent picker alive until the selected profile is usable. In particular,
         // pending-own setup is a child presentation and must not lose its presenting view.
-        profileAction.start(operation: { await store.selectNative(profile, admission: admission, finishPicker: false) },
+        profileAction.start(operation: {
+            // A PIN has already been checked here. Confirming this exact, settled viewer
+            // must not retire the session, clear Home and checkpoint a no-op switch.
+            if !profilesArePreparing, !nativeSync.accountReconnectRequired,
+               nativeSync.nativePreferenceIntentStatus == "idle",
+               store.canConfirmActiveProfile(profile, target: admission.target),
+               core.hasCertifiedNativeSession(capture: admission.credential, profileID: profile.id) {
+                switch core.nativeAccountMode(profileID: profile.id) {
+                case "own", "shared", "local_only": return true
+                default: break
+                }
+            }
+            return await store.selectNative(profile, admission: admission, finishPicker: false)
+        },
                             failureMessage: { store.nativeProfileError ?? "Couldn't open this profile. Tap it to try again." },
                             onSuccess: {
                                 guard CredentialScopeRegistry.shared.isCurrent(admission.credential),
@@ -1088,7 +1101,7 @@ private struct ProfileAvatarFace: View {
             if profile.hasPin || isEditing || isCurrent {
                 Image(systemName: isEditing ? "pencil" : (profile.hasPin ? "lock.fill" : "checkmark"))
                     .font(.system(size: side * 0.16, weight: .bold))
-                    .padding(7).background(.black.opacity(0.7), in: Circle()).padding(6)
+                    .padding(7).vortxGlassDisc(in: Circle()).padding(6)
             }
         }
         .frame(width: side, height: side)
@@ -1122,7 +1135,7 @@ private struct ProfilePickerActionTile: View {
             VStack(spacing: 10) {
                 Image(systemName: symbol).font(.system(size: side * 0.40, weight: .light))
                     .frame(width: side, height: side)
-                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: side * 0.23, style: .continuous))
+                    .vortxGlassControl(in: RoundedRectangle(cornerRadius: side * 0.23, style: .continuous))
                 Text(LocalizedStringKey(title)).modifier(ProfilePickerText(size: nameTextSize, style: .headline))
             }
             .foregroundStyle(.white)
@@ -1190,7 +1203,7 @@ struct ProfileAccountRecoveryView: View {
                              recoveryDiagnosticsOnly: diagnosticGrant == nil,
                              onSignedIn: { dismissIfAllowed() }, authentication: authentication)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(VortXPageCanvas())
         .interactiveDismissDisabled(authentication.blocksDismissal)
         #if os(tvOS)
         .onExitCommand { dismissIfAllowed() }
@@ -1216,7 +1229,7 @@ struct PinGateOverlay: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.72).ignoresSafeArea()
+            VortXModalShield().ignoresSafeArea()
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: Theme.Space.lg) {
@@ -1318,7 +1331,7 @@ struct ProfileEditorView: View {
 
     var body: some View {
         ZStack {
-            Theme.Palette.canvas.ignoresSafeArea()
+            VortXPageCanvas()
             ScrollView {
                 // LazyVStack, not VStack: a plain VStack inside a vertical ScrollView sizes to its
                 // widest child, so the fixed-width fields + chip rows below pushed the whole editor
@@ -1519,7 +1532,7 @@ struct ProfileEditorView: View {
     /// profile. The door to editing stays closed (no PIN bypass), but the user can SWITCH to it here.
     private var lockedPanel: some View {
         ZStack {
-            Color.black.opacity(0.72).ignoresSafeArea()
+            VortXModalShield().ignoresSafeArea()
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: Theme.Space.lg) {

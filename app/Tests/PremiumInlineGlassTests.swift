@@ -5,6 +5,7 @@ import SwiftUI
 // ThemeManager ladder, but no real preferences, profile store or singleton is constructed by this test.
 final class ThemeManager: ObservableObject, @unchecked Sendable {
     static let shared = ThemeManager()
+    let imported: Bool? = nil
     let textScale = 1.0
     var effectiveTextScale: Double { textScale }
     var playerGlassAccent: Color { accent }
@@ -53,7 +54,7 @@ enum PremiumInlineGlassTests {
     static func row(_ wide: Bool, tint: Color, reduced: Bool = false, contrast: Bool = false) -> some View {
         VortXSettingsRowSurface(wide: wide, tint: tint, reduceTransparency: reduced, highContrast: contrast)
             .frame(width: wide ? 700 : 320, height: 44 + 2 * VortXInlineGlassPolicy.rowInsets(wide: wide).top)
-            .background(Theme.Palette.canvas)
+            .background(Color.white)
     }
     static func main() throws {
         let root = CommandLine.arguments[1], directory = CommandLine.arguments[2], mode = CommandLine.arguments[3]
@@ -89,9 +90,11 @@ enum PremiumInlineGlassTests {
         expect(red.pixelsWide == 320 && red.pixelsHigh == 84 && wide.pixelsWide == 700 && wide.pixelsHigh == 88,
                "actual row background sizes follow the production inset policy at compact and wide widths")
         let r = rgb(red, 160, 42), b = rgb(blue, 160, 42), rt = rgb(reduced, 160, 42)
-        expect(r.redComponent > b.redComponent && b.blueComponent > r.blueComponent,
-               "actual material pixels distinguish red and blue profile hues")
-        expect(r.redComponent > rt.redComponent, "actual reduced-transparency pixels keep a quieter profile wash")
+        let edgeRed = rgb(red, 0, 42), edgeBlue = rgb(blue, 0, 42)
+        expect(edgeRed.redComponent > edgeBlue.redComponent && edgeBlue.blueComponent > edgeRed.blueComponent,
+               "profile color appears on the row rim")
+        expect(r == b && r.redComponent > 0.78 && rt.redComponent < 0.5,
+               "the rim colour leaves the profile tint unchanged unless transparency is reduced")
         expect(rgb(contrastRed, 160, 42) == rgb(contrastBlue, 160, 42),
                "actual increased-contrast opaque row pixels do not inherit any profile hue")
         expect(rgb(red, 160, 0) == rgb(red, 160, 5) && rgb(red, 160, 5) != rgb(red, 160, 12),

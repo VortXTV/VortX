@@ -185,14 +185,14 @@ struct PreparedEpisodeRetentionPolicyTests {
         expect(
             !PreparedEpisodeAttemptPolicy.shouldRearmAfterSourceSwitch(
                 hasPendingAdvance: false, isEpisodePlayback: true,
-                position: 39, duration: 100
+                position: 399, duration: 1000
             ),
             "a source switch before the preparation gate cannot start preparation"
         )
         expect(
             PreparedEpisodeAttemptPolicy.shouldRearmAfterSourceSwitch(
                 hasPendingAdvance: false, isEpisodePlayback: true,
-                position: 40, duration: 100
+                position: 400, duration: 1000
             ),
             "a source switch after the gate can invalidate and immediately re-arm preparation"
         )
@@ -205,7 +205,7 @@ struct PreparedEpisodeRetentionPolicyTests {
         )
 
         // Gate parity with the tvOS preload policy: preparation starts at forty percent (ninety seconds for
-        // a durationless stream), and the transport re-warm window is the same 75 % / last 180 s band.
+        // a durationless stream), and the transport re-warm window is the same final six minutes.
         expect(
             PreparedEpisodeAttemptPolicy.halfwayFraction == NextEpisodePreloadPolicy.halfwayFraction
                 && PreparedEpisodeAttemptPolicy.halfwayFraction == 0.4
@@ -213,23 +213,17 @@ struct PreparedEpisodeRetentionPolicyTests {
                     == NextEpisodePreloadPolicy.durationlessStartSeconds,
             "Mac and iOS start next-episode preparation at the tvOS forty percent gate"
         )
-        expect(
-            PreparedEpisodeAttemptPolicy.transportRewarmFraction == NextEpisodePreloadPolicy.transportWarmFraction
-                && PreparedEpisodeAttemptPolicy.transportRewarmRemainingSeconds
-                    == NextEpisodePreloadPolicy.transportWarmRemainingSeconds
-                && PreparedEpisodeAttemptPolicy.durationlessTransportRewarmSeconds
-                    == NextEpisodePreloadPolicy.durationlessTransportWarmSeconds,
-            "the re-warm window matches the tvOS transport warm window"
-        )
         var gate = PreparedEpisodeAttemptPolicy()
         expect(
-            gate.evaluate(targetEpisodeID: "show:1:2", position: 39.9, duration: 100, now: 0) == nil,
+            gate.evaluate(targetEpisodeID: "show:1:2", position: 399, duration: 1000, now: 0) == nil,
             "nothing is prepared before forty percent"
         )
         expect(
-            gate.evaluate(targetEpisodeID: "show:1:2", position: 40, duration: 100, now: 1)?.sequence == 1,
+            gate.evaluate(targetEpisodeID: "show:1:2", position: 400, duration: 1000, now: 1)?.sequence == 1,
             "forty percent launches the first preparation"
         )
+        expect(PreparedEpisodeAttemptPolicy.isCommitted(position: 120, duration: 480),
+               "short episode selection starts by six minutes remaining")
         var durationlessGate = PreparedEpisodeAttemptPolicy()
         expect(
             durationlessGate.evaluate(targetEpisodeID: "show:1:2", position: 89, duration: 0, now: 0) == nil
@@ -239,12 +233,13 @@ struct PreparedEpisodeRetentionPolicyTests {
             "a durationless stream starts preparation after ninety seconds"
         )
         for (position, duration, eligible, label) in [
-            (2_024.0, 2_700.0, false, "before 75 %"),
-            (2_025.0, 2_700.0, true, "at 75 %"),
-            (2_519.0, 2_700.0, true, "inside the last 180 s"),
-            (1_000.0, 2_700.0, false, "early in a long episode"),
-            (239.0, 0.0, false, "durationless before 240 s"),
-            (240.0, 0.0, true, "durationless at 240 s"),
+            (2_025.0, 2_700.0, false, "75% still too early"),
+            (2_339.9, 2_700.0, false, "just before the six minute window"),
+            (2_340.0, 2_700.0, true, "six minutes remain"),
+            (5.0, 364.0, true, "short episode"),
+            (100.0, 100.0, false, "already finished"),
+            (0.0, 100.0, false, "unstarted"),
+            (600.0, 0.0, false, "unknown time left"),
             (Double.nan, 100.0, false, "an invalid position"),
         ] {
             expect(
@@ -367,6 +362,38 @@ struct PreparedEpisodeRetentionPolicyTests {
             ),
             "a wall clock that moved backwards cannot vouch for a value"
         )
+        // A source picked 40% into a long episode must still be current when the decoder opens it.
+        for minutes in [23, 45, 50, 52, 60, 90] {
+            let runtime = Double(minutes * 60)
+            let acquired = runtime * 0.4
+            let atWindow = preparedAt.addingTimeInterval(runtime - 360 - acquired)
+            let replace = PreparedEpisodeAttemptPolicy.needsNewSelection(
+                preparedAt: preparedAt, now: atWindow, position: runtime - 360, duration: runtime)
+            expect(replace == (minutes >= 50), "projected 30-minute lifetime includes the countdown for \(minutes) minutes")
+            expect(!PreparedEpisodeAttemptPolicy.needsNewSelection(
+                preparedAt: preparedAt, now: atWindow, position: runtime - 361, duration: runtime),
+                "do not reselect before the six-minute window")
+            var simulated = PreparedEpisodeAttemptPolicy()
+            let early = simulated.evaluate(targetEpisodeID: "show:1:2", position: acquired,
+                                           duration: runtime, now: 100)!
+            _ = simulated.complete(early, succeeded: true, now: 101)
+            let attempt = simulated.evaluate(targetEpisodeID: "show:1:2", position: runtime - 360,
+                duration: runtime, now: 2000, replaceForAdvance: replace)
+            if minutes >= 50 {
+                expect(attempt?.nearCredits == true && attempt?.refreshesReadyValue == false,
+                       "an expiring pick needs a fresh selection, not a speculative URL refresh")
+                if let attempt {
+                    _ = simulated.complete(attempt, succeeded: false, now: 2001)
+                    expect(simulated.evaluate(targetEpisodeID: "show:1:2", position: runtime - 50,
+                        duration: runtime, now: 2300, replaceForAdvance: true) == nil,
+                        "a failed final replacement cannot spend another request")
+                }
+            } else {
+                expect(attempt?.refreshesReadyValue == true, "a short episode keeps its original receipt")
+            }
+        }
+        expect(PreparedEpisodeAttemptPolicy.needsNewSelection(preparedAt: preparedAt, now: preparedAt.addingTimeInterval(-1),
+            position: 1_150, duration: 1_500), "backwards wall time cannot validate an old candidate")
         var ttl = PreparedEpisodeAttemptPolicy()
         ttl.preparedValueExpired()
         expect(!ttl.ready && ttl.evaluate(
@@ -705,6 +732,14 @@ struct PreparedEpisodeRetentionPolicyTests {
             contentsOf: root.appendingPathComponent("app/Sources/PlayerScreen.swift"),
             encoding: .utf8
         )
+        if let player, let accepted = player.range(of: "guard accepted, completion == .ready, let result"),
+           let publish = player.range(of: "preparedEpisode = result", range: accepted.upperBound..<player.endIndex) {
+            let handoff = player[accepted.upperBound..<publish.lowerBound]
+            expect(handoff.contains("!attempt.refreshesReadyValue") && handoff.contains("nextVideo.invalidate()"),
+                   "a fresh selection after a pause drops old bytes even when the add-on reuses its URL")
+        } else {
+            expect(false, "missing acceptance of replacement episode")
+        }
         if let detail,
            let create = detail.range(of: "prepareWarmTorrentEngine(best, request: request)"),
            let range = detail.range(of: "var mediaRequest = URLRequest(url: url)",
@@ -893,7 +928,7 @@ struct PreparedEpisodeRetentionPolicyTests {
             "a different NZB is a different source even through the same service"
         )
 
-        // The 75 percent rewarm keeps the 40 percent value when the refresh returns another source. Replay of
+        // The six-minute rewarm keeps the 40 percent value when the refresh returns another source. Replay of
         // the incident clock: duration 1398.037 s, uptime 3209 at the gate, ready at 3230, refresh at 4144
         // (value 914 s old), refresh completion at 4177. The forty percent gate is 559.215 s, so the tick that
         // launched attempt 1 (heartbeat-truncated as 558/1398) sat just past it.
@@ -915,7 +950,7 @@ struct PreparedEpisodeRetentionPolicyTests {
         )
         expect(
             incidentRefresh?.sequence == 2 && incidentRefresh?.refreshesReadyValue == true,
-            "the 75 percent window refreshes the 914 s old value"
+            "the final window refreshes the 914 s old value"
         )
         expect(
             incidentRefresh.map {
@@ -1201,17 +1236,17 @@ struct PreparedEpisodeRetentionPolicyTests {
         )
         expect(
             keepWarmTransport?.refreshesReadyValue == true && keepWarmTransport?.nearCredits == false,
-            "the 75 percent window re-warms the 740 s old raw torrent as before"
+            "the final six minutes re-warms the 740 s old raw torrent as before"
         )
         expect(
             completeIfLaunched(&keepWarm, keepWarmTransport, succeeded: true, now: 760) == .ready,
-            "the 75 percent re-warm renews the value"
+            "the six-minute re-warm renews the value"
         )
         expect(
             keepWarm.evaluate(
                 targetEpisodeID: "show:1:2", position: 899, duration: 1_000, now: 899, retainedIsRawTorrent: true
             ) == nil,
-            "after the 75 percent window settles nothing runs before the last 100 s"
+            "after the final window settles nothing runs before the last 100 s"
         )
         let keepWarmCredits = keepWarm.evaluate(
             targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedIsRawTorrent: true
@@ -1299,13 +1334,13 @@ struct PreparedEpisodeRetentionPolicyTests {
         )
         _ = completeIfLaunched(&refreshHTTP, refreshFirst, succeeded: true, now: 10)
         let refreshTransport = refreshHTTP.evaluate(
-            targetEpisodeID: "show:1:2", position: 2_260, duration: 3_000, now: 2_250, retainedRefreshesTransport: true
+            targetEpisodeID: "show:1:2", position: 2_650, duration: 3_000, now: 2_640, retainedRefreshesTransport: true
         )
         expect(
             refreshTransport?.refreshesReadyValue == true && refreshTransport?.nearCredits == false,
-            "the 75 percent re-warm of an HTTP link runs as before"
+            "the HTTP link re-warms once in the last six minutes"
         )
-        _ = completeIfLaunched(&refreshHTTP, refreshTransport, succeeded: true, now: 2_260)
+        _ = completeIfLaunched(&refreshHTTP, refreshTransport, succeeded: true, now: 2_650)
         expect(
             !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true)
                 && refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: false),
@@ -1356,15 +1391,15 @@ struct PreparedEpisodeRetentionPolicyTests {
         )
         _ = completeIfLaunched(&refreshMissed, refreshMissedFirst, succeeded: true, now: 10)
         let refreshMissedTransport = refreshMissed.evaluate(
-            targetEpisodeID: "show:1:2", position: 2_260, duration: 3_000, now: 2_250, retainedRefreshesTransport: true
+            targetEpisodeID: "show:1:2", position: 2_650, duration: 3_000, now: 2_640, retainedRefreshesTransport: true
         )
-        _ = completeIfLaunched(&refreshMissed, refreshMissedTransport, succeeded: true, now: 2_260)
+        _ = completeIfLaunched(&refreshMissed, refreshMissedTransport, succeeded: true, now: 2_650)
         let refreshMissedCredits = refreshMissed.evaluate(
             targetEpisodeID: "show:1:2", position: 2_860, duration: 3_000, now: 2_860, retainedRefreshesTransport: true
         )
         expect(
             completeIfLaunched(&refreshMissed, refreshMissedCredits, succeeded: false, now: 2_870) == .keptPrevious
-                && refreshMissed.ready && refreshMissed.readyAt == 2_260
+                && refreshMissed.ready && refreshMissed.readyAt == 2_650
                 && refreshMissed.evaluate(
                     targetEpisodeID: "show:1:2", position: 2_900, duration: 3_000, now: 2_900,
                     retainedRefreshesTransport: true

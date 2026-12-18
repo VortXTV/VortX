@@ -92,7 +92,13 @@ internal fun TvCollectionsHub(
         TvHubRow(stringResource(R.string.collections_group_genres), snapshot.genres, onOpen)
         TvHubRow(stringResource(R.string.collections_group_decades), snapshot.decades, onOpen)
         onImportedCollections?.let { open ->
-            Surface(onClick = open, modifier = Modifier.padding(horizontal = TvDimens.edge).focusRequester(importedFocus)) {
+            Surface(colors = ClickableSurfaceDefaults.colors(
+                containerColor = VortXTheme.colors.control, contentColor = VortXTheme.colors.textPrimary,
+                focusedContainerColor = VortXTheme.colors.control, focusedContentColor = VortXTheme.colors.textPrimary,
+                disabledContainerColor = VortXTheme.colors.control,
+            ), border = ClickableSurfaceDefaults.border(
+                focusedBorder = Border(BorderStroke(2.dp, VortXTheme.colors.accentBright), shape = VortXShapes.control),
+            ), onClick = open, modifier = Modifier.padding(horizontal = TvDimens.edge).focusRequester(importedFocus)) {
                 Text(stringResource(R.string.xperience_title), modifier = Modifier.padding(16.dp))
             }
         }
@@ -118,7 +124,13 @@ private fun TvProviderLoadError(onRetry: () -> Unit) {
             style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             modifier = Modifier.weight(1f),
         )
-        Surface(onClick = onRetry) {
+        Surface(colors = ClickableSurfaceDefaults.colors(
+                containerColor = VortXTheme.colors.control, contentColor = VortXTheme.colors.textPrimary,
+                focusedContainerColor = VortXTheme.colors.control, focusedContentColor = VortXTheme.colors.textPrimary,
+                disabledContainerColor = VortXTheme.colors.control,
+            ), border = ClickableSurfaceDefaults.border(
+                focusedBorder = Border(BorderStroke(2.dp, VortXTheme.colors.accentBright), shape = VortXShapes.control),
+            ), onClick = onRetry) {
             Text(
                 text = stringResource(R.string.collections_action_retry),
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.lg, vertical = VortXTheme.spacing.sm),
@@ -172,10 +184,11 @@ private fun TvHubTile(
             .onFocusChanged { focused = it.isFocused },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface2,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
         border = ClickableSurfaceDefaults.border(
@@ -232,7 +245,9 @@ internal fun TvCollectionsBrowseScreen(
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
         ) {
             TvPlayButton(stringResource(R.string.collections_action_back), enabled = true, onClick = onBack)
-            Text(state.target?.title?.resolve().orEmpty(), style = VortXTheme.type.screenTitle)
+            Text(state.target?.title?.resolve().orEmpty(), style = VortXTheme.type.screenTitle,
+                modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TvListAction(state)
         }
         LazyRow(
             contentPadding = PaddingValues(horizontal = TvDimens.edge),

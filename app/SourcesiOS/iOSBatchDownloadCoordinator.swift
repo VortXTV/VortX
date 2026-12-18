@@ -30,12 +30,8 @@ import Combine
 ///     `.queued` because `download()` upserts before any transfer starts.
 ///
 /// FAIL-SOFT PER EPISODE: an episode whose sources never settle or rank to nothing is recorded as
-/// skipped and the walk CONTINUES; the summary surfaces the skip count + labels at the end. When a
-/// queued episode's byte TRANSFER later fails (#119 remainder), the coordinator arms ONE auto-swap: it
-/// removes the failed download and re-queues the episode's next-best DISTINCT source (the same ranking
-/// the batch used), tagging the new record with an honest retry note. The swap is bounded to one per
-/// episode (the plan is consumed on use), so a dead episode can never loop; a still-failing alternate
-/// simply shows `.failed` with its retry note in DownloadsView.
+/// skipped and the walk CONTINUES. An automatic batch can retry once on a verified direct mirror of
+/// its chosen file if enabled. A different release always requires an explicit selection.
 ///
 /// INTERRUPTION HONESTY: the pending walk lives in memory only (no background-task assertion), so an
 /// app quit / kill mid-batch silently drops the not-yet-queued episodes. A tiny snapshot (series ids +
@@ -76,6 +72,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         let desiredAudioLanguage: String?
         let providers: DebridProviderSnapshot
         let downloadOwner: NativeDownloadOwner
+        let permitsMirror: Bool
     }
 
     /// End-of-batch result, shown inline on the series detail page until dismissed (or replaced by the
@@ -106,15 +103,11 @@ final class BatchDownloadCoordinator: ObservableObject {
 
     private enum Outcome { case queued, noSource, cancelled }
 
-    /// One bounded auto-swap for a batch-queued episode whose byte transfer FAILS (#119 remainder). Carries
-    /// the episode's NEXT-best distinct source (the ranking the batch already computed) plus the context to
-    /// re-queue it. Consumed after a SINGLE swap, so a still-dead episode can never loop: one swap per episode.
     private struct RetryPlan {
+        let firstURL: String
         let alternate: CoreStream
         let pm: PlaybackMeta
-        let episode: DebridEpisode?
         let owner: NativeDownloadOwner
-        let evidence: DebridProviderEvidence?
     }
 
     // MARK: Published state (drives the inline status line on the detail page)
@@ -157,7 +150,7 @@ final class BatchDownloadCoordinator: ObservableObject {
     private var contributorTarget: SourceIndexIdentity.TargetResolution?
 
     /// Pending one-shot failure swaps, keyed by the DownloadRecord id the batch queued (#119 remainder). An
-    /// entry is registered ONLY when a distinct next-best source exists, and is CONSUMED on the first swap
+    /// entry is registered only for a verified mirror and is consumed on the first swap
     /// (or dropped when the download completes), so a dead episode swaps at most once and never loops.
     private var retryPlans: [UUID: RetryPlan] = [:]
     /// Watches DownloadStore for a tracked batch download flipping to `.failed` (the byte transfer failing,
@@ -202,6 +195,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         let choice = SeriesSourceSticky.snapshot(for: seriesId)
         let sticky = choice.source
         let downloadOwner = NativeDownloadOwner()
+        let permitsMirror = BadSourceAutoRetrySetting.isEnabled()
         for video in episodes {
             if DownloadStore.shared.hasDownload(videoId: video.id) {
                 tally?.alreadyDownloaded += 1
@@ -211,7 +205,7 @@ final class BatchDownloadCoordinator: ObservableObject {
             jobs.append(Job(seriesId: seriesId, seriesName: seriesName, identityRoles: identityRoles,
                             fallbackPoster: fallbackPoster, video: video, continuity: continuity,
                             pin: pin, sticky: sticky, desiredAudioLanguage: choice.audioLanguage,
-                            providers: providers, downloadOwner: downloadOwner))
+                            providers: providers, downloadOwner: downloadOwner, permitsMirror: permitsMirror))
         }
 
         pending.append(contentsOf: jobs)
@@ -383,25 +377,29 @@ final class BatchDownloadCoordinator: ObservableObject {
                 season >= 0 && episode >= 0 ? DebridEpisode(season: season, episode: episode) : nil
             }
         }
-        let downloadCandidates = candidates.filter { job.downloadOwner.allows($0) }
-        let requiresNativeOwner = downloadCandidates.contains { $0.isUsenet }
+        // A failed resolution cannot silently authorise the rest of the ranked list.
+        guard let index = candidates.firstIndex(where: { job.downloadOwner.allows($0) }),
+              !DownloadStore.shared.hasDownload(videoId: job.video.id) else { return .noSource }
+        let first = candidates[index]
+        let permitsMirror = job.permitsMirror && BadSourceAutoRetrySetting.isEnabled()
         guard let selected = await iOSResolveRankedEpisodeCandidate(
-            downloadCandidates, episode: ep, providers: job.providers, deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
+            [first], episode: ep, providers: job.providers,
+            deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
             stillCurrent: {
                 self.currentSeriesId == job.seriesId && self.currentVideoId == job.video.id
-                    && (!requiresNativeOwner || job.downloadOwner.isCurrent)
+                    && job.downloadOwner.allows(first)
             }
         ) else { return Task.isCancelled ? .cancelled : .noSource }
         guard !Task.isCancelled, currentSeriesId == job.seriesId, currentVideoId == job.video.id,
               ProcessInfo.processInfo.systemUptime < slotPolicy.startedAt + slotPolicy.maximumDuration,
-              job.downloadOwner.allows(selected.stream) else {
+              job.downloadOwner.allows(selected.stream),
+              !DownloadStore.shared.hasDownload(videoId: job.video.id) else {
             selected.ref?.nativeUsenetLease?.close()
             return .cancelled
         }
         let (best, url, resolved) = (selected.stream, selected.url, selected.ref?.url)
-        // Raw torrent: the loopback server must be told to /create it first (#21). Fire-and-forget:
-        // the prime's retry loop is self-terminating (~15s max), same as the CW-resume prime.
-        if resolved == nil, best.isTorrent { _ = prepareTorrentStream(best) }
+        if resolved == nil, best.isTorrent, StremioServer.isCustom,
+           !NativeDownloadOwner.isLocalPeer(url.absoluteString, isTorrent: true) { _ = prepareTorrentStream(best) }
         let pm = PlaybackMeta(libraryId: job.seriesId, videoId: job.video.id, type: "series",
                               name: job.seriesName, poster: job.video.thumbnail ?? job.fallbackPoster,
                               season: job.video.season, episode: job.video.episode)
@@ -413,23 +411,14 @@ final class BatchDownloadCoordinator: ObservableObject {
         // shortfall, or a request whose account no longer owns the device): that episode was NOT queued, so
         // report it as skipped, not as a success.
         if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed { return .noSource }
-        // #119 remainder: arm ONE auto-swap to the next-best DISTINCT source if this download later fails its
-        // byte transfer. Same ranking the batch just used (rankedCandidates mirrors best()); a nil alternate
-        // (nothing else playable) arms no plan, so that episode simply fails honestly as before.
-        if let alternate = downloadCandidates.dropFirst(selected.index + 1).first(where: { !sameSource($0, best) }) {
-            retryPlans[record.id] = RetryPlan(alternate: alternate, pm: pm, episode: ep, owner: job.downloadOwner,
-                                              evidence: job.providers.evidence(for: alternate))
+        if permitsMirror, BadSourceAutoRetrySetting.isEnabled(), job.downloadOwner.isCurrent,
+           resolved == nil, record.remoteURL == best.url, record.matchesPlayback(pm),
+           let alternate = BatchDownloadMirror.find(for: best, in: candidates.dropFirst(index + 1),
+                                                    groups: groups, episode: ep, language: job.desiredAudioLanguage) {
+            retryPlans[record.id] = RetryPlan(firstURL: record.remoteURL, alternate: alternate, pm: pm,
+                                              owner: job.downloadOwner)
         }
         return .queued
-    }
-
-    private func sameSource(_ lhs: CoreStream, _ rhs: CoreStream) -> Bool {
-        if let left = lhs.url, let right = rhs.url { return left == right }
-        if let left = lhs.infoHash, let right = rhs.infoHash {
-            return left.caseInsensitiveCompare(right) == .orderedSame && lhs.fileIdx == rhs.fileIdx
-        }
-        if let left = lhs.nzbUrl, let right = rhs.nzbUrl { return left == right }
-        return false
     }
 
     // MARK: One-shot failure swap (#119 remainder)
@@ -444,56 +433,38 @@ final class BatchDownloadCoordinator: ObservableObject {
             guard let record = records.first(where: { $0.id == id }) else { retryPlans[id] = nil; continue }
             switch record.state {
             case .failed: performRetrySwap(failedRecordID: id, plan: plan)
-            case .completed: retryPlans[id] = nil   // succeeded: the armed swap is no longer needed
+            case .paused, .completed: retryPlans[id] = nil
             default: break
             }
         }
     }
 
-    /// The one-shot swap: consume the plan FIRST (so a still-failing alternate can never re-arm and loop),
-    /// then resolve + queue the next-best source, and only AFTER the replacement is queued cancel the failed
-    /// download through DownloadManager (the canonical path that also clears the stashed resume data and the
-    /// HLS asset-task map, which DownloadStore.remove leaves behind). Queue-before-cancel means an app kill in
-    /// the swap window leaves the original failed row on disk to retry from, never a vanished episode.
+    /// Consume before scheduling. A removed, resumed, partially saved or superseded
+    /// transfer cannot grant permission to start or discard another download.
     private func performRetrySwap(failedRecordID id: UUID, plan: RetryPlan) {
-        guard retryPlans.removeValue(forKey: id) != nil else { return }   // already swapped: one swap per episode
-        let replacingNative = DownloadStore.shared.record(id: id)?.remoteURL == DownloadManager.nativeSourceMarker
-        guard !replacingNative || plan.owner.isCurrent else { return }
+        guard retryPlans.removeValue(forKey: id) != nil else { return }
         Task { @MainActor in
-            guard (!replacingNative || plan.owner.isCurrent), plan.owner.allows(plan.alternate) else { return }
-            let ref: DebridPlaybackRef?
-            if plan.alternate.url == nil, plan.episode == nil {
-                ref = nil
-            } else {
-                ref = await DebridCoordinator.shared.resolvedPlaybackRef(
-                    for: plan.alternate, episode: plan.episode, providerEvidence: plan.evidence
-                )
+            let store = DownloadStore.shared
+            @MainActor func stillFailed() -> Bool {
+                guard plan.owner.isCurrent, plan.owner.allows(plan.alternate),
+                      let row = store.record(id: id), row.state == .failed, row.matchesPlayback(plan.pm),
+                      row.remoteURL == plan.firstURL, row.bytesDone == 0, row.heldForOwner != true else { return false }
+                return true
             }
-            guard (!replacingNative || plan.owner.isCurrent), plan.owner.allows(plan.alternate) else { ref?.nativeUsenetLease?.close(); return }
-            guard ref != nil || plan.evidence == nil else { return }
-            let resolved = ref?.url
-            if resolved == nil, plan.alternate.isTorrent { _ = prepareTorrentStream(plan.alternate) }
-            guard let fallback = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
-                isUsenet: plan.alternate.isUsenet, resolvedURL: resolved,
-                fallbackURL: plan.alternate.playableURL(isEpisode: true)
-            ) else { return }   // no URL: keep the failed row, do not orphan the episode
-            let record = await DownloadManager.shared.download(stream: plan.alternate, meta: plan.pm,
-                                                         resolvedURL: fallback,
-                                                         sourceName: plan.alternate.name,
-                                                         qualityText: StreamRanking.signature(plan.alternate),
-                                                         nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: plan.owner,
-                                                         requiresNativeOwner: replacingNative, replacingDownloadID: id)
-            // A refused request returns a failed row that was never saved, so the stored lookup alone would
-            // read it as queued and drop the original with no replacement.
-            guard (!replacingNative || plan.owner.isCurrent),
-                  record.state != .failed && DownloadStore.shared.record(id: record.id)?.state != .failed else { return }
-            // Replacement is queued: now drop the failed download via the canonical DownloadManager path
-            // (cancels the live task, clears taskForRecord / resumeData / cannotCreateFileRetries / the HLS
-            // asset-task map, then removes the record + file). DownloadStore.remove would leak that bookkeeping.
+            guard BadSourceAutoRetrySetting.isEnabled(), stillFailed(),
+                  !store.hasDownload(videoId: plan.pm.videoId),
+                  let fallback = BatchDownloadMirror.directURL(plan.alternate) else { return }
+            let record = await DownloadManager.shared.download(
+                stream: plan.alternate, meta: plan.pm, resolvedURL: fallback,
+                sourceName: plan.alternate.name, qualityText: StreamRanking.signature(plan.alternate),
+                nativeUsenetLease: nil, nativeOwner: plan.owner,
+                requiresNativeOwner: true, replacingDownloadID: id)
+            guard stillFailed(), record.id != id, record.state != .failed,
+                  let saved = store.record(id: record.id), saved.state != .failed,
+                  saved.matchesPlayback(plan.pm), saved.remoteURL == fallback.absoluteString else { return }
             DownloadManager.shared.cancel(id: id)
-            // Honest per-episode note (shown in the DownloadsView row) so the swap is never silent.
-            DownloadStore.shared.update(id: record.id) {
-                $0.retryNote = String(localized: "Retried with next-best source (first source failed)")
+            store.update(id: record.id) {
+                $0.retryNote = String(localized: "Retried the same file on a second link.")
             }
         }
     }

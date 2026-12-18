@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -64,6 +63,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import com.vortx.android.R
 import com.vortx.android.engine.NativeXperienceCatalogGateway.SourceStatus
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.XperienceCollectionsViewModel
@@ -488,17 +488,17 @@ internal fun XperienceAction(label: String, tv: Boolean, enabled: Boolean = true
     var focused by remember { mutableStateOf(false) }
     if (tv) androidx.tv.material3.Surface(onClick = onClick, enabled = enabled, modifier = modifier.onFocusChanged { focused = it.hasFocus; onFocus(it.hasFocus) },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
-        colors = ClickableSurfaceDefaults.colors(containerColor = VortXTheme.colors.surface1, contentColor = VortXTheme.colors.textPrimary,
-            focusedContainerColor = VortXTheme.colors.accent, focusedContentColor = VortXTheme.colors.onAccent),
+        colors = ClickableSurfaceDefaults.colors(containerColor = VortXTheme.colors.control, contentColor = VortXTheme.colors.textPrimary,
+            focusedContainerColor = VortXTheme.colors.control, focusedContentColor = VortXTheme.colors.textPrimary, disabledContainerColor = VortXTheme.colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, VortXTheme.colors.accentBright), shape = VortXShapes.control))) {
         Column(Modifier.padding(16.dp)) {
-            Text(label, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.onAccent else VortXTheme.colors.textPrimary,
+            Text(label, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.onAccent else VortXTheme.colors.textSecondary,
+            detail?.let { Text(it, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textSecondary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
-    } else Button(onClick = onClick, enabled = enabled, modifier = modifier, shape = VortXShapes.control) {
+    } else GlassButton(onClick = onClick, enabled = enabled, modifier = modifier, shape = VortXShapes.control) {
         Column { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis); detail?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) } }
     }
 }

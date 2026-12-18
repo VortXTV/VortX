@@ -38,6 +38,25 @@ enum ReleaseAgenda {
         removed != true && temp != true && previouslyWatched != true
     }
 
+    static func libraryKey(_ profileKey: String) -> String { "vortx.releaseLibrary." + profileKey }
+
+    /// A display choice shared by Home and Upcoming. An empty saved library differs from no filter.
+    struct LibraryFilter {
+        private let members: Set<[String]>?
+        var enabled: Bool { members != nil }
+
+        init(library: [[String]] = [], enabled: Bool = false) {
+            members = enabled ? Set(library) : nil
+        }
+
+        func visible<Row: Identifiable>(_ rows: [Row], type: String, by date: KeyPath<Row, Date>,
+                                        now: Date = Date()) -> [Row] where Row.ID == String {
+            rows.filter { row in
+                row[keyPath: date] > now && (members?.contains([type, row.id]) ?? true)
+            }
+        }
+    }
+
     /// A matching response supersedes its cached date even if no release now qualifies.
     /// Keep future dates only for individual titles whose metadata could not be read.
     static func merged<Row: Identifiable>(_ fresh: [Row], cached: [Row], unavailable: Set<String>,

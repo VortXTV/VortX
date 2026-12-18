@@ -39,10 +39,12 @@ struct ProfilePickerToolsView: View {
                         Text("Backups and troubleshooting, without opening a profile.")
                             .font(Theme.Typography.body)
                             .foregroundStyle(Theme.Palette.textSecondary)
-                        accountFileActions
+                        RecentPlaybackSection(route: route)
+                            .id(route.id)
                     #if !os(tvOS)
                         diagnosticsSection
                     #endif
+                        accountFileActions
                     }
                     .padding(Theme.Space.xl)
                     .frame(maxWidth: 760, alignment: .leading)
@@ -62,7 +64,7 @@ struct ProfilePickerToolsView: View {
             #endif
             }
             #if os(tvOS)
-            // Keep diagnostics beside Back and directly above the first backup action. A remote
+            // Keep diagnostics beside Back and above the troubleshooting and backup actions. A remote
             // should never have to cross a long stretch of nonfocusable instructions to get out.
             .safeAreaInset(edge: .top, spacing: 0) {
                 HStack(spacing: Theme.Space.md) {
@@ -74,7 +76,6 @@ struct ProfilePickerToolsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Space.sm)
                 .focusSection()
-                .background(Theme.Palette.canvas)
             }
             #else
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -82,7 +83,6 @@ struct ProfilePickerToolsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, Theme.Space.xl)
                     .padding(.vertical, Theme.Space.sm)
-                    .background(Theme.Palette.canvas)
             }
             #endif
         }
@@ -91,7 +91,6 @@ struct ProfilePickerToolsView: View {
         // need a viewport that fits inside the smallest supported app window.
         .frame(width: 640, height: 520)
         #endif
-        .background(Theme.Palette.canvas.ignoresSafeArea())
         // Explicit Back always remains available, including while a provider ignores cancellation.
         .interactiveDismissDisabled(true)
         #if os(iOS) || os(macOS)
@@ -382,6 +381,85 @@ struct ProfilePickerToolsView: View {
         route.admission?.retire()
         controller.dismiss(route.id)
         onClose()
+    }
+}
+
+/// The device summary has no file picker or network dependency. Only an explicit reveal reads it.
+@MainActor
+private struct RecentPlaybackSection: View {
+    let route: ProfilePickerToolsRoute
+    // The route's original admission reads both objects. Reevaluate it even after a report is visible.
+    @ObservedObject private var roster = ProfileStore.shared
+    @ObservedObject private var sync = VortXSyncManager.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var expanded = false
+
+    var body: some View {
+        if scenePhase == .active && route.permitsPlaybackSummary {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Button {
+                    guard route.permitsPlaybackSummary else { return }
+                    expanded.toggle()
+                } label: {
+                    Label(expanded ? "Hide recent playback" : "Show recent playback", systemImage: "waveform.path.ecg")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(ChipButtonStyle())
+                .accessibilityIdentifier("profile-tools-recent-playback")
+                if expanded { Report(route: route) }
+            }
+            .toolsFocusSection()
+            .onDisappear { expanded = false }
+        }
+    }
+
+    private struct Report: View {
+        enum Content {
+            case waiting, empty, cleared, unavailable
+            case loaded(RecentPlayback.Snapshot)
+        }
+        let route: ProfilePickerToolsRoute
+        @State private var content = Content.waiting
+        @State private var clearing = false
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                switch content {
+                case .waiting: ProgressView("Checking this device…")
+                case .empty: Text("No playback summary from the last 24 hours.")
+                case .cleared: Text("Playback summary cleared.")
+                case .unavailable: Text("Couldn’t clear this summary. Close the player and reopen the summary.")
+                case .loaded(let snapshot):
+                    Text(snapshot.value.description).font(Theme.Typography.body)
+                    Text("This device shows the latest summary for up to 24 hours. It contains no titles or account details.")
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                    Button("Clear summary", role: .destructive) { clearing = true }
+                        .buttonStyle(ChipButtonStyle())
+                        .disabled(clearing)
+                        .accessibilityIdentifier("profile-tools-clear-playback")
+                }
+            }
+            .font(Theme.Typography.label)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .task(id: clearing) {
+                guard !Task.isCancelled, route.permitsPlaybackSummary else { return }
+                if clearing, case let .loaded(snapshot) = content {
+                    let removed = await RecentPlayback.shared.clear(snapshot)
+                    guard !Task.isCancelled, route.permitsPlaybackSummary else { return }
+                    content = removed ? .cleared : .unavailable
+                } else {
+                    let latest = await RecentPlayback.shared.read()
+                    guard !Task.isCancelled, route.permitsPlaybackSummary else { return }
+                    guard let latest, latest.expires > Date() else { content = .empty; return }
+                    content = .loaded(latest)
+                    do { try await Task.sleep(for: .seconds(max(0, latest.expires.timeIntervalSinceNow))) }
+                    catch { return }
+                    guard !Task.isCancelled else { return }
+                    content = .empty
+                    RecentPlayback.shared.removeExpired()
+                }
+            }
+        }
     }
 }
 

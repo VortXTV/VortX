@@ -42,7 +42,7 @@ internal fun TvCatalogLayoutNote(onDismiss: () -> Unit) {
                 modifier = Modifier
                     .widthIn(max = 640.dp)
                     .clip(RoundedCornerShape(24.dp))
-                    .background(VortXTheme.colors.surface1)
+                    .background(VortXTheme.colors.control)
                     .padding(VortXTheme.spacing.lg),
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {

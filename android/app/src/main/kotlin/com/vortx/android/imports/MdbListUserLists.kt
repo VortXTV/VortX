@@ -161,7 +161,9 @@ internal object MdbListUserLists {
     /**
      * Report a failed cursor alongside any usable earlier titles. A refused key or list invalidates them.
      */
-    suspend fun fetchItems(listId: Int, rawKey: String?, cap: Int, transport: MdbListTransport): MdbListResult<MdbListItemsResult> {
+    suspend fun fetchItems(
+        listId: Int, rawKey: String?, cap: Int, transport: MdbListTransport, isSelected: () -> Boolean = { true },
+    ): MdbListResult<MdbListItemsResult> {
         val key = when (val usable = usableKey(rawKey)) {
             is MdbListResult.Success -> usable.value
             is MdbListResult.Failure -> return usable
@@ -174,7 +176,8 @@ internal object MdbListUserLists {
         var quota: MdbListQuota? = null
         var requests = 0
         var partialFailure: MdbListFailure? = null
-        while (requests < MAX_PAGES) {
+        for (pageNumber in 1..MAX_PAGES) {
+            if (!isSelected()) break
             val url = itemsUrl(listId, key, limit, cursor) ?: return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
             val response = getOrNull(url, transport)
             if (response == null) {
@@ -182,7 +185,7 @@ internal object MdbListUserLists {
                 partialFailure = MdbListFailure.NETWORK
                 break
             }
-            requests += 1
+            requests = pageNumber
             quota = quotaFrom(response) ?: quota
             val failure = failureFor(response)
             if (failure != null) {
@@ -202,9 +205,17 @@ internal object MdbListUserLists {
                 break
             }
             entries += page.entries
-            if (entries.size >= bounded || quota?.remaining == 0) break
-            val next = page.nextCursor ?: break
-            if (page.hasMore == false || !seenCursors.add(next)) break
+            if (entries.size >= bounded || page.hasMore == false) break
+            val next = page.nextCursor
+            if (next == null && page.hasMore != true) break
+            if (quota?.remaining == 0) {
+                partialFailure = MdbListFailure.DAILY_LIMIT
+                break
+            }
+            if (next == null || !seenCursors.add(next) || requests == MAX_PAGES) {
+                partialFailure = MdbListFailure.BAD_RESPONSE
+                break
+            }
             cursor = next
         }
         return MdbListResult.Success(MdbListItemsResult(entries.take(bounded), quota, requests, partialFailure))
@@ -393,6 +404,23 @@ internal object MdbListUserLists {
         val chosen = stored.toSet()
         val seen = hashSetOf<Int>()
         return available.filter { it in chosen && seen.add(it) }.take(MAX_SHOWN_LISTS)
+    }
+
+    fun viewerScope(account: String, profile: String): String =
+        MessageDigest.getInstance("SHA-256").digest("viewer:$account:$profile".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /** One device-local map. The scope contains only the account and profile, never a provider credential. */
+    fun choices(raw: String?, viewer: String?): List<Int> {
+        if (viewer == null) return emptyList()
+        if (raw?.trim()?.startsWith("[") == true) return decodeShownLists(raw)
+        return decodeShownLists(runCatching { JSONObject(raw.orEmpty()).optJSONArray(viewer)?.toString() }.getOrNull())
+    }
+
+    fun updatingChoices(raw: String?, viewer: String, ids: List<Int>): String {
+        val scopes = runCatching { JSONObject(raw.orEmpty()) }.getOrElse { JSONObject() }
+        if (ids.isEmpty()) scopes.remove(viewer) else scopes.put(viewer, JSONArray(encodeShownLists(ids)))
+        return if (scopes.length() == 0) "[]" else scopes.toString()
     }
 
     // Copy

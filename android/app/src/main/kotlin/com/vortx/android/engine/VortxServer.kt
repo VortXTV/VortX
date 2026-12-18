@@ -8,6 +8,9 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.ProtectedNzbRuntime
+import com.vortx.android.usenet.ProtectedLaunchChoice
+import com.vortx.android.usenet.RepairOptIn
+import com.vortx.android.downloads.ServerDownloads
 import com.vortx.android.usenet.UsenetDiskAllowance
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderStore
@@ -120,22 +123,57 @@ object VortxServer {
     /** Optional, protected, in-process repair of two bounded user-selected buffers. */
     external fun nativeRecoverV1(control: ByteArray, original: ByteArray, parity: ByteArray): ByteArray?
 
+    /** Optional file repair on the same isolated runtime. Descriptors are borrowed until return. */
+    external fun nativeDescriptorRecoveryAvailableV2(): Boolean
+    external fun nativeRecoverDescriptorsV2(control: ByteArray, original: Int, parity: Int, output: Int): Boolean
+
+    /** Optional on descriptor-capable engines. The list is borrowed for this call only. */
+    external fun nativeRecoveryVolumeLimitV2(): Int
+    external fun nativeRecoverVolumesV2(control: ByteArray, original: Int, parity: IntArray, output: Int): Boolean
+
     // ---- Process-scoped lifecycle manager ----
 
-    // Debug process opt-in only. Neither configuration refresh nor a failed launch can switch transports.
-    internal val protectedTrial = BuildConfig.DEBUG && java.lang.Boolean.getBoolean("vortx.test.protectedUsenetControl")
+    // This probe never starts a server. The runtime must confirm the exact versions again.
+    external fun nativeProtectedCapabilitiesV1(): Int
+    internal val protectedFeatures: Int by lazy {
+        runCatching { if (isAvailable()) nativeProtectedCapabilitiesV1() else 0 }.getOrDefault(0)
+            .takeIf { it in 0..7 } ?: 0
+    }
+
+    private val manualTrial = BuildConfig.DEBUG && java.lang.Boolean.getBoolean("vortx.test.protectedUsenetControl")
+    @Volatile private var limits: ProtectedLaunchChoice.Grant? = null
+    @Volatile internal var nextLaunch: ProtectedLaunchChoice? = null
+        private set
+    internal val protectedTrial get() = manualTrial || limits != null
     @Volatile internal var protectedRuntime: ProtectedNzbRuntime? = null
         private set
 
-    internal fun installProtectedTrial(context: Context) {
-        if (!protectedTrial || protectedRuntime != null) return
+    internal fun permitsLimits(viewer: String?, policy: NativeNzbInputs.RestrictedSaved) =
+        viewer != null && (manualTrial || limits?.matches(viewer, policy) == true)
+
+    // Select once at application start, before a playback request can attach to either listener.
+    @Synchronized internal fun installProtectedTrial(context: Context) {
+        if (nextLaunch != null || protectedRuntime != null) return
         val app = context.applicationContext
+        if (!manualTrial) {
+            val file = runCatching { File(app.noBackupFilesDir, "usenet-next-launch") }.getOrNull() ?: return
+            val choice = ProtectedLaunchChoice(file, { bits ->
+                RemoteConfig.isFeatureOn("protectedUsenetControl", true) && (protectedFeatures and bits) == bits
+            })
+            limits = choice.consume()
+            nextLaunch = choice
+        }
+        if (!protectedTrial) return
         val keys by lazy { DebridKeys(app) }
         val providers by lazy { UsenetProviderStore(app, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner) }
         protectedRuntime = ProtectedNzbRuntime(
             home = { File(app.cacheDir, SERVER_HOME_DIR).apply { check(isDirectory || mkdirs()) }.absolutePath },
-            enabled = { RemoteConfig.isFeatureOn("protectedUsenetControl", false) },
-            capture = { captureNzbAuthority(app, keys) { providers } })
+            enabled = { RemoteConfig.isFeatureOn("protectedUsenetControl", true) },
+            capture = { captureNzbAuthority(app, keys) { providers } },
+            permitsLimits = { proof, policy ->
+                val viewer = ServerDownloads.viewer()
+                permitsLimits(viewer, policy) && RepairOptIn.viewerCurrent(proof.account, proof.epoch, viewer)
+            })
     }
 
     /** Only read ownership and revisions. A separate confirmation must precede reading saved logins. */
@@ -235,12 +273,19 @@ object VortxServer {
     /// read for code that only wants to KNOW, never to boot the server.
     fun baseUrlOrNull(): String? = if (protectedTrial) protectedRuntime?.current()?.origin else baseUrl
 
+    internal fun movieServer(origin: String): LocalMovieServer {
+        val generation = lifecycleGeneration
+        return LocalMovieServer(origin, legacy, retained = {
+            !protectedTrial && protectedRuntime == null && generation == lifecycleGeneration && baseUrlOrNull() == origin
+        })
+    }
+
     internal fun transferObservation(
-        origin: String, hash: String, file: Int, owner: com.vortx.android.player.PlaybackOwnerToken?,
+        origin: String, hash: String, file: Int, owner: com.vortx.android.player.PlaybackOwnerToken?, sourceIndex: Int?,
     ): LocalTorrentObservation? {
         if (protectedTrial || protectedRuntime != null) return null
         val generation = lifecycleGeneration
-        return LocalTorrentObservation.bind(origin, hash, file, owner, legacy) {
+        return LocalTorrentObservation.bind(origin, hash, file, owner, legacy, sourceIndex) {
             !protectedTrial && protectedRuntime == null && generation == lifecycleGeneration && baseUrlOrNull() == origin
         }
     }

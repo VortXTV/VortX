@@ -31,11 +31,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -64,6 +64,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -226,7 +227,14 @@ import com.vortx.android.sync.AccountLibrarySync
 import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.GlassDropdownMenu
+import com.vortx.android.ui.theme.NavigationIcon
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxMenuChoice
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
@@ -412,9 +420,11 @@ fun VortXApp(
             }
         }
         val detail = remember(savedDetailId, savedDetailType, savedDetailPreferredEpisode, liveDetailEpisode, liveDetailAdmission) {
-            val restoredType = MediaType.entries.firstOrNull { it.id == savedDetailType }
-            if (restoredType != null && !savedDetailId.isNullOrEmpty()) {
-                VortXDeepLink(restoredType, savedDetailId!!).toMetaItem().copy(
+            val peer = liveDetailAdmission?.peerTarget
+            val restoredType = peer?.type ?: MediaType.entries.firstOrNull { it.id == savedDetailType }
+            val routeId = peer?.id ?: savedDetailId
+            if (restoredType != null && !routeId.isNullOrEmpty()) {
+                VortXDeepLink(restoredType, routeId).toMetaItem().copy(
                     preferredEpisode = liveDetailEpisode ?: savedDetailPreferredEpisode,
                     continueWatchingAdmission = liveDetailAdmission,
                 )
@@ -451,9 +461,12 @@ fun VortXApp(
             pendingQueueAutomatic = false
             showPlaybackQueue = false
             savedPlaylistOwner = null
-            savedDetailId = item?.id
-            savedDetailType = item?.type?.id
             liveDetailAdmission = item?.continueWatchingAdmission
+            // A stopped peer row must be selected again after recreation. A plain restored title
+            // would lose both its viewer check and the exact episode requirement.
+            val persistentItem = item.takeIf { liveDetailAdmission?.peerTarget == null }
+            savedDetailId = persistentItem?.id
+            savedDetailType = persistentItem?.type?.id
             liveDetailEpisode = item?.preferredEpisode.takeIf { liveDetailAdmission != null }
             // Remote hints are session-only. Activity restoration preserves the ordinary title route,
             // but neither its hint nor the capability can be restored without the original authority.
@@ -579,10 +592,13 @@ fun VortXApp(
             detailGeneration += 1
             openDetail(it)
         }
-        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return
+            val selected = vm.channelVisit(item, detailGeneration, stationKey) ?: return
+            if (!vm.admitsChannel(selected, item)) return
+            val previous = detailGeneration
             onItem(item)
-            liveVisit = vm.channelVisit(item, detailGeneration)
+            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
         }
         val onRandomLibraryPlay: (MetaItem, () -> Boolean) -> Unit = randomPlay@{ item, gesture ->
             if (fileRecoveryPausedNow()) return@randomPlay
@@ -938,7 +954,12 @@ fun VortXApp(
         LaunchedEffect(savedPlaylistOwner, queueOwner) {
             if (savedPlaylistOwner != null && savedPlaylistOwner != queueOwner) savedPlaylistOwner = null
         }
-        val playbackSessions = remember(repo, appScope) { PlaybackSessionLifecycle(repo, appScope) }
+        val playbackSessions = remember(repo, appScope, appContext) {
+            PlaybackSessionLifecycle(repo, appScope) {
+                android.widget.Toast.makeText(appContext, com.vortx.android.R.string.playback_save_unconfirmed,
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
         // One AccountViewModel for the whole shell (not per-screen-visit like the catalog ViewModels):
         // Settings' Account row summary and the AccountScreen overlay both read the SAME live
         // authState, so a sign-in on one immediately reflects on the other with no extra plumbing.
@@ -1162,6 +1183,7 @@ fun VortXApp(
                                 showForNext.name,
                                 showForNext.preferredEpisode,
                                 showForNext.continueWatchingAdmission,
+                                liveStation = liveVisit?.selectionFor(detailGeneration, showForNext),
                             ),
                             appContext = appContext,
                         ),
@@ -1169,6 +1191,7 @@ fun VortXApp(
                 } else {
                     null
                 }
+            advanceVm?.let { com.vortx.android.ui.components.MovieFileDialog(it.movieFiles) }
             // Hardware/gesture back pops the player overlay instead of exiting the app. It also
             // revokes an Up Next or retry resolver that may still be running behind the player.
             DisposableEffect(advanceVm, queueDeparture) {
@@ -1180,7 +1203,7 @@ fun VortXApp(
                 playing = null
             }
             DisposableEffect(historyIdentity, advanceVm) {
-                onDispose { advanceVm?.recordLastStreamProgress(lastProgress.positionMs, force = true) }
+                onDispose { advanceVm?.recordLastStreamProgress(lastProgress.snapshot, force = true) }
             }
             // Keep the in-player Sources/Quality sheets live as late add-ons settle. The options themselves
             // come from the ViewModel's unified, filtered, ranked assembly, never from an ad-hoc UI sort.
@@ -1206,6 +1229,7 @@ fun VortXApp(
             val preloadTaskOwner = remember(historyIdentity, advanceVm) { NextEpisodePreloadTaskOwner(preloadScope) }
             DisposableEffect(historyIdentity, advanceVm) {
                 onDispose {
+                    advanceVm?.stopNextVideo()
                     preloadTaskOwner.cancel()
                     preloadPolicy.invalidate()
                 }
@@ -1298,7 +1322,7 @@ fun VortXApp(
                         onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !fileRecoveryPausedNow() },
                         ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && upNext == null &&
                             episodeHandoffRequest == null && !showPlaybackQueue },
-                        open = ::openLiveItem,
+                        open = { vm, item -> openLiveItem(vm, item, null) },
                     ),
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },
                     onQueueNaturalEnd = {
@@ -1345,6 +1369,7 @@ fun VortXApp(
                     },
                     onSwitchSource = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
                         { source, playAdmission, automatic ->
+                            upNext = null
                             // A new explicit source can teach a different release family. Retire warm
                             // scheduling before AND after resolution; the accepted VM commit also
                             // invalidates its published cache, while a failed pick leaves choice intact.
@@ -1357,12 +1382,13 @@ fun VortXApp(
                         }
                     },
                     onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
-                        { episodeId, playAdmission, automatic ->
+                        { episodeId, playAdmission, automatic, advance ->
+                            upNext = null
                             // A manual episode target makes the current warm irrelevant immediately.
                             // The accepted transition re-keys the owner; a failed resolver may later
                             // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
                             preloadTaskOwner.cancel()
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,
@@ -1373,6 +1399,11 @@ fun VortXApp(
                         preloadTaskOwner.cancel()
                         preloadPolicy.invalidate()
                         if (ownsReplacement()) advanceVm?.notePlaybackAudioIntent(intent)
+                    },
+                    onServerSourceSwitched = { replacement, acceptedRevision ->
+                        if (ownsReplacement()) {
+                            historyIdentity = advancePlayerEpisodeHistory(historyIdentity, replacement, acceptedRevision)
+                        }
                     },
                     onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                         autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
@@ -1386,15 +1417,21 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
+                    onSourcePresented = { video, progressOwner ->
+                        if (ownsReplacement()) advanceVm?.confirmPresentedSource(video, progressOwner)
+                    },
                     onBingeDimensions = { video, width, height ->
                         if (ownsReplacement()) {
                             advanceVm?.recordBingeDimensions(video, width, height)
                         }
                     },
-                    onWarmNext = onWarmNext@{ pos, dur ->
+                    onWarmNext = onWarmNext@{ pos, dur, playingVideo ->
                         if (!ownsReplacement() || retryingSource || manualSourcePick) return@onWarmNext null
                         val vm = advanceVm ?: return@onWarmNext null
                         val next = vm.nextEpisode() ?: return@onWarmNext null
+                        if (playingVideo != null && visibleQueueState?.entries.isNullOrEmpty()) {
+                            vm.preloadNextVideo(playingVideo, next.id, pos, dur)
+                        }
                         val target = NextEpisodePreloadPolicy.Target(
                             episodeId = next.id,
                             generation = historyIdentity.acceptedRevision,
@@ -1472,7 +1509,7 @@ fun VortXApp(
                         val pos = point.positionMs
                         // A trailer reports no progress and never auto-adds to the library (it is not the feature).
                         if (playable.isTrailer) return@PlayerScreen
-                        advanceVm?.recordPlaybackProgress(pos)
+                        advanceVm?.recordPlaybackProgress(point)
                         // ~60s in -> the viewer is really watching this: auto-add it to the Library (D8), once
                         // per playback. This is the Android seam for Apple's block at PlayerScreen.swift:972-978
                         // and TVPlayerView.swift:810-816, which hangs the same call off the same progress tick:
@@ -1556,7 +1593,9 @@ fun VortXApp(
                         // presence, so it resets the streak (Apple's `noteInteraction`). Both paths play.
                         onAutoAdvance = { requestNext(automatic = true) },
                         onPlayNow = { requestNext(automatic = false) },
-                        onCancel = {
+                        onCancel = cancel@{
+                            if (upNext !== nextEp || !ownsReplacement()) return@cancel
+                            upNext = null
                             autoAdvanceStreak[0] = 0
                             advanceVm.abandonPlaybackRoute()
                             playing = null
@@ -1601,7 +1640,7 @@ fun VortXApp(
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
                                 playing = if (manualSourcePick) {
-                                    pb.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
+                                    pb.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                                 } else {
                                     pb.playable
                                 }
@@ -1727,6 +1766,14 @@ fun VortXApp(
             return@VortXTheme
         }
 
+        fun chooseDownloadSource(target: MetaItem, fromQueue: Boolean) {
+            if (!showDownloads || showDownloadQueue != fromQueue || readyDownloadsViewer != null ||
+                playing != null || target.continueWatchingAdmission?.peerTarget == null || !openDetail(target)) return
+            detailGeneration++
+            showDownloadQueue = false
+            showDownloads = false
+        }
+
         if (showDownloadQueue) {
             // Settings > Downloads > Manage queue: the download QUEUE manager (reorder / pause / retry /
             // concurrency cap / storage), Android port of Apple's `DownloadQueueView`. Checked BEFORE the
@@ -1740,6 +1787,7 @@ fun VortXApp(
             val viewer = access?.takeIf { it.isCurrent() }
             DownloadQueueScreen(
                 onBack = { showDownloadQueue = false },
+                onChooseSource = { chooseDownloadSource(it, fromQueue = true) },
                 onShowReady = if (viewer == null) null else ({
                     if (showDownloads && showDownloadQueue && viewer.isCurrent()) {
                         showDownloadQueue = false
@@ -1771,6 +1819,7 @@ fun VortXApp(
             }
             DownloadsScreen(
                 readyOnly = readyViewer != null,
+                onChooseSource = { chooseDownloadSource(it, fromQueue = false) },
                 readyViewerIsCurrent = { readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() == true },
                 onBack = closeDownloads,
                 // A local download carries no catalog meta here, so the played title has no library
@@ -2132,6 +2181,7 @@ fun VortXApp(
                             current.name,
                             current.preferredEpisode,
                             current.continueWatchingAdmission,
+                            liveStation = liveVisit?.selectionFor(detailGeneration, current),
                         ),
                         appContext = appContext,
                     ),
@@ -2473,7 +2523,7 @@ fun VortXApp(
                 Tab.DISCOVER -> browseContent(content)
                 Tab.LIVE -> {
                     val vm = viewModel<LiveViewModel>(factory = factory)
-                    LiveScreen(vm, { openLiveItem(vm, it) }, content)
+                    LiveScreen(vm, { item, key -> openLiveItem(vm, item, key) }, content)
                 }
                 Tab.LIBRARY -> LibraryScreen(
                     viewModel = viewModel<LibraryViewModel>(factory = factory),
@@ -2599,14 +2649,14 @@ internal fun CinemaCompactTopBar(title: String, partyRoom: WatchPartyRoom?, onSw
         actions = {
             WatchPartyToolbarIcon(partyRoom)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
-                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
+                NavigationIcon(VortXIcons.profiles, contentDescription = "Switch Profile")
             }
         },
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = Color.Transparent,
             scrolledContainerColor = Color.Transparent,
         ),
-        modifier = Modifier.vortxGlassStrip(),
+        modifier = Modifier.vortxGlassStrip(VortXGlass.navigationFillAlpha),
     )
 }
 
@@ -2624,7 +2674,7 @@ private fun CinemaWideNavigation(
         if (index >= 0) tabsState.scrollToItem(index)
     }
     Box(
-        modifier = Modifier.fillMaxWidth().vortxGlassStrip().statusBarsPadding(),
+        modifier = Modifier.fillMaxWidth().vortxGlassStrip(VortXGlass.navigationFillAlpha).statusBarsPadding(),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -2652,7 +2702,7 @@ private fun CinemaWideNavigation(
             }
             WatchPartyToolbarIcon(partyRoom)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
-                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
+                NavigationIcon(VortXIcons.profiles, contentDescription = "Switch Profile")
             }
         }
     }
@@ -2666,17 +2716,19 @@ private fun CinemaCompactNavigation(
 ) {
     var moreExpanded by remember { mutableStateOf(false) }
     val colors = VortXTheme.colors
+    val selection = colors.glassAction(VortXGlass.chipSelectedAlpha,
+        backdrop = colors.glassFill(VortXGlass.navigationFillAlpha).compositeOver(colors.canvas))
     val itemColors = NavigationBarItemDefaults.colors(
-        selectedIconColor = colors.accentBright,
-        selectedTextColor = colors.accentBright,
-        indicatorColor = colors.accentSoft,
+        selectedIconColor = selection.ink,
+        selectedTextColor = colors.textPrimary,
+        indicatorColor = selection.fill,
         unselectedIconColor = colors.textSecondary,
         unselectedTextColor = colors.textSecondary,
     )
     NavigationBar(
         containerColor = Color.Transparent,
         tonalElevation = 0.dp,
-        modifier = Modifier.vortxGlassStrip(),
+        modifier = Modifier.vortxGlassStrip(VortXGlass.navigationFillAlpha),
     ) {
         navigation.primary.forEach { slot ->
             val destination = Tab.entries.first { it.slot == slot }
@@ -2700,26 +2752,29 @@ private fun CinemaCompactNavigation(
                     icon = {
                         Box {
                             Icon(if (overflowSelected) selected.icon else VortXIcons.moreHoriz, contentDescription = null)
-                            DropdownMenu(
+                            GlassDropdownMenu(
                                 expanded = moreExpanded,
                                 onDismissRequest = { moreExpanded = false },
-                                containerColor = Color.Transparent,
-                                modifier = Modifier.heightIn(max = 480.dp).vortxGlassPanel(RoundedCornerShape(20.dp)),
+                                fillAlpha = VortXGlass.navigationFillAlpha,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.heightIn(max = 480.dp),
                             ) {
                                 navigation.overflow.forEach { slot ->
                                     val destination = Tab.entries.first { it.slot == slot }
                                     key(destination.name) {
+                                        // The popup can float above artwork, outside the bar's known canvas.
+                                        val choice = if (destination == selected) colors.glassAction(VortXGlass.chipSelectedAlpha) else null
                                         DropdownMenuItem(
-                                            text = { Text(destination.label, color = colors.textPrimary) },
+                                            text = { Text(destination.label, color = choice?.ink ?: colors.textPrimary) },
                                             leadingIcon = {
                                                 Icon(destination.icon, contentDescription = null,
-                                                    tint = if (destination == selected) colors.accentBright else colors.textSecondary)
+                                                    tint = choice?.ink ?: colors.textPrimary)
                                             },
                                             trailingIcon = {
-                                                if (destination == selected) Icon(VortXIcons.checkmarkCircle, contentDescription = "Selected", tint = colors.accentBright)
+                                                if (choice != null) Icon(VortXIcons.checkmarkCircle, contentDescription = "Selected", tint = choice.ink)
                                             },
                                             onClick = { moreExpanded = false; onSelect(destination) },
-                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp).vortxMenuChoice(choice),
                                         )
                                     }
                                 }
@@ -2773,13 +2828,15 @@ private fun UpNextOverlay(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(24.dp)
-                .vortxGlassPanel(RoundedCornerShape(14.dp))
+                .vortxGlass(RoundedCornerShape(14.dp), fillAlpha = VortXGlass.playerControlFillAlpha,
+                    highlight = 0.36f, shadow = VortXGlass.Shadow.panel)
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = "Up Next",
-                color = Color.White.copy(alpha = 0.7f),
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+                color = Color.White,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
             )
@@ -2788,6 +2845,7 @@ private fun UpNextOverlay(
                     append("S${episode.season} E${episode.episode}")
                     if (episode.title.isNotBlank()) append(" · ${episode.title}")
                 },
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2798,7 +2856,7 @@ private fun UpNextOverlay(
             ) {
                 Text(
                     text = if (resolving || fired) "Starting…" else "Play now · ${secondsLeft}s",
-                    color = Color.White,
+                    color = VortXTheme.colors.glassAction().ink,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
                     modifier = Modifier
@@ -2809,11 +2867,14 @@ private fun UpNextOverlay(
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 )
+                val secondary = VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha)
                 Text(
                     text = "Cancel",
-                    color = Color.White.copy(alpha = 0.85f),
+                    color = secondary.ink,
                     fontSize = 14.sp,
                     modifier = Modifier
+                        .vortxGlass(RoundedCornerShape(8.dp), fill = secondary.fill,
+                            highlight = .36f, shadow = VortXGlass.Shadow.disc)
                         .clickable(onClick = onCancel)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
@@ -2920,7 +2981,8 @@ internal fun ManualSourcePickOverlay(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = VortXTheme.colors.accent)
+                                .vortxGlass(RoundedCornerShape(10.dp), fillAlpha = VortXGlass.sourceFillAlpha,
+                                    highlight = 0.28f, shadow = VortXGlass.Shadow.card)
                                 .then(manualSourceControlFocus(if (source.id == sources.firstOrNull()?.id) firstSourceFocus else null))
                                 .clickable(enabled = !resolving) { onPick(source) }
                                 .padding(horizontal = 14.dp, vertical = 10.dp),

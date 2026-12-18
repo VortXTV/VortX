@@ -6,6 +6,16 @@ import Security
 /// File errors carry private URLs and account paths in userInfo/localizedDescription. Keep only
 /// allowlisted domains, numeric codes, and a static stage while rethrowing the original error.
 enum VortxCheckpointDiagnostics {
+    // A newer clean merge clears an earlier hint in the same batch.
+    static func watchClockWarning(_ response: VortxJSON) -> Bool? {
+        guard response["ok"] == .bool(true), let event = response["events"]?.array?.first,
+              event["event"] == .string("native_sync_merged") else { return nil }
+        return event["watchOrderUnresolved"] == .bool(true)
+    }
+    static func reportWatchClock() {
+        VXProbe.log("native-sync", "watch_order=unresolved clock=ahead")
+    }
+
     enum Stage: String {
         case validate, retainExisting = "retain_existing", seal, createDirectory = "create_directory"
         case stageWrite = "stage_write", stageSync = "stage_sync", stageReadback = "stage_readback"
@@ -298,9 +308,17 @@ struct VortxMigrationDraftRead: VortxMutationAuthority {
     }
 }
 
+struct VortxSessionCheckpoint: Sendable {
+    let material: Data?
+    let profileEdits: VortxJSON?
+    let hostPreferences: Data?
+    let state: String?
+}
+
 protocol VortxCheckpointStore: Sendable {
     /// nil means absent only. Corruption, inaccessible keys, wrong scope and I/O failures must throw.
     func read(scope: VortxAccountScope) throws -> String?
+    func readForSession(scope: VortxAccountScope) throws -> VortxSessionCheckpoint
     /// Must atomically replace and read back before returning. Never log or write plaintext state.
     func commit(_ snapshot: String, scope: VortxAccountScope) throws
     func readHostPreferences(scope: VortxAccountScope) throws -> Data?
@@ -323,6 +341,10 @@ protocol VortxCheckpointStore: Sendable {
 }
 // VortxMutationAuthority is declared in the shared native host-field transaction contracts.
 extension VortxCheckpointStore {
+    func readForSession(scope: VortxAccountScope) throws -> VortxSessionCheckpoint {
+        try .init(material: readLegacyMaterial(scope: scope), profileEdits: readLegacyProfileEdits(scope: scope),
+                  hostPreferences: readHostPreferences(scope: scope), state: read(scope: scope))
+    }
     func readHostPreferences(scope: VortxAccountScope) throws -> Data? { nil }
     func readLegacyMaterial(scope: VortxAccountScope) throws -> Data? { nil }
     func readLegacyProfileEdits(scope: VortxAccountScope) throws -> VortxJSON? { nil }
@@ -396,6 +418,18 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
     }
     private var installed: [VortxAccountScope: Installed] = [:]
     private let ownerHistoryStoreID = UUID()
+    private var inspectedBootstrap: (scope: Data, digest: SHA256.Digest)?
+
+    // Cold restore opens the same archive for the history probe, host, runtime and locator.
+    // Reuse only its structural inspection under the store lock. Each reader still opens and
+    // authenticates the current file and checks the rest of its envelope independently.
+    private func validateBootstrapLocked(_ bootstrap: Data, scope: VortxAccountScope) throws {
+        let digest = SHA256.hash(data: bootstrap)
+        let identity = scope.authenticatedData
+        if let last = inspectedBootstrap, last.scope == identity, last.digest == digest { return }
+        try VortxNativeBootstrapArchive.validate(bootstrap)
+        inspectedBootstrap = (identity, digest)
+    }
 
     struct OwnerHistoryRead: Sendable {
         let format: String
@@ -436,7 +470,7 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
                   envelope.state.utf8.count <= OwnerHistorySessionRuntime.maximumBytes else {
                 throw VortxNativeError.invalidSnapshot
             }
-            if let bootstrap = envelope.bootstrap { try VortxNativeBootstrapArchive.validate(bootstrap) }
+            if let bootstrap = envelope.bootstrap { try validateBootstrapLocked(bootstrap, scope: scope) }
             if let host = envelope.hostPreferences { try VortxNativeHostPreferences.validateSealed(host, scope: scope) }
             return OwnerHistoryRead(snapshot: Data(envelope.state.utf8), hostPreferences: envelope.hostPreferences,
                 ownerHistoryLocal: envelope.ownerHistoryLocal,
@@ -1030,7 +1064,7 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
                   envelope.websiteRosterAdoption == nil || (envelope.websiteRosterAdoption?.count == SHA256.Digest.byteCount && envelope.bootstrap != nil)
             else { throw VortxNativeError.invalidSnapshot }
             _ = try scope.validateSnapshot(envelope.state)
-            if let bootstrap = envelope.bootstrap { try VortxNativeBootstrapArchive.validate(bootstrap) }
+            if let bootstrap = envelope.bootstrap { try validateBootstrapLocked(bootstrap, scope: scope) }
             if let host = envelope.hostPreferences { try VortxNativeHostPreferences.validateSealed(host, scope: scope) }
             return envelope
         }
@@ -1038,17 +1072,31 @@ final class VortxEncryptedCheckpointStore: VortxCheckpointStore, @unchecked Send
         _ = try scope.validateSnapshot(snapshot)
         return Envelope(format: "vortx-native-checkpoint-v1", state: snapshot, bootstrap: nil)
     }
-    func read(scope: VortxAccountScope) throws -> String? {
-        lock.lock(); defer { lock.unlock() }
+    private func readEnvelopeLocked(scope: VortxAccountScope) throws -> Envelope? {
         try scope.validate()
-        do {
-            let bytes = try Data(contentsOf: url(scope))
-            let envelope = try open(bytes, scope: scope)
-            if let retained = envelope.bootstrap { bootstraps[scope] = retained }
-            remember(bytes, envelope, scope: scope)
-            return envelope.state
-        }
+        let bytes: Data
+        do { bytes = try Data(contentsOf: url(scope)) }
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
+        let envelope = try open(bytes, scope: scope)
+        if let retained = envelope.bootstrap { bootstraps[scope] = retained }
+        remember(bytes, envelope, scope: scope)
+        return envelope
+    }
+    func read(scope: VortxAccountScope) throws -> String? {
+        try lock.withLock { try readEnvelopeLocked(scope: scope)?.state }
+    }
+    func readForSession(scope: VortxAccountScope) throws -> VortxSessionCheckpoint {
+        try lock.withLock {
+            // Read and authenticate the current file once for all four fields. A staged
+            // bootstrap is for an absent file only. A raw checkpoint has no such fields.
+            let envelope = try readEnvelopeLocked(scope: scope)
+            let bootstrap = envelope == nil ? bootstraps[scope] : envelope?.bootstrap
+            let archive = try bootstrap.map { try JSONDecoder().decode(VortxJSON.self, from: $0) }
+            let material = archive?["legacyImportMaterial"]
+            return try .init(material: material.map { try JSONEncoder().encode($0) },
+                profileEdits: archive?["hostDocument"]?["profileEdits"],
+                hostPreferences: envelope?.hostPreferences, state: envelope?.state)
+        }
     }
     func commit(_ snapshot: String, scope: VortxAccountScope) throws {
         try commitSnapshot(snapshot, scope: scope, hostPreferences: nil)
@@ -1653,13 +1701,14 @@ actor VortxNativeSession {
             }
             return
         }
-        legacyBaseline = try store.readLegacyMaterial(scope: scope)
-        legacyProfileEdits = try store.readLegacyProfileEdits(scope: scope)
-        hostPreferences = try VortxNativeHostPreferences(scope: scope, actor: hostActor, sealed: store.readHostPreferences(scope: scope))
+        writer = try VortxScopeWriter(scope: scope, lease: lease)
+        let checkpoint = try store.readForSession(scope: scope)
+        legacyBaseline = checkpoint.material
+        legacyProfileEdits = checkpoint.profileEdits
+        hostPreferences = try VortxNativeHostPreferences(scope: scope, actor: hostActor, sealed: checkpoint.hostPreferences)
         try hostPreferences.retainAuthenticatedSourceArchive(authenticatedSourceArchive)
         let initialHost = try hostPreferences.encoded()
-        writer = try VortxScopeWriter(scope: scope, lease: lease)
-        if let captured = try store.read(scope: scope) {
+        if let captured = checkpoint.state {
             _ = try scope.validateSnapshot(captured)
             runtime = try VortxNativeRuntime(abi: abi, snapshot: captured)
             // Hydration may migrate projections. Commit that full state before publishing it.
@@ -1679,7 +1728,11 @@ actor VortxNativeSession {
             guard allowNewAccount, legacy?.documents.isEmpty != false else { throw VortxNativeError.invalidSnapshot }
             runtime = try VortxNativeRuntime(abi: abi, ownerID: scope.ownerProfileID, ownerName: ownerName)
             try Self.bind(runtime, scope: scope)
-            for action in initialActions { try Self.apply(runtime, action: action) }
+            var clockWarning = false
+            for action in initialActions {
+                let response = try Self.apply(runtime, action: action)
+                clockWarning = VortxCheckpointDiagnostics.watchClockWarning(response) ?? clockWarning
+            }
             if let initialLegacyMaterial {
                 let outcome = try Self.validateLegacyReceipt(runtime, scope: scope, material: initialLegacyMaterial, baselineMaterial: legacyBaseline, abi: abi)
                 legacyReconciliation = outcome
@@ -1696,6 +1749,7 @@ actor VortxNativeSession {
                     else { try store.commit(bound, scope: scope) }
                 }
                 if let sourceAuthority { try sourceAuthority.withActive(commit) } else { try commit() }
+                if clockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
             }
         }
     }
@@ -2444,9 +2498,11 @@ actor VortxNativeSession {
             }
         }
     }
-    private static func apply(_ runtime: VortxNativeRuntime, action: String) throws {
-        let result = try runtime.dispatch(action, now: UInt64(Date().timeIntervalSince1970))
-        guard try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
+    @discardableResult private static func apply(_ runtime: VortxNativeRuntime, action: String) throws -> VortxJSON {
+        let result = try runtime.dispatch(action, now: UInt64(max(0, Date().timeIntervalSince1970)))
+        let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
+        guard response["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
+        return response
     }
     /// A never-backed account must win create-only publication before it owns a durable local
     /// checkpoint. This detached candidate has no writer lease, checkpoint or mounted session.
@@ -2695,7 +2751,9 @@ actor VortxNativeSession {
         return try lease.withActive { try runtime.stateJSON() }
     }
     func playbackProjection() throws -> VortxJSON {
-        let state = try presentationState()
+        try playbackProjection(in: presentationState())
+    }
+    private func playbackProjection(in state: VortxJSON) throws -> VortxJSON {
         guard let profile = state["activeProfileId"] else { throw VortxNativeError.invalidSnapshot }
         let query = VortxJSON.object(["kind": .string("profile_playback"), "profileId": profile])
         let result = try ownerHistory != nil ? ownerHistoryResolve(query)
@@ -2779,11 +2837,41 @@ actor VortxNativeSession {
         }
     }
 
-    func resumeSeconds(id: String, profileID: String) throws -> Double {
+    struct ServerEdition: Sendable {
+        let digest: String
+        let offset, duration, updated: UInt64
+    }
+
+    func resumeSeconds(id: String, profileID: String, edition: ServerEdition? = nil) throws -> Double {
         guard try presentationState()["activeProfileId"] == .string(profileID) else { throw VortxNativeError.superseded }
-        let query = VortxJSON.object(["kind": .string("resume_point"), "id": .string(id)])
+        let query: VortxJSON
+        if let edition {
+            guard !id.isEmpty, edition.digest.utf8.count == 64,
+                  edition.digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }), edition.offset > 0,
+                  edition.offset < edition.duration, edition.updated > 0 else { throw VortxNativeError.invalidResponse }
+            query = .object(["kind": .string("edition_resume"), "version": .integer(1),
+                "profileId": .string(profileID), "id": .string(id),
+                "selectedEdition": .string(edition.digest), "recordedEdition": .string(edition.digest),
+                "offsetMs": .unsigned(edition.offset), "durationMs": .unsigned(edition.duration),
+                "updatedAt": .unsigned(edition.updated)])
+        } else { query = .object(["kind": .string("resume_point"), "id": .string(id)]) }
         let result = try ownerHistory != nil ? ownerHistoryResolve(query)
             : lease.withActive { try runtime.resolve(String(decoding: JSONEncoder().encode(query), as: UTF8.self)) }
+        if let edition {
+            // Codable accepts integral floats. The edition contract requires integer JSON tokens.
+            func number(_ value: Any?) -> UInt64? {
+                guard let value = value as? NSNumber, CFGetTypeID(value) == CFNumberGetTypeID(),
+                      !CFNumberIsFloatType(value) else { return nil }
+                return UInt64(value.stringValue)
+            }
+            guard let fields = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+                  fields.count == 3, fields["kind"] as? String == "edition_resume",
+                  number(fields["version"]) == 1, let offset = number(fields["offsetMs"]),
+                  offset == 0 || offset == edition.offset
+            else { throw VortxNativeError.invalidResponse }
+            // A valid zero is the engine's rejection of a stale or cleared position.
+            return Double(offset) / 1000
+        }
         let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
         guard response["kind"] == .string("resume_point") else { throw VortxNativeError.invalidResponse }
         if response["resume"] == .null { return 0 }
@@ -2825,6 +2913,14 @@ actor VortxNativeSession {
             ownerLibrary = view
         } else { ownerLibrary = nil }
         return (state, inventories, ownerLibrary)
+    }
+
+    /// Keep playback and inventory on the same actor turn, including older runtime sessions.
+    func librarySnapshot() throws -> (state: VortxJSON, inventories: [String: [VortxJSON]],
+                                     ownerHistoryLibrary: OwnerHistorySessionPublication.Presentation?, playback: VortxJSON) {
+        let snapshot = try addonSnapshot()
+        let playback = try snapshot.ownerHistoryLibrary?.playback ?? playbackProjection(in: snapshot.state)
+        return (snapshot.state, snapshot.inventories, snapshot.ownerHistoryLibrary, playback)
     }
     func resourceRegistry() throws -> [VortxResourceAddon] {
         let state = try presentationState()
@@ -2868,6 +2964,17 @@ actor VortxNativeSession {
         try requireActiveRoute()
         return try lease.withActive { try hostPreferences.document }
     }
+    /// Local presentation only. Never append journal details to the exported edit results.
+    func websiteAddonStatus(profileID: String) throws -> VortxNativeWebsiteAddonEdits.Status? {
+        try requireActiveRoute()
+        let local = hostPreferences.local
+        guard local.websiteAddonPending?.isEmpty == false || local.websiteAddonReceipts?.isEmpty == false else { return nil }
+        let state = try presentationState()
+        return try lease.withActive {
+            VortxNativeWebsiteAddonEdits.status(profileID: profileID, scope: scope, state: state, local: local)
+        }
+    }
+
     func websiteEditOutcome() throws -> VortxJSON {
         try requireActiveRoute()
         return try lease.withActive {
@@ -2990,12 +3097,14 @@ actor VortxNativeSession {
         }
         var installed = false
         defer { if !installed { candidate.close() } }
+        var watchClockWarning = false
         var results: [String] = []
         failureStage = "kernel_actions"
         for action in actions {
             let result = try candidate.dispatch(action, now: now)
             let value = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
             guard value["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
+            watchClockWarning = VortxCheckpointDiagnostics.watchClockWarning(value) ?? watchClockWarning
             results.append(result)
         }
         if let legacyMaterial {
@@ -3176,6 +3285,7 @@ actor VortxNativeSession {
                 invalidateScreens()
             }
             failureStage = nil
+            if value.watchClockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
             return results
         }
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -3225,6 +3335,7 @@ actor VortxNativeSession {
         let previous = runtime!; runtime = generic; hostPreferences = candidateHost; if hasHostChanges { hostPublicationCache = nil }; installed = true; previous.close()
         if try scope.validateSnapshot(old)["activeProfileId"] != state["activeProfileId"] { invalidateScreens() }
         failureStage = nil
+        if watchClockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
         return results
     }
     /// The witness came from the complete existing sync/export pipeline after Save confirmation.
@@ -3355,7 +3466,7 @@ actor VortxNativeSession {
                 let accepted = VortxResourceSnapshot(ownerID: snapshot.ownerID, requestID: snapshot.requestID,
                     generation: snapshot.generation, request: snapshot.request, groups: [content], sourceURLs: snapshot.sourceURLs)
                 pages[name, default: []].append(accepted)
-                rows[index] = .array([try VortxResourceProjection.entry(content, request: item.1, registry: registry)])
+                rows[index] = .array([try VortxResourceProjection.entry(content, request: item.1, registry: registry, generation: snapshot.requestID)])
                 _ = try publish()
                 if scheduled < pending.count { schedule(scheduled); scheduled += 1 }
             }

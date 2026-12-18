@@ -117,6 +117,23 @@ import Foundation
                      "old source-only preferences remain decodable")
         precondition(decoded.watchedClass == nil, "old preferences decode with no watched source class")
 
+        func captureEdition(_ explicit: Bool, install: String = "local", group: String = "cut",
+                            grade: String? = nil, team: String? = nil) -> SeriesSourceSticky.Snapshot {
+            SeriesSourceSticky.recordWatchedClass(seriesKey: "edition", watchedClass: .instant, explicit: explicit,
+                decodedResolution: 1080, addon: "Same", bingeGroup: group, installation: install,
+                displayedHeight: 1080, sourceGrade: grade, releaseTeamKey: team)
+            return SeriesSourceSticky.currentSnapshot(for: "edition")
+        }
+        let firstEdition = captureEdition(true, grade: "bluRay", team: "team")
+        precondition(firstEdition.sourceGrade == "bluRay" && firstEdition.releaseTeamKey == "team")
+        precondition(captureEdition(false) == firstEdition, "a sparse automatic sibling cannot wash out the watched edition")
+        precondition(captureEdition(false, grade: "remux").releaseTeamKey == "team" && !SeriesSourceSticky.admits(firstEdition))
+        precondition(captureEdition(true).releaseTeamKey == nil, "an explicit pick resets the old team")
+        _ = captureEdition(true, grade: "bluRay", team: "team")
+        precondition(captureEdition(false, group: "other").sourceGrade == nil)
+        _ = captureEdition(true, grade: "bluRay", team: "team")
+        precondition(captureEdition(false, install: "other").releaseTeamKey == nil)
+
         // Owner rule, source class: the class of the episode being watched is recorded at its accepted first
         // frame and feeds automatic ranking. Only a raw torrent served peer to peer is P2P.
         typealias W = SeriesSourceSticky.WatchedClass

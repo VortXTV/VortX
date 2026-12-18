@@ -59,9 +59,9 @@ struct SeekBarTrack: View {
     let style: SeekBarStyle
     let progress: Double
     var accent: Color
-    var track: Color = Color.white.opacity(0.22)
+    var track: Color = Color.white.opacity(VortXGlass.seekRemaining)
     /// YouTube-style buffered-ahead fraction (0...1): how far the demuxer/AVPlayer has loaded past the
-    /// playhead. Rendered as a faint grey band from the playhead to the buffered edge, above the track and
+    /// playhead. Rendered as a brighter band from the playhead to the buffered edge, above the track and
     /// below the knob. Defaults to 0 (fail-soft: no buffered info → nothing extra draws, the bar is unchanged).
     var buffered: Double = 0
     /// When false (e.g. playback paused), motion freezes; the bar still shows the played fraction.
@@ -76,6 +76,8 @@ struct SeekBarTrack: View {
                                      CGFloat(min(1, max(0, buffered))))
             }
         }
+        // Lift the drawn marks as a single layer. Keep the drag surface and animation clock intact.
+        .shadow(color: .black.opacity(0.72), radius: 2, y: 2)
     }
 }
 
@@ -123,7 +125,7 @@ private enum SeekBarRenderer {
         let bw = max(0, endX - startX)
         guard bw > 0.5 else { return }
         ctx.fill(Path(roundedRect: CGRect(x: startX, y: y, width: bw, height: th), cornerRadius: th / 2),
-                 with: .color(.white.opacity(0.42)))
+                 with: .color(.white.opacity(VortXGlass.seekBuffered)))
     }
 
     // MARK: shared bits
@@ -433,7 +435,7 @@ struct SeekBarStylePicker: View {
                 Text(style.displayName)
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                SeekBarTrack(style: style, progress: 0.45, accent: Theme.Palette.accent)
+                SeekBarTrack(style: style, progress: 0.45, accent: Theme.Palette.accentBright)
                     .frame(height: 24)
                     .frame(maxWidth: 420)
             }

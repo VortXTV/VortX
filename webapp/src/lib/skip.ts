@@ -1,55 +1,62 @@
-// Intro, recap, credits and preview segments from the same keyless service the native apps read.
-// Contribution stays in the apps' in-player editor.
-//
-// Read contract (mirrors SkipTimestampService in the Apple app): GET skip.vortx.tv/skip?key=<key> where the
-// key is imdb:tt<digits> for a movie, or imdb:tt<digits>:<season>:<episode> for an episode. The worker
-// answers with a small JSON of segments; we normalise to { kind, start, end } seconds. Fail-soft: any error
-// (offline, 404, malformed) yields no segments, so the Skip button simply never appears.
-
+// Title lookups can suggest a manual action. Only the mounted file supplies chapter evidence.
 import type { SkipSegment } from "./playerControls";
 
 const SKIP_HOST = "https://skip.vortx.tv";
 const SKIP_TIMEOUT_MS = 3500;
-
-interface SkipResponse {
-  segments?: unknown;
+interface Span { start: number; end: number }
+export interface SkipTimeline {
+  candidates: SkipSegment[];
+  stories: Span[];
+  incompleteStory?: boolean;
 }
 
-/** Build the SkipDB read key for a title/episode. `id` is the display id (tt...) and season/episode are the
- *  numbers from the open Video (undefined for a movie). Returns null when we don't have an imdb id to key on
- *  (the worker is imdb-keyed), so a non-imdb catalog id simply gets no segments. */
+/** Never turn a partial or conflicting episode address into a film lookup. */
 export function skipKey(id: string, season?: number, episode?: number): string | null {
-  const m = /^(tt\d+)/.exec(id);
+  const m = /^(tt\d{7,8})(?::(\d+):(\d+))?$/.exec(id);
   if (!m) return null;
   const base = `imdb:${m[1]}`;
-  return season !== undefined && episode !== undefined ? `${base}:${season}:${episode}` : base;
+  if (season === undefined && episode === undefined) return !m[2] ? base : null;
+  if (season === undefined || episode === undefined || !Number.isInteger(season) || !Number.isInteger(episode) ||
+      season < 0 || season > 1000 || episode < 1 || episode > 10000 ||
+      (m[2] && (m[2] !== String(season) || m[3] !== String(episode)))) return null;
+  return `${base}:${season}:${episode}`;
 }
 
-/** Fetch known segments for a title/episode. Empty on any failure (fail-soft). */
-export async function fetchSkipSegments(id: string, season?: number, episode?: number): Promise<SkipSegment[]> {
+/** The existing keyless read remains off the gesture path. No additional request for chapter cues. */
+export async function fetchSkipSegments(id: string, season?: number, episode?: number): Promise<SkipTimeline> {
   const key = skipKey(id, season, episode);
-  if (!key) return [];
-  try {
-    // Bound the request so a slow / hung worker can never gate the media start (the caller awaits this on the
-    // hot path): a stalled skip.vortx.tv degrades to no segments after SKIP_TIMEOUT_MS rather than the
-    // browser's long default network timeout.
-    const res = await fetch(`${SKIP_HOST}/skip?key=${encodeURIComponent(key)}`, {
-      signal: AbortSignal.timeout(SKIP_TIMEOUT_MS),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as SkipResponse;
-    return normaliseSkipSegments(data.segments);
-  } catch {
-    return [];
+  if (key) {
+    try {
+      const res = await fetch(`${SKIP_HOST}/skip?key=${encodeURIComponent(key)}`, {
+        signal: AbortSignal.timeout(SKIP_TIMEOUT_MS),
+      });
+      if (res.ok) return normaliseSkipTimeline((await res.json()).segments);
+    } catch { /* optional provider */ }
   }
+  return { candidates: [], stories: [] };
 }
 
-function skipKind(label: string): SkipSegment["kind"] | null {
-  switch (label.trim().toLowerCase().replace(/[\s-]+/g, "_")) {
-    case "intro": case "opening": case "op": return "intro";
-    case "recap": case "previously": return "recap";
-    case "outro": case "credits": case "ending": case "closing": case "ed": return "credits";
-    case "preview": case "next_episode": return "preview";
+type Cue = SkipSegment["kind"] | "story";
+const storyTitles = new Set([
+  "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
+  "mid credit", "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
+  "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋",
+]);
+function kindFor(label: string, chapter = false): Cue | null {
+  const title = label.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  if (chapter && storyTitles.has(title.replace(/ [1-9][0-9]?$/, ""))) return "story";
+  switch (title) {
+    case "intro": case "opening": case "op": case "opening credits": case "opening theme":
+    case "vorspann": case "générique de début": case "apertura": case "オープニング": case "片头": case "片頭":
+      return "intro";
+    case "recap": case "previously": case "previously on": case "récapitulatif": case "resumen":
+    case "前回まで": case "前情提要": return "recap";
+    case "outro": case "credits": case "ending": case "closing": case "ed": case "closing credits":
+    case "end credits": case "ending credits": case "ending theme": case "crédits": case "générique de fin":
+    case "abspann": case "créditos": case "エンディング": case "片尾": return "credits";
+    case "preview": case "next episode": case "next episode preview": case "vorschau": case "avance":
+    case "次回予告": return "preview";
+    case "post credit": return "story";
     default: return null;
   }
 }
@@ -58,24 +65,88 @@ export function skipLabel(kind: SkipSegment["kind"]): string {
   return { intro: "Skip Intro", recap: "Skip Recap", credits: "Skip Credits", preview: "Skip Preview" }[kind];
 }
 
-/** The live endpoint sends a keyed object in milliseconds; older providers send an array in seconds.
- *  Validate each entry independently so malformed or unknown segments cannot erase valid neighbours. */
-export function normaliseSkipSegments(raw: unknown): SkipSegment[] {
-  if (!raw || typeof raw !== "object") return [];
+function add(timing: SkipTimeline, kind: Cue | null, start: unknown, end: unknown, manualOnly: boolean): boolean {
+  if (!kind || typeof start !== "number" || !Number.isFinite(start) || start < 0 ||
+      typeof end !== "number" || end <= start || !(Number.isFinite(end) || (kind === "story" && end === Infinity))) return false;
+  const span = { start: Math.round(start * 1000) / 1000, end: Math.round(end * 1000) / 1000 };
+  if (!Number.isSafeInteger(Math.round(start * 1000)) || span.end <= span.start) return false;
+  if (kind === "story") timing.stories.push(span);
+  else if (Number.isSafeInteger(Math.round(end * 1000))) timing.candidates.push({ kind, ...span, manualOnly });
+  else return false;
+  return true;
+}
+
+/** Keyed provider timings are milliseconds. Older array-shaped replies carry seconds. */
+export function normaliseSkipTimeline(raw: unknown): SkipTimeline {
+  const timing: SkipTimeline = { candidates: [], stories: [] };
+  if (!raw || typeof raw !== "object") return timing;
   const entries: Array<[string, unknown]> = Array.isArray(raw)
-    ? raw.map((segment) => ["", segment]) : Object.entries(raw);
-  const out: SkipSegment[] = [];
+    ? raw.map(segment => ["", segment]) : Object.entries(raw);
   for (const [key, segment] of entries) {
-    if (!segment || typeof segment !== "object" || Array.isArray(segment)) continue;
+    if (!segment || typeof segment !== "object" || Array.isArray(segment)) {
+      if (segment != null && kindFor(key) === "story") timing.incompleteStory = true;
+      continue;
+    }
     const s = segment as Record<string, unknown>;
-    const start = typeof s.start_ms === "number" ? s.start_ms / 1000 : s.startTime ?? s.start;
-    const end = typeof s.end_ms === "number" ? s.end_ms / 1000 : s.endTime ?? s.end;
-    if (typeof start !== "number" || typeof end !== "number" || !Number.isFinite(start) ||
-        !Number.isFinite(end) || start < 0 || end <= start) continue;
-    const label = s.type ?? s.category ?? key;
-    const kind = typeof label === "string" ? skipKind(label) : null;
-    if (!kind) continue;
-    out.push({ kind, start, end });
+    const label = kindFor(key) === "story" ? key : s.type ?? s.category ?? key;
+    const kind = typeof label === "string" ? kindFor(label) : null;
+    if (kind === "story" && s.match === "out-of-range") continue;
+    const ms = "start_ms" in s || "end_ms" in s;
+    if (ms && (!Number.isSafeInteger(s.start_ms) || s.end_ms != null && !Number.isSafeInteger(s.end_ms))) {
+      if (kind === "story") timing.incompleteStory = true;
+      continue;
+    }
+    const start = ms ? Number(s.start_ms) / 1000 : s.startTime ?? s.start;
+    const end = ms && s.end_ms != null ? Number(s.end_ms) / 1000 : ms ? undefined : s.endTime ?? s.end;
+    if (kind === "credits" && ms && s.end_ms === null && typeof start === "number" && start >= 0) {
+      timing.candidates.push({ kind, start, end: Infinity, manualOnly: true });
+    } else if (!add(timing, kind, start, kind === "story" && end == null ? Infinity : end, true) && kind === "story") {
+      timing.incompleteStory = true;
+    }
   }
-  return out;
+  return timing;
+}
+
+/** Read already loaded chapter tracks on this video. Never enable a track or fetch a chapter list. */
+export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoElement) {
+  const { candidates, stories } = { candidates: [...timing.candidates], stories: [...timing.stories] };
+  const duration = video?.duration;
+  const known = typeof duration === "number" && Number.isFinite(duration) && duration > 0;
+  if (known) for (const track of Array.from(video?.textTracks ?? [])) {
+    if (track.kind !== "chapters" || track.mode === "disabled") continue;
+    try {
+      for (const cue of Array.from(track.cues ?? []) as VTTCue[]) {
+        if (typeof cue.text === "string" && cue.text.length <= 100)
+          add({ candidates, stories }, kindFor(cue.text, true), cue.startTime, cue.endTime, false);
+      }
+    } catch { /* a browser can withdraw a track while rebuilding the source */ }
+  }
+  const protectedSpans = stories.filter(s => !known || s.start < duration).sort((a, b) => a.start - b.start);
+  const protectedUntil = protectedSpans.reduce((last, s) =>
+    Math.max(last, known && Number.isFinite(s.end) ? Math.min(s.end, duration) : s.end), timing.incompleteStory ? Infinity : 0);
+  const order = { intro: 0, recap: 1, credits: 2, preview: 3 };
+  const segments: SkipSegment[] = [];
+  candidates.sort((a, b) => Number(!!a.manualOnly) - Number(!!b.manualOnly) ||
+    a.start - b.start || a.end - b.end || order[a.kind] - order[b.kind]);
+  for (const cue of candidates) {
+    const { start, kind } = cue;
+    const bound = known && kind === "credits" && cue.end === Infinity ? duration : cue.end;
+    if (!Number.isFinite(bound)) continue;
+    if (known && (bound > duration || bound - start < 5 ||
+        (kind === "intro" || kind === "recap" ? bound > duration * 0.6 || bound - start > 1200 : start < duration * 0.5))) continue;
+    const end = protectedSpans.find(s => s.end > start && s.start < bound)?.start ?? bound;
+    if (end <= start || segments.some(s => s.start < end && start < s.end)) continue;
+    // Local cues sort before estimates. Once both opening boundaries are observed on this file,
+    // a disjoint provider opening belongs to a different edit, not an extra skip inside dialogue.
+    if (cue.manualOnly && (kind === "intro" || kind === "recap") &&
+        segments.some(s => s.manualOnly === false && s.kind === "intro") &&
+        segments.some(s => s.manualOnly === false && s.kind === "recap")) continue;
+    const hold = timing.incompleteStory && (kind === "credits" || kind === "preview");
+    segments.push({ ...cue, end, manualOnly: hold ? true : cue.manualOnly });
+  }
+  return { segments: segments.sort((a, b) => a.start - b.start), protectedUntil };
+}
+
+export function normaliseSkipSegments(raw: unknown): SkipSegment[] {
+  return mountedSkipTimeline(normaliseSkipTimeline(raw)).segments.map(({ kind, start, end }) => ({ kind, start, end }));
 }

@@ -40,9 +40,31 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val isLocal: Boolean = true,
-    val localAdmission: (() -> Boolean)? = null) {
+    val selectedFileIdx: Int? = null, val localAdmission: (() -> Boolean)? = null) {
     override fun toString(): String = "NativeNzbPlayback(<local lease>)"
 }
+
+/** Full playback polling is worker-only. A renderer needs a separately retained, in-memory proof. */
+internal class NzbPlaybackLifetime(worker: () -> Boolean, val retained: () -> Boolean) : () -> Boolean by worker
+
+/** Local to one successful open. Do not attach the report to a listing, a reusable key or history. */
+internal sealed class NzbMediaLease : AutoCloseable {
+    private class Gap(val url: String, val parts: Int, val current: () -> Boolean)
+    @Volatile private var gap: Gap? = null
+
+    fun rememberGap(url: String, count: Int, lifetime: (() -> Boolean)?, open: () -> Boolean) {
+        val retained = (lifetime as? NzbPlaybackLifetime)?.retained ?: return
+        if (count > 0 && gap == null) gap = Gap(url, count) { open() && retained() && open() }
+    }
+
+    fun missingParts(url: String): Int? {
+        val selected = gap?.takeIf { it.url == url } ?: return null
+        return selected.parts.takeIf { runCatching(selected.current).getOrDefault(false) }
+    }
+}
+
+internal fun AutoCloseable?.selectedNzbMissingParts(url: String): Int? =
+    (this as? NzbMediaLease)?.missingParts(url)
 
 /** Credential control is literal-loopback, proxy-free and redirect-free, including the capability probe. */
 internal class NativeNzbTransport(
@@ -54,7 +76,7 @@ internal class NativeNzbTransport(
         .callTimeout(40, TimeUnit.SECONDS).build(),
     /** How much of a release the engine may download ahead to disk (null: leave the engine default). */
     private val diskAllowance: () -> Long? = { null },
-    private val segmentHealthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
+    private val segmentHealthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", true) },
 ) {
     private val client = client.newBuilder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
     /**
@@ -172,13 +194,15 @@ internal class NativeNzbTransport(
                     DiagnosticsLog.log("usenet", "native_create result=ready servers=${providers.size} mirrors=${urls.size}")
                     if (requestHealth) missingParts = selectedMissingParts(response.second)
                     checkCurrent(admission)
-                    NativeNzbPlayback("$base/nzb/stream?key=$key", owned)
+                    NativeNzbPlayback("$base/nzb/stream?key=$key", owned, selectedFileIdx = selection.fileIdx)
                 }
             }.also {
                 // Publish only after a successful return through both cancellation boundaries.
                 val count = missingParts
                 if (count != null && segmentHealthEnabled() && admission() &&
                     currentCoroutineContext().isActive && operation?.isOpen == true) {
+                    val lease = operation
+                    lease.rememberGap(it.url, count, playbackIsCurrent) { lease.isOpen && segmentHealthEnabled() }
                     DiagnosticsLog.log("usenet", "selected_media missingParts=$count")
                 }
             }
@@ -249,7 +273,7 @@ internal class NativeNzbTransport(
      * its way to the engine ([settleOperationCancels]).
      */
     private inner class Operation(private val base: String, val id: String,
-        playbackIsCurrent: () -> Boolean) : AutoCloseable {
+        playbackIsCurrent: () -> Boolean) : NzbMediaLease() {
         private val closed = AtomicBoolean(false)
         val isOpen: Boolean get() = !closed.get()
         private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Default)

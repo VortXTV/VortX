@@ -35,6 +35,7 @@ if [[ $# -gt 0 ]]; then
 fi
 {
   printf '%s\n' 'import Foundation' 'import CryptoKit'
+  printf '%s\n' 'enum DebridService: String, Sendable, CaseIterable { case torBox }'
   for type in 'enum DebridProbe' 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' 'enum DebridResolve' 'enum TorBoxUsenetCacheGate' 'final class TorBoxUsenetJobLedger' 'actor TorBoxUsenetResolver'; do
     sed -n "/^$type[ :{]/,/^}/p" "$usenet_resolver_source"
   done
@@ -46,8 +47,8 @@ fi
   printf '%s\n' '}'
 } > "$usenet_recovery_dir/resolver.swift"
 xcrun swiftc -j 2 -parse-as-library -strict-concurrency=complete -warnings-as-errors ${baseline_flags[@]+"${baseline_flags[@]}"} \
-  "$usenet_recovery_dir/resolver.swift" app/SourcesShared/TorBoxUsenetWire.swift app/SourcesShared/TorBoxUsenetWait.swift \
-  app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/NativeTransportPolicy.swift \
+  "$usenet_recovery_dir/resolver.swift" app/SourcesShared/InstalledDebridAccess.swift app/SourcesShared/TorBoxUsenetWire.swift app/SourcesShared/TorBoxUsenetWait.swift \
+  app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/NativeTransportPolicy.swift \
   app/SourcesShared/DebridPublicURLPolicy.swift app/Tests/TorBoxUsenetRecoveryTests.swift \
   -o "$usenet_recovery_dir/recovery"
 "$usenet_recovery_dir/recovery" ${case_args[@]+"${case_args[@]}"}

@@ -76,6 +76,9 @@ class UsenetOutcomeContractTest {
         val capabilities = fixture.getJSONObject("capabilities")
         val outcomes = capabilities.getJSONObject("outcomes")
         assertTrue(NativeNzbTransport.advertisesReleaseOutcomes(capabilities.toString()))
+        val extended = JSONObject(capabilities.toString())
+        extended.getJSONObject("outcomes").put("positiveEvidence", "opened")
+        assertTrue(NativeNzbTransport.advertisesReleaseOutcomes(extended.toString()))
         val others = fixture.getJSONArray("notAdvertised")
         for (index in 0 until others.length()) {
             assertFalse("a capability the engine never sends ($index)",
@@ -160,6 +163,16 @@ class UsenetOutcomeContractTest {
             NativeNzbTransport.releaseOutcomes(200, """{"links":[],"posts":[]}""", built))
         val invalid = lookup.getJSONObject("invalid")
         assertNull(NativeNzbTransport.releaseOutcomes(invalid.getInt("status"), invalid.getJSONObject("body").toString(), built))
+    }
+
+    @Test fun `a post that opened cannot speak for a known or hinted sibling`() {
+        val links = listOf(ReleaseOutcome.Known(fixtureHash), ReleaseOutcome.DeadHint(fixtureHash, 1, 10))
+        val outcomes = ReleaseOutcomes(links, listOf(ReleaseOutcome.Played(fixtureHash, 1, 10)))
+        for (enabled in listOf(false, true)) {
+            val answers = UsenetReleaseOutcomes.engineAnswers(listOf("a", "b"), listOf(null, null), outcomes,
+                listOf(fixtureHash), releaseOutcomes = enabled)
+            assertTrue(answers.size == 2 && answers.all { it.verdict == null })
+        }
     }
 
     @Test fun `a dead verdict sinks only its own link and the device memory stays the fallback`() {
@@ -306,6 +319,59 @@ class UsenetOutcomeContractTest {
         assertNull("an answer to a lookup asked before the memory was forgotten is dropped", memory.verdict(listOf(link)))
         memory.applyEngineAnswers(listOf(played), generation = memory.engineGeneration)
         assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(link)))
+    }
+
+    @Test fun pendingLookupsRetireWithTheGenerationAndTheExactLink() = runBlocking {
+        for (change in listOf("providers", "create", "forget")) {
+            val memory = memory()
+            memory.setReleaseOutcomes(true)
+            val url = "https://example.test/mirror.nzb"
+            val waiting = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            var calls = 0
+            val engine = UsenetOutcomeEngine {
+                val first = calls++ == 0
+                if (first) { waiting.complete(Unit); resume.await() }
+                val result = if (first) ReleaseOutcome.Played(fixtureHash, 1_796_990_000L, 1_799_582_000L)
+                    else ReleaseOutcome.Dead("ab".repeat(32), 1_796_990_010L, 1_799_582_000L)
+                UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(listOf(result), emptyList()))
+            }
+            val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf("nntps://news.example:563/1") })
+            val first = checkNotNull(lookups.ask(listOf(url), "title", this))
+            try {
+                checkNotNull(withTimeoutOrNull(3_000) { waiting.await() })
+                when (change) {
+                    "providers" -> memory.clearDead()
+                    "forget" -> memory.forgetAll()
+                    else -> {
+                        memory.engineAnswersStale(listOf(url))
+                        memory.recordOpened(listOf(url), "ab".repeat(32))
+                    }
+                }
+                val next = lookups.ask(listOf(url), "title", this)
+                checkNotNull(next) { "a new $change lookup must not wait on the obsolete one" }.join()
+            } finally {
+                resume.complete(Unit)
+                first.join()
+            }
+            assertEquals(2, calls)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(url)))
+            assertEquals(listOf("ab".repeat(32)), memory.knownPostHashes(listOf(url)))
+        }
+    }
+
+    @Test fun cancelledBeforeLaunchLeavesNoPendingLookup() = runBlocking {
+        val memory = memory()
+        var calls = 0
+        val lookups = UsenetOutcomeLookups(memory, UsenetOutcomeEngine {
+            calls++
+            UsenetOutcomeEngine.Answer.Unreachable
+        }, servers = { listOf("nntps://news.example:563/1") })
+        val urls = listOf("https://example.test/movie.nzb")
+        val closed = CoroutineScope(Job().also { it.cancel() })
+        lookups.ask(urls, "title", closed)?.join()
+        lookups.ask(urls, "title", this)?.join()
+        assertEquals(1, calls)
     }
 
     @After fun leaveAccounts() {

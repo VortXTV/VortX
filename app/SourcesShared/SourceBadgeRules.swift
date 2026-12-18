@@ -261,10 +261,16 @@ struct SourceBadgeChoice: Equatable, Sendable {
         self.style = (style as? String).flatMap { Self.styles.contains($0) ? $0 : nil } ?? "classic"
         self.seen = (seen as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
         if let json = tints as? String, let values = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
-            for (key, value) in values where Self.categories.contains(key) {
-                if let hex = value as? String, Self.valid(hex) { self.tints[key] = hex.uppercased() }
-            }
+            self.tints = Self.validTints(values)
         }
+    }
+
+    static func validTints(_ values: [String: Any]) -> [String: String] {
+        var result: [String: String] = [:]
+        for key in categories {
+            if let hex = values[key] as? String, valid(hex) { result[key] = hex.uppercased() }
+        }
+        return result
     }
 
     static func valid(_ hex: String) -> Bool {
@@ -309,5 +315,50 @@ struct SourceBadgeChoice: Equatable, Sendable {
             profiles[profile] = value
             if profiles.isEmpty { defaults.removeObject(forKey: key) } else { defaults.set(profiles, forKey: key) }
         }
+    }
+}
+
+/// The roster carries typed, optional values. Only an explicit empty object resets colours.
+struct SourceBadgePatch: Equatable, Sendable {
+    let style: String?
+    let seen: Bool?
+    let tints: [String: String]?
+    var isEmpty: Bool { style == nil && seen == nil && tints == nil }
+
+    init(settings: [String: Any]) {
+        style = (settings["badgeStyle"] as? String).flatMap { SourceBadgeChoice.styles.contains($0) ? $0 : nil }
+        seen = (settings["badgeStyleChooserSeen"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+        }
+        tints = (settings["badgeTints"] as? [String: Any]).flatMap { raw in
+            let valid = SourceBadgeChoice.validTints(raw)
+            return raw.isEmpty || !valid.isEmpty ? valid : nil
+        }
+    }
+
+    init(from previous: SourceBadgeChoice, to next: SourceBadgeChoice) {
+        style = previous.style == next.style ? nil : next.style
+        seen = previous.seen == next.seen ? nil : next.seen
+        tints = previous.tints == next.tints ? nil : next.tints
+    }
+
+    private init(style: String?, seen: Bool?, tints: [String: String]?) {
+        self.style = style
+        self.seen = seen
+        self.tints = tints
+    }
+
+    func difference(from previous: Self?) -> Self {
+        .init(style: previous?.style == style ? nil : style,
+              seen: previous?.seen == seen ? nil : seen,
+              tints: previous?.tints == tints ? nil : tints)
+    }
+
+    func applied(to previous: SourceBadgeChoice) -> SourceBadgeChoice {
+        var choice = previous
+        if let style { choice.style = style }
+        if let seen { choice.seen = seen }
+        if let tints { choice.tints = tints }
+        return choice
     }
 }

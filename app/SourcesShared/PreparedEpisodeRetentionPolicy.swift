@@ -252,10 +252,6 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static let durationlessStartSeconds = 90.0
     static let nearCreditsRemainingSeconds = 100.0
     static let durationlessNearCreditsSeconds = 300.0
-    /// Same window as the tvOS transport warm: the last quarter or the last three minutes.
-    static let transportRewarmFraction = 0.75
-    static let transportRewarmRemainingSeconds = 180.0
-    static let durationlessTransportRewarmSeconds = 240.0
     /// A value that became ready this recently is already fresh for the re-warm window.
     static let transportRewarmMinimumAge: TimeInterval = 120
     /// A retained HTTP link is refreshed once in this many final seconds, so the final URL the advance may
@@ -299,6 +295,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static func isCommitted(position: Double, duration: Double) -> Bool {
         duration > 0
             ? position / duration >= halfwayFraction
+                || NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
             : position >= durationlessStartSeconds
     }
 
@@ -318,14 +315,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
 
     /// Mirrors `NextEpisodePreloadPolicy.isTransportWarmEligible`. No scheduling side effects.
     static func isTransportRewarmEligible(position: Double, duration: Double) -> Bool {
-        guard position.isFinite, duration.isFinite, position >= 0, duration >= 0 else {
-            return false
-        }
-        if duration > 0 {
-            return position / duration >= transportRewarmFraction
-                || duration - position <= transportRewarmRemainingSeconds
-        }
-        return position >= durationlessTransportRewarmSeconds
+        NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
     }
 
     /// Wall-clock freshness for consuming a prepared value. Uptime stops while a Mac sleeps, so the age
@@ -335,6 +325,13 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         guard let preparedAt else { return false }
         let age = now.timeIntervalSince(preparedAt)
         return age >= 0 && age <= preparedValueMaxAge
+    }
+
+    /// Keep the existing age limit. Reserve time for the countdown and source admission as well as playback.
+    static func needsNewSelection(preparedAt: Date?, now: Date, position: Double, duration: Double) -> Bool {
+        guard NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration) else { return false }
+        guard preparedValueIsFresh(preparedAt: preparedAt, now: now), let preparedAt else { return true }
+        return now.timeIntervalSince(preparedAt) + (duration - position) + 15 >= preparedValueMaxAge
     }
 
     static func shouldRearmAfterSourceSwitch(
@@ -361,12 +358,20 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         now: TimeInterval,
         advanceInFlightTo: String? = nil,
         retainedIsRawTorrent: Bool = false,
-        retainedRefreshesTransport: Bool = false
+        retainedRefreshesTransport: Bool = false,
+        replaceForAdvance: Bool = false
     ) -> Attempt? {
         guard advanceInFlightTo == nil else { return nil }
         if targetEpisodeID != requestedTarget { reset(for: requestedTarget) }
         guard activeAttempt == nil,
               Self.isCommitted(position: position, duration: duration) else { return nil }
+        if ready && replaceForAdvance && !nearCreditsAttempted &&
+            NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration) {
+            // A fresh selection must pass all of the original release and owner checks. Re-warming
+            // the old URL could produce usable bytes for a selection the advance is about to discard.
+            retainedValueDied()
+            return launch(target: requestedTarget, nearCredits: true, refresh: false, now: now)
+        }
         if ready {
             return refreshAttemptIfDue(
                 target: requestedTarget, position: position, duration: duration, now: now,

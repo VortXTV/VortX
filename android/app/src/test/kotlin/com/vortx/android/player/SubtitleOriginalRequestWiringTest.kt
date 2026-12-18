@@ -6,6 +6,38 @@ import org.junit.Test
 
 /** Real maintained host-source joins, not Android/Compose/Media3/JNI execution. */
 class SubtitleOriginalRequestWiringTest {
+    @Test fun automaticForcedRestoreDoesNotQueryAdditionalTimingCandidates() {
+        val screen = source("main", "PlayerScreen.kt")
+        assertTrue(screen.contains("mountAddonSubtitle(sub, original, restoredForced = installation != null)"))
+        assertTrue(screen.contains("subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile, restoredForced)"))
+        val candidates = screen.substringAfter("override fun candidateSources(failedKey:")
+            .substringBefore("return SubtitleCandidateFallback.Sources(")
+        assertTrue(candidates.replace(Regex("""\s+"""), " ").contains(
+            "if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true || " +
+                "subtitleTimingFiles[failedKey]?.sub?.streamAttachment != null) return null"
+        ))
+    }
+
+    @Test fun preparedStreamFilesCarryTheSameChoiceIntoParsingAndDisplay() {
+        val screen = source("main", "PlayerScreen.kt").substringAfter("override suspend fun mountPrepared(key:")
+            .substringBefore("override fun reselect(key:")
+        val claim = screen.indexOf("engine.beginSubtitleSelection()")
+        assertTrue(screen.indexOf("file.permitsUse as? StreamSubtitleChoices.Selection") in 0 until claim)
+        assertTrue(screen.indexOf("engine as? StreamSubtitleRenderer") in 0 until claim)
+        assertTrue(screen.indexOf("if (!selection()) return") in 0 until claim)
+        assertTrue(screen.contains("selection, selection::retainsDisplay"))
+        val exo = source("main", "ExoPlayerEngine.kt")
+        val variant = exo.substringAfter("override suspend fun mountPreparedStreamSubtitle(")
+            .substringBefore("private fun mountOverlay(")
+        val parse = variant.indexOf("Media3AddonSubtitleParser.parse(")
+        assertTrue(variant.indexOf("!permitsUse()") in 0 until parse)
+        assertTrue(variant.lastIndexOf("!permitsUse()") in (parse + 1) until variant.indexOf("mountOverlay("))
+        assertTrue(variant.contains("streamDisplay = retainsDisplay, permitsUse = permitsUse"))
+        val mount = exo.substringAfter("private fun mountOverlay(").substringBefore("private fun startOverlayAttempt(")
+        assertTrue(mount.indexOf("!permitsUse()") in 0 until mount.indexOf("retireOwnedSubtitle()"))
+        assertTrue(mount.contains("streamDisplay ?: permitsUse"))
+    }
+
     @Test fun poolOriginalRequestIsCreatedBeforeIoAndCannotBeRecapturedAtCompletion() {
         val screen = source("main", "PlayerScreen.kt")
         val pool = screen.substringAfter("fun selectPooledSubtitle(")
@@ -145,7 +177,12 @@ class SubtitleOriginalRequestWiringTest {
         assertTrue(guard in 0 until capture && capture < fetch && fetch < late)
         assertTrue(late < community.indexOf("pooledSubtitles ="))
         assertTrue(late < community.indexOf("subtitleTimingHost.communityShift("))
-        assertTrue(screen.contains("localDownload = ownFile != null && !isTvPlayer && engine is ExoPlayerEngine"))
+        assertTrue(screen.contains("localDownload = ownFile != null && engine is DownloadCaptionRenderer"))
+        assertTrue(screen.contains("return engine.selectDownloadCaption(source, original)"))
+        assertTrue(screen.contains("if (!privateOverlay) subtitleTimingFiles[key]"))
+        assertTrue(source("main", "DownloadCaptionControls.kt").contains("PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK"))
+        assertTrue(screen.contains("downloadCaptions = if (!downloadedFileMounted || pip.isInPip || !evidenceActive()) null"))
+        assertTrue(source("main", "PlayerChrome.kt").contains("if (downloadCaptions != null)"))
         assertTrue(screen.contains("currentPlayable.downloadedPlaybackAdmission != null"))
         assertTrue(community.contains("subtitleTimingHost.communityShift(offset.toLong())"))
         assertFalse(community.contains("engine.setSubtitleDelay("))

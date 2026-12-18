@@ -19,6 +19,16 @@ const rows = fixture.rows.filter((row) => row.platforms.includes("web"));
 const ids = new Set(rows.map((row) => row.id));
 const documents = rows.map((row) => search.sourceSearchDocument(row.addon, row.stream));
 
+test("the help explains this query's exact alternatives and word prefixes", () => {
+  const describe = text => search.sourceSearchExplanation(search.sourceSearchQuery(text));
+  assert.equal(describe("  --- "), "");
+  assert.equal(describe("Dölby Vision 2160p Kes kes"), "(dv or dovi or dolbyvision) and (4k or 2160 or 2160p) and kes…");
+  assert.equal(describe("HDR10"), "(hdr10 or hdr10plus)");
+  assert.equal(describe("hdr10+"), "hdr10plus…");
+  assert.equal(describe("a b c d e"), "a… and b… and c… +2");
+  assert.equal(describe("a".repeat(200)), "a".repeat(24) + "…");
+});
+
 test("the shared vectors are the version this runner reads", () => {
   assert.equal(fixture.schemaVersion, 1);
   assert.equal(rows.length, 14);

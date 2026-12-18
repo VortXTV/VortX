@@ -1,5 +1,6 @@
 #if os(iOS) || os(tvOS)
 import Foundation
+import CryptoKit
 import VortxEngine
 
 /// The VortX engine's streaming server, run IN-PROCESS on iOS/tvOS via the vortx-ffi C server ABI
@@ -30,10 +31,108 @@ enum VortxNativeServer {
     #if VORTX_ENGINE_SERVER
 
     #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
-    // Process-local only. Remote configuration may refuse new controls but can
-    // never upgrade a legacy listener, or downgrade an opted-in launch to HTTP.
+    // A listener cannot be upgraded or downgraded in place. Record a single explicitly
+    // requested launch without putting a login, address or account ID in preferences.
+    private static var requestFile: URL? {
+        guard let path = NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first
+        else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("usenet-next-launch")
+    }
+
+    private struct Request: Codable {
+        let created: Date
+        let required: UInt32
+        let fingerprint: Data
+
+        static func read(consume: Bool, now: Date = Date()) -> Request? {
+            guard let url = requestFile,
+                  let facts = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]),
+                  facts.isRegularFile == true, facts.isSymbolicLink != true,
+                  let size = facts.fileSize, size > 0, size <= 512,
+                  let data = try? Data(contentsOf: url) else { return nil }
+            // Refuse replay if we cannot retire the on-disk grant before choosing a listener.
+            if consume { do { try FileManager.default.removeItem(at: url) } catch { return nil } }
+            guard let request = try? JSONDecoder().decode(Self.self, from: data),
+                  request.fingerprint.count == SHA256.Digest.byteCount,
+                  request.required == 1 || request.required == 3,
+                  !consume || (RemoteConfig.protectedUsenetGate != nil && !PlaybackSettings.torrentsDisabled
+                      && !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server")
+                      && ProtectedNzbControl.protectedFeatures & request.required == request.required
+                      && ProtectedNzbControl.linked() != nil),
+                  (0..<(12 * 3600)).contains(now.timeIntervalSince(request.created)) else { return nil }
+            return request
+        }
+    }
+
+    private static let commandLaunch = ProcessInfo.processInfo.arguments.contains("--vortx-protected-usenet-control")
+    private static let launch = Request.read(consume: true)
+
+    @MainActor static func limitsViewer(_ capture: CredentialScopeRegistry.Capture) -> String? {
+        guard CredentialScopeRegistry.shared.isCurrent(capture), case let .account(id) = capture.scope,
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.active?.isKids == false,
+              let profile = ProfileStore.shared.activeID else { return nil }
+        return id.uuidString + "/" + profile.uuidString
+    }
+
+    private static func fingerprint(_ viewer: String, servers: [UsenetProviderServer]) -> Data? {
+        let rows = servers.filter(\.enabled)
+        guard rows.count <= UsenetNodeClient.providerLimit,
+              rows.contains(where: { $0.usage == .unmetered }),
+              rows.contains(where: { $0.usage != .unmetered }),
+              rows.allSatisfy(\.useSSL) else { return nil }
+        let fields = rows.map {
+            [$0.id, $0.host, String($0.port), $0.username, String($0.maxConnections), $0.usage.rawValue]
+        }
+        guard let data = try? JSONEncoder().encode([[viewer]] + fields) else { return nil }
+        return Data(SHA256.hash(data: data))
+    }
+
+    private static func requiredFeatures(_ servers: [UsenetProviderServer]) -> UInt32 {
+        servers.contains { $0.enabled && $0.usage == .backup } ? 3 : 1
+    }
+
+    static func mayRequestLimits(_ servers: [UsenetProviderServer]) -> Bool {
+        let required = requiredFeatures(servers)
+        return RemoteConfig.protectedUsenetGate != nil && !PlaybackSettings.torrentsDisabled &&
+            ProtectedNzbControl.protectedFeatures & required == required &&
+            !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") &&
+            !commandLaunch && ProtectedNzbControl.linked() != nil
+    }
+
+    @MainActor static func requestLimits(_ capture: CredentialScopeRegistry.Capture,
+                                         servers: [UsenetProviderServer]) -> Bool {
+        _ = launch  // Freeze this process's choice before writing the next one.
+        guard mayRequestLimits(servers), let viewer = limitsViewer(capture),
+              servers.filter(\.enabled).allSatisfy(\.canConnect),
+              let digest = fingerprint(viewer, servers: servers), let url = requestFile else { return false }
+        do {
+            let data = try JSONEncoder().encode(Request(created: Date(), required: requiredFeatures(servers), fingerprint: digest))
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch { return false }
+    }
+
+    @MainActor static func hasRequestedLimits(_ capture: CredentialScopeRegistry.Capture,
+                                              servers: [UsenetProviderServer]) -> Bool {
+        guard let viewer = limitsViewer(capture), let request = Request.read(consume: false) else { return false }
+        return request.fingerprint == fingerprint(viewer, servers: servers)
+    }
+
+    @MainActor static func cancelLimits(_ capture: CredentialScopeRegistry.Capture,
+                                        servers: [UsenetProviderServer]) -> Bool {
+        guard hasRequestedLimits(capture, servers: servers), let url = requestFile else { return false }
+        do { try FileManager.default.removeItem(at: url); return true } catch { return false }
+    }
+
+    static func permitsLimits(_ viewer: String?, servers: [UsenetProviderServer]) -> Bool {
+        guard let viewer, RemoteConfig.protectedUsenetGate != nil else { return false }
+        if commandLaunch { return true }
+        guard let launch else { return false }
+        return launch.required == requiredFeatures(servers) && launch.fingerprint == fingerprint(viewer, servers: servers)
+    }
+
     static let protectedSession: ProtectedNzbSession? = {
-        guard ProcessInfo.processInfo.arguments.contains("--vortx-protected-usenet-control") else { return nil }
+        guard launch != nil || commandLaunch else { return nil }
         return ProtectedNzbSession(home: { serverHome() }, gate: {
             RemoteConfig.protectedUsenetGate
         }, linked: { ProtectedNzbControl.linked() })
@@ -66,6 +165,7 @@ enum VortxNativeServer {
     private static let publishLock = NSLock()
     nonisolated(unsafe) private static var _port: Int?
     nonisolated(unsafe) private static var _baseURL: String?
+    nonisolated(unsafe) private static var _downloadPublication: UUID?
     nonisolated(unsafe) private static var _failure: String?
 
     /// The ACTUAL bound port while the engine server runs, else nil. Ephemeral (port 0 bind), so
@@ -86,10 +186,20 @@ enum VortxNativeServer {
         publishLock.lock(); defer { publishLock.unlock() }
         return _baseURL
     }
+    /// A listener lifetime, independent of whether the OS reuses the same port after backgrounding.
+    static var nativeDownloadPublication: UUID? {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { return protectedSession.mediaPublication }
+        #endif
+        publishLock.lock(); defer { publishLock.unlock() }
+        return _downloadPublication
+    }
+
     private static func publish(port: Int?, baseURL: String?) {
         publishLock.lock()
         _port = port
         _baseURL = baseURL
+        _downloadPublication = port == nil ? nil : UUID()
         publishLock.unlock()
     }
 
@@ -198,6 +308,7 @@ enum VortxNativeServer {
     // Engine server not linked in this target (the Lite build): every entry point is an inert no-op so call sites compile unchanged.
     static var publishedPort: Int? { nil }
     static var publishedBaseURL: String? { nil }
+    static var nativeDownloadPublication: UUID? { nil }
     static var statusDescription: String { "Native streaming is not available in this build." }
     static func startIfNeeded() {}
     static func stop() {}

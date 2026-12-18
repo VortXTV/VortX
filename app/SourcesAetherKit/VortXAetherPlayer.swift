@@ -1,4 +1,7 @@
 import AVFoundation
+#if os(iOS) || os(tvOS)
+import AVKit
+#endif
 import Combine
 import Foundation
 #if os(macOS)
@@ -45,6 +48,7 @@ public final class VortXAetherPlayer {
     public var onBufferedPosition: ((Double) -> Void)?
     public var onTracksChanged: (() -> Void)?
     public var onFirstFrame: (() -> Void)?
+    var onSeekEvent: ((UInt64, VortXAetherSeekPhase, Double, Double) -> Void)?
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     public var onSubtitleText: ((String?) -> Void)?
 
@@ -90,11 +94,125 @@ public final class VortXAetherPlayer {
         observe()
     }
 
+    #if os(iOS) || os(tvOS)
+    var onPictureInPicture: ((NSObject?) -> Void)?
+    private weak var pictureSource: AnyObject?
+    private weak var pictureItem: AVPlayerItem?
+    private weak var pictureController: AVPictureInPictureController?
+    private var pictureRefresh: Task<Void, Never>?
+
+    /// Aether already owns playback. Use its *presenting* layer or its software
+    /// content source, never another player, capture surface or audio session.
+    private var presentingSource: AnyObject? {
+        #if os(tvOS)
+        // A native layer is the only verified Apple TV presentation route.
+        // A conversion can reveal a Profile 7 bitstream behind a Profile 5 record.
+        guard engine.sourceDVProfile != 7, engine.dolbyVisionConversion != .profile7ToProfile81 else { return nil }
+        #endif
+        switch engine.videoRoute {
+        case .loopback, .remoteBypass:
+            guard let layer = engine.nativePlayerLayer, let player = engine.currentAVPlayer,
+                  layer.player === player, let item = engine.currentAVPlayerItem,
+                  player.currentItem === item, engine.softwarePiPSource == nil else { return nil }
+            return layer
+        #if os(iOS)
+        case .software:
+            guard engine.currentAVPlayer == nil, engine.currentAVPlayerItem == nil else { return nil }
+            return engine.softwarePiPSource
+        #endif
+        default: return nil
+        }
+    }
+
+    func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool {
+        guard pictureController === controller else { return false }
+        if active {
+            // AVPlayer may replace an item in-place before its current-item
+            // observation reaches the main actor. Recheck both identities.
+            guard let pictureSource, presentingSource === pictureSource,
+                  pictureItem === engine.currentAVPlayerItem,
+                  engine.hasFirstFrameReadyForDisplay || engine.pictureInPictureActive else {
+                // A failed start detaches the app's delegate immediately. Retire
+                // this binding too, even if AVKit retains its controller through
+                // a fast ready -> unready -> ready change on the same layer.
+                retirePictureInPicture()
+                schedulePictureInPicture()
+                return false
+            }
+        }
+        if engine.pictureInPictureActive != active { engine.pictureInPictureActive = active }
+        return true
+    }
+
+    #if os(tvOS)
+    func refreshPictureInPicture() {
+        // AVKit may still retain a controller whose display layer was detached
+        // when the profile picker opened. A live attachment always wins.
+        guard !isStopping, pictureController?.delegate == nil else { return }
+        retirePictureInPicture()
+        schedulePictureInPicture()
+    }
+    #endif
+
+    private func retirePictureInPicture() {
+        pictureRefresh?.cancel()
+        pictureRefresh = nil
+        pictureSource = nil
+        pictureItem = nil
+        let attached = pictureController != nil
+        pictureController = nil
+        if engine.pictureInPictureActive { engine.pictureInPictureActive = false }
+        if attached { onPictureInPicture?(nil) }
+    }
+
+    /// Combine emits in willSet. Coalesce changes before reading the final pair
+    /// of route and source, without touching the per-frame clock.
+    private func schedulePictureInPicture() {
+        guard !isStopping, pictureRefresh == nil, onPictureInPicture != nil else { return }
+        let generation = observationGeneration
+        pictureRefresh = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, observationGeneration == generation else { return }
+            pictureRefresh = nil
+            switch engine.state {
+            case .playing, .paused, .seeking: break
+            default: retirePictureInPicture(); return
+            }
+            let source = presentingSource
+            if let source, pictureSource === source, pictureController != nil,
+               pictureItem === engine.currentAVPlayerItem,
+               engine.hasFirstFrameReadyForDisplay || engine.pictureInPictureActive { return }
+            retirePictureInPicture()
+            guard !isStopping, observationGeneration == generation,
+                  let source, presentingSource === source, engine.hasFirstFrameReadyForDisplay,
+                  AVPictureInPictureController.isPictureInPictureSupported() else { return }
+            let controller: AVPictureInPictureController?
+            if let layer = source as? AVPlayerLayer {
+                controller = AVPictureInPictureController(playerLayer: layer)
+            } else {
+                #if os(iOS)
+                controller = engine.softwarePiPSource?.makePictureInPictureController()
+                #else
+                return
+                #endif
+            }
+            guard let controller else { return }
+            pictureSource = source
+            pictureItem = engine.currentAVPlayerItem
+            pictureController = controller
+            onPictureInPicture?(controller)
+        }
+    }
+    #endif
+
     // MARK: Loading and transport
 
     /// `autoplay` false holds the new session paused at mount; `play()` starts it later.
-    public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true) async throws {
+    public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
+                     audioDelaySeconds: Double = 0) async throws {
         observationGeneration &+= 1
+        #if os(iOS) || os(tvOS)
+        retirePictureInPicture()
+        #endif
         resetPositionObservation()
         cues = []; secondaryCues = []; secondarySelectionID = nil
         subtitleCanvas.present(images: [], ids: [], secondaryText: nil, videoSize: .zero, mode: sizeMode)
@@ -103,6 +221,7 @@ public final class VortXAetherPlayer {
         options.httpHeaders = headers ?? [:]
         options.autoplay = autoplay
         options.isLive = live
+        if audioDelaySeconds.isFinite { options.audioDelaySeconds = min(2, max(-2, audioDelaySeconds)) }
         _ = try await engine.load(url: url, startPosition: startPosition, options: options)
     }
 
@@ -111,6 +230,9 @@ public final class VortXAetherPlayer {
     public func stop() {
         observationGeneration &+= 1
         isStopping = true
+        #if os(iOS) || os(tvOS)
+        retirePictureInPicture()
+        #endif
         resetPositionObservation()
         defer { isStopping = false }
         engine.stop()
@@ -133,6 +255,7 @@ public final class VortXAetherPlayer {
     }
     /// Seconds; positive presents audio later than video. The engine clamps to +/-2 s.
     public func setAudioDelay(_ seconds: Double) { engine.setAudioDelay(seconds) }
+    public var requestedAudioDelaySeconds: Double { engine.audioDelaySeconds }
     /// 0...1.
     public var volume: Double {
         get { Double(engine.volume) }
@@ -246,10 +369,26 @@ public final class VortXAetherPlayer {
     // MARK: Observation
 
     private func observe() {
+        #if os(iOS) || os(tvOS)
+        engine.$videoRoute.combineLatest(engine.$softwarePiPSource, engine.$currentAVPlayer, engine.$currentAVPlayerItem)
+            .dropFirst().sink { [weak self] _ in self?.schedulePictureInPicture() }
+            .store(in: &subscriptions)
+        #if os(tvOS)
+        engine.$sourceDVProfile.combineLatest(engine.$dolbyVisionConversion)
+            .dropFirst().sink { [weak self] _ in self?.schedulePictureInPicture() }
+            .store(in: &subscriptions)
+        #endif
+        #endif
         engine.$state.removeDuplicates().sink { [weak self] state in
             guard let self else { return }
             // A same-source audio/background rebuild also has a new readiness phase.
             if case .loading = state { resetPositionObservation() }
+            #if os(iOS) || os(tvOS)
+            switch state {
+            case .playing, .paused, .seeking: schedulePictureInPicture()
+            default: retirePictureInPicture()
+            }
+            #endif
             onState?(Self.state(state))
         }.store(in: &subscriptions)
         engine.clock.$currentTime.sink { [weak self] _ in
@@ -276,6 +415,9 @@ public final class VortXAetherPlayer {
         }.store(in: &subscriptions)
         engine.$hasFirstFrameReadyForDisplay.removeDuplicates().sink { [weak self] ready in
             guard let self else { return }
+            #if os(iOS) || os(tvOS)
+            schedulePictureInPicture()
+            #endif
             if ready { onFirstFrame?() } else { positionIsSettled = false }
             scheduleTimePublication()
         }.store(in: &subscriptions)
@@ -313,30 +455,36 @@ public final class VortXAetherPlayer {
 
     private func observeSeek(_ event: SeekEvent) {
         guard !isStopping else { return }
+        let phase: VortXAetherSeekPhase
         switch event.outcome {
         case .began:
+            phase = .began
             deferredSupersessionRevision = nil
             latestSeekID = event.id
             seekNeedsLanding = true
             landedPosition = nil
         case .landed(let renderedTime):
+            phase = .landed
             // A late landing from a superseded seek cannot settle a newer target.
             guard latestSeekID == event.id, renderedTime.isFinite else { return }
             deferredSupersessionRevision = nil
             seekNeedsLanding = false
             landedPosition = renderedTime
         case .stalled:
+            phase = .stalled
             guard latestSeekID == event.id else { return }
             deferredSupersessionRevision = nil
             seekNeedsLanding = true
             landedPosition = nil
         case .superseded:
+            phase = .superseded
             guard latestSeekID == event.id else { return }
             latestSeekID = nil
             seekNeedsLanding = true
             landedPosition = nil
             deferredSupersessionRevision = event.origin == .deferred ? clockPublicationRevision : nil
         case .rejected(let reason):
+            phase = .rejected
             // AetherEngine 7.53.0 and later restore a refused forward-only deferred seek's clock from
             // nativeHost.currentTime/sourceTime AFTER superseding its ticket and
             // BEFORE this rejection. Require that exact sequence; a generic
@@ -350,6 +498,7 @@ public final class VortXAetherPlayer {
             deferredSupersessionRevision = nil
         }
         scheduleTimePublication()
+        onSeekEvent?(event.id, phase, event.target, phase == .landed ? landedPosition ?? .nan : .nan)
     }
 
     private func scheduleTimePublication() {

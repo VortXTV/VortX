@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.model.Catalog
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -23,12 +25,15 @@ import org.json.JSONObject
  * the schedule each live channel's add-on publishes in its meta (`videos`, one per programme, `released` = start;
  * the VortX IPTV converter fills it from the playlist's XMLTV). Schedules load lazily for the rows on screen.
  */
-data class LiveGuideChannel(val id: String, val type: String, val name: String, val logo: String?, val addonBase: String) {
+data class LiveGuideChannel(
+    val id: String, val type: String, val name: String, val logo: String?, val addonBase: String,
+    internal val legacyAllowed: Boolean = true,
+) {
     // The manifest can include an account credential. Never put it, or an add-on's video ID, in a reminder.
     val stationKey: String by lazy { guideDigest("${addonBase.length}:$addonBase${type.length}:$type$id") }
 }
 
-private fun guideDigest(value: String): String =
+internal fun guideDigest(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
 
 data class LiveGuideOccurrence internal constructor(val station: String, val event: String)
@@ -39,6 +44,55 @@ data class LiveGuideProgramme(
     val stationKey: String? = occurrence?.station,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
+}
+
+/** One direct channel source and its approved schedule. Never persisted or included in diagnostics. */
+class LiveProgrammeAccess internal constructor(
+    internal val channel: String,
+    private val url: String,
+    private val headers: Map<String, String>,
+    private val schedule: List<LiveGuideProgramme>,
+    private val policy: ArchiveReplayPolicy,
+) {
+    internal fun current(id: String?, location: String, requestHeaders: Map<String, String>) =
+        id == channel && location == url && requestHeaders == headers && policy.current()
+
+    private fun showing(now: Long) = LiveGuidePolicy.restartProgramme(schedule, now)
+
+    internal inner class Window(
+        val mount: ArchiveReplayPolicy.Mount,
+        val first: Long,
+        val edge: Long,
+        val now: Long,
+        val livePosition: Long,
+        val show: LiveGuideProgramme?,
+    ) {
+        private val access = this@LiveProgrammeAccess
+
+        fun approve(): Boolean = show != null && access.approve(show, mount, first, edge, now)
+
+        /** A rolling window changes the media offset even when the programme is unchanged. */
+        fun target(offered: Window, returnLive: Boolean): Long? {
+            if (offered.mount !== mount || offered.access !== access || !policy.current() ||
+                now - offered.now !in 0L..30_000L || edge < offered.edge || first < offered.first) return null
+            if (returnLive) return livePosition
+            return show?.takeIf { it === offered.show }?.let { it.startMs - first }
+        }
+    }
+
+    internal fun window(mount: ArchiveReplayPolicy.Mount, first: Long, edge: Long, now: Long,
+                        duration: Long, livePosition: Long): Window? {
+        // The playlist timestamps and duration independently truncate microseconds to milliseconds.
+        if (first <= 0L || edge <= first || now < edge || now - edge > 30_000L ||
+            duration !in (edge - first - 1)..(edge - first) || livePosition !in 0L until duration ||
+            duration - livePosition > 30_000L) return null
+        val show = showing(now)?.takeIf { it.startMs >= first && it.startMs < edge / 1000L * 1000L }
+        return Window(mount, first, edge, now, livePosition, show)
+    }
+
+    private fun approve(show: LiveGuideProgramme, mount: ArchiveReplayPolicy.Mount, first: Long, edge: Long, now: Long): Boolean =
+        showing(now) === show && policy.Selection(show.startMs, show.endMs)
+            .approveStartOver(mount, first, edge, now, clearOriginal = true)
 }
 
 data class LiveGuideWindow(val startMs: Long, val endMs: Long) {
@@ -93,6 +147,19 @@ object LiveGuidePolicy {
         }
     }
 
+    private val exactBoundary = Regex("""\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)""")
+    // Do not let Instant.toEpochMilli truncate an unsupported fractional clock into an exact boundary.
+    fun exactProgrammeTime(raw: String?) = raw != null && exactBoundary.matches(raw)
+
+    /** Neither an estimated final hour nor a second provider's boundary identifies an airing. */
+    fun restartProgramme(rows: List<LiveGuideProgramme>, now: Long): LiveGuideProgramme? {
+        val show = rows.singleOrNull { it.isOn(now) } ?: return null
+        val station = show.occurrence?.station ?: return null
+        if (show.startMs <= 0L || show.startMs % 1000L != 0L || show.endMs % 1000L != 0L ||
+            rows.singleOrNull { it.startMs == show.endMs }?.stationKey != station) return null
+        return show
+    }
+
     /** Look only at the visible station's loaded schedule, even when browsing another time window. */
     fun preview(channel: LiveGuideChannel, programmes: List<LiveGuideProgramme>, now: Long):
         Pair<LiveGuideProgramme?, LiveGuideProgramme?> {
@@ -141,29 +208,35 @@ object LiveGuidePolicy {
 
     /** `<add-on>/meta/<type>/<id>.json` beside the manifest, or null when the add-on address is not a manifest URL. */
     fun metaUrl(channel: LiveGuideChannel): String? {
-        if (!channel.addonBase.endsWith("/manifest.json")) return null
+        if (!channel.addonBase.endsWith("/manifest.json") || '?' in channel.addonBase || '#' in channel.addonBase) return null
         val base = channel.addonBase.removeSuffix("manifest.json")
         return "${base}meta/${pathSegment(channel.type)}/${pathSegment(channel.id)}.json"
     }
 
     /** Neither provider nor catalogue IDs may be guessed when a configured value contains a separator. */
-    internal fun manifest(catalog: Catalog): String? {
+    internal fun listingBase(catalog: Catalog): String? {
         val parts = catalog.id.split('|', limit = 4)
         if (parts.size != 3 || parts.any { it.isBlank() } || parts[0] == "/manifest.json" ||
-            !parts[0].endsWith("/manifest.json") || catalog.type?.let { it != parts[1] } == true) return null
+            catalog.type?.let { it != parts[1] } == true) return null
         return parts[0]
     }
 
+    // A configured manifest can identify a station without authorizing a derived guide URL.
+    internal fun manifest(catalog: Catalog): String? =
+        listingBase(catalog)?.takeIf { it.endsWith("/manifest.json") && '?' !in it && '#' !in it }
+
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
     fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
-        val seen = HashSet<String>()
-        return catalogs.flatMap { catalog ->
-            val base = manifest(catalog).orEmpty()
+        val seen = HashSet<Triple<String, String, String>>()
+        val distinct = catalogs.flatMap { catalog ->
+            val base = listingBase(catalog).orEmpty()
             catalog.items.mapNotNull { item ->
-                if (!seen.add("${item.type.id}|${item.id}")) return@mapNotNull null
+                if (!seen.add(Triple(base, item.type.id, item.id))) return@mapNotNull null
                 LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base)
             }
         }
+        val counts = distinct.groupingBy { it.type to it.id }.eachCount()
+        return distinct.map { if (counts[it.type to it.id] == 1) it else it.copy(legacyAllowed = false) }
     }
 
     /** Percent-encodes one path segment like Apple's `.urlPathAllowed` minus "/": keeps ":" and "@". */
@@ -182,6 +255,8 @@ object LiveGuidePolicy {
 class LiveGuideLoader(
     private val scope: CoroutineScope,
     private val onLoaded: (LiveGuideChannel, List<LiveGuideProgramme>) -> Unit = { _, _ -> },
+    private val current: () -> Boolean = { true },
+    private val clock: () -> Long = System::currentTimeMillis,
     private val fetch: suspend (String) -> String? = { url ->
         IPTVHttp.request("GET", url, timeoutMs = 15_000).takeIf { it.isSuccess }?.body
     },
@@ -194,23 +269,80 @@ class LiveGuideLoader(
 
     private val _schedules = MutableStateFlow<Map<String, Schedule>>(emptyMap())
     val schedules: StateFlow<Map<String, Schedule>> = _schedules.asStateFlow()
-    private val fetchedAt = HashMap<String, Long>()
+    private data class Attempt(val at: Long, val failed: Boolean)
+    private val attempts = HashMap<String, Attempt>()
+    private val pending = HashSet<String>()
     private val permits = Semaphore(MAX_CONCURRENT)
+    private var retired = false
 
-    fun request(channel: LiveGuideChannel, nowMs: Long = System.currentTimeMillis()) {
+    @Synchronized
+    fun request(channel: LiveGuideChannel, nowMs: Long = clock(), stillListed: () -> Boolean = { true }) {
+        if (!admitted() || !stillListed()) return
         val key = channel.stationKey
-        val current = _schedules.value[key]
-        if (current == Schedule.Loading) return
-        val at = synchronized(fetchedAt) { fetchedAt[key] }
-        if (current != null && at != null && nowMs - at in 0L until FRESH_FOR_MS) return
-        _schedules.update { it + (key to Schedule.Loading) }
-        scope.launch {
-            val schedule = permits.withPermit { load(channel) }
-            currentCoroutineContext().ensureActive()
-            synchronized(fetchedAt) { fetchedAt[key] = System.currentTimeMillis() }
-            if (schedule is Schedule.Loaded) onLoaded(channel, schedule.programmes)
-            _schedules.update { it + (key to schedule) }
+        val previous = attempts[key]
+        if (previous != null) {
+            val interval = if (previous.failed) RETRY_AFTER_MS else FRESH_FOR_MS
+            if (nowMs - previous.at in 0L until interval) {
+                if (previous.failed) {
+                    val retained = unexpired(key, nowMs) ?: Schedule.Unavailable
+                    if (_schedules.value[key] != retained) _schedules.update { it + (key to retained) }
+                    return
+                }
+                val rows = (_schedules.value[key] as? Schedule.Loaded)?.programmes
+                if (rows?.lastOrNull()?.endMs?.let { it > nowMs } == true) return
+            }
         }
+        if (!pending.add(key)) return
+        val retained = if (previous != null && nowMs >= previous.at) unexpired(key, nowMs) else null
+        _schedules.update { it + (key to (retained ?: Schedule.Loading)) }
+        scope.launch {
+            val schedule = permits.withPermit {
+                if (!admitted(key, stillListed)) return@launch
+                load(channel)
+            }
+            currentCoroutineContext().ensureActive()
+            publish(channel, schedule, stillListed)
+        }.invokeOnCompletion {
+            synchronized(this@LiveGuideLoader) { pending.remove(key) }
+        }
+    }
+
+    @Synchronized
+    private fun admitted(): Boolean {
+        if (!retired && scope.isActive && current()) return true
+        retired = true
+        attempts.clear()
+        _schedules.value = emptyMap()
+        return false
+    }
+
+    // Each request captures its originating board. A replacement with equal channel
+    // values can continue using the loader, but cannot adopt the previous response.
+    @Synchronized
+    private fun admitted(key: String, stillListed: () -> Boolean): Boolean {
+        if (!admitted()) return false
+        if (stillListed()) return true
+        attempts.remove(key)
+        _schedules.update { it - key }
+        return false
+    }
+
+    private fun unexpired(key: String, now: Long) =
+        (_schedules.value[key] as? Schedule.Loaded)?.programmes?.filter { it.endMs > now }
+            ?.takeIf { it.isNotEmpty() }?.let { Schedule.Loaded(it) }
+
+    @Synchronized
+    private fun publish(channel: LiveGuideChannel, schedule: Schedule, stillListed: () -> Boolean) {
+        val key = channel.stationKey
+        if (!admitted(key, stillListed)) return
+        val finished = clock()
+        val fresh = (schedule as? Schedule.Loaded)?.takeIf { it.programmes.any { row -> row.endMs > finished } }
+        // Only a fresh schedule can move a reminder. Retained rows are for display.
+        if (fresh != null) onLoaded(channel, fresh.programmes)
+        if (!admitted(key, stillListed)) return
+        attempts[key] = Attempt(finished, failed = fresh == null)
+        val visible = fresh ?: unexpired(key, finished) ?: Schedule.Unavailable
+        _schedules.update { it + (key to visible) }
     }
 
     private suspend fun load(channel: LiveGuideChannel): Schedule {
@@ -234,5 +366,6 @@ class LiveGuideLoader(
     private companion object {
         const val MAX_CONCURRENT = 4
         const val FRESH_FOR_MS = 15 * 60_000L
+        const val RETRY_AFTER_MS = 30_000L
     }
 }

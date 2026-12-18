@@ -310,6 +310,7 @@ struct RootView: View {
                             NavigationStack {
                                 DetailView(type: target.type, id: target.id,
                                            initialResumeSeconds: target.startSeconds.map(Double.init),
+                                           initialResumeFromLink: true,
                                            linkEpisode: target.episode,
                                            shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
                             }
@@ -387,6 +388,7 @@ struct RootView: View {
         }
         .fullScreenCover(isPresented: pickerPresented) {
             ProfilePickerView(authentication: profileAuthentication, pickerPresentation: profiles.pickerPresentation())
+                .onAppear { DiagnosticsLog.log("profile", "TV picker appeared") }
         }
         .modifier(WatchPartyLifetime())
         .modifier(ProfilePickerRecoveryOffer(profiles: profiles, canPresent: presenter.request == nil && presentedShellCover == nil))
@@ -1053,13 +1055,14 @@ struct RootTabView: View {
     private func applyTabBarAccent() {
         let tier = tabBarTier
         let item = UITabBarItemAppearance()
-        let normalInk = tier == .liquid ? UIColor.white : UIColor(Theme.Palette.textSecondary)
+        let normalInk = UIColor.white
         item.normal.titleTextAttributes = [.foregroundColor: normalInk]
         item.normal.iconColor = normalInk
-        item.selected.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
-        item.selected.iconColor = UIColor(Theme.Palette.onAccent)
-        item.focused.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
-        item.focused.iconColor = UIColor(Theme.Palette.onAccent)
+        let selectedInk = UIColor(Theme.Palette.onAccent)
+        item.selected.titleTextAttributes = [.foregroundColor: selectedInk]
+        item.selected.iconColor = selectedInk
+        item.focused.titleTextAttributes = [.foregroundColor: selectedInk]
+        item.focused.iconColor = selectedInk
         let appearance = UITabBarAppearance()
         // tvOS 26 draws glass underneath UITabBarAppearance. Even the default UIKit
         // background adds a second dark material over the floating tab bar.
@@ -1068,17 +1071,15 @@ struct RootTabView: View {
             appearance.backgroundColor = nil
             appearance.backgroundEffect = nil
             appearance.backgroundImage = nil
-        case .frost:
-            appearance.configureWithDefaultBackground()
-            appearance.backgroundEffect = UIBlurEffect(style: .dark)
-        case .tint:
+        case .frost, .tint:
             appearance.configureWithTransparentBackground()
-            appearance.backgroundColor = UIColor(VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim))
+            appearance.backgroundColor = UIColor(Theme.Palette.accent.opacity(VortXGlass.navigationTint))
         case .solid:
             appearance.configureWithOpaqueBackground()
             appearance.backgroundColor = UIColor(Theme.Palette.surface1)
         }
-        appearance.selectionIndicatorTintColor = UIColor(Theme.Palette.accent)
+        let active = UIColor(Theme.Palette.accent)
+        appearance.selectionIndicatorTintColor = tier == .solid ? active : UIColor(VortXGlass.selectedFace(Theme.Palette.accent))
         appearance.inlineLayoutAppearance = item
         appearance.stackedLayoutAppearance = item
         appearance.compactInlineLayoutAppearance = item

@@ -36,13 +36,23 @@
   color: var(--muted);
   transition: transform var(--dur-state) var(--ease-spring), opacity var(--dur-state) var(--ease);
 }
+.live-fav, .live-remind, .live-number, .live-banner {
+  text-shadow: var(--glass-ink);
+}
+.live-fav .ico, .live-remind .ico, .live-banner .ico {
+  filter: var(--glass-glyph);
+}
+.live-number {
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
 .live-fav {
   position: absolute;
   top: 6px;
   right: 6px;
   width: 32px;
   height: 32px;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--glass-fill);
   opacity: 0;
 }
 .live-card:hover .live-fav,
@@ -56,8 +66,12 @@
 .live-fav.on,
 .live-fav-mini.on,
 .live-remind.on {
-  color: var(--accent-bright);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  text-shadow: none;
+  box-shadow: var(--glass-rim), var(--glass-lift);
 }
+.live-banner .btn-primary .ico, .live-fav.on .ico, .live-fav-mini.on .ico, .live-remind.on .ico { filter: none; }
 .live-fav:active,
 .live-fav-mini:active,
 .live-remind:active {
@@ -152,7 +166,7 @@
   width: 28px;
   height: 28px;
   flex: 0 0 auto;
-  background: transparent;
+  background: var(--glass-fill);
 }
 .live-track {
   position: relative;
@@ -177,7 +191,7 @@
   gap: 2px;
   padding: 6px 10px;
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: var(--glass-fill);
   color: var(--text);
   text-decoration: none;
   transition: background var(--dur-state) var(--ease);
@@ -188,10 +202,9 @@
 }
 .live-cell a:hover,
 .live-cell-wide:hover {
-  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--accent-bright);
 }
 .live-cell.on-air a {
-  background: var(--surface-2);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 .live-cell-title,
@@ -221,7 +234,7 @@
   right: 6px;
   width: 26px;
   height: 26px;
-  background: var(--surface-3);
+  background: var(--glass-fill);
   opacity: 0;
 }
 .live-cell:hover .live-remind,
@@ -259,7 +272,7 @@
   gap: 2px;
   padding: var(--space-sm) var(--space-md);
   border-radius: var(--radius-card);
-  background: var(--surface);
+  background: var(--glass-fill);
   box-shadow: var(--elev-focus);
   pointer-events: none;
 }
@@ -286,7 +299,7 @@
   gap: var(--space-sm);
   padding: var(--space-sm) var(--space-md);
   border-radius: var(--radius-card);
-  background: var(--surface);
+  background: var(--glass-fill);
   box-shadow: var(--elev-rest), inset 3px 0 0 var(--accent);
 }
 .live-banner-icon {

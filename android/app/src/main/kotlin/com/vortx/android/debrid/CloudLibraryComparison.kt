@@ -128,3 +128,17 @@ internal fun libraryMatchesOnly(groups: List<StreamGroup>, matches: List<StreamS
     exact.addAll(matches)
     return groups.map { group -> group.copy(streams = group.streams.filter { it in exact }) }
 }
+
+/** Display-only. Rows with the same torrent or visible id can still refer to different files. */
+internal class LibrarySourceOrder(matches: List<StreamSource>) {
+    private val exact = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<StreamSource, Boolean>())
+        .apply { addAll(matches) }
+
+    fun promoted(rows: List<StreamSource>): List<StreamSource> {
+        if (exact.isEmpty()) return rows
+        val firstOther = rows.indexOfFirst { it !in exact }
+        if (firstOther < 0 || rows.indexOfLast { it in exact } <= firstOther) return rows
+        val (verified, others) = rows.partition { it in exact }
+        return verified + others
+    }
+}

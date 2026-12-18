@@ -14,16 +14,41 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.profile.ProfileStore
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.VortXTheme
-import com.vortx.android.ui.theme.vortxGlassRow
+import com.vortx.android.ui.theme.vortxGlass
+
+// One observer per list. Resume re-reads the monotonic sample age even if a delayed
+// expiry task did not run while the device was asleep. No search is issued here.
+@Composable
+internal fun rememberSourceCountRevision(cacheRevision: Long): Any {
+    val profiles = ProfileStore.sharedOrNull()
+    val selection = profiles?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    val viewer = profiles?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
+    var revision by remember(cacheRevision, selection, viewer) { mutableStateOf(Any()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { revision = Any() }
+    return revision
+}
 
 /// One ranked source (DESIGN-SYSTEM.md §3 "Source row"): a surface-card row, leading play/download
 /// icon, then the badge line in a fixed order: Pinned, the edged [quality] pill (none when the quality is
@@ -70,9 +95,10 @@ fun SourceRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .vortxGlassRow()
+            .vortxGlass(VortXShapes.card, fill = colors.artworkFill(VortXGlass.sourceFillAlpha),
+                highlight = 0.28f, shadow = VortXGlass.Shadow.card)
             .semantics {
-                contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)
+                contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)
                 stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) + route?.let { ", " + it }.orEmpty()
             }
             .then(
@@ -88,7 +114,7 @@ fun SourceRow(
         Icon(
             imageVector = if (isTorrent) VortXIcons.arrowDownCircle else VortXIcons.playCircle,
             contentDescription = null,
-            tint = if (enabled) colors.accent else colors.textTertiary,
+            tint = if (enabled) colors.textPrimary else colors.artworkDetail,
         )
         Column(
             modifier = Modifier.weight(1f),
@@ -117,7 +143,7 @@ fun SourceRow(
                 if (art == null) {
                     Text(
                         text = facts.joinToString(" · "),
-                        style = VortXTheme.type.label.copy(color = colors.textTertiary),
+                        style = VortXTheme.type.label.copy(color = if (enabled) colors.textPrimary else colors.artworkDetail),
                     )
                 } else {
                     FlowRow(
@@ -131,7 +157,8 @@ fun SourceRow(
             if (!compact) {
                 Text(
                     text = sourceAuthoredText(title, description),
-                    style = VortXTheme.type.cardTitle.copy(color = if (enabled) colors.textPrimary else colors.textTertiary),
+                    modifier = Modifier.clearAndSetSemantics {},
+                    style = VortXTheme.type.cardTitle.copy(color = if (enabled) colors.textPrimary else colors.artworkDetail),
                 )
             }
         }

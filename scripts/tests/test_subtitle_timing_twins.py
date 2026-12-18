@@ -53,7 +53,7 @@ REQUIRED_CALLS = {
 HANDLER = "private func subtitleTimingPort("
 # The remote moves the line picker's focus and types its search into the picker, so the line in focus is kept;
 # touch and pointer pick a line directly and keep their search in the view.
-TV_REMOTE_ONLY = {"moveLineFocus", "searchLines"}
+TV_REMOTE_ONLY = {"moveLineFocus", "searchLines", "focusComparison"}
 # Own-file notices (design S6): tvOS has no file picker, so only iPhone, iPad and Mac show them.
 IOS_ONLY = {"viewerFileNotice"}
 IOS_LIST = ('            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings")',
@@ -175,9 +175,13 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             # The old subtitle Reset row stepped back by the whole delay; the audio delay keeps its own Reset row.
             self.assertFalse_in("adjustSubDelay(-", text, f"{name}: the old subtitle Reset row")
             self.assertTrue_in("SubtitleTimingContract.H_TIMING.text", text, f"{name}: the subtitle header reads Timing")
-        # The audio delay keeps its own Sync header on both surfaces.
-        self.assertTrue_in('Row(label: String(localized: "Sync"), isHeader: true)', self.ios)
-        self.assertTrue_in('OptionRow(label: String(localized: "Sync"), isHeader: true)', self.tv)
+        # Each player uses the audio control's title. A setter-only engine can report only the request.
+        for surface, row in ((self.ios, "Row"), (self.tv, "OptionRow")):
+            control = declaration(surface, "if let edit = PlayerAudioDelayControl(")
+            self.assertTrue_in(f"append({row}(label: edit.title, isHeader: true))", control)
+        title = declaration(read(ROOT / "app/Sources/Player/PlayerAudioDelayControl.swift"), "var title: String {")
+        self.assertTrue_in('if original is AetherEngineController { return String(localized: "Requested audio delay") }', title)
+        self.assertTrue_in('return String(localized: "Sync")', title)
 
     def test_tv_renderer_draws_status_rows_without_capitals_or_focus(self):
         row = declaration(self.tv, "private struct OptionRow: Identifiable {")
@@ -225,9 +229,18 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):
             self.assertEqual(text.count("SubtitleLinePickerView("), 1, f"{name}: hosts the line picker once")
             self.assertEqual(text.count("SubtitleEarTimingBar("), 1, f"{name}: hosts the ear bar once")
-            for call in ["openLineTool(", "openEarTool(", "pickLine(", "earPress(", "earAnswer(", "closeTool(",
+            for call in ["openLineTool(", "openEarTool(", "compareLine(", "finishComparison(",
+                         "earPress(", "earAnswer(", "closeTool(",
                          "playbackPaused(", "playbackResumed(", "playbackSeeked(", "revealLines("]:
                 self.assertTrue_in(f"subtitleTiming.{call}", text, f"{name}: {call}")
+            self.assertFalse_in("subtitleTiming.pickLine(", text, f"{name}: a line cannot bypass the comparison")
+            self.assertTrue_in("subtitleTiming.compareLine($0, from: picker.presentation)", text)
+            self.assertTrue_in("onResolve: finishTimingComparison", text)
+            finish = declaration(text, "    private func finishTimingComparison(")
+            self.assertTrue_in("apply && acceptsPlayerCommand(withPanel: true)", finish)
+            self.assertTrue_in("playbackMutationTarget.stillOwnsCurrentContext(core: core)", finish)
+            self.assertTrue_in("!leftPlayback" if text == self.tv else "!castOwnsPlayback", finish)
+            self.assertTrue_in("subtitleTiming.finishComparison(id, apply: allowed)", finish)
         self.assertTrue_in("openEarTool(form: .remote)", self.tv, "Apple TV opens the remote form")
         self.assertFalse_in("openEarTool(form: .touch)", self.tv)
         self.assertTrue_in("openEarTool(form: .touch)", self.ios, "iPhone, iPad and Mac open the touch form")
@@ -449,6 +462,16 @@ class QuietCandidateCheckTest(unittest.TestCase):
 
     def lacks(self, needle, text, message=None):
         self.assertFalse(needle in text, message or f"present: {needle}")
+
+    def test_restoring_forced_files_keeps_the_existing_listing_and_does_not_check_other_files(self):
+        for path in (IOS, TV):
+            pick = declaration(read(path), "private func selectAddonSubtitle(")
+            self.has("let restoringForced = automatic && AutomaticCaptionChoice.isForced(", pick)
+            self.has("if restoringForced || sub.streamSession != nil { subtitlePoolRequests.invalidateSelection() }", pick)
+            self.has("guard !restoringForced, sub.streamSession == nil else { return [] }", pick)
+            refresh = declaration(pick, "if !restoringForced && sub.streamSession == nil {")
+            self.has("self.fetchPooledSubtitles()", refresh)
+            self.lacks("fetchPooledSubtitles()", without(pick, refresh))
 
     def test_both_players_wire_the_check_the_same_way(self):
         for name, text in (("PlayerScreen.swift", read(IOS)), ("TVPlayerView.swift", read(TV))):

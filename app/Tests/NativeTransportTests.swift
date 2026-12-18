@@ -1,7 +1,7 @@
 import Foundation
 
 private final class TransportFixture: URLProtocol, @unchecked Sendable {
-    enum Scenario: Sendable { case native, oldServer, unsupported }
+    enum Scenario: Sendable, Equatable { case native, oldServer, unsupported, readerFlag(String, String?) }
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         var scenario: Scenario = .native
@@ -20,7 +20,10 @@ private final class TransportFixture: URLProtocol, @unchecked Sendable {
         let body: String
         if request.url!.path == "/nzb/capabilities" {
             status = scenario == .oldServer ? 404 : 200
-            body = #"{"version":1,"raw":true,"multipartYenc":true,"checksumsRequired":true,"archives":["rar4-store","rar5-store","7z-copy"],"operationCancellation":true,"operationIdFormat":"uuid","selection":{"fileIdx":true,"fileMustInclude":true,"episode":true,"fileIdxOrder":"nzb-media-or-archive-entry-order","regexSyntax":"bare-or-js-ims"}}"#
+            let valid = #"{"version":1,"raw":true,"multipartYenc":true,"checksumsRequired":true,"archives":["rar4-store","rar5-store","7z-copy"],"operationCancellation":true,"operationIdFormat":"uuid","selection":{"fileIdx":true,"fileMustInclude":true,"episode":true,"fileIdxOrder":"nzb-media-or-archive-entry-order","regexSyntax":"bare-or-js-ims"}}"#
+            if case let .readerFlag(key, value) = scenario {
+                body = valid.replacingOccurrences(of: "\"\(key)\":true,", with: value.map { "\"\(key)\":\($0)," } ?? "")
+            } else { body = valid }
         } else if request.url!.path.hasSuffix("/cancel") {
             status = 204
             body = ""
@@ -94,6 +97,16 @@ private final class TransportFixture: URLProtocol, @unchecked Sendable {
                      "Every native create must return its live operation lease")
         // Retain the result through request assertions, then explicitly retire its operation.
         created.lease?.close()
+
+        for key in ["checksumsRequired", "multipartYenc"] {
+            for value in [nil, "false", "1", #""true""#] as [String?] {
+                TransportFixture.reset(.readerFlag(key, value))
+                do { _ = try await create(); preconditionFailure("Accepted invalid \(key)") }
+                catch UsenetNodeClient.ClientError.nativeUnavailable {}
+                precondition(TransportFixture.requests.map(\.httpMethod) == ["GET"])
+                precondition(TransportFixture.requests.map { $0.url!.path } == ["/nzb/capabilities"])
+            }
+        }
 
         TransportFixture.reset(.oldServer)
         do { _ = try await create(); preconditionFailure("Old native server received credentials") }

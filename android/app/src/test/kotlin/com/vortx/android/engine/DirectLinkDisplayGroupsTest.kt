@@ -121,16 +121,19 @@ class DirectLinkDisplayGroupsTest {
         val accepted = play.indexOf("if (!canPublishPlaybackResolve(resolveLease)) {")
         val staleLeaseClosed = play.indexOf("result.getOrNull()?.playbackLease?.close()")
         val published = play.indexOf("publishPlaybackResolve(resolveLease, nextPlayback, chosen)")
-        val readyGate = play.indexOf("if (nextPlayback is Playback.Ready && stickyWrite != null)")
-        val persisted = play.indexOf(
-            "sourceSticky.record(stickyWrite, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))",
-        )
+        val readyGate = play.indexOf("if (nextPlayback is Playback.Ready)", published)
+        val staged = play.indexOf("stageSourcePresentation(chosen, nextPlayback.playable, stickyWrite, explicit = manualPick,")
+        val confirming = source.substringAfter("fun confirmPresentedSource(").substringBefore("fun recordBingeDimensions(")
+        val acceptedMount = confirming.indexOf("if (!presentation.confirms(video, progressOwner)) return")
+        val persisted = confirming.indexOf("sourceSticky.record(")
 
         assertTrue(accepted >= 0)
         assertTrue(staleLeaseClosed > accepted)
         assertTrue(published > accepted)
         assertTrue(readyGate > published)
-        assertTrue(persisted > readyGate)
+        assertTrue(staged > readyGate)
+        assertTrue(!play.contains("sourceSticky.record("))
+        assertTrue(acceptedMount >= 0 && persisted > acceptedMount)
     }
 
     @Test
@@ -215,7 +218,10 @@ class DirectLinkDisplayGroupsTest {
         assertCallbackAbandonsBeforeRoute(phone, "// Hardware/gesture back pops the player overlay", "BackHandler {", "DisposableEffect(historyIdentity, advanceVm)", "advanceVm?.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "PlayerScreen(\n                    playable = playable,", "onBack = {", "onError = {", "advanceVm?.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "PlayerScreen(\n                    playable = playable,", "onError = {", "// Natural end of the stream", "advanceVm?.abandonPlaybackRoute()")
-        assertCallbackAbandonsBeforeRoute(phone, "UpNextOverlay(\n                        episode = nextEp,", "onCancel = {", "},\n                    )", "advanceVm.abandonPlaybackRoute()")
+        assertCallbackAbandonsBeforeRoute(phone, "UpNextOverlay(\n                        episode = nextEp,", "onCancel = cancel@{", "},\n                    )", "advanceVm.abandonPlaybackRoute()")
+        val cancelNext = bracedBlock(phone, phone.indexOf("onCancel = cancel@{", phone.indexOf("episode = nextEp,")))
+        assertTrue("A stale cancel must leave the active episode alone", cancelNext.content.trimStart()
+            .startsWith("if (upNext !== nextEp || !ownsReplacement()) return@cancel"))
         assertCallbackAbandonsBeforeRoute(phone, "ManualSourcePickOverlay(\n                            sources = advanceVm.manualSourceOptions(),", "onClose = {", "},\n                        )", "advanceVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "// System Back closes the detail overlay", "BackHandler {", "DetailScreen(", "detailVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "DetailScreen(\n                    viewModel = detailVm,", "onBack = {", "// DetailScreen supplies", "detailVm.abandonPlaybackRoute()")

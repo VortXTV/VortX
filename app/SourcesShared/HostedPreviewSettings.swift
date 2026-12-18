@@ -67,6 +67,7 @@ struct HostedPreviewSettings: View {
                 if let viewer, viewer.profileID == profiles.activeID, viewer == HostedPreviewConsent.Viewer.current() {
                     Text("When you scrub or hover over the seek bar, this server can see your IP address, the IMDb ID and any season and episode numbers. It receives no account details or video links. Community previews have a separate setting.")
                     Text("Use a server you trust. Permission ends when you switch profiles, sign out or quit the app. On expensive networks and in Low Data Mode, the player uses its usual previews.")
+                    Text("Older indexes need the VORTX-EDITION-V1 note below. If the stream has no matching file information, VortX uses its usual previews.")
                     if let grant = consent.grant, grant.viewer == viewer {
                         Text(verbatim: grant.origin.absoluteString).privacySensitive()
                         Button("Turn off for this session") { consent.stop(grant) }
@@ -91,15 +92,26 @@ struct HostedPreviewSettings: View {
                         #if os(tvOS)
                         .focusable()
                         #endif
-                    Text("Serve WebVTT and JPEG files at these paths, replacing the example ID and numbers with your own.")
+                    Text("Serve WebVTT and JPEG files at these paths, replacing the example ID and numbers with your own. If older apps also need previews, keep their plain indexes on a separate domain or port.")
                     Text(verbatim: "/movie/tt1234567.vtt\n/movie/tt1234567.jpg\n/series/tt1234567/1/2.vtt\n/series/tt1234567/1/2.jpg")
                         .font(.body.monospaced())
                     Text("Serve text/vtt and image/jpeg without login, redirects or compression. Keep the index within 256 KiB and the JPEG within 3 MiB, 8,192 pixels per side and 23 million pixels in total.")
-                    Text("Use consecutive cues from zero to the video duration, with two to 400 equal tiles up to 640 × 360 in row order. Each cue names the matching JPEG. A matching duration does not guarantee the same cut.")
+                    Text("VortX compares the first note after WEBVTT with the file information supplied by the stream and checks the JPEG bytes. These checks run on your device. File hashes stay here.")
+                    Text("Replace EDITION and JPEG below with lowercase SHA-256 digests. For JPEG, hash the exact image bytes. For EDITION, hash one of these UTF-8 strings with lowercase hashes, decimal numbers without leading zeros and no trailing newline.")
+                    Text(verbatim: "video:<16-hex OpenSubtitles hash>:<size in bytes>\ntorrent:<40-hex info hash>:<zero-based file index>")
+                        .font(.body.monospaced())
                         #if os(tvOS)
                         .focusable()
                         #endif
-                    Text(verbatim: "WEBVTT\n\n00:00:00.000 --> 00:00:10.000\n2.jpg#xywh=0,0,160,90\n\n00:00:10.000 --> 00:00:20.000\n2.jpg#xywh=160,0,160,90")
+                    Text("Use the video format for direct files or the torrent format for an explicitly selected file in a torrent. Unidentified files and provider-selected links use the usual previews.")
+                        #if os(tvOS)
+                        .focusable()
+                        #endif
+                    Text("Use consecutive cues from zero to the video duration, with two to 400 equal tiles up to 640 × 360 in row order. Each cue names the matching JPEG.")
+                        #if os(tvOS)
+                        .focusable()
+                        #endif
+                    Text(verbatim: "WEBVTT\n\nNOTE VORTX-EDITION-V1 EDITION JPEG\n\n00:00:00.000 --> 00:00:10.000\n2.jpg#xywh=0,0,160,90\n\n00:00:10.000 --> 00:00:20.000\n2.jpg#xywh=160,0,160,90")
                         .font(.body.monospaced())
                         #if os(tvOS)
                         .focusable()

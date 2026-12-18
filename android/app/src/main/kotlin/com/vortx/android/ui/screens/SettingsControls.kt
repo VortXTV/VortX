@@ -235,7 +235,7 @@ private fun StepperButton(symbol: String, enabled: Boolean, onClick: () -> Unit,
             // VortXShapes.pill, not RoundedCornerShape(percent = 50): Radius.kt documents the 999.dp pill
             // precisely so a capsule stays a capsule at any height.
             .clip(VortXShapes.pill)
-            .background(colors.surface3)
+            .background(colors.control)
             .clickable(enabled = enabled, onClick = onClick, onClickLabel = description)
             .padding(horizontal = VortXTheme.spacing.sm, vertical = 2.dp),
         contentAlignment = Alignment.Center,

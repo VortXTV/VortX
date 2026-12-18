@@ -32,7 +32,10 @@ import androidx.tv.material3.Surface
 import com.vortx.android.ui.screens.VortXAccountContent
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.viewmodel.VortXAccountViewModel
 
 /// The 10-foot Backup and Restore surface, the Android TV analogue of Apple
@@ -105,20 +108,23 @@ internal fun TvBackupRestoreScreen(
 @Composable
 internal fun TvBackupBackButton(onClick: () -> Unit, focusRequester: FocusRequester? = null) {
     val colors = VortXTheme.colors
+    val fill = colors.glassFill(VortXGlass.navigationFillAlpha)
     Surface(
         onClick = onClick,
-        modifier = Modifier
+        modifier = Modifier.vortxControlLift(VortXShapes.control)
             .width(180.dp)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface2,
+            containerColor = fill,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
             focusedBorder = Border(
                 border = BorderStroke(2.dp, colors.accentBright),
                 shape = VortXShapes.control,

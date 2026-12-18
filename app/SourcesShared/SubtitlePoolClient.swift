@@ -244,11 +244,16 @@ enum SubtitlePoolClient {
             return true
         }
 
+        /// Retire a prior selection without forgetting this episode's in-flight or completed listing.
+        mutating func invalidateSelection() {
+            downloadOwner = nil
+            externalOwner = nil
+        }
+
         mutating func invalidate() {
             activeFetch = nil
             completedFetchScope = nil
-            downloadOwner = nil
-            externalOwner = nil
+            invalidateSelection()
         }
     }
 

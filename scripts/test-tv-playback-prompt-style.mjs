@@ -27,11 +27,9 @@ test('shared renderer retains the current theme, glass, typography and reduced-m
   assert.equal(method('playbackPromptButton'), [
     'HStack(spacing: 8) { if let img = systemImage { Image(systemName: img) } Text(title).lineLimit(1) }',
     '.font(.headline.weight(.semibold))',
-    '.foregroundStyle(highlighted ? Theme.Palette.onAccent : Theme.Palette.textPrimary)',
+    '.foregroundStyle(highlighted ? Theme.Palette.onAccent : .white)',
     '.padding(.horizontal, horizontalPadding).padding(.vertical, verticalPadding)',
-    '.background { if highlighted { Capsule().fill(Theme.Palette.accent) } }',
-    '.vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .flat)',
-    '.overlay(Capsule().stroke(Theme.Palette.canvas, lineWidth: highlighted ? 3 : 0))',
+    '.vortxGlassControl(in: Capsule(), active: highlighted, idleTint: 0.42)',
     '.scaleEffect(accessibilityReduceMotion ? 1.0 : (highlighted ? 1.06 : 1.0))',
     '.fixedSize(horizontal: true, vertical: false)',
   ].join(' '));

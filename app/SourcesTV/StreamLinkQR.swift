@@ -28,7 +28,6 @@ struct StreamLinkQRView: View {
 
     private var qrContent: some View {
         ZStack {
-            Theme.Palette.canvas.opacity(0.94).ignoresSafeArea()
             VStack(spacing: Theme.Space.lg) {
                 Text(title)
                     .font(Theme.Typography.sectionTitle)
@@ -62,6 +61,8 @@ struct StreamLinkQRView: View {
             }
             .padding(Theme.Space.screenEdge)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .vortxGlassPanel(in: Rectangle())
         .transition(.opacity)
     }
 

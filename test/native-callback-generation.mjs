@@ -34,6 +34,11 @@ const receiver = section('@MainActor private final class NativeCallbackReceiver 
 const receiverGuard = receiver.match(/guard let core, event\.producer === origin\.producer,\s+event\.sourceID == origin\.producer\.sourceID,\s+core\.nativeCallbackSourceIsCurrent\(origin\) else \{ return \}/)?.[0];
 assert(receiverGuard, 'actual typed receiver repeats producer/source/current-source admission');
 assert(receiver.indexOf(receiverGuard) < receiver.indexOf('switch event.kind'), 'all receiver kinds share the original guard');
+const notice = section('            case .progressSaveNoticeChanged:', '            case .hostCarrierChanged(let receipt):')
+  .slice('            case .progressSaveNoticeChanged:'.length).trim();
+const epochCheck = section('    private func publicationEpochMatches(_ token: PublicationToken) -> Bool {',
+  '    private func playerActiveSnapshot() -> Bool');
+assert.match(notice, /core\.objectWillChange\.send\(\)$/);
 for (const kind of ['mutationAccepted', 'progressAccepted', 'changed']) {
   assert(receiver.includes('case .' + kind + ':'), 'actual receiver retains ' + kind + ' route');
 }
@@ -132,6 +137,25 @@ ${lifetime}
 
     ${sourcePredicate}
 
+    // During an uncertain checkpoint the normal publication route is blocked.
+    private let publicationEpochState = OSAllocatedUnfairLock(initialState: UInt64(1))
+    ${epochCheck}
+    private func nativeCallbackOriginIsCurrent(_ origin: NativeCallbackOrigin) -> Bool { false }
+    private var count = 0
+    private var objectWillChange: Bridge { self }
+    private func send() { count += 1 }
+    private func deliverNotice(_ core: Bridge?, _ event: Event, _ origin: NativeCallbackOrigin) {
+        ${receiverGuard}
+        ${notice}
+    }
+    func notices(_ event: Event, producer: VortxNativeCoreFacade, installation: UUID,
+                 credential: CredentialScopeRegistry.Capture, epoch: UInt64) -> Bool {
+        let before = count
+        deliverNotice(self, event, .init(producer: producer, installation: installation,
+            credential: credential, publication: .init(epoch: epoch), playerWasActive: false))
+        return count == before + 1
+    }
+
     func install(facade: VortxNativeCoreFacade,
                  credential: CredentialScopeRegistry.Capture) -> UUID {
         ${install}
@@ -206,6 +230,11 @@ struct Event: Sendable {
                 name + " intake")
             check(bridge.sourceIsCurrent(producer: actualProducer, installation: actualToken,
                 credential: actualCredential) == expectedSource, name + " source")
+            let current = event(actualProducer, sourceID: sourceID)
+            check(bridge.notices(current, producer: actualProducer, installation: actualToken,
+                credential: actualCredential, epoch: 1) == (expectedIntake && expectedSource), name + " notice")
+            check(!bridge.notices(current, producer: actualProducer, installation: actualToken,
+                credential: actualCredential, epoch: 0), name + " retired notice epoch")
         }
 
         accepted(true, "initial producer publication")
@@ -281,7 +310,7 @@ struct Event: Sendable {
 `;
 const input = join(work, 'CallbackAdmission.swift'), output = join(work, 'callback-admission');
 writeFileSync(input, swift);
-writeFileSync(join(work, 'production-callback-contract.txt'), [lifetime, origin, sourcePredicate, originPredicate, receiverGuard, callback, intake,
+writeFileSync(join(work, 'production-callback-contract.txt'), [lifetime, origin, sourcePredicate, originPredicate, receiverGuard, notice, epochCheck, callback, intake,
   install, installPublication, profileSwitch, deletion, revokeState].join('\n\n'));
 const target = process.arch === 'arm64' ? 'arm64-apple-macosx14.0' : 'x86_64-apple-macosx14.0';
 const sdk = execFileSync('xcrun', ['--sdk', 'macosx', '--show-sdk-path'], { encoding: 'utf8' }).trim();

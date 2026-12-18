@@ -38,9 +38,9 @@ if (!seekSurface.includes('#if os(iOS) || os(macOS)') || !seekSurface.includes('
   throw new Error('Production macOS seek surface no longer routes through the styled slider');
 }
 for (const contract of [
-  '.accessibilityLabel("Playback position")',
+  '.accessibilityLabel(PlayerTimeChrome.control("Playback position"))',
   '.accessibilityAdjustableAction',
-  '.accessibilityHint("Swipe up or down to seek ten seconds")',
+  '.accessibilityHint(PlayerTimeChrome.control("Swipe up or down to seek ten seconds"))',
   '.gesture(DragGesture(minimumDistance: 0)',
 ]) {
   if (!seekLeaves.includes(contract)) throw new Error('Missing production seek interaction/accessibility contract: ' + contract);

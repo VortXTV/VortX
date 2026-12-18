@@ -1,7 +1,6 @@
 package com.vortx.android.downloads
 
 import com.vortx.android.mediaserver.MediaServerConfig
-import com.vortx.android.mediaserver.MediaServerKind
 import com.vortx.android.mediaserver.MediaServerOriginal
 import com.vortx.android.mediaserver.MediaServerRepository
 import com.vortx.android.model.DownloadRecord
@@ -11,6 +10,7 @@ import com.vortx.android.model.ServerOriginalReference
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.usenet.RecoveryFiles
 import java.security.MessageDigest
 import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -54,7 +54,7 @@ internal object ServerDownloads {
     /** A recovered copy uses only the viewer and opaque edition fields of the local index.
      * It can never be used as a server grant, a playback locator or a resumable job. */
     fun recovered(row: DownloadRecord) = row.remoteURL == RECOVERED && row.serverOriginal != null &&
-        row.state == DownloadState.COMPLETED && row.bytesDone == row.bytesTotal && row.bytesTotal in 1L..8_388_608L &&
+        row.state == DownloadState.COMPLETED && row.bytesDone == row.bytesTotal && row.bytesTotal in 1L..RecoveryFiles.MAX_VIDEO &&
         row.headers == null && row.transferGeneration == null && row.debridOwnerIdentity == null &&
         row.debridOwnerGeneration == null && row.representationETag == null && !row.isTorrent &&
         digestPattern.matches(row.serverOriginal.owner) && digestPattern.matches(row.serverOriginal.edition)
@@ -93,6 +93,8 @@ internal object ServerDownloads {
         val parsed = url.toHttpUrlOrNull() ?: return false
         if (parsed.queryParameterNames.any { it.equals("X-Plex-Token", true) }) return true
         val path = parsed.pathSegments.map { it.lowercase() }
+        if (path.size >= 5 && path[path.size - 5] == "library" && path[path.size - 4] == "parts" &&
+            parsed.queryParameterNames.any { it.equals("download", true) }) return true
         return path.size >= 3 && ((path[path.size - 3] == "videos" && path.last().substringBefore('.') == "stream") ||
             (path[path.size - 3] == "items" && path.last() == "download")) &&
             parsed.queryParameterNames.any { it.equals("api_key", true) || it.equals("ApiKey", true) }
@@ -126,14 +128,8 @@ internal object ServerDownloads {
         val hit = original.hit
         val config = original.config
         val snapshot = MediaServerRepository.catalogSnapshot()
-        if (config.kind != MediaServerKind.JELLYFIN || config !in snapshot.configs ||
-            hit.kind != config.kind || hit.serverId != config.id || hit.canDownload != true ||
-            hit.partCount != 1 || hit.mediaSourceCount != 1 || hit.itemId != hit.mediaSourceId ||
-            hit.itemId != hit.editionId || hit.itemId != hit.partId ||
-            hit.type != (if (episode == null) "movie" else "episode") || !original.current()) return null
-        val file = ServerOriginalFile(hit.itemId, hit.itemVersion ?: return null, hit.sizeBytes ?: return null,
-            hit.container?.lowercase() ?: return null, episode?.season, episode?.episode)
-        if (!file.supported(config)) return null
+        if (config !in snapshot.configs) return null
+        val file = ServerOriginalFile.selected(original, episode?.season, episode?.episode) ?: return null
         val ref = file.reference(viewer, config)
         val videoId = episode?.id ?: contentId
         val existing = DownloadStore.records.value.filter { it.remoteURL == MARKER && it.serverOriginal == ref }

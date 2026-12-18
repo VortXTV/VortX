@@ -292,7 +292,9 @@ class TvDebridSettingsContractTest {
         val mutations = listOf(
             "color = LocalContentColor.current" to "color = colors.textSecondary",
             "tint = LocalContentColor.current" to "tint = colors.textSecondary",
-            "focusedContainerColor = colors.surface3" to "focusedContainerColor = colors.accent",
+            "focusedContainerColor = fill" to "focusedContainerColor = colors.accent",
+            "icon == VortXIcons.back" to "icon != VortXIcons.back",
+            "VortXGlass.navigationFillAlpha" to "VortXGlass.primaryFillAlpha",
             "focusedContentColor = colors.textPrimary" to "focusedContentColor = colors.onAccent",
         )
         mutations.forEachIndexed { index, (before, after) ->
@@ -322,7 +324,9 @@ class TvDebridSettingsContractTest {
         )
         val textPrimary = Color(0xFFF6F1E9)
         val danger = Color(0xFFDE4856)
-        val dangerTint = danger.copy(alpha = 0.16f)
+        val dangerTint = com.vortx.android.ui.theme.VortXGlass.fill(
+            com.vortx.android.ui.theme.VortXAccents.default.base, 0.10f,
+        )
         val defaultSurface1 = Color(0xFF211C16)
         val oledSurface1 = Color(0xFF0E0E0F)
         val defaultDangerContainer = compositeOver(dangerTint, defaultSurface1)
@@ -332,7 +336,9 @@ class TvDebridSettingsContractTest {
         assertTrue(contrastRatio(textPrimary, defaultDangerContainer) >= 4.5)
         assertTrue(contrastRatio(textPrimary, oledDangerContainer) >= 4.5)
         assertTrue(contrastRatio(danger, defaultDangerContainer) < 4.5)
+        // Red is a rim, never the label, even on the darkest control.
         assertTrue(contrastRatio(danger, oledDangerContainer) < 4.5)
+        assertTrue(contrastRatio(textPrimary, oledDangerContainer) > contrastRatio(danger, oledDangerContainer))
         assertFalse(
             normalDangerActionContentColorContract(
                 source.replace(
@@ -432,11 +438,17 @@ class TvDebridSettingsContractTest {
     private fun focusedActionContentColorContract(source: String): Boolean =
         source.contains("color = LocalContentColor.current") &&
             source.contains("tint = LocalContentColor.current") &&
-            source.contains("focusedContainerColor = colors.surface3") &&
+            actionFillContract(source) &&
+            source.contains("focusedContainerColor = fill") &&
             source.contains("focusedContentColor = colors.textPrimary")
 
+    private fun actionFillContract(source: String): Boolean =
+        source.contains("val fill = if (icon == VortXIcons.back) colors.glassFill(VortXGlass.navigationFillAlpha) else colors.control")
+
     private fun normalDangerActionContentColorContract(source: String): Boolean =
-        source.contains("danger -> colors.danger.copy(alpha = 0.16f)") &&
+        source.contains("BorderStroke(1.dp, if (enabled && danger) colors.danger else Color.Transparent)") &&
+            actionFillContract(source) &&
+            source.contains("containerColor = fill") &&
             source.contains("danger -> colors.textPrimary")
 
     private fun providerAccessibilityContract(source: String): Boolean =

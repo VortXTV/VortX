@@ -61,11 +61,21 @@ internal class VortxRankingShadow(
                     else -> return null
                 }
             }
+            val before = count(eligible)
+            val after = count(displayed)
+            if (before < 2 || after < 2) return null
+            // Never query a prefix. Keep only the display identity used by the publication
+            // fence, so the original source order cannot escape through a skipped comparison.
+            if (before > MAX_ROWS || after > MAX_ROWS) {
+                return Input(emptyList(), displayed, series, owner, mode, overLimit = true)
+            }
             return Input(eligible, displayed, series, owner, mode)
         }
 
-        fun bounded(groups: List<StreamGroup>): Boolean =
-            groups.size <= MAX_ROWS && groups.sumOf { it.streams.size.toLong() } in 2L..MAX_ROWS
+        private fun count(groups: List<StreamGroup>): Long =
+            if (groups.size > MAX_ROWS) MAX_ROWS + 1L else groups.sumOf { it.streams.size.toLong() }
+
+        fun bounded(groups: List<StreamGroup>): Boolean = count(groups) in 2L..MAX_ROWS
     }
 
     class Input(
@@ -74,6 +84,7 @@ internal class VortxRankingShadow(
         val series: Boolean,
         val owner: PlaybackOwnerToken,
         val mode: Mode = Mode.LEGACY,
+        val overLimit: Boolean = false,
     )
 
     private val busy = AtomicBoolean()
@@ -84,6 +95,16 @@ internal class VortxRankingShadow(
         if (!admitted() || !busy.compareAndSet(false, true)) return null
         return scope.launch {
             if (!admitted() || !current()) return@launch
+            val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
+            if (input.overLimit) {
+                // Count only feature candidates. Look only for a pair, off the publication thread.
+                val comparable = withContext(Dispatchers.Default) {
+                    input.displayed.asSequence().flatMap { it.streams.asSequence() }
+                        .filter { it.isFeatureCandidate }.take(2).count() == 2
+                }
+                if (comparable && admitted() && current()) report("$category skipped=over_limit")
+                return@launch
+            }
             // The publication witness belongs to the caller. Keep the timeout job when hopping back.
             val caller = currentCoroutineContext().minusKey(Job)
             val start = System.nanoTime()
@@ -103,7 +124,6 @@ internal class VortxRankingShadow(
             currentCoroutineContext().ensureActive()
             val elapsed = (System.nanoTime() - start) / 1_000_000
             if (elapsed < timeoutMs && current() && admitted()) {
-                val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
                 report("$category $result durationMs=$elapsed")
             }
         }.also { it.invokeOnCompletion { busy.set(false) } }
@@ -116,7 +136,7 @@ internal class VortxRankingShadow(
 
     private fun rows(groups: List<StreamGroup>): List<Row>? {
         if (!bounded(groups)) return null
-        return groups.flatMap { group -> group.streams.filterNot { it.isYouTubeTrailer }.map { Row(group, it) } }
+        return groups.flatMap { group -> group.streams.filter { it.isFeatureCandidate }.map { Row(group, it) } }
             .takeIf { it.size >= 2 }
     }
 
@@ -138,7 +158,7 @@ internal class VortxRankingShadow(
             val row = original.source
             if (row.title.length > 1024 || (row.description?.length ?: 0) > 1024 ||
                 (row.quality?.length ?: 0) > 1024 || (row.filename?.length ?: 0) > 1024) return null
-            val (tokens, instant) = if (grades) GradeTokens.project(row) else StreamRanking.comparisonTokens(row)
+            val (tokens, instant) = StreamRanking.comparisonTokens(row, grades)
             streams.put(JSONObject().put("title", tokens))
             cached.put(instant)
         }
@@ -174,48 +194,5 @@ internal class VortxRankingShadow(
             if (index.toInt() == order[position]) agreeing++
         }
         return "compared=${order.size} agreeing=$agreeing rejected=0"
-    }
-}
-
-/** A closed diagnostic vocabulary. Never copy text, URLs, names or playback handles to the query. */
-private object GradeTokens {
-    private val heights = listOf(2160, 1440, 1080, 720, 576, 540, 480)
-    private val template = Regex("""\{[^{}]*\}""")
-
-    fun project(row: StreamSource): Pair<String, Boolean> {
-        var text = listOfNotNull(row.title, row.description, row.quality, row.filename)
-            .joinToString(" ").lowercase().replace("\uFE0F", "")
-        repeat(4) { if ('{' in text) text = template.replace(text, " ") }
-        fun has(pattern: String) = StreamRanking.boundedMatch(text, pattern)
-
-        // An explicit height or image dimension wins over marketing labels. Bare numbers may be counts.
-        val height = heights.firstOrNull { has("""[0-9]{3,5}\s*[x×]\s*${it}p?|${it}p""") }
-        val grade = height?.let { "${it}p" } ?: if (has("4k|uhd")) "2160p" else "Other"
-        val tokens = mutableListOf(grade)
-        when {
-            has("remux") -> tokens += "Remux"
-            has("blu[ ._-]?ray") -> tokens += "BluRay"
-            has("web[ ._-]?dl") -> tokens += "WEB-DL"
-            has("web[ ._-]?rip") -> tokens += "WebRip"
-            has("hdtv") -> tokens += "HDTV"
-        }
-        if (has("dv|dovi|dolby[ ._-]?vision")) tokens += "DV"
-        when {
-            has("""hdr10(?:\+|p|plus)""") -> tokens += "HDR10+"
-            has("hdr10") -> tokens += "HDR10"
-            has("hdr") -> tokens += "HDR"
-        }
-        if (has("atmos")) tokens += "Atmos"
-        when {
-            has("""hevc|[xh]\.?265""") -> tokens += "HEVC"
-            has("av1") -> tokens += "AV1"
-            has("""[xh]\.?264|avc""") -> tokens += "H.264"
-        }
-
-        // Observe only an already direct row. A marker or an unverified cache revision proves no hit.
-        val instant = !row.url.isNullOrBlank() && row.infoHash == null &&
-            !has("""(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
-            !StreamRanking.matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
-        return tokens.joinToString(" ") to instant
     }
 }

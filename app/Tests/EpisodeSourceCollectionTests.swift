@@ -73,6 +73,9 @@ struct AddonDescriptor: Decodable { let transportUrl: String; let manifest: Addo
 @MainActor final class MediaServerSource {
     var publishedTarget: SourceIndexIdentity.MediaServerTarget?
     var groups: [CoreStreamSourceGroup] = []
+    var settledGroups: [CoreStreamSourceGroup] {
+        publishedTarget == nil || FixtureAuxiliary.neverSettles ? [] : groups
+    }
     func settlementState(for: SourceIndexIdentity.MediaServerTarget?) -> SourceContributorSettlement { FixtureAuxiliary.neverSettles ? .pending : .terminal }
     func clearResults() { FixtureAuxiliary.clearCount += 1; publishedTarget = nil; groups = [] }
     func refresh(imdb: String?, season: Int?, episode: Int?, title: String?, publicationTarget: SourceIndexIdentity.MediaServerTarget?) {
@@ -240,6 +243,23 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         try? await Task.sleep(for: .milliseconds(10)); cancelled.cancel()
         check(await cancelled.value == nil, "parent cancellation rejects partial output")
         check(FixtureAuxiliary.clearCount == 18, "each isolated auxiliary owner cleaned exactly once")
+        func rows(_ videoID: String, season: Int?, episode: Int?, fallback: Int? = nil) async -> [String]? {
+            await EpisodeSourceCollection.collect(seriesID: seriesID, videoID: videoID,
+                season: season, episode: episode, title: "Fixture", indexSeasonFallback: fallback,
+                providers: [], wantedAddon: nil,
+                deadline: ProcessInfo.processInfo.systemUptime + 1, isSignedIn: false, fetch: fetch,
+                isCurrent: { true })?.map(\.addon)
+        }
+        check(await rows("E3", season: nil, episode: nil) == ["aux", "aux"],
+              "missing episode coordinates retain shared contributors but never request a server movie")
+        check(await rows("\(seriesID):1:3", season: 0, episode: 3) == ["aux", "aux"],
+              "contradictory episode leaves the non-server collection unchanged")
+        check(await rows("\(seriesID):0:3", season: 0, episode: 3) == ["aux", "aux", "media"],
+              "explicit season-zero special still merges eligible server files")
+        check(await rows("\(seriesID):0:3", season: nil, episode: 3, fallback: 0) == ["aux", "aux"],
+              "the index keeps its display season without granting a server special")
+        check(await rows("E3", season: nil, episode: 3, fallback: 2) == ["aux", "aux"],
+              "a regular display season does not authorize an opaque episode")
         account.streamSources = []
         check(newOwner.isCurrent && newOwner.sources(for: "E8") == sources, "native-only inventory works without Stremio token or legacy sources")
         account.streamSources = Array(sources.reversed())
@@ -456,6 +476,28 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(!admission.contains("core.loadMeta") && admission.contains("EpisodeSourceCollection.$receipt.withValue") && admission.contains("sourceReceipt.groups ?? fallback"), "player admission consumes owned sources without shared detail mutation")
         check(admission.range(of: "let issued = switchStream(")!.lowerBound < admission.range(of: "deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil")!.lowerBound, "prepared command issues before alternative collection is scheduled")
         check(!admission.contains("hydrateEpisodeSources(es.meta"), "alternative collection never races the incoming episode's cold open")
+        for host in [player, tv] {
+            let origin = region(host, "private var mountedOrigin:", "private var ownsWatchedRelease:")
+            let refresh = region(host, "private func retainEpisodeSources(", "\n    }\n")
+            check(origin.contains(".evidence") && origin.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
+                && refresh.contains("episodePanel") && refresh.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
+                && refresh.contains("mountedInstallation") && refresh.contains("curSourceStream"),
+                "a partial refresh keeps accepted evidence under the same episode, profile and installation")
+            let hydration = region(host, host == tv ? "private func hydrateEpisodeSourcesForPlayerUI(" : "private func hydrateEpisodeSources(", "\n    }\n")
+            let beforeFetch = hydration.components(separatedBy: "await EpisodeSourceCollection.collect(").first ?? ""
+            check(beforeFetch.contains("WatchedRelease.resumeEvidence") && beforeFetch.contains("owner.isCurrent")
+                && beforeFetch.contains("playbackMutationTarget.stillOwnsCurrentContext") && beforeFetch.contains("startedFromResume")
+                && beforeFetch.contains("core.streamGroups(forStreamId:") && beforeFetch.contains("installed: owner.installed")
+                && hydration.contains("resume: resume") && refresh.contains("sameMount") && refresh.contains("resume"),
+                "resume proof is scoped before fetching, rechecked on the same mount and separate from fresh choices")
+            let rollback = region(host, "private func currentEpisodeSourceSnapshot()", "private func restoreEpisodeSourceSnapshot(")
+            check(rollback.contains("groups: mountedSourceEvidence") && origin.contains("groups: mountedSourceEvidence"),
+                  "rollback before the first frame preserves the mounted installation even when a partial refresh omits it")
+            check(host.contains("episode advance declined reason="), "a refused transition names the failed gate without a URL")
+        }
+        check(player.contains("owner: owner, refreshing: true)") &&
+              tv.contains("owner: sourceOwner, refreshing: true)") && tv.contains("owner: owner, refreshing: true)"),
+              "both post-advance refreshes and TV background refresh protect the mounted proof")
         let advanceCommit = region(player, "private func commitPendingAdvanceOnFirstFrame(", "/// FOREGROUND RECONCILE")
         let loadFailure = region(player, "private func handleLoadFailure(", "guard autoRetryCount < maxAutoRetries")
         check(advanceCommit.contains("startDeferredEpisodeSourceHydration(for: pending.meta.videoId)")

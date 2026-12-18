@@ -486,6 +486,18 @@ enum PlayerEngineRouter {
         return true   // baked default ON: PiP for the common case, bounded by the probe gates + fail-soft
     }
 
+    /// Opening a remote MKV episode at a byte offset can leave the decoder seeking until
+    /// its startup timeout. Let that initial mount render, then seek once using its measured
+    /// duration. This affects the one-shot decoder hint only, never the logical resume point.
+    static func deferEpisodeStart(_ url: URL, episode: Bool, live: Bool, trailer: Bool,
+                                  torrent: Bool, sidecar: Bool, handoff: Bool) -> Bool {
+        guard episode, !live, !trailer, !torrent, !sidecar, !handoff,
+              isPlainRemuxCandidate(url), !isAVPlayerContainer(url),
+              let host = url.host?.lowercased(), host != "[::1]", host != "::1",
+              !host.hasPrefix("127."), !host.hasSuffix(".localhost") else { return false }
+        return true
+    }
+
     /// True for a URL the plain lane will PROACTIVELY remux: EXPLICIT Matroska evidence only (a real `.mkv`
     /// path extension, or a boundary-matched mkv/matroska token in the filename/query), http(s), non-loopback.
     /// Deliberately NARROWER than `dvRemuxCandidacy`'s probe-and-fail-fast widening: an extensionless debrid

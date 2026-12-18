@@ -159,6 +159,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 syncManager === manager && manager.sessionOwnerSnapshot() == captured && authority.admit(action)
             } }
         } }, onAuthorityChanged = {
+            com.vortx.android.sources.SourcePatternSync.invalidate()
             if (xperienceCatalogDelegate.isInitialized()) xperienceCatalogDelegate.value.invalidateDeferred()
             com.vortx.android.singularity.SourceIndexLifecycle.invalidateDeferred()
             com.vortx.android.library.WatchlistStore.shared(this).invalidateNativeAuthority()
@@ -191,6 +192,9 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             admit { syncManager === manager && manager.sessionOwnerSnapshot() == owner && delete() }
         }
     }
+
+    internal var tvLists: com.vortx.android.tv.TvListManager? = null
+        private set
 
     private fun hasWatchNextLauncher(): Boolean =
         runCatching { packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) }.getOrDefault(false)
@@ -268,6 +272,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 manager::captureLocalLibraryMutationAdmission) }
         },
         withReclaimLifecycle = { action -> DownloadManager.withWatchedReclaimAdmission(this, action) },
+        addonRoutes = com.vortx.android.usenet.AddonUsenetStore.instance(this),
         sourceIndexSource = com.vortx.android.engine.NativeSourceIndexSource(applicationScope,
             ::captureNativeSourceIndexAuthorization),
         captureAddonPublication = { session, update ->
@@ -354,16 +359,20 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // Fail closed until the encrypted session store has produced a definitive account or sign-out.
         // This process-wide binding precedes every lazy repository, resolver, and settings consumer.
         DebridKeys.bindAccountOwnerSource { DebridAccountOwnerState.UnknownOrUnavailable }
-        com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         DebridKeys.bindUsenetOwnerAdmission(null)
         // Stand up the multi-profile core once, before anything touches the engine (the engine session is
         // built lazily on first catalog/auth access, after this). ProfileStore.init makes
         // ProfileStore.shared/activeProfileId available to the source-pin per-profile key.
         runCatching { ProfileStore.init(this) }
             .onFailure { Log.w(TAG, "Profile store init failed; profiles stay at defaults", it) }
+        if (hasWatchNextLauncher()) {
+            tvLists = runCatching { com.vortx.android.tv.TvListManager(this, applicationScope) }.getOrNull()
+        }
         // Playlist receipts survive same-owner native metadata/settings refreshes, but not an
         // admitted profile/account/credential boundary. This callback is local-only on ProfileStore's lane.
         ProfileStore.sharedOrNull()?.addPlaylistScopeTransitionListener { transition ->
+            if (transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY)
+                com.vortx.android.sources.SourcePatternSync.invalidate()
             if (transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY && xperienceCatalogDelegate.isInitialized())
                 xperienceCatalogDelegate.value.invalidateDeferred()
             if (!savedPlaylistStoreDelegate.isInitialized()) return@addPlaylistScopeTransitionListener
@@ -372,13 +381,17 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 PlaylistScopeTransition.AUTHORITY_BOUNDARY -> savedPlaylistStore.invalidateAuthority()
             }
         }
+        com.vortx.android.sources.SourcePatternSync.install(applicationScope, nativeAccounts,
+            com.vortx.android.sources.SourcePreferencesStore(this).patterns)
         com.vortx.android.library.WatchlistStore.shared(this).installNativeGateway(nativeWatchlist) { true }
         com.vortx.android.foryou.ForYouStore.shared(this).installNativeGateway(nativeForYou)
         // Bootstrap the RemoteConfig snapshot (baked defaults, signed config.vortx.tv fetch with ETag/304).
         // Loads the last-good cached config synchronously, then refreshes once in the background. Fail-soft:
         // every feature flag + typed value reads its baked (== shipping) default until a remote value lands.
         runCatching { RemoteConfig.bootstrap(this, applicationScope) }
+            .onSuccess { refresh -> refresh.invokeOnCompletion { tvLists?.visibilityChanged() } }
             .onFailure { Log.w(TAG, "RemoteConfig bootstrap failed; features stay at baked defaults", it) }
+        com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         // Poster artwork (XRDB/ERDB/fanart) reads its flat settings + the secure fanart key through this
         // context; the poster-style presentation prefs seed their live StateFlow; the localized-metadata pool
         // store hydrates its disk cache. All fail-soft and off the critical launch path (XRDB defaults on,
@@ -398,7 +411,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             runCatching {
                 val preferences = getSharedPreferences(UsenetReleaseMemory.PREFERENCES_FILE, Context.MODE_PRIVATE)
                 val memory = UsenetReleaseMemory(UsenetReleaseMemory.PreferencesStorage(preferences))
-                UsenetReleaseMemory.install(memory)
+                RemoteConfig.installReleaseMemory(memory)
                 installUsenetOutcomeLookups(memory)
             }.onFailure { Log.w(TAG, "Usenet release memory unavailable; sources rank as before") }
         }
@@ -546,6 +559,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 watchPartyHosts.follow(current)
                 if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
+                tvLists?.accountChanged(manager, current)
                 if (watchNextAccount == null) {
                     checkedWatchNextAccount = null
                 } else if (watchNextAccount != checkedWatchNextAccount && retireWatchNextOtherAccounts(manager, watchNextAccount)) {

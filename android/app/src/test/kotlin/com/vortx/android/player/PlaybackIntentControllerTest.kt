@@ -1,5 +1,7 @@
 package com.vortx.android.player
 
+import com.vortx.android.cast.CastSessionCoordinator
+import com.vortx.android.player.extras.ExternalPlayerResults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
@@ -10,6 +12,39 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackIntentControllerTest {
+    @Test fun externalPauseChangesAfterLocalPlayAndPauseButNotAfterFocusOrLifecycle() {
+        val subject = PlaybackIntentController()
+        val decoder = RecordingEngine()
+        subject.bind(decoder)
+        subject.userPause()
+        val handoff = subject.snapshot()
+        for (blocker in listOf(PlaybackBlocker.BACKGROUND, PlaybackBlocker.AUDIO_FOCUS)) {
+            subject.setBlocked(blocker, true)
+            assertTrue(subject.ownsPause(decoder, handoff))
+            subject.setBlocked(blocker, false)
+        }
+        assertEquals(handoff, subject.snapshot())
+        val results = ExternalPlayerResults()
+        var seek: Long? = null
+        lateinit var callback: (Boolean, (String) -> Any?) -> Unit
+        results.launch(60_000L, { subject.ownsPause(decoder, handoff) }, { seek = it }) { _, result ->
+            callback = result
+            { }
+        }
+        subject.userPlay()
+        subject.userPause()
+        assertFalse("The earlier handoff is stale even though the player is paused again", handoff == subject.snapshot())
+        callback(true) { if (it == "position") 31_000L else null }
+        assertEquals(null, seek)
+        val latest = subject.snapshot()
+        assertTrue(subject.ownsPause(decoder, latest))
+        subject.userToggle(currentlyPaused = true)
+        subject.userToggle(currentlyPaused = false)
+        assertFalse(subject.ownsPause(decoder, latest))
+        subject.unbind(decoder)
+        assertFalse(subject.ownsPause(decoder, subject.snapshot()))
+    }
+
     @Test fun followerNeverIssuesPlayToNewOrReplacementDecoderBeforeFreshHostIntent() {
         val subject = PlaybackIntentController()
         for (attempt in 1..2) {
@@ -226,6 +261,7 @@ class PlaybackIntentControllerTest {
     @Test fun `stop at explicit publication suspension is reconciled before exposure`() = runBlocking {
         val engine = RecordingEngine()
         val subject = PlaybackIntentController()
+        subject.bind(engine)
         val atBoundary = CompletableDeferred<Unit>()
         val releaseBoundary = CompletableDeferred<Unit>()
         var started = true
@@ -286,6 +322,158 @@ class PlaybackIntentControllerTest {
         assertTrue(engine.actions.isEmpty())
     }
 
+    @Test fun `a route change replacing a decoder cannot hand control back to the old decoder`() {
+        val subject = PlaybackIntentController()
+        val old = RecordingEngine()
+        val current = RecordingEngine()
+        subject.userPause()
+        val loaded = prepareAndLoadEngine(old, com.vortx.android.model.Playable("file:///video", "Video", startPositionMs = 45_000),
+            lifecycleStarted = { true }, pausePlaybackInBackground = { true }, playbackIntent = subject,
+            refreshAudioRoute = { subject.bind(current) })
+        subject.userPlay()
+        assertFalse(loaded)
+        assertFalse("load" in old.actions)
+        assertFalse("play" in old.actions)
+        assertEquals(listOf("pause", "play"), current.actions)
+    }
+
+    @Test fun `a late publication cannot claim or resume the replacement decoder`() = runBlocking {
+        val subject = PlaybackIntentController()
+        val old = RecordingEngine()
+        val current = RecordingEngine()
+        subject.userPause()
+        subject.bind(old)
+        var published = false
+        reconcileAndPublishEngine(old, { false }, { true }, subject,
+            beforePublication = { subject.bind(current) }, publish = { published = true })
+        assertFalse(published)
+        assertTrue(subject.snapshot().blockers.isEmpty())
+        subject.userPlay()
+        assertEquals(listOf("pause"), old.actions)
+        assertEquals(listOf("pause", "play"), current.actions)
+    }
+
+    @Test fun `pause at a resume point or near the end survives route refresh focus regain and a reopen`() {
+        for (position in listOf(45_000L, 99_500L)) {
+            val subject = PlaybackIntentController()
+            val focus = AudioFocusIntentAuthority(subject)
+            val first = focus.beginRequest()
+            val old = RecordingEngine()
+            subject.bind(old)
+            subject.userPause()
+            focus.onGrantedOrGained(first)
+            subject.reapplyIfBound(old, pauseOnly = true)
+            subject.unbind(old)
+            val afterExit = old.actions.toList()
+            val next = focus.beginRequest()
+            val reopened = RecordingEngine()
+            val playable = com.vortx.android.model.Playable("file:///video", "Video", startPositionMs = position)
+            assertTrue(prepareAndLoadEngine(reopened, playable, { true }, { true }, subject, refreshAudioRoute = {
+                reopened.actions += "route"
+                focus.onGrantedOrGained(first)
+            }))
+            subject.unbind(old)
+            focus.onGrantedOrGained(next)
+            assertFalse(subject.reapplyIfBound(old))
+            assertTrue(subject.reapplyIfBound(reopened, pauseOnly = true))
+            assertEquals(afterExit, old.actions)
+            assertFalse("play" in reopened.actions)
+            assertEquals("pause", reopened.actions.last())
+            subject.userPlay()
+            assertEquals(listOf("play"), reopened.actions.filter { it == "play" })
+        }
+    }
+
+    @Test fun `a decoder released from the route callback is never loaded or published`() = runBlocking {
+        val subject = PlaybackIntentController()
+        val old = RecordingEngine()
+        subject.userPause()
+        assertFalse(prepareAndLoadEngine(old, com.vortx.android.model.Playable("file:///video", "Video"),
+            { true }, { true }, subject, refreshAudioRoute = { subject.unbind(old) }))
+        reconcileAndPublishEngine(old, { true }, { true }, subject, publish = { error("released") })
+        subject.userPlay()
+        assertEquals(listOf("pause"), old.actions)
+    }
+
+    @Test fun `confirmed receiver pause and play replace the local choice without an intermediate play`() {
+        for (remotePlay in listOf(false, true)) {
+            val engine = RecordingEngine()
+            val subject = PlaybackIntentController(PlaybackIntentState(userWantsPlay = !remotePlay))
+            subject.bind(engine)
+            val cast = CastSessionCoordinator { }
+            val session = Any()
+            cast.select("owner")
+            check(cast.chooseRoute("owner", "route", 0L))
+            cast.starting(session, "route", 1L)
+            val ticket = cast.started(session, Any(), "route", 2L, session)!!
+            check(cast.begin(ticket, "load", 3L, "https://fixture.invalid/vod", subject.localIntentToken()))
+            fun status(play: Boolean, time: Long) {
+                cast.freshStatus(ticket.binding, CastSessionCoordinator.Status("load", time, 2_000_000L,
+                    playing = play, paused = !play, buffering = false), time)
+            }
+            status(!remotePlay, 250L)
+            subject.setBlocked(PlaybackBlocker.CAST, true)
+            status(remotePlay, 543L)
+            cast.retire(true)
+            val handback = cast.takeResume("owner")!!
+            assertEquals(543L, handback.positionMs)
+            engine.actions.clear()
+            subject.finishCast(engine, handback.localIntentAtLoad, handback.wantsPlay)
+            assertEquals(listOf(if (remotePlay) "play" else "pause"), engine.actions)
+            assertEquals(remotePlay, subject.snapshot().shouldPlay)
+        }
+    }
+
+    @Test fun `later local commands including repeats take priority while focus changes do not`() {
+        for (play in listOf(false, true)) {
+            val engine = RecordingEngine()
+            val subject = PlaybackIntentController(PlaybackIntentState(userWantsPlay = play))
+            subject.bind(engine)
+            val request = subject.localIntentToken()
+            subject.setBlocked(PlaybackBlocker.CAST, true)
+            if (play) subject.userPlay() else subject.userPause()
+            subject.finishCast(engine, request, !play)
+            assertEquals(play, subject.snapshot().shouldPlay)
+        }
+    }
+
+    @Test fun `receiver play waits for every blocker and cannot release a replacement engine`() {
+        val engine = RecordingEngine()
+        val subject = PlaybackIntentController(PlaybackIntentState(userWantsPlay = false))
+        subject.bind(engine)
+        val request = subject.localIntentToken()
+        PlaybackBlocker.entries.forEach { subject.setBlocked(it, true) }
+        subject.setSourceTerminal(true)
+        subject.finishCast(RecordingEngine(), request, true)
+        assertTrue(PlaybackBlocker.CAST in subject.snapshot().blockers)
+        assertFalse(subject.snapshot().userWantsPlay)
+        subject.finishCast(engine, request, true)
+        assertTrue(subject.snapshot().userWantsPlay)
+        assertEquals(PlaybackBlocker.entries.toSet() - PlaybackBlocker.CAST, subject.snapshot().blockers)
+        PlaybackBlocker.entries.forEach { subject.setBlocked(it, false) }
+        assertFalse(subject.snapshot().shouldPlay)
+        assertFalse("play" in engine.actions)
+        subject.setSourceTerminal(false)
+        assertEquals("play", engine.actions.last())
+    }
+
+    @Test fun repeatedRemotePressesUseTheOutstandingTargetUntilTheClockSettles() {
+        val engine = RecordingEngine()
+        val pending = PlayerState(positionMs = 40_000, durationMs = 120_000, seekPending = true, seekTargetMs = 50_000)
+        engine.state.value = pending
+        engine.seekBy(10_000)
+        assertEquals(60_000L, engine.requested)
+        engine.seekBy(-10_000)
+        assertEquals(40_000L, engine.requested)
+        engine.state.value = pending.copy(positionMs = 53_000, seekPending = false)
+        engine.seekBy(10_000)
+        assertEquals(63_000L, engine.requested)
+        engine.seekBy(Long.MAX_VALUE)
+        assertEquals(120_000L, engine.requested)
+        engine.seekBy(Long.MIN_VALUE)
+        assertEquals(0L, engine.requested)
+    }
+
     private class RecordingEngine : PlayerEngine {
         override val state = MutableStateFlow(PlayerState())
         val actions = mutableListOf<String>()
@@ -293,7 +481,8 @@ class PlaybackIntentControllerTest {
         override fun play() { actions += "play" }
         override fun pause() { actions += "pause" }
         override fun togglePause() = Unit
-        override fun seekTo(positionMs: Long) = Unit
+        var requested: Long? = null
+        override fun seekTo(positionMs: Long) { requested = positionMs }
         override fun setPlaybackSpeed(speed: Float) = Unit
         override fun selectAudioTrack(id: Int) = Unit
         override fun selectSubtitleTrack(id: Int?) = Unit

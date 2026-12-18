@@ -36,6 +36,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
 import com.vortx.android.ui.CinemaCompactTopBar
+import com.vortx.android.ui.theme.LocalGlassOpaque
+import com.vortx.android.ui.theme.LocalVortXColors
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.tv.TvDestination
 import com.vortx.android.ui.tv.TvHomeQuickActions
 import com.vortx.android.ui.tv.TvNavRail
@@ -156,7 +159,7 @@ class WatchPartyPanelTest {
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("Back to video", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        assertEquals(Color.White, layouts.single().layoutInput.style.color)
         back.remoteSelect()
         compose.runOnIdle { assertTrue(exited && !left); assertTrue(requests.isEmpty()) }
     }
@@ -194,7 +197,7 @@ class WatchPartyPanelTest {
         }
         val layouts = mutableListOf<TextLayoutResult>()
         current.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        assertEquals(Color.White, layouts.single().layoutInput.style.color)
         current.performKeyInput { pressKey(Key.DirectionDown) }
         compose.onNodeWithText("Back to video").assertIsFocused().assertIsDisplayed()
         compose.runOnIdle { assertTrue(!exited && requests.isEmpty()) }
@@ -418,7 +421,7 @@ class WatchPartyPanelTest {
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("Watch Party", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        assertEquals(Color.White, layouts.single().layoutInput.style.color)
         action.remoteSelect()
         compose.runOnIdle {
             assertTrue(party.showing)
@@ -428,15 +431,54 @@ class WatchPartyPanelTest {
         }
     }
 
+    @Test fun brightChatUsesDarkInkAndOnlyActiveControlsReachEightyPercent() {
+        compose.setContent {
+            VortXTheme(useProfileTheme = false) {
+                val controls = Color.White.copy(alpha = 0.10f)
+                val palette = VortXTheme.colors.copy(accent = Color.White, control = controls)
+                CompositionLocalProvider(LocalVortXColors provides palette, LocalGlassOpaque provides false) {
+                    PartyChatContent(expanded = false) {
+                        assertEquals(controls, VortXTheme.colors.control)
+                    }
+                    PartyChatContent {
+                        val expected = Color.White.copy(alpha = 3f / 7f)
+                        assertEquals(expected, VortXTheme.colors.control)
+                        assertEquals(Color.Black, VortXTheme.colors.textPrimary)
+                        assertEquals(Color.Black, androidx.compose.material3.MaterialTheme.colorScheme.onSurface)
+                        PartyChatLines(listOf(WatchPartyChat.Line("Bright theme", false, 1L)), tv = false)
+                    }
+                    assertEquals(controls, VortXTheme.colors.control)
+                }
+            }
+        }
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Member · Bright theme").assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+    }
+
     @Test fun focusedPartyTextOverridesTheThemeForContrast() {
         remoteMode()
-        compose.setContent { VortXTheme(useProfileTheme = false) { WatchPartyButton(session) {} } }
+        compose.setContent {
+            VortXTheme(useProfileTheme = false) {
+                val scheme = androidx.compose.material3.MaterialTheme.colorScheme
+                val expected = if (com.vortx.android.ui.theme.rememberGlassOpaque()) VortXTheme.colors.surface1
+                    else VortXTheme.colors.accent.copy(alpha = 0.10f)
+                assertEquals(expected, VortXTheme.colors.control)
+                assertEquals(expected, scheme.surface)
+                assertEquals(expected, scheme.surfaceContainer)
+                assertEquals(expected, scheme.surfaceContainerHigh)
+                assertEquals(expected, scheme.surfaceContainerHighest)
+                WatchPartyButton(session) {}
+            }
+        }
         val button = compose.onNodeWithText("Watch Party")
         button.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("Watch Party", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        assertEquals(Color.White, layouts.single().layoutInput.style.color)
+        assertEquals(VortXGlass.inkShadow, layouts.single().layoutInput.style.shadow)
         compose.runOnIdle { assertEquals(0, checks); assertTrue(requests.isEmpty()) }
     }
 

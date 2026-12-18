@@ -44,8 +44,8 @@ struct MoveSeedingNagView: View {
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        .sheet(isPresented: $showSignIn) { iOSSignInView() }
+        .vortxDialogSurface()
+        .sheet(isPresented: $showSignIn) { iOSSignInView().vortxDialogSurface() }
         .fileExporter(isPresented: $showBackupExporter, document: backupDocument,
                       contentType: .json, defaultFilename: SettingsBackup.defaultFilename()) { _ in }
         .onValueChange(of: sync.accountRestoreState) { state in

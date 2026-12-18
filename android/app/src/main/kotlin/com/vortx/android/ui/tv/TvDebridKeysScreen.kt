@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalContext
@@ -62,7 +63,10 @@ import com.vortx.android.usenet.UsenetProviderCredentials
 import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxControlLift
 
 @Composable
 internal fun TvDebridKeysScreen(
@@ -192,7 +196,7 @@ private fun TvUsenetProviderSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.surface1, RoundedCornerShape(18.dp))
+            .background(colors.control, RoundedCornerShape(18.dp))
             .semantics { isTraversalGroup = true }
             .padding(VortXTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -499,7 +503,7 @@ private fun TvDebridKeySection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.surface1, RoundedCornerShape(18.dp))
+            .background(colors.control, RoundedCornerShape(18.dp))
             .semantics { isTraversalGroup = true }
             .padding(VortXTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -597,11 +601,7 @@ private fun TvDebridAction(
     icon: ImageVector? = null,
 ) {
     val colors = VortXTheme.colors
-    val baseColor = when {
-        !enabled -> colors.surface2
-        danger -> colors.danger.copy(alpha = 0.16f)
-        else -> colors.surface2
-    }
+    val fill = if (icon == VortXIcons.back) colors.glassFill(VortXGlass.navigationFillAlpha) else colors.control
     val contentColor = when {
         !enabled -> colors.textTertiary
         danger -> colors.textPrimary
@@ -610,7 +610,7 @@ private fun TvDebridAction(
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier
+        modifier = modifier.vortxControlLift(VortXShapes.control)
             .semantics { contentDescription = accessibilityLabel }
             .then(
                 if (focusRequester != null) {
@@ -621,13 +621,16 @@ private fun TvDebridAction(
             ),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = baseColor,
+            containerColor = fill,
             contentColor = contentColor,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, if (enabled && danger) colors.danger else Color.Transparent),
+                shape = VortXShapes.control),
             focusedBorder = Border(
                 border = BorderStroke(2.dp, colors.accentBright),
                 shape = VortXShapes.control,

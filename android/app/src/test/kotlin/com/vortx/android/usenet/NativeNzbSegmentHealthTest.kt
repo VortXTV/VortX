@@ -1,6 +1,9 @@
 package com.vortx.android.usenet
 
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.nzbPlaybackLifetime
+import com.vortx.android.model.Playable
+import com.vortx.android.player.selectedFilePlaybackInfo
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -35,6 +38,9 @@ class NativeNzbSegmentHealthTest {
     private var enabled = true
     private var current = true
     private var playback = true
+    private var rendering: Thread? = null
+    private var workerPolls = 0
+    private var access: Any? = Any()
     private var onCreate: () -> Unit = {}
     private val client = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
@@ -67,27 +73,92 @@ class NativeNzbSegmentHealthTest {
             NativeNzbTransport({ base }, client, segmentHealthEnabled = { enabled })
         return transport.create(listOf("https://one.invalid/nzb", "https://two.invalid/nzb"),
             listOf("nntp://one.invalid:119/3"), 3000, NativeNzbTransport.Selection(fileIdx = 1),
-            playbackIsCurrent = { playback }, isCurrent = { current })
+            playbackIsCurrent = nzbPlaybackLifetime({
+                if (Thread.currentThread() === rendering) workerPolls++
+                playback
+            }, { playback }) { access }, isCurrent = { current })
     }
 
-    private suspend fun played(cold: Boolean = false) {
+    private suspend fun played(cold: Boolean = false, expected: Int? = null) {
         val result = create(cold)
         assertEquals("$base/nzb/stream?key=$key", result.url)
+        assertEquals(expected, result.lease.selectedNzbMissingParts(result.url))
         result.lease.close()
         NativeNzbTransport.settleOperationCancels()
     }
 
-    @Test fun existingPlayableGapIsSilentUntilBothSidesOptIn() = runBlocking {
-        played(cold = true)
+    @Test fun onlyThisOpenFileCanReportSelectedPartsWithoutAnotherRequest() = runBlocking {
+        val opened = create()
+        try {
+            rendering = Thread.currentThread()
+            assertEquals(1, opened.lease.selectedNzbMissingParts(opened.url))
+            assertEquals("Info must never poll the worker lifetime", 0, workerPolls)
+            val rows = listOf("Source claims" to "Unknown")
+            val playable = Playable(opened.url, "Private release", playbackLease = opened.lease)
+            val displayed = selectedFilePlaybackInfo(rows, playable) { true }
+            assertEquals(listOf("Missing parts" to "1") + rows, displayed)
+            // While paused, equal decoder samples alone won't invalidate Compose.
+            assertEquals(displayed, selectedFilePlaybackInfo(displayed, playable) { true })
+            assertEquals(rows, selectedFilePlaybackInfo(rows, playable.copy(url = opened.url + "other")) { true })
+            assertEquals(rows, selectedFilePlaybackInfo(rows, playable.copy(playbackLease = null)) { true })
+            assertEquals(rows, selectedFilePlaybackInfo(rows, playable.copy(providerAdmission = { false })) { true })
+            assertTrue(selectedFilePlaybackInfo(emptyList(), playable) { true }.isEmpty())
+            assertTrue(selectedFilePlaybackInfo(rows, playable) { false }.isEmpty())
+            var mounted = true
+            val retiring = playable.copy(providerAdmission = { mounted = false; true })
+            assertTrue(selectedFilePlaybackInfo(rows, retiring) { mounted }.isEmpty())
+            assertEquals(null, opened.lease.selectedNzbMissingParts(opened.url + "other"))
+            enabled = false
+            assertEquals(null, opened.lease.selectedNzbMissingParts(opened.url))
+            assertEquals(rows, selectedFilePlaybackInfo(rows, playable) { true })
+            assertEquals(rows, selectedFilePlaybackInfo(displayed, playable) { true })
+            enabled = true
+            playback = false
+            assertEquals(null, opened.lease.selectedNzbMissingParts(opened.url))
+            assertEquals(listOf("/nzb/capabilities", "/nzb/create"), paths.filterNot { it.endsWith("/cancel") })
+        } finally {
+            opened.lease.close()
+            NativeNzbTransport.settleOperationCancels()
+        }
+        playback = true
+        assertEquals(null, opened.lease.selectedNzbMissingParts(opened.url))
+    }
+
+    @Test fun retainedViewerIsRequiredAndAPickerRoundTripDoesNotRebindTheOpenFile() = runBlocking {
+        val original = create()
+        try {
+            assertEquals(1, original.lease.selectedNzbMissingParts(original.url))
+            access = Any()
+            assertEquals(null, original.lease.selectedNzbMissingParts(original.url))
+            assertTrue(playback)
+            assertEquals(1, paths.count { it == "/nzb/create" })
+        } finally {
+            original.lease.close()
+            NativeNzbTransport.settleOperationCancels()
+        }
+        access = null
+        played()
+        // No retained UI proof is a reason to omit the count alone.
+        val viewer = Any()
+        val absent = nzbPlaybackLifetime({ true }, null) { viewer }
+        assertTrue(absent())
+        assertTrue(!absent.retained())
+    }
+
+    @Test fun coldDefaultUsesOnlyAdvertisedHealthAndHonoursRevocation() = runBlocking {
+        played(cold = true, expected = 1)
+        assertEquals(true, sent.single().get("segmentHealth"))
+        assertEquals(listOf("usenet selected_media missingParts=1"), warnings)
+        lines.clear()
         enabled = false
         played()
         enabled = true
         capability = original
         played()
-        assertTrue(sent.none { it.has("segmentHealth") })
+        assertTrue(sent.drop(1).none { it.has("segmentHealth") })
         assertTrue(warnings.isEmpty())
         capability = capable
-        played()
+        played(expected = 1)
         assertEquals(true, sent.last().get("segmentHealth"))
         assertEquals(1, sent.last().getInt("fileIdx"))
         assertEquals(2, sent.last().getJSONArray("nzbUrls").length())
@@ -112,6 +183,9 @@ class NativeNzbSegmentHealthTest {
             body = """{"key":"$key","segmentHealth":{"missingParts":$value}}"""
             played()
         }
+        // JSONObject can reject duplicate fields before key admission, depending on the platform.
+        assertEquals(null, NativeNzbTransport.selectedMissingParts(
+            """{"key":"$key","segmentHealth":{"missingParts":1,"missingParts":1}}"""))
         for (unknown in listOf("null", "true", "{}", "[]", "1", """{"missingParts":1,"complete":false}""")) {
             body = """{"key":"$key","segmentHealth":$unknown}"""
             played()
@@ -122,7 +196,7 @@ class NativeNzbSegmentHealthTest {
         played()
         assertTrue(warnings.isEmpty())
         body = gapped.replace("Parts\":1", "Parts\":2147483647")
-        played()
+        played(expected = Int.MAX_VALUE)
         assertEquals(listOf("usenet selected_media missingParts=2147483647"), warnings)
     }
 

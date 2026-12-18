@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -8,6 +9,33 @@ struct HostedScrubPreview: Equatable, Sendable {
     let manifest: URL
     let sprite: URL
     let duration: Double
+    private let edition: Edition
+
+    /// A selected file, never a name, a URL or an unqualified season-pack hash. This stays local.
+    struct Edition: Equatable, Sendable {
+        fileprivate let key: String
+
+        init?(torrent: Bool, videoHash: String? = nil, videoSize: Int64? = nil,
+              infoHash: String? = nil, fileIdx: Int? = nil) {
+            func valid(_ value: String, length: Int) -> Bool {
+                value.utf8.count == length && value.utf8.contains(where: { $0 != 48 }) &&
+                    value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+            }
+            if torrent {
+                guard let infoHash, valid(infoHash, length: 40), let fileIdx, fileIdx >= 0,
+                      Int32(exactly: fileIdx) != nil else { return nil }
+                key = "torrent:\(infoHash.lowercased()):\(fileIdx)"
+            } else {
+                guard infoHash == nil, fileIdx == nil, let videoHash, valid(videoHash, length: 16),
+                      let videoSize, videoSize > 0 else { return nil }
+                key = "video:\(videoHash.lowercased()):\(videoSize)"
+            }
+        }
+    }
+
+    private static func sha256(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
 
     static func origin(_ input: String) -> URL? {
         guard input.utf8.count <= 270, input.hasPrefix("https://") else { return nil }
@@ -29,7 +57,8 @@ struct HostedScrubPreview: Equatable, Sendable {
         return url
     }
 
-    init?(origin: URL, type: String, id: String, video: String, season: Int?, episode: Int?, duration: Double) {
+    init?(origin: URL, type: String, id: String, video: String, season: Int?, episode: Int?,
+          duration: Double, edition: Edition) {
         guard Self.origin(origin.absoluteString) == origin,
               (9...12).contains(id.utf8.count), id.hasPrefix("tt"),
               id.dropFirst(2).utf8.allSatisfy({ (48...57).contains($0) }),
@@ -46,6 +75,7 @@ struct HostedScrubPreview: Equatable, Sendable {
             name = String(episode)
         } else { return nil }
         self.duration = duration
+        self.edition = edition
         manifest = folder.appendingPathComponent(name + ".vtt")
         sprite = folder.appendingPathComponent(name + ".jpg")
     }
@@ -55,6 +85,7 @@ struct HostedScrubPreview: Equatable, Sendable {
         let columns: Int
         let tileWidth: Int
         let tileHeight: Int
+        fileprivate let jpegSHA256: String
 
         func accepts(width: Int, height: Int) -> Bool {
             (1...8192).contains(width) && (1...8192).contains(height) &&
@@ -71,11 +102,17 @@ struct HostedScrubPreview: Equatable, Sendable {
               let raw = String(data: data, encoding: .utf8) else { return nil }
         let text = raw.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
         let blocks = text.components(separatedBy: "\n\n")
-        guard (3...401).contains(blocks.count), blocks.first == "WEBVTT" else { return nil }
+        // Compare the server’s declared file with the stream’s metadata locally, then
+        // bind the JPEG bytes to this particular index revision.
+        let note = "NOTE VORTX-EDITION-V1 " + Self.sha256(Data(edition.key.utf8)) + " "
+        guard (4...402).contains(blocks.count), blocks.first == "WEBVTT",
+              blocks[1].hasPrefix(note), blocks[1].utf8.count == note.utf8.count + 64 else { return nil }
+        let jpegSHA256 = String(blocks[1].dropFirst(note.count))
+        guard jpegSHA256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
         let prefix = sprite.lastPathComponent + "#xywh="
         let stamp = #"[0-9]{2}:[0-5][0-9]:[0-5][0-9]\.[0-9]{3}"#
         var columns = 0, tileWidth = 0, tileHeight = 0
-        for block in blocks.dropFirst() {
+        for block in blocks.dropFirst(2) {
             let lines = block.components(separatedBy: "\n")
             guard lines.count == 2, lines[0].utf8.count == 29,
                   lines[0].range(of: "^\(stamp) --> \(stamp)$", options: .regularExpression) != nil,
@@ -89,12 +126,13 @@ struct HostedScrubPreview: Equatable, Sendable {
             tileWidth = width
             tileHeight = height
         }
-        let count = blocks.count - 1
+        let count = blocks.count - 2
         guard columns <= count, let cues = TrickplayTimeline.parseVTT(
             text, frameCount: count, cols: columns, tileW: tileWidth, tileH: tileHeight
         ), cues.first?.start == 0, let last = cues.last, abs(last.end - duration) <= 1,
            zip(cues, cues.dropFirst()).allSatisfy({ pair in pair.0.end == pair.1.start }) else { return nil }
-        let index = Index(cues: cues, columns: columns, tileWidth: tileWidth, tileHeight: tileHeight)
+        let index = Index(cues: cues, columns: columns, tileWidth: tileWidth, tileHeight: tileHeight,
+                          jpegSHA256: jpegSHA256)
         guard index.accepts(width: tileWidth * columns,
                             height: tileHeight * ((count + columns - 1) / columns)) else { return nil }
         return index
@@ -120,6 +158,7 @@ struct HostedScrubPreview: Equatable, Sendable {
               let bytes = await read(sprite, TrickplayDownloadBudget.spriteBytes),
               bytes.count <= TrickplayDownloadBudget.spriteBytes, bytes.starts(with: [0xff, 0xd8, 0xff]),
               bytes.suffix(2).elementsEqual([0xff, 0xd9]), !Task.isCancelled, await current(),
+              Self.sha256(bytes) == index.jpegSHA256,
               let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let type = CGImageSourceGetType(source) as String?, type == UTType.jpeg.identifier,
               CGImageSourceGetCount(source) == 1,

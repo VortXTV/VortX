@@ -31,14 +31,19 @@ struct SourceRowBadge: View {
     @ViewBuilder private var styled: some View {
         switch style {
         case .neutral:
-            label.foregroundStyle(Theme.Palette.textSecondary)
-                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
+            #if os(tvOS)
+            let ink = Theme.Palette.textPrimary
+            #else
+            let ink = Theme.Palette.textSecondary
+            #endif
+            label.foregroundStyle(ink)
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
         case .status:
             label.foregroundStyle(Theme.Palette.textPrimary)
-                .background(Theme.Palette.accent.opacity(0.22), in: Capsule())
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
         case .quality:
             label.foregroundStyle(Theme.Palette.textPrimary)
-                .background(Theme.Palette.accent.opacity(0.22), in: Capsule())
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
                 .overlay(Capsule().strokeBorder(Theme.Palette.accent, lineWidth: Self.qualityEdgeWidth))
         }
     }
@@ -69,7 +74,7 @@ struct SourceRowFactsLine: View {
         Text(verbatim: facts.factsLine)
             #if os(tvOS)
             .font(Theme.Typography.label)
-            .foregroundStyle(Theme.Palette.textTertiary)
+            .foregroundStyle(Theme.Palette.textPrimary)
             #else
             .font(Theme.Typography.label.weight(.semibold).monospacedDigit())
             .foregroundStyle(Theme.Palette.textSecondary)
@@ -113,7 +118,11 @@ struct SourceBadgeOpacity: ViewModifier {
     @Environment(\.sourceBadgePalette) private var palette
 
     func body(content: Content) -> some View {
+        #if os(tvOS)
+        content.opacity(!enabled && detail == (palette != nil) ? 0.88 : 1)
+        #else
         content.opacity(!enabled && detail == (palette != nil) ? 0.55 : 1)
+        #endif
     }
 }
 
@@ -217,7 +226,12 @@ struct SourceBadgePlate: View {
         .padding(.leading, bf * (warning ? 1.05 : 0.62))
         .padding(.trailing, bf * 0.62)
         .frame(height: bh)
+        #if os(tvOS)
+        // Paint the plate against which this ink was validated, including the cached accent mix.
+        .background(SourceBadgeColours.colour(look.plate))
+        #else
         .background(cached ? edge.opacity(look.opacity) : SourceBadgeColours.colour(look.plate))
+        #endif
         .overlay(alignment: .leading) {
             if warning { SourceWarningStripes(font: bf).fill(edge).frame(width: bf * 0.48).clipped() }
         }

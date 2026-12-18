@@ -2,12 +2,13 @@
 // and the long-episode Scroll to Top affordance.
 //
 // Run:
-//   swiftc -parse-as-library -warnings-as-errors \
+//   mkdir -p app/build && swiftc -parse-as-library -warnings-as-errors \
+//     app/SourcesShared/ReceiverURLPolicy.swift \
 //     app/SourcesShared/SourcePlayerChoicePolicy.swift \
 //     app/Sources/Player/PlayerEngineRouter.swift \
 //     app/Tests/AppleSourcePlayerChoiceContractTests.swift \
-//     -o /tmp/apple-source-player-choice-contract-tests && \
-//   /tmp/apple-source-player-choice-contract-tests
+//     -o app/build/apple-source-player-choice-contract-tests && \
+//   app/build/apple-source-player-choice-contract-tests
 
 import Foundation
 
@@ -283,8 +284,10 @@ private enum AppleSourcePlayerChoiceContractTests {
               ordered([
                 "private func warmNextIfReady()",
                 "NextEpisodePreloadPolicy.isTransportWarmEligible(",
-                "guard var held = preloaded else { return }",
+                "guard var held = preloaded, held.selection.speculativeURL == held.url else { return }",
                 "guard let confirmsForbidden = held.warmRefusalRetry.takeDueRetry(now: now) else { return }",
+                "guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else {",
+                "guard preloadPolicy.isReady(for: target) else { return }",
                 "warmedID = pre.episodeID"
               ], in: tvPlayer))
         let tvStall = section(tvPlayer, from: "private func recoverFromStall", to: "private func reloadAtPlayhead")
@@ -364,12 +367,15 @@ private enum AppleSourcePlayerChoiceContractTests {
                 && tvTrickplay.contains(".avPlayerVideoOutput")
                 && tvTrickplay.contains(".libmpvInlineDrawable"))
 
-        let movieHeroActions = section(iosDetail, from: "@ViewBuilder private func watchNow", to: "/// Two-level Quality picker")
+        let movieHeroActions = section(iosDetail,
+            from: "private func watchNow(scrollToSources: @escaping () -> Void) -> AnyView",
+            to: "/// Two-level Quality picker")
         let movieAudioMenu = section(iosDetail, from: "@ViewBuilder private var movieAudioLanguageMenu", to: "private var launchPlayerLabel")
         let sourceControlBar = section(iosDetail, from: "@ViewBuilder private var controlBar", to: "/// The visible quality dropdown")
         let inPlayerSources = section(player, from: "private func sourceRows()", to: "private func sourceLabel")
         check("movie hero exposes session Audio between Quality and Player before Sources",
               ordered([
+                "return AnyView(",
                 "qualityMenu(groups)",
                 "movieAudioLanguageMenu",
                 "launchPlayerMenu",

@@ -75,6 +75,9 @@ struct ProfilePickerToolsRoute: Identifiable {
     let focusDiagnostics: Bool
     let accountFiles: ProfilePickerToolsAccountGrant
     let admission: ProfilePickerToolsRouteAdmission?
+    @MainActor var permitsPlaybackSummary: Bool {
+        admission?.permits == true && !diagnostics.recoveryOnly && diagnostics.permitsExport
+    }
     init(id: UUID = UUID(), diagnostics: ProfilePickerToolsDiagnosticGrant, focusDiagnostics: Bool,
          accountFiles: ProfilePickerToolsAccountGrant = .init(owner: nil, admission: { false }),
          admission: ProfilePickerToolsRouteAdmission? = nil) {

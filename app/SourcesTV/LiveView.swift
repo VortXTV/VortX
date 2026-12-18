@@ -10,7 +10,7 @@ import SwiftUI
 /// same channels against time, from the schedules their add-ons publish.
 ///
 /// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
-/// (the last ten opened), with a chip that flips back to the previous channel. A reminder that falls due shows
+/// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Hold Select on a channel to add or remove the favourite.
 ///
 /// Empty state: when no installed add-on exposes a live catalog there are no live rows, so the screen
@@ -22,7 +22,7 @@ struct LiveView: View {
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @StateObject private var focusOwner = FocusedItemOwner()   // owned, not observed: focus re-renders only the hero
     @ObservedObject private var live = LiveTVPreferences.shared
-    @State private var opened: LiveGuideChannel?   // the Previous chip and a reminder's Watch open their channel
+    @State private var opened: LiveStationChoice?   // the Previous chip and a reminder's Watch open their channel
     private var focusModel: FocusedItemModel { focusOwner.model }
 
     var body: some View {
@@ -34,14 +34,15 @@ struct LiveView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                         if !core.liveBoardRows.isEmpty {
-                            LiveReminderBanner(canWatch: { channelsByKey[$0] != nil }, onWatch: watch)
+                            let board = LiveStationBoard(core.liveBoardRows)
+                            LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                                 .padding(.horizontal, Theme.Space.screenEdge)
-                            chips
-                            ForEach(memoryRows) { row in
-                                CoreChannelRowView(row: row, focusModel: focusModel)
+                            chips(board)
+                            ForEach(memoryRows(board)) { row in
+                                CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
-                            ForEach(core.liveBoardRows) { row in
-                                CoreChannelRowView(row: row, focusModel: focusModel)
+                            ForEach(board.rows) { row in
+                                CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
                         } else if account.isSignedIn || vortxSync.isSignedIn {
                             emptyState
@@ -62,7 +63,7 @@ struct LiveView: View {
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .navigationDestination(item: $opened) { channel in LiveChannelPage(id: channel.id, type: channel.type) }
+            .navigationDestination(item: $opened) { choice in LiveChannelPage(choice: choice) }
         }
         .liveTVProfileBinding()
         // Widen the Home board so live catalogs (ordered after an add-on's movie/series catalogs, hence
@@ -73,15 +74,15 @@ struct LiveView: View {
     }
 
     /// The schedule view (every channel down the side, programmes across time) and the previous channel.
-    private var chips: some View {
+    private func chips(_ board: LiveStationBoard) -> some View {
         HStack(spacing: Theme.Space.sm) {
-            NavigationLink { TVLiveGuideView(channels: LiveGuideChannel.channels(from: core.liveBoardRows)) } label: {
+            NavigationLink { TVLiveGuideView(channels: board.channels) } label: {
                 Label("TV guide", systemImage: "calendar")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            // A button that pushes the channel by value: the recents change as it opens, and a link built from the
-            // previous channel would follow them to the other one.
-            if let key = live.previousKey, let previous = channelsByKey[key] {
+            // Keep the selected value stable when playback reorders the rail.
+            if let key = live.previousKey, let previous = board.byKey[key] {
+                let open = self.open
                 Button { open(previous) } label: {
                     Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }
@@ -92,29 +93,19 @@ struct LiveView: View {
         .padding(.horizontal, Theme.Space.screenEdge)
     }
 
-    /// Every live channel by its key, first listing wins (the guide's rule).
-    private var channelsByKey: [String: CoreMeta] {
-        var result: [String: CoreMeta] = [:]
-        for item in core.liveBoardRows.lazy.flatMap(\.items) {
-            let key = LiveChannelKey.make(type: item.type, id: item.id)
-            if result[key] == nil { result[key] = item }
-        }
-        return result
+    private var channelsByKey: [String: LiveStationBoard.Listing] {
+        LiveStationBoard(core.liveBoardRows).byKey
     }
 
-    /// The profile's Favourites and Recent channels rows, from the channels the add-ons list right now.
-    private var memoryRows: [CoreBoardRow] {
-        let byKey = channelsByKey
-        let favourites = live.favourites.compactMap { byKey[$0] }
-        let recents = live.recents.compactMap { byKey[$0] }
-        var rows: [CoreBoardRow] = []
+    private func memoryRows(_ board: LiveStationBoard) -> [LiveStationBoard.Rail] {
+        let favourites = board.saved(live.favourites)
+        let recents = board.saved(live.recents)
+        var rows: [LiveStationBoard.Rail] = []
         if !favourites.isEmpty {
-            rows.append(CoreBoardRow(id: LiveTVPreferences.favouritesKey, title: String(localized: "Favourites"),
-                                     type: "tv", items: favourites, engineIndex: -1))
+            rows.append(.init(id: LiveTVPreferences.favouritesKey, title: String(localized: "Favourites"), items: favourites))
         }
         if !recents.isEmpty {
-            rows.append(CoreBoardRow(id: LiveTVPreferences.recentsKey, title: String(localized: "Recent channels"),
-                                     type: "tv", items: recents, engineIndex: -1))
+            rows.append(.init(id: LiveTVPreferences.recentsKey, title: String(localized: "Recent channels"), items: recents))
         }
         return rows
     }
@@ -125,11 +116,13 @@ struct LiveView: View {
         open(meta)
     }
 
-    /// Files the channel in the recent channels, then pushes its live page through `opened`, a value that does not
-    /// change when the recents do.
-    private func open(_ meta: CoreMeta) {
-        live.recordOpened(LiveChannelKey.make(type: meta.type, id: meta.id))
-        opened = LiveGuideChannel(id: meta.id, type: meta.type, name: meta.name, logo: meta.logo ?? meta.poster, addonBase: "")
+    /// Push a stable channel value so playback can reorder the rail without changing the page.
+    private var open: (LiveStationBoard.Listing) -> Void {
+        let access = LiveStationAccess()
+        return { item in
+            guard access.accepts(item.channel) else { return }
+            opened = LiveStationChoice(channel: item.channel, access: access)
+        }
     }
 
     /// First render shows the first channel's art, so the hero is never an empty canvas.
@@ -152,8 +145,9 @@ struct LiveView: View {
 /// The Live twin of `CoreCatalogRowView`, same header + spacing language, but square channel tiles
 /// instead of 2:3 poster cards, and it feeds the focus model just like the poster rails do.
 struct CoreChannelRowView: View {
-    let row: CoreBoardRow
+    let row: LiveStationBoard.Rail
     var focusModel: FocusedItemModel? = nil
+    let onOpen: (LiveStationBoard.Listing) -> Void
     @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
@@ -162,9 +156,9 @@ struct CoreChannelRowView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(row.items) { item in
-                        ChannelTile(meta: item,
+                        ChannelTile(meta: item.meta, channel: item.channel, onOpen: { onOpen(item) },
                                     onFocus: focusModel.map { model in
-                                        { model.focus(item.focusedHero) }
+                                        { model.focus(item.meta.focusedHero) }
                                     })
                     }
                 }
@@ -181,24 +175,22 @@ struct CoreChannelRowView: View {
 /// box-art, so a `fit` on a surface beats a `fill` crop. Navigates to the standard `DetailView`, which
 /// engages the Live branch via the channel's `type`; crafted focus (scale + ember glow + lift) comes from
 /// `CardFocusStyle`, the same component the poster cards use, so the row matches the rest of the app.
-/// Opening it files the channel in the profile's recent channels; holding Select adds or removes the favourite.
+/// Holding Select adds or removes the favourite.
 struct ChannelTile: View {
     let meta: CoreMeta
+    let channel: LiveGuideChannel
+    let onOpen: () -> Void
     var onFocus: (() -> Void)? = nil
 
     private let side: CGFloat = kPosterWidth   // square, matching the poster column width
 
     /// Logo first (the channel mark), else poster; both are channel-identifying art.
     private var artURL: URL? { URL(string: meta.logo ?? meta.poster ?? "") }
-    private var key: String { LiveChannelKey.make(type: meta.type, id: meta.id) }
 
     var body: some View {
-        NavigationLink {
-            LiveChannelPage(id: meta.id, type: meta.type)
-                .onAppear { LiveTVPreferences.shared.recordOpened(key) }
-        } label: { tileLabel }
+        Button(action: onOpen) { tileLabel }
             .buttonStyle(CardFocusStyle())
-            .liveChannelMenu(key: key, name: meta.name)
+            .liveChannelMenu(channel)
     }
 
     private var tileLabel: some View {

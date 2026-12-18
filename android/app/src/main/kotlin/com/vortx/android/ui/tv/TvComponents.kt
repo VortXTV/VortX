@@ -74,9 +74,14 @@ import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.artworkDetail
+import com.vortx.android.ui.theme.artworkFill
 
 /// A D-pad-focusable poster tile for the TV Home rows, built on androidx.tv's `Surface` so focus brings
 /// the couch-scale affordances for free: it scales up ([TvDimens.focusScale]), lights an accent-bright
@@ -143,10 +148,11 @@ fun TvPosterCard(
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             shape = ClickableSurfaceDefaults.shape(shape = cardShape),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.surface2,
+                containerColor = colors.control,
                 contentColor = colors.textPrimary,
-                focusedContainerColor = colors.surface2,
+                focusedContainerColor = colors.control,
                 focusedContentColor = colors.textPrimary,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = TvDimens.focusScale),
             border = ClickableSurfaceDefaults.border(
@@ -224,22 +230,25 @@ fun TvSourceRow(
     focusRequester: FocusRequester? = null,
 ) {
     val colors = VortXTheme.colors
+    val fill = colors.artworkFill(VortXGlass.sourceFillAlpha)
     Surface(
         onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
+            .vortxControlLift(VortXShapes.control)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = fill,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = fill,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(2.dp, colors.textPrimary),
                 shape = VortXShapes.control,
             ),
         ),
@@ -247,7 +256,7 @@ fun TvSourceRow(
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
             Text(
                 text = source.title,
-                style = VortXTheme.type.body,
+                style = VortXTheme.type.body.copy(color = colors.textPrimary),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -259,7 +268,7 @@ fun TvSourceRow(
             if (meta.isNotBlank()) {
                 Text(
                     text = meta,
-                    style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                    style = VortXTheme.type.label.copy(color = colors.artworkDetail),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 2.dp),
@@ -268,7 +277,7 @@ fun TvSourceRow(
             source.description?.takeIf { it.isNotBlank() }?.let {
                 Text(
                     text = it,
-                    style = VortXTheme.type.label.copy(color = colors.textTertiary),
+                    style = VortXTheme.type.label.copy(color = colors.artworkDetail),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -278,7 +287,7 @@ fun TvSourceRow(
 }
 
 /// The primary Watch/Resume call-to-action on the TV Detail page: a focusable accent pill that runs
-/// [DetailViewModel.playBest]. Focus brightens the fill to accentBright and scales it up.
+/// [DetailViewModel.playBest]. Focus brightens the outline and scales it up.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvPlayButton(
@@ -289,17 +298,24 @@ fun TvPlayButton(
     focusRequester: FocusRequester? = null,
 ) {
     val colors = VortXTheme.colors
+    val action = colors.glassAction()
+    val ink = if (enabled) action.ink else colors.artworkDetail
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier
+        modifier = modifier.vortxControlLift(VortXShapes.pill)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.accent,
-            contentColor = colors.onAccent,
-            focusedContainerColor = colors.accentBright,
-            focusedContentColor = colors.onAccent,
+            containerColor = action.fill,
+            contentColor = ink,
+            focusedContainerColor = action.fill,
+            focusedContentColor = ink,
+            disabledContainerColor = colors.artworkFill(),
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, colors.accentBright), shape = VortXShapes.pill),
+            focusedBorder = Border(BorderStroke(3.dp, ink), shape = VortXShapes.pill),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
     ) {
@@ -307,11 +323,11 @@ fun TvPlayButton(
             modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = colors.onAccent)
+            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = ink)
             Spacer(Modifier.width(10.dp))
             Text(
                 text = label,
-                style = VortXTheme.type.body.copy(color = colors.onAccent, fontWeight = FontWeight.SemiBold),
+                style = VortXTheme.type.body.copy(color = ink, fontWeight = FontWeight.SemiBold),
             )
         }
     }
@@ -387,8 +403,8 @@ fun TvError(message: String, onRetry: () -> Unit, modifier: Modifier = Modifier)
 
 /// One focusable filter/recent chip for the TV browse surfaces (Discover type/catalog/genre pivots,
 /// Library type/sort pivots, Search recents). Same tv `Surface` focus model as the poster/source tiles
-/// (accent ring + D-pad-center click), pill-shaped. A selected chip fills accent so the current pivot
-/// reads from the couch; focus brightens it. This is the 10-foot analogue of the phone
+/// (accent ring + D-pad-center click), pill-shaped. An accent rim marks the selection so the current pivot
+/// reads from the couch. Focus thickens the outline. This is the 10-foot analogue of the phone
 /// [com.vortx.android.ui.components.Chip], driven by the SAME option data.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -401,27 +417,34 @@ fun TvFilterChip(
     enabled: Boolean = true,
     /** Optional leading glyph (the Trailer chip's clapperboard, as on Apple TV). */
     leadingIcon: ImageVector? = null,
+    idleAlpha: Float = VortXGlass.pillFillAlpha,
 ) {
     val colors = VortXTheme.colors
+    val selection = if (enabled && selected) colors.glassAction(VortXGlass.chipSelectedAlpha) else null
+    val fill = selection?.fill ?: colors.artworkFill(idleAlpha)
+    val ink = selection?.ink ?: if (enabled) colors.textPrimary else colors.artworkDetail
     val accessibilityStateDescription = stateDescription
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.semantics {
+        modifier = modifier.vortxControlLift(VortXShapes.pill).semantics {
             this.selected = selected
             accessibilityStateDescription?.let { this.stateDescription = it }
         },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) colors.accent else colors.surface2,
-            contentColor = if (selected) colors.onAccent else colors.textSecondary,
-            focusedContainerColor = if (selected) colors.accentBright else colors.surface3,
-            focusedContentColor = if (selected) colors.onAccent else colors.textPrimary,
+            containerColor = fill,
+            contentColor = ink,
+            focusedContainerColor = fill,
+            focusedContentColor = ink,
+            disabledContainerColor = fill,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.White.copy(alpha = 0.18f)),
+                shape = VortXShapes.pill),
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(3.dp, selection?.ink ?: colors.textPrimary),
                 shape = VortXShapes.pill,
             ),
         ),
@@ -431,10 +454,10 @@ fun TvFilterChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            leadingIcon?.let { Icon(it, contentDescription = null, modifier = Modifier.size(20.dp)) }
+            leadingIcon?.let { Icon(it, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp)) }
             Text(
                 text = label,
-                style = VortXTheme.type.label,
+                style = VortXTheme.type.label.copy(color = ink),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -516,8 +539,12 @@ fun TvPosterGrid(
 /** Uses a supplied wide backdrop in landscape mode, falling back to a safe crop of poster art. */
 @Composable
 internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaItem, landscape: Boolean) {
+    if (item.serverTitleOnly) {
+        com.vortx.android.ui.components.DefaultPosterArt(item.name)
+        return
+    }
     if (!landscape) {
-        PosterArt(item.poster, item.name, id = item.id, type = item.type.id)
+        PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
         return
     }
     val backdrops = preferredArtworkCandidates(
@@ -526,13 +553,14 @@ internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaI
     ArtworkOverFallback(
         preferred = backdrops,
         contentDescription = item.name,
-        fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+        fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
         preferredOverlay = {
             SavedPosterBadge(item.type.id, item.id)
-            if (item.id.startsWith("tt")) {
+            if (item.id.startsWith("tt") || item.imdbRating != null) {
                 com.vortx.android.ui.components.CardRatingBadge(
                     id = item.id,
                     type = item.type.id,
+                    fallbackIMDb = item.imdbRating,
                     active = PosterArtwork.badgesBackdrops,
                     textSize = 15,
                     modifier = Modifier.align(Alignment.TopStart).padding(10.dp).padding(end = 48.dp),

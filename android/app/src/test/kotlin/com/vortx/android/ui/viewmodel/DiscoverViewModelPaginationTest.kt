@@ -247,6 +247,60 @@ class DiscoverViewModelPaginationTest {
     private fun success(viewModel: DiscoverViewModel): DiscoverResult =
         (viewModel.state.value as UiState.Success).data
 
+    @Test fun `native exhaustion overrides the legacy item count heuristic`() {
+        val pagination = DiscoverPaginationState()
+        val terminal = result(2, false).copy(filters = DiscoverFilters(pageGeneration = java.util.UUID.randomUUID()))
+        assertFalse(pagination.surface(terminal).filters.hasNextPage)
+        val token = pagination.begin(1)
+        assertFalse(requireNotNull(pagination.settle(token, terminal)).filters.hasNextPage)
+    }
+
+    @Test fun `return focus follows a typed title across pages and retires on selection or filter changes`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val film = MetaItem("same", MediaType.MOVIE, "Film")
+            val show = MetaItem("same", MediaType.SERIES, "Show")
+            val initial = DiscoverResult(listOf(film), DiscoverFilters(hasNextPage = true))
+            val repo = RecordingDiscoverRepository(initial)
+            repo.nextResults += initial.copy(items = listOf(film, show))
+            val model = DiscoverViewModel(repo)
+            advanceUntilIdle()
+            model.loadMore()
+            advanceUntilIdle()
+            model.rememberGridReturn(show)
+            assertEquals(show, model.takeGridReturn())
+            assertEquals(null, model.takeGridReturn())
+            model.rememberGridReturn(show)
+            model.setAdvancedFilters(AdvancedDiscoverFilters(includedGenres = setOf("Drama")))
+            assertEquals(null, model.takeGridReturn())
+            model.clearAdvancedFilters()
+            model.rememberGridReturn(film)
+            model.select(null)
+            advanceUntilIdle()
+            assertEquals(null, model.takeGridReturn())
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun `page errors retain the loaded tiles and retry clears only the failure`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val repo = RecordingDiscoverRepository(result(1, true))
+            val model = DiscoverViewModel(repo)
+            advanceUntilIdle()
+            repo.pendingNextPage = CompletableDeferred(Result.failure(IllegalStateException("network")))
+            model.loadMore()
+            advanceUntilIdle()
+            assertTrue(model.pageFailed.value)
+            assertEquals(1, success(model).items.size)
+            repo.pendingNextPage = null
+            repo.nextResults += result(2, true)
+            model.loadMore()
+            advanceUntilIdle()
+            assertFalse(model.pageFailed.value)
+            assertEquals(2, success(model).items.size)
+        } finally { Dispatchers.resetMain() }
+    }
+
     private class RecordingDiscoverRepository(
         var discoverResult: DiscoverResult,
     ) : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L) {

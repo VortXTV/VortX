@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -49,7 +50,11 @@ import com.vortx.android.profile.UserProfile
 import com.vortx.android.ui.screens.profiles.normalizeCustomAvatar
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.viewmodel.NativeStreamingAccountViewModel
 import kotlinx.coroutines.CancellationException
 
@@ -163,7 +168,7 @@ fun TvProfilesScreen(onBack: () -> Unit, onSelected: (ProfileSelectionRequest) -
         Column(modifier.fillMaxSize().padding(TvDimens.edge), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(if (loading) "Opening profiles…" else "Profiles are unavailable. Open account setup, then try again.",
                 style = VortXTheme.type.body)
-            TvProfileButton("Back", onClick = onBack)
+            TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, onClick = onBack)
         }
         BackHandler(onBack = onBack)
         return
@@ -220,8 +225,6 @@ internal fun TvProfileManagement(
             else -> restoreKey = snapshot.activeID ?: "add"
         }
     }
-    // Reading refresh is intentional: ProfileStore has plain roster fields in comparison mode.
-    @Suppress("UNUSED_VARIABLE") val redraw = refresh
     val original = editing
     if (original != null) {
         TvProfileEditor(gateway, original, adding, checkNotNull(admission), onDone = ::finishEditor, onBack = ::finishEditor, modifier = modifier)
@@ -249,7 +252,7 @@ internal fun TvProfileManagement(
             }
             item { TvProfileButton("Add profile", modifier = Modifier.focusRequester(requester("add")).testTag("tv-profile-add"), onClick = ::add) }
             message?.let { item { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) } }
-            item { TvProfileButton("Back", onClick = onBack) }
+            item { TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, onClick = onBack) }
         }
         pending?.let { (profile, captured) ->
             TvWhosWatchingPinGate(profile, onUnlock = { select(profile, captured) }, onCancel = { pending = null; refresh++ })
@@ -316,7 +319,8 @@ private fun TvProfileEditor(
             }
             item { Text("Accent", style = VortXTheme.type.cardTitle) }
             items(VortXAccents.curated, key = { it.id }) { option ->
-                TvProfileButton(option.label, if (accent == option.id) "Selected" else null, onClick = { accent = option.id })
+                TvProfileButton(option.label, if (accent == option.id) "Selected" else null,
+                    selectedTint = option.base.takeIf { accent == option.id }, onClick = { accent = option.id })
             }
             item { TvProfileButton("Background", if (oled) "OLED Black" else "Warm", onClick = { oled = !oled }) }
             if (!original.isOwner) item {
@@ -365,17 +369,28 @@ private fun TvProfileEditor(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-internal fun TvProfileButton(label: String, detail: String? = null, enabled: Boolean = true, modifier: Modifier = Modifier, onClick: () -> Unit) {
+internal fun TvProfileButton(
+    label: String,
+    detail: String? = null,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    idleAlpha: Float = VortXGlass.pillFillAlpha,
+    selectedTint: Color? = null,
+    onClick: () -> Unit,
+) {
     val colors = VortXTheme.colors
-    Surface(onClick = onClick, enabled = enabled, modifier = modifier.fillMaxWidth(),
+    val selection = if (enabled && selectedTint != null) colors.glassAction(VortXGlass.chipSelectedAlpha, selectedTint) else null
+    val fill = selection?.fill ?: colors.glassFill(idleAlpha)
+    val ink = selection?.ink ?: colors.textPrimary
+    Surface(onClick = onClick, enabled = enabled, modifier = modifier.fillMaxWidth().vortxControlLift(VortXShapes.control),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
-        colors = ClickableSurfaceDefaults.colors(containerColor = colors.surface1, contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3, focusedContentColor = colors.textPrimary),
+        colors = ClickableSurfaceDefaults.colors(containerColor = fill, contentColor = ink,
+            focusedContainerColor = fill, focusedContentColor = ink, disabledContainerColor = colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
-        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, colors.accentBright), shape = VortXShapes.control))) {
+        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, selection?.ink ?: colors.accentBright), shape = VortXShapes.control))) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
-            Text(label, style = VortXTheme.type.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            Text(label, style = VortXTheme.type.body.copy(color = ink), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = selection?.ink ?: colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
     }
 }

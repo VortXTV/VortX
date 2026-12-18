@@ -33,7 +33,7 @@ struct iOSSignInView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Theme.Palette.canvas.ignoresSafeArea()
+                VortXPageCanvas()
                 ScrollView {
                     // LazyVStack: greedy on width so the QR card / password field can't push the
                     // column past the viewport and clip (systemic fix S1).

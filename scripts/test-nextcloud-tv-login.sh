@@ -5,7 +5,10 @@ cd "$(dirname "$0")/.."
 mkdir -p app/build
 dir=$(mktemp -d app/build/nextcloud-tv.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
+sed -n '/^enum CredentialMutationResult:/,/^}/p; /^enum CredentialDurableReadResult:/,/^}/p' \
+  app/SourcesShared/CredentialScope.swift > "$dir/credential-results.swift"
 xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
+  "$dir/credential-results.swift" app/SourcesShared/Keychain.swift app/SourcesTV/NextcloudTVAccess.swift \
   app/SourcesShared/NetworkShares.swift app/SourcesTV/NextcloudTVSession.swift \
   app/SourcesTV/NextcloudTVWire.swift app/Tests/NextcloudTVLoginTests.swift -o "$dir/check"
 /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$dir/check"
@@ -22,11 +25,19 @@ for part in ("viewer.permitsCaptions", "capability.isCurrent()", "case .account(
              "sync.isSignedIn", "active.count == 1", "!user.isKids", ".onDisappear { session.retire()",
              "QRCodeImage.make(login)", "session.chooseFolder()", "session.browse(.choose",
              "owner.isCurrent ? owner : nil", "matches(ProfileStore.shared.profiles)", "!viewer.matches(roster)",
-             "$pickedThisLaunch.dropFirst()", "$activeID.dropFirst()", "credentialScopeDidChangeNote"):
+             "$pickedThisLaunch.dropFirst()", "$activeID.dropFirst()", "credentialScopeDidChangeNote",
+             "owners.count == 1", "capability.facadeBinding.scope.ownerProfileID == profileID.uuidString",
+             "admitted: { isLinkedOwner }", "owns: { isLinkedOwner }", "session.remember()",
+             "session.reconnect()", "session.forget()", "session.revoke()", "role: .destructive"):
     assert part in view, part
 assert "willPerformHTTPRedirection" in wire and "async -> URLRequest? { nil }" in wire
 for forbidden in ("UserDefaults", "Keychain", "NetworkShareStore", "SettingsBackup", "PlaybackRequest",
                   "print(", "Logger(", "os_log(", "URLSession.shared", "URLSessionConfiguration.default"):
     assert forbidden not in code, forbidden
+access = (tv / "NextcloudTVAccess.swift").read_text()
+assert "Keychain.confirmedRead" in access and "Keychain.compareAndSetConfirmed" in access
+for forbidden in ("UserDefaults", "SettingsBackup", "Keychain.set(", "Keychain.string(", "NetworkShareStore",
+                  "print(", "Logger(", "os_log(", "URLSession", "appendingPathComponent"):
+    assert forbidden not in access, forbidden
 print("PASS TV caller, retention and credential boundaries")
 PY

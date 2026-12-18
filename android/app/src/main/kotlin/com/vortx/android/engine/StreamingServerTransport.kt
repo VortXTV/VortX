@@ -19,8 +19,9 @@ import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONObject
 
 /** Same /settings and /{hash}/create contract used by the Apple and in-process server clients. */
@@ -66,33 +67,43 @@ object StreamingServerTransport {
         return current() && elapsedMs() <= 6_000L
     }
 
-    internal suspend fun warmPreparedTorrent(playable: Playable): Boolean {
-        if (!playable.isTorrent || !playable.viaStreamingServer) return false
+    internal suspend fun warmPreparedTorrent(playable: Playable): Boolean =
+        readPreparedTorrent(playable, VortxServer::baseUrlOrNull,
+            if (playable.streamingServerRoute == null) localWarmClient else client)
+
+    internal suspend fun readPreparedTorrent(playable: Playable, embeddedOrigin: () -> String?, server: Call.Factory): Boolean {
+        // An initial range only proves the beginning of a file, never a resume offset.
+        if (!playable.isTorrent || !playable.viaStreamingServer || playable.startPositionMs != 0L) return false
         val route = playable.streamingServerRoute
+        val observation = playable.torrentObservation
         fun current(): Boolean {
-            if (route != null) return route.permits(playable.url)
-            val base = VortxServer.baseUrlOrNull() ?: return false
-            return base.startsWith("http://127.0.0.1:") && playable.url.startsWith("$base/") &&
-                Regex("[a-f0-9]{40}/[0-9]+").matches(playable.url.removePrefix("$base/"))
+            if (!playable.providerIsCurrent()) return false
+            if (route != null) return observation == null && route.permits(playable.url)
+            return observation?.permitsPreparedRead(playable.url, embeddedOrigin()) == true
         }
         if (!current()) return false
         val request = Request.Builder().url(playable.url)
             .header("Range", "bytes=0-${WARM_BYTES - 1}").header("Accept-Encoding", "identity").build()
-        val server = if (route == null) localWarmClient else client
         val startedAt = System.nanoTime()
         val warmed = suspendCancellableCoroutine<Boolean> { continuation ->
             val call = server.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
+            if (!continuation.isActive || !current()) {
+                call.cancel()
+                continuation.resume(false)
+                return@suspendCancellableCoroutine
+            }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, error: IOException) = continuation.resume(false)
                 override fun onResponse(call: Call, response: Response) {
                     val ready = try {
                         response.use {
+                            if (it.request.url != request.url || !current()) return@use false
                             readWarmHead(it.code, it.header("Content-Range"), it.body.byteStream(),
-                                current = { continuation.isActive && !call.isCanceled() },
+                                current = { continuation.isActive && !call.isCanceled() && current() },
                                 elapsedMs = { (System.nanoTime() - startedAt) / 1_000_000L })
                         }
-                    } catch (_: IOException) { false }
+                    } catch (_: Exception) { false }
                     continuation.resume(ready)
                 }
             })
@@ -113,21 +124,76 @@ object StreamingServerTransport {
         boundedObject(bytes, MAX_SETTINGS_BYTES)?.opt("values") is JSONObject
 
     internal suspend fun prepare(selection: ChosenStreamingServer, infoHash: String, fileIndex: Int): StreamingServerPreparedFile {
-        require(Regex("[a-f0-9]{40}").matches(infoHash))
+        val (status, bytes) = create(selection, null, infoHash) { true }
         if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
-        val body = JSONObject().put("torrent", JSONObject().put("infoHash", infoHash)).toString()
-        val (status, bytes) = try {
-            execute(createClient, Request.Builder().url("${selection.base}/$infoHash/create")
-                .post(body.toRequestBody("application/json".toMediaType())).build(), MAX_CREATE_BYTES, selection)
-        } catch (error: Exception) {
-            if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
-            throw error
-        }
+        checkListingStatus(status)
         val file = checkNotNull(preparedFile(status, bytes, infoHash, fileIndex)) {
             "Streaming server could not prepare the selected torrent file"
         }
         if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
         return file
+    }
+
+    private val localCreate by lazy {
+        localWarmClient.newBuilder().readTimeout(12, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
+    }
+
+    // The same bounded request prepares the movie and supplies its positional manifest. Never re-create on a tap.
+    internal suspend fun movieManifest(selection: ChosenStreamingServer?, local: LocalMovieServer?,
+        hash: String, current: () -> Boolean): ByteArray {
+        fun requireCurrent() {
+            if (selection?.isCurrent() == false || !current()) throw CancellationException("Movie selection changed")
+        }
+        val (status, bytes) = try {
+            if (local == null) create(checkNotNull(selection), null, hash, current)
+            else local.read { create(null, local, hash, current) }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) {
+            requireCurrent()
+            error("Could not load the movie files. Select the source to retry.")
+        }
+        requireCurrent()
+        return checkedManifest(status, bytes)
+    }
+
+    private fun checkListingStatus(status: Int) {
+        when (status) {
+            422 -> error("The server could not verify this source. Choose another source.")
+            503 -> error("The server is busy. Select the source to retry.")
+            504 -> error("The server took too long to find the files. Select the source to retry.")
+        }
+    }
+
+    internal fun checkedManifest(status: Int, bytes: ByteArray): ByteArray {
+        checkListingStatus(status)
+        check(status != 404 && status != 405 && status != 501) {
+            "This server cannot list movie files. Choose an indexed source."
+        }
+        check(status == 200 && bytes.isNotEmpty() && bytes.size <= MAX_CREATE_BYTES) {
+            "Could not load the movie files. Select the source to retry."
+        }
+        return bytes
+    }
+
+    private suspend fun create(selection: ChosenStreamingServer?, local: LocalMovieServer?, infoHash: String,
+        current: () -> Boolean): Pair<Int, ByteArray> {
+        require(Regex("[a-f0-9]{40}").matches(infoHash))
+        val base = selection?.base ?: checkNotNull(local).origin
+        val body = JSONObject().put("torrent", JSONObject().put("infoHash", infoHash)).toString().toByteArray()
+        // A 503 with Retry-After: 0 can otherwise replay this POST without a new selection.
+        val request = Request.Builder().url("$base/$infoHash/create").post(object : RequestBody() {
+            override fun contentType() = "application/json".toMediaType()
+            override fun contentLength() = body.size.toLong()
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) { sink.write(body) }
+        }).build()
+        return try {
+            if (selection?.isCurrent() == false || !current()) throw CancellationException("Streaming server choice changed")
+            execute(if (selection == null) localCreate else createClient, request, MAX_CREATE_BYTES, selection)
+        } catch (error: Exception) {
+            if (selection?.isCurrent() == false) throw CancellationException("Streaming server choice changed")
+            throw error
+        }
     }
 
     internal fun preparedFile(status: Int, bytes: ByteArray, infoHash: String, fileIndex: Int): StreamingServerPreparedFile? {
@@ -265,6 +331,22 @@ object StreamingServerTransport {
 
     private val JSON_NUMBER = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
+    internal fun readResponse(response: Response, maxBytes: Int): Pair<Int, ByteArray> = response.use {
+        if (!it.isSuccessful) return@use it.code to ByteArray(0)
+        val bytes = ByteArrayOutputStream()
+        val input = it.body?.byteStream()
+        if (input != null) {
+            val chunk = ByteArray(8192)
+            while (true) {
+                val count = input.read(chunk)
+                if (count < 0) break
+                check(bytes.size() + count <= maxBytes) { "Streaming server response exceeds limit" }
+                bytes.write(chunk, 0, count)
+            }
+        }
+        it.code to bytes.toByteArray()
+    }
+
     /** Cancellation cancels this exact Call, including a bounded response-body read. No retry or redirect. */
     private suspend fun execute(http: OkHttpClient, request: Request, maxBytes: Int,
         selection: ChosenStreamingServer? = null): Pair<Int, ByteArray> = suspendCancellableCoroutine { continuation ->
@@ -279,20 +361,7 @@ object StreamingServerTransport {
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    val result = response.use {
-                        val bytes = ByteArrayOutputStream()
-                        val input = it.body?.byteStream()
-                        if (input != null) {
-                            val chunk = ByteArray(8192)
-                            while (true) {
-                                val count = input.read(chunk)
-                                if (count < 0) break
-                                check(bytes.size() + count <= maxBytes) { "Streaming server response exceeds limit" }
-                                bytes.write(chunk, 0, count)
-                            }
-                        }
-                        it.code to bytes.toByteArray()
-                    }
+                    val result = readResponse(response, maxBytes)
                     if (continuation.isActive) continuation.resume(result)
                 } catch (_: Exception) {
                     if (continuation.isActive)

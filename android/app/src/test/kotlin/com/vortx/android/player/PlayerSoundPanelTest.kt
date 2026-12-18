@@ -153,7 +153,13 @@ class PlayerSoundPanelTest {
         assertTrue("soundFacts = soundFacts" in screen)
         assertTrue("controlSheet.value == ControlSheet.AUDIO_SETTINGS" in screen)
         val preset = screen.substringAfter("onSelectSessionAudioPreset =").substringBefore("onAdjustAudioDelay =")
-        assertTrue("soundPanelActive()" in preset && "engine.state.value.sessionAudioPreset.canSelect(preset)" in preset)
+        for (guard in listOf("soundPanelActive()", "!pip.isInPip", "routeChangedAtMs == soundRoute",
+            "engine.state.value.audioTracks == playerState.audioTracks",
+            "engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset",
+            "playerState.sessionAudioPreset.canSelect(preset)")) {
+            assertTrue(guard, guard in preset.substringBefore("engine.setSessionAudioPreset(preset)"))
+        }
+        assertTrue("engine.setSessionAudioPreset(preset)" in preset)
         val chrome = File(root, "player/PlayerChrome.kt").readText()
         assertTrue("openSheet = ControlSheet.AUDIO_SETTINGS" in chrome)
         assertTrue("Audio sync isn't available on the Dolby Vision player" !in chrome)

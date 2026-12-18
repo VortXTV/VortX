@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -74,6 +73,7 @@ import com.vortx.android.ui.components.CollectionsHub
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.PosterRail
 import com.vortx.android.ui.components.preferredArtworkCandidates
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
 import com.vortx.android.ui.viewmodel.HomeViewModel
@@ -500,7 +500,7 @@ private fun PhoneHeroHeader(
                 )
             }
             onDirectResume?.takeIf { PhoneHeroPolicy.identity(item) == directResumeIdentity }?.let { resume ->
-                Button(
+                GlassButton(
                     onClick = { resume(item) },
                     modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                 ) {
@@ -545,6 +545,7 @@ private fun PhoneHeroHeader(
  */
 @Composable
 private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): MetaItem {
+    if (item.serverTitleOnly) return item
     if (!com.vortx.android.home.continueWatchingMayUseGenericEnrichment(item)) return seedPhoneHeroBackdrop(item)
     val context = LocalContext.current.applicationContext
     val itemIdentity = PhoneHeroPolicy.identity(item)

@@ -77,7 +77,7 @@ private struct TorBoxUsenetWaitRowView: View {
         .padding(.horizontal, Theme.Space.sm)
         .padding(.vertical, Theme.Space.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.Palette.surface1))
+        .vortxGlassListRow(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
         #if os(tvOS)
         .focusSection()

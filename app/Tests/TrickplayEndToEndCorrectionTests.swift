@@ -14,6 +14,7 @@ private enum TrickplayEndToEndCorrectionTests {
         testActualCaptureTimestampsSurviveVTTAndResumeGaps()
         testPartialCommunityCoverageFallsBack()
         testLegacyIntervalOnlyArtifactRemainsSupported()
+        testNearestSelectionAndExtremeScrubTimes()
         testHostileVTTCoordinatesFailSoft()
         testBoundedRetentionContinuesPastSixHundred()
         testBoundedRetentionHonorsSmallerFleetMaximum()
@@ -110,6 +111,50 @@ private enum TrickplayEndToEndCorrectionTests {
             cueIndex(at: -1, parsed: parsed, frameCount: 2) == nil,
             "negative scrub time must fail soft to local lookup"
         )
+    }
+
+    private static func testNearestSelectionAndExtremeScrubTimes() {
+        func nearby(_ time: Double, cues: [TrickplayTimelineCue]? = nil, interval: Double = 10,
+                    count: Int = 3, width: Int = 320) -> Int? {
+            TrickplayTimeline.nearestCue(at: time, parsedCues: cues, frameCount: count,
+                legacyInterval: interval, cols: 3, tileW: width, tileH: 180)?.tileIndex
+        }
+        for bad in [Double.nan, .infinity, -.infinity, -1] {
+            expect(nearby(bad) == nil, "an invalid timestamp must not display the first frame")
+        }
+        expect(nearby(.greatestFiniteMagnitude) == 2, "clamp a finite overshoot before converting to Int")
+        expect(nearby(10, interval: .leastNonzeroMagnitude) == 2, "an infinite quotient must not trap")
+        expect(nearby(10, width: Int.max) == nil, "a tile must have a representable right edge")
+        expect(nearby(20, interval: .greatestFiniteMagnitude) == nil, "reject a non-finite legacy span")
+        expect(nearby(20, cues: []) == nil, "there is no fallback tile in an empty timeline")
+        func vtt(_ times: [Double], interval: Double) -> String? {
+            TrickplayTimeline.makeVTT(captureTimes: times, nominalInterval: interval,
+                cols: 3, tileW: 320, tileH: 180)
+        }
+        expect(vtt([1], interval: 0.0001) == nil, "rounded cue ends must follow the start")
+        expect(vtt([0, 10, 1e16], interval: 10) == nil, "a finite capture can overflow milliseconds")
+        let lastSafe = (Double(Int64.max) / 1000).nextDown
+        expect(vtt([lastSafe], interval: 10) == nil, "the last cue must also end in range")
+        expect(TrickplayTimeline.makeCues(captureTimes: [0, 10, 20], nominalInterval: 10,
+            cols: 3, tileW: Int.max, tileH: 180) == nil, "a generated sheet needs a valid tile extent")
+        let cues = (0..<51).map { index -> TrickplayTimelineCue in
+            let start = Double(index * 10 + 2)
+            return TrickplayTimelineCue(start: start, end: start + 4, x: index * 320, y: 0,
+                width: 320, height: 180, tileIndex: index)
+        }
+        for tick in 0...1040 {
+            let time = Double(tick) / 2
+            let expected = cues.first { $0.contains(time) }
+            let fallback = cues.min { a, b in
+                max(a.start - time, time - a.end, 0) < max(b.start - time, time - b.end, 0)
+            }
+            expect(cueIndex(at: time, parsed: cues, frameCount: cues.count) == expected?.tileIndex,
+                "an approximate frame must never extend exact coverage")
+            expect(nearby(time, cues: cues) == (expected ?? fallback)?.tileIndex,
+                "gap ties prefer the earlier frame and actual coverage wins")
+        }
+        expect(nearby(.greatestFiniteMagnitude, cues: cues) == cues.last?.tileIndex,
+            "far past the last cue, rounded distance ties must not return the first frame")
     }
 
     private static func testLegacyIntervalOnlyArtifactRemainsSupported() {

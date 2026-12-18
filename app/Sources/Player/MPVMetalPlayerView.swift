@@ -198,7 +198,12 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
             // own the surface when an old progress or terminal event arrives.
             guard (player as? MPVMetalViewController)?.nativeMediaAdmission?() != false,
                   (player as? AVPlayerEngineController)?.nativeMediaAdmission?() != false else { return }
-            self.onPropertyChange?(player, propertyName, data, loadToken)
+            if let decoder = player as? any PlexMultipartDecoder, let edition = decoder.multipartPlayback {
+                guard let event = edition.event(propertyName, data: data, token: loadToken, on: decoder) else { return }
+                self.onPropertyChange?(player, event.0, event.1, loadToken)
+            } else {
+                self.onPropertyChange?(player, propertyName, data, loadToken)
+            }
         }
     }
 }

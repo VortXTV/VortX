@@ -188,7 +188,7 @@
     "web": "webapp/src/lib/subtitleTimingContract.ts"
   },
   "surfaceFiles": {
-    "apple": ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"],
+    "apple": ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift", "app/Sources/Player/PlayerAudioDelayControl.swift"],
     "android": ["android/app/src/main/res/values/strings.xml", "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"],
     "web": ["webapp/src/lib/playerControls.ts"],
     "contract": ["app/SourcesShared/SubtitleTimingContract.swift", "android/app/src/main/kotlin/com/vortx/android/player/subtitles/SubtitleTimingContract.kt", "webapp/src/lib/subtitleTimingContract.ts"]
@@ -209,7 +209,7 @@
     { "text": "Reset", "context": "the subtitle row in TVPlayerView.swift subtitleSettings; the audio reset row keeps it.", "replacedBy": ["R_BACK_AUTO", "R_REMOVE_HAND", "R_USE_ORIGINAL"] }
   ],
   "keptStrings": [
-    { "text": "Sync", "context": "audio delay section header", "presentIn": ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift", "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"] },
+    { "text": "Sync", "context": "audio delay section header", "presentIn": ["app/Sources/Player/PlayerAudioDelayControl.swift", "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"] },
     { "text": "Reset sync", "context": "audio delay reset row", "presentIn": ["app/Sources/PlayerScreen.swift", "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"] },
     { "text": "Reset", "context": "audio delay reset row on Apple TV", "presentIn": ["app/SourcesTV/TVPlayerView.swift"] }
   ]

@@ -1,5 +1,6 @@
 package com.vortx.android.update
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -50,7 +51,7 @@ fun UpdateAvailableBanner(modifier: Modifier = Modifier) {
         modifier = modifier
             .fillMaxWidth()
             .clip(VortXShapes.card)
-            .background(colors.accentSoft)
+            .background(colors.control)
             .clickable { UpdateChecker.prepareInstall(context) }
             .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -112,7 +113,7 @@ fun UpdatePromptDialog(release: UpdateChecker.Release) {
         Column(
             modifier = Modifier
                 .clip(VortXShapes.card)
-                .background(colors.surface1)
+                .background(colors.control)
                 .padding(VortXTheme.spacing.lg),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -137,7 +138,7 @@ fun UpdatePromptDialog(release: UpdateChecker.Release) {
                         .fillMaxWidth()
                         .heightIn(max = 220.dp)
                         .clip(VortXShapes.card)
-                        .background(colors.surface2)
+                        .background(colors.control)
                         .verticalScroll(rememberScrollState())
                         .padding(VortXTheme.spacing.sm),
                 ) {
@@ -166,9 +167,11 @@ fun UpdatePromptDialog(release: UpdateChecker.Release) {
                 },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = phase !is UpdateChecker.InstallPhase.Downloading || ready,
+                border = BorderStroke(1.dp, colors.accentBright),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accent,
-                    contentColor = colors.onAccent,
+                    containerColor = colors.control,
+                    disabledContainerColor = colors.control,
+                    contentColor = colors.textPrimary,
                 ),
             ) {
                 Text(

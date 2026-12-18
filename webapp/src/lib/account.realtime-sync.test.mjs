@@ -1289,4 +1289,279 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(server.puts.length, 2); assert.equal(hostJournal(s).length, 0);
     assert.equal((await server.read()).nativeHostPreferences.globals.fields["stremiox.directLinksOnly"].value, false);
   });
+
+  await t.test("finishing an earlier episode syncs only that episode and cannot follow a viewer switch", async () => {
+    await clean();
+    const s = makeSession();
+    const item = { id: "tt555555", type: "series", name: "Synthetic" };
+    const later = { ...item, resumeId: item.id + ":1:5" };
+    const earlier = { ...item, resumeId: item.id + ":1:2" };
+    const stale = { ...item, v: earlier.resumeId, t: 15, d: 100, lastWatched: now - 1000 };
+    const initial = { ...legacyDoc(), webProgress: { owner: [stale], byProfile: { other: [stale] } } };
+    const server = await serverFor(s, initial);
+    await admit(vault, s, account);
+    account.applySyncDoc(initial);
+    const owner = profiles.activeProfileId();
+    store.recordProgress(later, 50, 100);
+    const video = Object.assign(new EventTarget(), { currentTime: 22, duration: 100 });
+    player.__playerTestHooks.wireProgress(video, earlier, store.captureProgressAdmission());
+    video.dispatchEvent(new Event("timeupdate"));
+    video.currentTime = video.duration;
+    video.ended = true;
+    video.dispatchEvent(new Event("ended"));
+    const overlay = profiles.addProfile("Overlay", "🦊");
+    store.recordProgress(earlier, 42, 100);
+    video.dispatchEvent(new Event("ended"));
+    assert.equal(store.cwPosition(earlier.resumeId), 42, "retired listener cannot finish the new viewer's episode");
+    await advance(1000);
+    const doc = await server.read();
+    assert.deepEqual(doc.webProgress.owner.map(e => e.v), [later.resumeId], "covered stale and queued rows stay out of the live array");
+    assert.deepEqual(doc.webProgress.byProfile.other, [stale]);
+    assert.equal(doc.webProgress.byProfile[overlay.id][0].t, 42);
+    assert.equal(doc.webProgress.removed?.owner?.length ?? 0, 0, "native title dismissals do not carry episode finishes");
+    profiles.setActiveProfile(owner);
+    local.delete("vortx.web.cw.v1");
+    local.delete("vortx.web.cw.removed.v1");
+    account.applySyncDoc({ ...doc, vortx: { ...doc.vortx, library: [stale] } });
+    assert.equal(store.cwPosition(earlier.resumeId), 0, "a fresh browser suppresses old app rows too");
+    assert.equal(store.cwResumeId(item.id), later.resumeId);
+    account.applySyncDoc({ ...doc, webProgress: { ...doc.webProgress, owner: [{ ...stale, lastWatched: now + 1 }] } });
+    assert.equal(store.cwResumeId(item.id), earlier.resumeId, "a later remote rewatch is live");
+  });
+
+  await t.test("a browser finish reveals the next eligible native episode without reopening reset or dismissed history", async () => {
+    await clean();
+    const s = makeSession(), doc = hostDoc(s), owner = doc.nativeSync.ownerProfileId;
+    const watch = doc.nativeSync.watches[owner], template = watch.log["tt-saved:1:2"];
+    const item = { id: "tt787878", type: "series", name: "Synthetic" };
+    const earlier = item.id + ":1:2", later = item.id + ":1:5";
+    const stamp = Math.floor(now / 1000) - 120;
+    watch.log = {};
+    watch.contexts = {};
+    for (const [key, position, time] of [[later, 41000, stamp], [earlier, 31000, stamp + 30]]) {
+      watch.log[key] = { ...template, resume_ms: position, resume_at: time };
+      watch.contexts[key] = { name: item.name, type: item.type, metaId: item.id, videoId: key, durationMs: 100000, updatedAt: time };
+    }
+    const original = structuredClone(doc);
+    const server = await startNative(s, doc);
+    assert.deepEqual(projectNativeSync(doc).continueByProfile[owner].map(row => row.resumeId), [earlier]);
+    assert.equal(store.cwPosition(later), 0, "only a browser finish may uncover an alternate native row");
+    store.recordProgress({ ...item, resumeId: earlier }, 95, 100);
+    const check = () => {
+      assert.equal(store.cwPosition(earlier), 0);
+      assert.equal(store.cwResumeId(item.id), later, "E5 has no browser row and must come from the native watch log");
+      assert.equal(store.cwPosition(later), 41);
+    };
+    check();
+    assert.deepEqual(doc, original);
+    // Another progress write must not turn projected native rows into permanent local plays.
+    store.recordProgress({ id: "tt909090", type: "movie", name: "Other" }, 20, 100);
+    const absent = structuredClone(doc);
+    delete absent.nativeSync.watches[owner].log[later];
+    account.applySyncDoc(absent);
+    assert.equal(store.cwPosition(later), 0, "a withdrawn native-only row cannot survive in a local snapshot");
+    account.applySyncDoc(doc);
+    check();
+    for (const [key, field] of [[later, "watched_at"], [later, "reset_at"], [later, "removed_at"],
+      [item.id, "removed_at"], [item.id, "reset_at"], [item.id, "watched_at"]]) {
+      const changed = structuredClone(doc);
+      const log = changed.nativeSync.watches[owner].log;
+      log[key] = { ...(log[key] ?? {}), [field]: stamp + 15 };
+      assert.ok(account.applySyncDoc(changed));
+      assert.equal(store.cwPosition(later), 0, `${field} on ${key} still applies before the fallback`);
+    }
+    const rewatch = structuredClone(doc);
+    rewatch.nativeSync.watches[owner].log[earlier].resume_at = Math.floor(now / 1000) + 2;
+    account.applySyncDoc(rewatch);
+    assert.equal(store.cwResumeId(item.id), earlier);
+    assert.equal(store.cwPosition(later), 0);
+    account.applySyncDoc(doc);
+    check();
+    store.clearProgress(item.id);
+    assert.equal(store.cwResumeId(item.id), null);
+    const linked = structuredClone(doc), linkedWatch = linked.nativeSync.watches[owner];
+    linkedWatch.identityLinks = [[item.id, "tmdb:787878"]];
+    linkedWatch.contexts[later].metaId = "tmdb:787878";
+    linkedWatch.contexts[later].videoId = "tmdb:787878:1:5";
+    assert.ok(account.applySyncDoc(linked));
+    assert.equal(store.cwPosition("tmdb:787878:1:5"), 0, "a dismissed title cannot reappear under a linked sibling ID");
+    await advance(1000);
+    assert.equal(server.puts.length, 0);
+    assert.deepEqual(await server.read(), original);
+  });
+
+  for (const action of ["finish", "dismiss"]) await t.test(`linked opaque episode honors a prior TMDB ${action} after IMDb wins`, async () => {
+    await clean();
+    const s = makeSession(), doc = hostDoc(s), owner = doc.nativeSync.ownerProfileId;
+    const watch = doc.nativeSync.watches[owner], stamp = Math.floor(now / 1000) - 120;
+    const tmdb = "tmdb:545454", imdb = "tt545454", earlier = imdb + ":1:2", later = "video-five";
+    const prior = action === "finish" ? later : tmdb + ":1:3";
+    const context = { type: "series", name: "Synthetic", metaId: tmdb, durationMs: 100000, updatedAt: stamp };
+    watch.log = { [prior]: { resume_ms: 41000, resume_at: stamp } };
+    watch.contexts = { [prior]: { ...context, videoId: prior } };
+    const server = await startNative(s, doc);
+    assert.equal(store.cwResumeId(tmdb), prior);
+    if (action === "finish") store.recordProgress({ ...context, id: tmdb, resumeId: prior }, 95, 100);
+    else store.clearProgress(tmdb);
+    assert.equal(store.cwResumeId(tmdb), null);
+
+    watch.identityLinks = [[tmdb, imdb]];
+    watch.log = { [later]: { resume_ms: 41000, resume_at: stamp }, [earlier]: { resume_ms: 31000, resume_at: stamp + 30 } };
+    watch.contexts = { [later]: { ...context, videoId: later }, [earlier]: { ...context, metaId: imdb, videoId: earlier } };
+    assert.ok(account.applySyncDoc(doc));
+    assert.equal(store.cwResumeId(imdb), earlier);
+    store.recordProgress({ ...context, id: imdb, resumeId: earlier }, 95, 100);
+    assert.equal(store.cwPosition(later), 0, "the promoted display ID must not erase the alternate's original marker");
+    if (action === "finish") {
+      await advance(5000);
+      watch.log[later].resume_at = Math.floor(now / 1000) - 2;
+      watch.log[earlier].resume_at = Math.floor(now / 1000) - 1;
+      account.applySyncDoc(doc);
+      store.recordProgress({ ...context, id: imdb, resumeId: earlier }, 95, 100);
+      assert.equal(store.cwResumeId(imdb), later, "a genuine later rewatch is still eligible");
+      assert.equal(store.cwPosition(later), 41);
+    }
+    assert.equal(server.puts.length, 0);
+  });
+
+  for (const inProgress of [false, true]) await t.test(`a promoted opaque finish follows only its native source when IMDb disappears (browser progress ${inProgress})`, async () => {
+    await clean();
+    const s = makeSession(), doc = hostDoc(s), owner = doc.nativeSync.ownerProfileId;
+    const watch = doc.nativeSync.watches[owner], stamp = Math.floor(now / 1000) - 120;
+    const tmdb = "tmdb:565656", imdb = "tt565656", earlier = imdb + ":1:2", later = "video-five";
+    const context = { type: "series", name: "Synthetic", metaId: tmdb, durationMs: 100000, updatedAt: stamp };
+    watch.identityLinks = [[tmdb, imdb, "tmdb:999999"]];
+    watch.log = { [later]: { resume_ms: 41000, resume_at: stamp }, [earlier]: { resume_ms: 31000, resume_at: stamp + 30 } };
+    watch.contexts = { [later]: { ...context, videoId: later }, [earlier]: { ...context, metaId: imdb, videoId: earlier } };
+    const server = await startNative(s, doc);
+    store.recordProgress({ ...context, id: imdb, resumeId: earlier }, 95, 100);
+    assert.equal(store.cwResumeId(imdb), later);
+    store.recordProgress({ ...context, id: "tt414141", resumeId: later }, 95, 100);
+    assert.equal(store.cwResumeId(imdb), later, "another title using the same video ID cannot borrow this promotion");
+    if (inProgress) store.recordProgress({ ...context, id: imdb, resumeId: later }, 67, 100);
+    store.recordProgress({ ...context, id: imdb, resumeId: later }, 95, 100);
+    assert.equal(store.cwPosition(later), 0);
+    delete watch.log[earlier];
+    assert.ok(account.applySyncDoc(doc));
+    assert.equal(store.cwPosition(later), 0, "the original TMDB record must remain finished after promotion ends");
+    for (const id of ["tmdb:999999", "tt717171"]) {
+      const other = structuredClone(doc);
+      other.nativeSync.watches[owner].contexts[later].metaId = id;
+      account.applySyncDoc(other);
+      assert.equal(store.cwPosition(later), 41, "a shared opaque label or an unused alias is not the played episode");
+    }
+    watch.log[later].resume_at = Math.floor(now / 1000) + 2;
+    account.applySyncDoc(doc);
+    assert.equal(store.cwPosition(later), 41, "a fresh rewatch still supersedes the paired finish");
+    assert.equal(server.puts.length, 0);
+  });
+
+  const progressSlots = (s) => ["03-own-A", "04-own-B"].map((prefix) => {
+    const sample = nativeFixture.ownSlotCases.find(row => row.source.startsWith(prefix));
+    const doc = structuredClone(sample.document), owner = doc.nativeSync.ownerProfileId, viewer = sample.playback.profileId;
+    doc.nativeSync.scope = doc.nativeHostPreferences.scope = `account.${s.account.id}`;
+    doc.nativeSync.profiles[owner].profile.account = structuredClone(doc.nativeSync.profiles[viewer].profile.account);
+    doc.nativeSync.accountSlots[owner] = structuredClone(doc.nativeSync.accountSlots[viewer]);
+    return doc;
+  });
+
+  await t.test("offline A to B to A folds only A's old progress under its new finish, also after reload", async () => {
+    await clean();
+    const s = makeSession(), [a, b] = progressSlots(s);
+    const server = await serverFor(s, a);
+    await admit(vault, s, account);
+    assert.ok(account.applySyncDoc(a));
+    profiles.setActiveProfile(a.nativeSync.ownerProfileId);
+    const earlier = { id: "tt828281", type: "series", name: "Sample", resumeId: "tt828281:1:2" };
+    const later = { ...earlier, resumeId: "tt828281:1:5" };
+    store.recordProgress(later, 62, 100);
+    store.recordProgress(earlier, 20, 100);
+    account.applySyncDoc(b);
+    store.recordProgress(earlier, 47, 100);
+    account.applySyncDoc(a);
+    store.recordProgress(earlier, 95, 100);
+    const check = () => {
+      assert.equal(store.cwPosition(earlier.resumeId), 0, "A's archived row must not displace A's finish");
+      assert.equal(store.cwPosition(later.resumeId), 62);
+      account.applySyncDoc(b);
+      assert.equal(store.cwPosition(earlier.resumeId), 47);
+      assert.equal(store.cwPosition(later.resumeId), 0);
+      account.applySyncDoc(a);
+    };
+    check();
+    await account.signOut();
+    await reloadAccountGraph(s);
+    assert.equal(account.currentSession().account.id, s.account.id);
+    assert.ok(account.applySyncDoc(a));
+    profiles.setActiveProfile(a.nativeSync.ownerProfileId);
+    check();
+    await advance(1000);
+    assert.equal(server.puts.length, 0);
+    assert.equal(Object.keys(JSON.parse(journalsFor(s)[0][1]).progress).length, 2);
+  });
+
+  for (const legacy of [false, true]) await t.test(`retired progress journals keep slot A separate from ${legacy ? "legacy" : "slot B"} at the same scope`, async () => {
+    await clean();
+    const s = makeSession(), [a, b] = progressSlots(s);
+    const server = await serverFor(s, legacy ? legacyDoc() : b);
+    const binding = doc => projectNativeSync(doc).profiles.find(profile => profile.main).binding;
+    const item = { id: "tt828282", type: "series", name: "Sample", v: "tt828282:1:2", t: 43, d: 100, lastWatched: now };
+    const { episodeFinishKeys } = await import("./continue-watching-dedupe.ts");
+    const finish = { keys: [...episodeFinishKeys(item, item.v)], removedAt: now };
+    const pending = [
+      { entries: [{ ...item, v: "tt828282:1:5" }], tombstones: [finish], scope: "", binding: binding(a) },
+      { entries: [item], tombstones: [], ...(legacy ? {} : { scope: "", binding: binding(b) }) },
+    ];
+    for (const [index, intent] of pending.entries()) {
+      local.set(`vortx.web.sync-intents.v1.${s.account.id}.offline-${index}`, JSON.stringify({
+        accountId: s.account.id, editedAt: now + index, progress: { "": { ...intent, revision: 1 } },
+      }));
+    }
+    await admit(vault, s, account);
+    if (legacy) {
+      account.applySyncDoc(legacyDoc());
+      await advance(1000);
+      const result = (await server.read()).webProgress;
+      assert.deepEqual(result.owner, [item], "only unbound edits can reach the legacy document");
+      assert.equal(result.finished, undefined);
+      assert.equal(Object.values(JSON.parse(journalsFor(s)[0][1]).progress)[0].binding, binding(a));
+    } else {
+      account.applySyncDoc(b);
+      profiles.setActiveProfile(b.nativeSync.ownerProfileId);
+      assert.equal(store.cwPosition(item.v), 43, "a different account slot's simultaneous finish cannot suppress this row");
+      assert.equal(store.cwPosition("tt828282:1:5"), 0);
+      account.applySyncDoc(a);
+      assert.equal(store.cwPosition(item.v), 0);
+      assert.equal(store.cwPosition("tt828282:1:5"), 43);
+      assert.equal(server.puts.length, 0);
+    }
+  });
+
+  await t.test("an unsent episode finish survives a failed write and journal replay in a fresh browser", async () => {
+    await clean();
+    const s = makeSession(), server = await serverFor(s, legacyDoc());
+    await admit(vault, s, account);
+    account.applySyncDoc(legacyDoc());
+    const item = { id: "tt88888", type: "series", name: "Synthetic" };
+    const later = { ...item, resumeId: item.id + ":1:5" };
+    const earlier = { ...item, resumeId: item.id + ":1:2" };
+    store.recordProgress(later, 50, 100);
+    store.recordProgress(earlier, 60, 100);
+    store.recordProgress(earlier, 95, 100);
+    server.fail();
+    await advance(1000);
+    const intent = Object.values(JSON.parse(journalsFor(s)[0][1]).progress).find(edit => edit.scope === "" && !edit.binding);
+    assert.deepEqual(intent.entries.map(row => row.v), [later.resumeId]);
+    assert.equal(intent.tombstones.length, 1);
+    await account.signOut();
+    session.delete("vortx.web.sync-client.v1");
+    await reloadAccountGraph(s);
+    assert.equal(account.currentSession().account.id, s.account.id);
+    await advance(1000);
+    await until(() => !journalsFor(s).length, "the released progress journal is acknowledged");
+    const doc = await server.read();
+    assert.deepEqual(doc.webProgress.owner.map(row => row.v), [later.resumeId]);
+    assert.deepEqual(doc.webProgress.finished.owner, intent.tombstones);
+    assert.equal(doc.webProgress.removed, undefined);
+  });
 });

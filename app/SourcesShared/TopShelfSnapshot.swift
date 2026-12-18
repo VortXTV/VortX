@@ -35,8 +35,8 @@ enum TopShelfSnapshot {
     /// A sideload signer re-signs under its own team, which cannot hold `canonicalAppGroupID`, so it grants
     /// the app and the extension a group of its own instead (a FlareStore log shows `group.<hex>.1`). Asking
     /// only for the canonical ID then found no container in either process, so the shelf stayed the static
-    /// image under re-signing. Both processes choose from the same extension bundle metadata, then
-    /// each verifies access to that one container. Profile hints alone do not establish access.
+    /// image under re-signing. Both processes intersect known grants from the app and extension, then
+    /// each verifies access to the same container. Profile hints alone do not establish access.
     ///
     /// A signer's group can be shared by every app that service signs for the viewer, so it is used only by
     /// a bundle that ships or is the Top Shelf extension; Lite never writes there. What it carries is the
@@ -128,6 +128,52 @@ enum TopShelfSnapshot {
         resolveAppGroup(bundle: bundle, hasContainer: hasContainer).candidateCount
     }
 
+    /// The containing app and its one known provider must both choose the same group.
+    /// tvOS uses App.app/PlugIns, while the Mac test fixture uses App.app/Contents/PlugIns.
+    private static func containingApp(of provider: Bundle) -> Bundle? {
+        let plugins = provider.bundleURL.deletingLastPathComponent()
+        guard plugins.lastPathComponent == "PlugIns" else { return nil }
+        var root = plugins.deletingLastPathComponent()
+        if root.lastPathComponent == "Contents" { root.deleteLastPathComponent() }
+        guard root.pathExtension == "app", let app = Bundle(url: root),
+              app.builtInPlugInsURL?.standardizedFileURL == plugins.standardizedFileURL else { return nil }
+        return app
+    }
+
+    private struct Grant {
+        let source: AppGroupResolutionSource
+        let recorded: [String]
+        let teams: [String]
+        // nil means this bundle has no group hints. An explicit empty set rules out sharing.
+        let candidates: Set<String>?
+
+        func identifiesDedicatedCopy(_ id: String) -> Bool {
+            TopShelfSnapshot.isDedicatedSignerGroup(id, recordedGroups: recorded, teamIdentifiers: teams)
+        }
+    }
+
+    private static func grant(for bundle: Bundle) -> Grant {
+        let signed: [String]?
+        let source: AppGroupResolutionSource
+        switch signedAppGroups(executable: bundle.executableURL) {
+        case let .xml(groups): signed = groups; source = .signedXML
+        case .absent: signed = nil; source = .metadata
+        case .derUnsupported: signed = nil; source = .metadataDERUnsupported
+        case .layoutUnsupported: signed = nil; source = .metadataLayoutUnsupported
+        case .emptyXML: return Grant(source: .signedEmpty, recorded: [], teams: [], candidates: [])
+        case .malformed: return Grant(source: .signedMalformed, recorded: [], teams: [], candidates: [])
+        }
+        let profile = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+        let recorded = bundle.infoDictionary?["ALTAppGroups"] as? [String] ?? []
+        let provisioned = profile.map(provisionedAppGroups) ?? []
+        let teams = profile.map(provisionedTeamIdentifiers) ?? []
+        let unknown = signed == nil && recorded.isEmpty && provisioned.isEmpty
+        let candidates = unknown ? nil : appGroupCandidates(recordedGroups: recorded, profileGroups: provisioned,
+                                                              signedGroups: signed)
+        return Grant(source: source, recorded: recorded, teams: teams, candidates: candidates)
+    }
+
     private static func resolveAppGroup(
         bundle: Bundle,
         hasContainer: (String) -> Bool = {
@@ -137,30 +183,29 @@ enum TopShelfSnapshot {
         guard let provider = topShelfBundle(for: bundle) else {
             return .init(id: nil, source: .missingProvider, decision: .noCandidate)
         }
-        let signed: [String]?
-        let source: AppGroupResolutionSource
-        switch signedAppGroups(executable: provider.executableURL) {
-        case let .xml(groups): signed = groups; source = .signedXML
-        case .absent: signed = nil; source = .metadata
-        case .derUnsupported: signed = nil; source = .metadataDERUnsupported
-        case .layoutUnsupported: signed = nil; source = .metadataLayoutUnsupported
-        case .emptyXML: return .init(id: nil, source: .signedEmpty, decision: .noCandidate)
-        case .malformed: return .init(id: nil, source: .signedMalformed, decision: .noCandidate)
+        let nested = grant(for: provider)
+        let host = containingApp(of: provider).map(grant(for:))
+        // A signer can include different pools or leave only one component's profile.
+        // Never guess between disjoint grants or revive a missing signed entitlement.
+        let shared: Set<String>
+        switch (nested.candidates, host?.candidates) {
+        case let (a?, b?): shared = a.intersection(b)
+        case let (a?, nil): shared = a
+        case let (nil, b?): shared = b
+        case (nil, nil): shared = [canonicalAppGroupID]
         }
-        let profile = provider.url(forResource: "embedded", withExtension: "mobileprovision")
-            .flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
-        let recorded = provider.infoDictionary?["ALTAppGroups"] as? [String] ?? []
-        let provisioned = profile.map(provisionedAppGroups) ?? []
-        let teams = profile.map(provisionedTeamIdentifiers) ?? []
+        let source = host?.candidates?.isEmpty == true ? (host?.source ?? nested.source) : nested.source
         var checkedContainer = false
-        let id = selectAppGroup(recordedGroups: recorded, profileGroups: provisioned,
-                                signedGroups: signed, teamIdentifiers: teams) { candidate in
+        // Either component can identify a dedicated copy. The recorded name and the
+        // signing team must come from the same component, even if both list the group.
+        let id = selectAppGroup(candidates: shared, dedicated: {
+            nested.identifiesDedicatedCopy($0) || host?.identifiesDedicatedCopy($0) == true
+        }) { candidate in
             checkedContainer = true
             return hasContainer(candidate)
         }
         let decision: AppGroupResolutionDecision = id != nil ? .selected : (checkedContainer ? .containerDenied : .noCandidate)
-        let candidateCount = min(appGroupCandidates(recordedGroups: recorded, profileGroups: provisioned, signedGroups: signed).count,
-                                 maxReportedAppGroupCandidates)
+        let candidateCount = min(shared.count, maxReportedAppGroupCandidates)
         return .init(id: id, source: source, decision: decision, candidateCount: candidateCount)
     }
 
@@ -188,18 +233,25 @@ enum TopShelfSnapshot {
     ) -> String? {
         let candidates = appGroupCandidates(recordedGroups: recordedGroups, profileGroups: profileGroups,
                                             signedGroups: signedGroups)
+        return selectAppGroup(candidates: candidates, dedicated: {
+            isDedicatedSignerGroup($0, recordedGroups: recordedGroups, teamIdentifiers: teamIdentifiers)
+        }, hasContainer: hasContainer)
+    }
+
+    private static func selectAppGroup(
+        candidates: Set<String>, dedicated isDedicated: (String) -> Bool,
+        hasContainer: (String) -> Bool
+    ) -> String? {
         let candidate: String
         if candidates.contains(canonicalAppGroupID) {
             candidate = canonicalAppGroupID
         } else {
             // A signing service can grant a numbered pool of groups (one Apple TV reported five). Refusing every
             // set of two or more left both processes without a container, so the shelf stayed the static image.
-            // The app and the extension derive this set from the same extension bundle, so a total order over
+            // The app and the extension derive this set from the same pair of bundles. A total order over
             // it gives both the same answer: a VortX-specific signer copy first, otherwise the first group by
             // UTF-8 bytes. Never "any member": `Set` iteration order is seeded per process and would split them.
-            let dedicated = candidates.filter {
-                isDedicatedSignerGroup($0, recordedGroups: recordedGroups, teamIdentifiers: teamIdentifiers)
-            }
+            let dedicated = candidates.filter(isDedicated)
             let pool = dedicated.isEmpty ? candidates : dedicated
             guard let first = pool.min(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) else { return nil }
             candidate = first
@@ -349,8 +401,7 @@ enum TopShelfSnapshot {
         return teams
     }
 
-    /// Use the same signed provider bundle from both processes. The app can read its own nested
-    /// bundle, and the provider can use its own metadata without opening its containing app.
+    /// Only the bundled provider may participate. Other extensions must never supply group choices.
     static func topShelfBundle(for bundle: Bundle) -> Bundle? {
         let extensionName = "VortXTopShelf.appex"
         if bundle.bundleURL.lastPathComponent == extensionName {
@@ -407,6 +458,11 @@ enum TopShelfSnapshot {
 
     /// One shelf row, a Continue Watching entry or a recommended title, flattened to exactly what the
     /// Top Shelf can render and what a tap needs to route back into the app.
+    enum RowArtwork: Equatable, Sendable {
+        case poster(URL)
+        case landscape(URL)
+    }
+
     struct Item: Codable, Equatable, Sendable {
         /// The engine library id (an imdb `tt…` id for most titles), used as the item's stable
         /// Top Shelf identifier and as the deep link's `id`.
@@ -430,6 +486,18 @@ enum TopShelfSnapshot {
 
         private enum CodingKeys: String, CodingKey {
             case id, type, title, poster, progress, wide, context, summary, genre
+        }
+
+        /// Called on the extension's validated rows. tvOS can evict a cached poster
+        /// independently of the wide image. A title can still open without artwork.
+        var rowArtwork: RowArtwork? {
+            if let poster, let url = URL(string: poster) {
+                if !url.isFileURL || entryType(of: url.resolvingSymlinksInPath()) == .typeRegular {
+                    return .poster(url)
+                }
+            }
+            guard let wide, let url = URL(string: wide), url.isFileURL else { return nil }
+            return .landscape(url)
         }
 
         /// The four fields added at version 1 default to nil, so a call that names only the original five
@@ -538,6 +606,24 @@ enum TopShelfSnapshot {
         Content(items: items, recommended: [], layout: .rows, labels: nil)
     }
 
+    /// Fourteen random base-64 digits (84 bits) leave two bytes for the output in the
+    /// existing sixteen-byte receipt. Independent of the viewer, content and wall clock.
+    struct PublicationID: RawRepresentable, Codable, Equatable, Sendable {
+        private static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+        let rawValue: String
+
+        init() {
+            rawValue = String(decoding: (0..<14).map { _ in
+                Self.alphabet[Int.random(in: Self.alphabet.indices)]
+            }, as: UTF8.self)
+        }
+
+        init?(rawValue: String) {
+            guard rawValue.utf8.count == 14, rawValue.utf8.allSatisfy(Self.alphabet.contains) else { return nil }
+            self.rawValue = rawValue
+        }
+    }
+
     struct Payload: Codable, Equatable, Sendable {
         let version: Int
         /// Wall-clock write time. Diagnostics only; the extension does not expire on it, because a
@@ -552,10 +638,13 @@ enum TopShelfSnapshot {
         /// Added at version 1 and optional.
         let labels: Labels?
 
-        private enum CodingKeys: String, CodingKey { case version, writtenAt, items, recommended, layout, labels }
+        let publicationID: PublicationID?
+
+        private enum CodingKeys: String, CodingKey { case version, writtenAt, items, recommended, layout, labels, publicationID }
 
         init(version: Int, writtenAt: Date, items: [Item], recommended: [Item]? = nil, layout: String? = nil,
-             labels: Labels? = nil) {
+             labels: Labels? = nil, publicationID: PublicationID? = nil) {
+            self.publicationID = publicationID
             self.version = version
             self.writtenAt = writtenAt
             self.items = items
@@ -564,14 +653,13 @@ enum TopShelfSnapshot {
             self.labels = labels
         }
 
-        /// The wire form of one content at the current version. An empty recommended part, the rows layout and
-        /// missing labels are left out, so a publication with only Continue Watching rows has exactly the three
-        /// keys an earlier reader decodes.
-        init(content: Content, writtenAt: Date) {
+        /// The optional identifier is ignored by earlier readers. The same identifier follows
+        /// every overflow candidate for this write and is never part of content equality.
+        init(content: Content, writtenAt: Date, publicationID: PublicationID) {
             self.init(version: TopShelfSnapshot.currentVersion, writtenAt: writtenAt, items: content.items,
                       recommended: content.recommended.isEmpty ? nil : content.recommended,
                       layout: content.layout == .rows ? nil : content.layout.rawValue,
-                      labels: content.labels)
+                      labels: content.labels, publicationID: publicationID)
         }
 
         /// What the payload shows, with every absent or unreadable addition at its default.
@@ -613,6 +701,7 @@ enum TopShelfSnapshot {
             recommended = suggestions.isEmpty ? nil : suggestions
             layout = try? container.decode(String.self, forKey: .layout)
             labels = try? container.decode(Labels.self, forKey: .labels)
+            publicationID = try? container.decode(PublicationID.self, forKey: .publicationID)
         }
     }
 
@@ -956,7 +1045,18 @@ enum TopShelfSnapshot {
     // The extension runs in another process. Leave one bounded, best-effort
     // diagnostic for the next visit to Settings. It is advisory only and
     // carries no owner, URL, item, count, invitation or credential.
-    enum ProviderOutput: String, Sendable { case rows, spotlight, empty, unavailable }
+    enum ProviderOutput: String, CaseIterable, Sendable { case rows, spotlight, empty, unavailable }
+
+    struct ProviderReceipt: Equatable, Sendable {
+        let output: ProviderOutput
+        let publicationID: PublicationID?
+
+        /// This identifies a read of the current publication, never what tvOS actually showed.
+        func matches(written: PublicationID?, read: PublicationID?) -> Bool {
+            guard let publicationID else { return false }
+            return publicationID == written && publicationID == read
+        }
+    }
 
     private static func providerReceipt(in container: URL) -> URL? {
         let directory = storageDirectoryURL(inContainer: container)
@@ -965,13 +1065,19 @@ enum TopShelfSnapshot {
         return directory.appendingPathComponent("vortx-top-shelf-output-v1")
     }
 
-    static func noteProviderOutput(_ output: ProviderOutput, inContainer container: URL? = containerURL) {
+    static func noteProviderOutput(_ output: ProviderOutput, publicationID: PublicationID? = nil,
+                                   inContainer container: URL? = containerURL) {
         guard let container, let url = providerReceipt(in: container) else { return }
         if let type = entryType(of: url), type != .typeRegular { return }
-        try? Data(output.rawValue.utf8).write(to: url, options: .atomic)
+        let text = publicationID.map { output.rawValue.prefix(1) + ":" + $0.rawValue } ?? output.rawValue
+        try? Data(text.utf8).write(to: url, options: .atomic)
     }
 
     static func lastProviderOutput(inContainer container: URL? = containerURL, now: Date = Date()) -> ProviderOutput? {
+        lastProviderReceipt(inContainer: container, now: now)?.output
+    }
+
+    static func lastProviderReceipt(inContainer container: URL? = containerURL, now: Date = Date()) -> ProviderReceipt? {
         guard let container, let url = providerReceipt(in: container),
               let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               attributes[.type] as? FileAttributeType == .typeRegular,
@@ -981,7 +1087,11 @@ enum TopShelfSnapshot {
         defer { try? file.close() }
         guard let data = try? file.read(upToCount: 17), data.count <= 16,
               let text = String(data: data, encoding: .utf8) else { return nil }
-        return ProviderOutput(rawValue: text)
+        if let output = ProviderOutput(rawValue: text) { return .init(output: output, publicationID: nil) }
+        guard data.count == 16, text.dropFirst().first == ":",
+              let output = ProviderOutput.allCases.first(where: { $0.rawValue.first == text.first }),
+              let id = PublicationID(rawValue: String(text.dropFirst(2))) else { return nil }
+        return .init(output: output, publicationID: id)
     }
 
     /// Fixed diagnostic vocabulary only: no paths, payload values or underlying error text.
@@ -992,6 +1102,7 @@ enum TopShelfSnapshot {
 
     struct ReadResult: Sendable {
         let status: ReadStatus
+        let publicationID: PublicationID?
         /// The Continue Watching rows.
         let items: [Item]
         let recommended: [Item]
@@ -999,7 +1110,9 @@ enum TopShelfSnapshot {
         let labels: Labels?
 
         /// A result with no readable file has no recommended titles, the rows layout and no labels.
-        init(status: ReadStatus, items: [Item], recommended: [Item] = [], layout: Layout = .rows, labels: Labels? = nil) {
+        init(status: ReadStatus, items: [Item], recommended: [Item] = [], layout: Layout = .rows,
+             labels: Labels? = nil, publicationID: PublicationID? = nil) {
+            self.publicationID = publicationID
             self.status = status
             self.items = items
             self.recommended = recommended
@@ -1032,7 +1145,8 @@ enum TopShelfSnapshot {
             continueWatching: content.items.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) },
             recommended: content.recommended.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) })
         return .init(status: result.status, items: rows.continueWatching, recommended: rows.recommended,
-                     layout: content.layout, labels: content.labels.map { displayLabels($0) })
+                     layout: content.layout, labels: content.labels.map { displayLabels($0) },
+                     publicationID: result.payload?.publicationID)
     }
 
     /// An explicit file seam keeps fixtures out of the real App Group. Invalid input is read-only:
@@ -1256,6 +1370,13 @@ enum TopShelfSnapshot {
     struct WriteOutcome: Equatable, Sendable {
         let result: WriteResult
         let content: Content?
+        let publicationID: PublicationID?
+
+        init(result: WriteResult, content: Content?, publicationID: PublicationID? = nil) {
+            self.result = result
+            self.content = content
+            self.publicationID = publicationID
+        }
     }
 
     struct ContentNotification {
@@ -1345,22 +1466,27 @@ enum TopShelfSnapshot {
         // compared: both parts, the layout and the labels.
         // A failed read is not evidence of an already-empty file: an explicit [] must still clear
         // a malformed/oversized prior publication on sign-out, profile change or feature-off.
-        let previous = readPayload(from: url)?.content
-        if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
+        let previous = readPayload(from: url)
+        if let previous, bounded == previous.content {
+            return WriteOutcome(result: .unchanged, content: bounded, publicationID: previous.publicationID)
+        }
         let writtenAt = Date()
-        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt)) else {
+        let publicationID = PublicationID()
+        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt, publicationID: publicationID)) else {
             return failed(.encodingFailed)
         }
         if data.count > maxSnapshotBytes {
-            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt) else { return failed(.encodingFailed) }
+            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt, publicationID: publicationID) else { return failed(.encodingFailed) }
             bounded = fitted.content
-            if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
+            if let previous, bounded == previous.content {
+                return WriteOutcome(result: .unchanged, content: bounded, publicationID: previous.publicationID)
+            }
             data = fitted.data
         }
         // Atomic: the extension can be reading this file in another process at any moment, and a
         // torn read would decode to nothing (harmless, but it would blank the shelf for a cycle).
         do { try data.write(to: url, options: .atomic) } catch { return failed(.writeFailed) }
-        return WriteOutcome(result: .written, content: bounded)
+        return WriteOutcome(result: .written, content: bounded, publicationID: publicationID)
     }
 
     /// The projection of an oversized content that fits `maxSnapshotBytes`, with its encoded bytes.
@@ -1374,9 +1500,10 @@ enum TopShelfSnapshot {
     ///    is left out. This last form carries no layout and no labels, so it is always representable: at
     ///    worst it is a valid empty shelf, never a reason to keep a previous owner's rows on screen.
     /// Nil only when the encoder itself fails.
-    private static func fittingByteCeiling(_ content: Content, writtenAt: Date) -> (content: Content, data: Data)? {
+    private static func fittingByteCeiling(_ content: Content, writtenAt: Date,
+                                           publicationID: PublicationID) -> (content: Content, data: Data)? {
         func encoded(_ candidate: Content) -> Data? {
-            try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt))
+            try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt, publicationID: publicationID))
         }
         let withoutSummaries = Content(items: content.items.map { $0.replacingSummary(nil) },
                                        recommended: content.recommended.map { $0.replacingSummary(nil) },

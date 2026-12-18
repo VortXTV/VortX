@@ -21,17 +21,29 @@
 //
 // This exercises the shipped descriptor, wire encoding, served-row filter, merge, and resume polling logic.
 
+import Combine
 import Foundation
 
 // MARK: - Minimal app dependency stubs
 
-@propertyWrapper
-struct Published<Value> {
-    var wrappedValue: Value
-    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
-}
+typealias Published<Value> = Combine.Published<Value>
+typealias ObservableObject = Combine.ObservableObject
 
-protocol ObservableObject: AnyObject {}
+// The client also references the separate subtitle contribution path. This
+// torrent-only fixture must never resume a task or grant an account capability.
+enum LegacyWatchOwnership {
+    static func captureApplicationEpoch() -> UUID? { nil }
+    enum TaskAdmission { case stale }
+}
+final class CredentialScopeRegistry: Sendable {
+    struct Capture: Equatable, Sendable { let scope = 1 }
+    func capture() -> Capture { Capture() }
+    static let shared = CredentialScopeRegistry()
+    func resumeContributionTask(_ task: URLSessionTask, ifCurrent capture: Capture,
+                                applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission {
+        fatalError("Unexpected subtitle transport in the torrent fixture")
+    }
+}
 
 /// Mirrors the add-on-declared public fields the descriptor path reads. `bingeGroup` and `sources` are
 /// modelled because a DEBRID-mode add-on returns a resolved `url` row with NO `infoHash`, carrying the public
@@ -43,11 +55,28 @@ struct CoreStreamBehaviorHints: Codable, Equatable {
 }
 
 struct CoreStream: Codable, Equatable {
+    var waitingObservedAt: Date?
+    var waitingSeeders: Int?
+    var waitingAgeSeconds: Int?
     var name: String?
     var description: String?
     var infoHash: String?
     var url: String?
     var nzbUrl: String?
+    var nzbUrls: [String]?
+    var servers: [String]?
+    var fileIdx: Int?
+    var fileMustInclude: String?
+    var externalUrl: String?
+    var vortxProvider: String?
+    var mediaServerPlaybackURL: URL?
+    var mediaServerSelectionID: UUID?
+    var mediaServerLinkedFile: Bool?
+    var communityPlaybackGrant: UUID?
+    var installedServiceID: UUID?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+    var mediaServerResumeID: UUID?
     var ytId: String?
     var sources: [String]?
     var behaviorHints: CoreStreamBehaviorHints?
@@ -82,7 +111,15 @@ struct CoreStreamSourceGroup {
 }
 
 enum StreamRanking {
-    static func sizeForSort(_ stream: CoreStream) -> Double { 0 }
+    static func sizeForSort(_ stream: CoreStream) -> Double {
+        switch stream.name {
+        case "invalid-size": return .nan
+        case "infinite-size": return .infinity
+        case "huge-size": return .greatestFiniteMagnitude
+        case "ordinary-size": return 0.25
+        default: return 0
+        }
+    }
     static func qualityLabel(_ stream: CoreStream) -> String { stream.name ?? "Other" }
     static func seedersForSort(_ stream: CoreStream) -> Int { -1 }
 }
@@ -101,9 +138,26 @@ enum MoatConsent {
 /// capability closure (usenet is gated on a configured TorBox key). The serve-filter tests below drive
 /// capabilities EXPLICITLY through `SourceIndexClient.streams(from:capabilities:)`, so the store's only job
 /// here is to let the default closure compile; it defaults to nothing configured.
+@MainActor
+final class ProfileStore {
+    static let shared = ProfileStore()
+    struct Profile {
+        var id = UUID()
+        var isKids = false
+        var pin: String?
+    }
+    @Published var profiles = [Profile()]
+    @Published var pickedThisLaunch = true
+    var activeID: UUID?
+    var needsPicker: Bool { !pickedThisLaunch }
+    init() { activeID = profiles[0].id }
+}
+
 enum DebridService: String, CaseIterable { case realDebrid, allDebrid, premiumize, torBox }
 final class DebridKeys: @unchecked Sendable {
     static let shared = DebridKeys()
+    let owner = 1
+    let revision: UInt64 = 0
     private let lock = NSLock()
     private var configured: Set<DebridService> = []
     func isConfigured(_ service: DebridService) -> Bool { lock.withLock { configured.contains(service) } }
@@ -665,6 +719,8 @@ actor PooledPageFixture {
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let step = steps[calls]
         guard query.first(where: { $0.name == "paged" })?.value == "1",
+              query.filter({ $0.name == "content_id" }).map(\.value) == ["tt1234567"],
+              query.filter({ $0.name == "kind" }).map(\.value) == ["torrent"],
               query.first(where: { $0.name == "cursor" })?.value == step.expectedCursor else {
             throw SequenceFetchError.failed
         }
@@ -796,6 +852,38 @@ struct SourceIndexTorrentContractTests {
         let lan = CoreStream(name: "My LAN", url: "http://192.168.1.20/movie.mkv")
         let userNZB = CoreStream(name: "My indexer", nzbUrl: "http://indexer.local/file.nzb")
         let ownGroup = CoreStreamSourceGroup(id: "user-addon", addon: "user-addon", streams: [lan, userNZB])
+        let pooled = CoreStream(name: "Same label", infoHash: hash)
+        let oldWitness: [String: Any] = ["signer": "A", "observedAt": 1, "fileIdx": 7, "cached": true]
+        let row: [String: Any] = ["kind": "torrent", "id": hash, "corroboration": 3,
+                                  "observations": Array(repeating: oldWitness, count: 3), "fileIdx": 7,
+                                  "vortxProvider": "other", "cached": true]
+        let bytes = try! JSONSerialization.data(withJSONObject: ["sources": [row]])
+        let rebuilt = SourceIndexClient.streams(from: SourceIndexClient.pooledSources(fromResponseData: bytes))
+        expect(rebuilt.count == 1 && rebuilt.first?.infoHash == hash && rebuilt.first?.fileIdx == nil
+               && rebuilt.first?.vortxProvider == nil && rebuilt.first?.mediaServerPlaybackURL == nil,
+               "repeated stale assertions cannot confer a file selection or a provider grant")
+        let changes: [(inout CoreStream) -> Void] = [
+            { $0.fileIdx = 1 }, { $0.fileMustInclude = "episode" }, { $0.sources = ["tracker"] },
+            { $0.nzbUrls = ["https://indexer.example/other.nzb"] }, { $0.servers = ["other"] },
+            { $0.ytId = "trailer" }, { $0.externalUrl = "https://media.example/other" },
+            { $0.behaviorHints = .init(bingeGroup: "different") }, { $0.vortxProvider = "other" },
+            { $0.mediaServerPlaybackURL = URL(string: "https://media.example/other") },
+            { $0.mediaServerSelectionID = UUID() }, { $0.mediaServerLinkedFile = true },
+            { $0.mediaServerEditionDigest = "other" }, { $0.mediaServerGrantRevision = UUID() },
+            { $0.mediaServerResumeID = UUID() }, { $0.waitingObservedAt = Date() },
+            { $0.waitingSeeders = 0 }, { $0.waitingAgeSeconds = 1 },
+            { $0.communityPlaybackGrant = UUID() }, { $0.installedServiceID = UUID() }
+        ]
+        for change in changes {
+            var detached = pooled
+            change(&detached)
+            let safe = SourceIndexServeSource.merge(authorizedBy: contractAuthorization("tt1234567"),
+                                                     [detached, pooled], into: [ownGroup])
+            expect(safe.count == 2 && safe.first?.streams == ownGroup.streams && safe.last?.streams == [pooled],
+                   "a held row cannot transfer an unrelated file, provider or transport to a pool hash")
+        }
+        expect(SourceIndexServeSource.merge(authorizedBy: nil, [pooled], into: [ownGroup]).count == 1,
+               "a detached row cannot revive a revoked page authorization")
         let merged = SourceIndexServeSource.merge(
             authorizedBy: contractAuthorization("tt1234567"),
             [lan, userNZB, CoreStream(name: "mixed", infoHash: hash, url: publicReferences[0]),
@@ -810,10 +898,15 @@ struct SourceIndexTorrentContractTests {
     @MainActor
     static func testContributionAcknowledgements() async {
         let valid = #"{"ok":true,"accepted":2,"rejected":0}"#
-        let invalid = [
-            "", " ", "{}", "[]", #"{"ok":true,"accepted":0,"rejected":2}"#,
-            #"{"ok":false,"accepted":0,"reason":"error"}"#, #"{"ok":true,"accepted":1,"rejected":1}"#,
-            #"{"ok":true,"accepted":2,"rejected":1}"#, #"{"ok":1,"accepted":2,"rejected":0}"#,
+        let refused: [String: SourceIndexTransportError] = [
+            #"{"ok":true,"accepted":0,"rejected":2}"#: .refusedAcknowledgement(status: 200, accepted: 0, rejected: 2),
+            #"{"ok":true,"accepted":1,"rejected":1}"#: .refusedAcknowledgement(status: 200, accepted: 1, rejected: 1),
+            #"{"ok":true,"accepted":2,"rejected":1}"#: .refusedAcknowledgement(status: 200, accepted: 2, rejected: 1),
+            #"{"ok":false,"accepted":0,"rejected":0}"#: .refusedAcknowledgement(status: 200, accepted: 0, rejected: 0),
+        ]
+        let invalid = refused.keys.sorted() + [
+            "", " ", "{}", "[]", #"{"ok":false,"accepted":0,"reason":"error"}"#,
+            #"{"ok":true,"accepted":1,"rejected":0}"#, #"{"ok":1,"accepted":2,"rejected":0}"#,
             #"{"ok":true,"accepted":true,"rejected":0}"#, #"{"ok":true,"accepted":2,"rejected":false}"#,
             #"{"ok":true,"accepted":2.0,"rejected":0}"#, #"{"ok":true,"accepted":2e0,"rejected":0}"#,
             #"{"ok":true,"accepted":-2,"rejected":0}"#, #"{"ok":true,"accepted":02,"rejected":0}"#,
@@ -853,8 +946,13 @@ struct SourceIndexTorrentContractTests {
                 try await transport.acknowledgeContribution(for: request)
                 expect(false, "real transport must reject semantic 200 failure")
             } catch {
-                expect((error as? SourceIndexTransportError) == .invalidAcknowledgement,
-                       "real transport rejects semantic 200 failure explicitly")
+                let expected = refused[body] ?? .invalidAcknowledgement
+                expect((error as? SourceIndexTransportError) == expected,
+                       "transport distinguishes a counted refusal from a malformed acknowledgement")
+                if refused[body] != nil {
+                    expect(SourceIndexClient.contributionFailureKind(for: error) == .permanent,
+                           "a parsed worker refusal cannot replay the same batch")
+                }
             }
         }
         let cap = SourceIndexContract.maxContributionAcknowledgementBytes
@@ -870,14 +968,15 @@ struct SourceIndexTorrentContractTests {
             catch { expect(SourceIndexClient.contributionFailureKind(for: error) == .transient, "ACK bound failure stays retryable") }
         }
         expect(SourceIndexClient.contributionFailureKind(for: SourceIndexTransportError.invalidAcknowledgement) == .transient,
-               "partial, truncated, oversized and unknown-shape ACKs release/retry, never terminally reject descriptors")
+               "unrecognised acknowledgements release the reservation for a bounded retry")
 
         let oldPlayback = SourceIndexClient.playbackActiveProvider
         let oldConsent = MoatConsent.contributeAndConsume
         SourceIndexClient.playbackActiveProvider = { false }
         MoatConsent.contributeAndConsume = true
         defer { SourceIndexClient.playbackActiveProvider = oldPlayback; MoatConsent.contributeAndConsume = oldConsent }
-        for first in [#"{"ok":true,"accepted":1,"rejected":1}"#, #"{"ok":false,"accepted":0,"reason":"error"}"#] {
+        let retryable = [#"{"ok":true,"accepted":1,"rejected":0}"#, #"{"ok":false,"accepted":0,"reason":"error"}"#]
+        for first in refused.keys.sorted() + retryable {
             AcknowledgementURLProtocol.reset([.init(body: Data(first.utf8)), .init(body: Data(valid.utf8))])
             let store = MemoryContributionReceiptStore()
             let clock = LockedNanosecondClock()
@@ -889,9 +988,17 @@ struct SourceIndexTorrentContractTests {
                 transport: { request in requests.record(request); try await transport.acknowledgeContribution(for: request) })
             let outcome = await SourceIndexClient.contribute(contentID: "tt1234567", descriptors: [descriptor, descriptor, other], runtime: runtime)
             let sent = requests.values()
-            expect(outcome == .acceptedByProcess && sent.count == 2 && sent[0] == sent[1]
-                   && SourceIndexContract.contributedSourceCount(in: sent[0]) == 2 && store.state()?.delivered.count == 2,
-                   "semantic 200 failure retries the entire identical encoded batch before storing delivery receipts")
+            if refused[first] != nil {
+                // Process-level completion stops retries without persisting either delivery or rejection.
+                _ = await SourceIndexClient.contribute(contentID: "tt1234567", descriptors: [descriptor, other], runtime: runtime)
+                expect(outcome == .acceptedByProcess && sent.count == 1 && requests.values().count == 1
+                       && SourceIndexContract.contributedSourceCount(in: sent[0]) == 2 && store.state() == nil,
+                       "a counted refusal stops retries for this lifecycle and records no delivery")
+            } else {
+                expect(outcome == .acceptedByProcess && sent.count == 2 && sent[0] == sent[1]
+                       && SourceIndexContract.contributedSourceCount(in: sent[0]) == 2 && store.state()?.delivered.count == 2,
+                       "an unrecognised response retries the identical batch before storing delivery receipts")
+            }
         }
         AcknowledgementURLProtocol.reset([.init(body: Data("{}".utf8)), .init(body: Data("{}".utf8))])
         let exhaustedStore = MemoryContributionReceiptStore()
@@ -1662,6 +1769,28 @@ struct SourceIndexTorrentContractTests {
                "the real GET boundary assembles every row across 100/100/57 bounded pages")
         expect(Set(assembled.compactMap(\.id)).count == 257,
                "page assembly preserves distinct identities past the old total100 cap")
+        let emptyFirst = PooledPageFixture([
+            (sourcePage(1..<1, next: "late_result"), nil),
+            (sourcePage(121..<122, next: nil), "late_result"),
+        ])
+        let afterEmpty = await SourceIndexClient.fetchPooledUsing(
+            contentID: "tt1234567", isSignedIn: true, gate: { true },
+            moatProvider: { "synthetic-page-moat" }, transport: { try await emptyFirst.response($0) }
+        )
+        let emptyFirstCalls = await emptyFirst.callCount()
+        expect(emptyFirstCalls == 2 && afterEmpty.compactMap(\.id) == [String(repeating: "0", count: 38) + "79"],
+               "a filtered page with no matches still leads to the next playable torrent")
+        let duplicateRows = try! JSONSerialization.data(withJSONObject: ["sources": [
+            ["kind": "torrent", "id": lower, "corroboration": 0],
+            ["kind": "torrent", "id": lower, "corroboration": 1]
+        ]])
+        let duplicatePage = PooledPageFixture([(duplicateRows, nil)])
+        let admissible = await SourceIndexClient.fetchPooledUsing(
+            contentID: "tt1234567", isSignedIn: true, gate: { true },
+            moatProvider: { "synthetic-page-moat" }, transport: { try await duplicatePage.response($0) }
+        )
+        expect(SourceIndexClient.streams(from: admissible).compactMap(\.infoHash) == [lower],
+               "an uncorroborated row cannot replace a valid pooled identity during page assembly")
         let repeatedCursor = PooledPageFixture([
             (sourcePage(1..<2, next: "same_cursor"), nil),
             (sourcePage(2..<3, next: "same_cursor"), "same_cursor"),
@@ -2104,16 +2233,39 @@ struct SourceIndexTorrentContractTests {
         expect(noAddonMerged.first(where: { $0.id == SourceIndexClient.groupID })?.streams.count == 2,
                "with no add-on overlap both pooled torrents remain (pass-through unchanged)")
 
-        // The worker also serves an optional `source_tag`. It is decoded, sanitized, and folded ONLY into the
-        // parse text (never the visible name), and it is empty for every row current fleets contribute.
-        let taggedRow = SourceIndexClient.PooledSource(kind: "torrent", id: lower, quality: "Other", sizeBytes: 0,
-                                                       seeders: 0, corroboration: 2, sourceTag: "BluRay Remux")
-        let taggedServed = SourceIndexClient.streams(from: [taggedRow], capabilities: .torrentOnly)
-        expect(taggedServed.first?.name == "Singularity"
-               && (taggedServed.first?.description ?? "").contains("BluRay Remux"),
-               "a served source tag folds into the parse text but never becomes the visible row name")
+        // Both the name and description feed the ranker. Free-form tags must change neither.
+        let taggedResponse = Data("""
+        {"sources":[
+          {"kind":"torrent","id":"\(lower)","corroboration":2,"sourceTag":"Instant RD"},
+          {"kind":"torrent","id":"\(secondHash)","corroboration":2,"quality":"1080p","sizeBytes":2684354560,
+           "seeders":47,"providers":["rd"],"sourceTag":"4K BluRay Remux cached 99 GB"}
+        ]}
+        """.utf8)
+        let taggedServed = SourceIndexClient.streams(
+            from: SourceIndexClient.pooledSources(fromResponseData: taggedResponse),
+            capabilities: .init(canPlayDirectHTTP: false, hasUsenet: false, debridProviders: ["rd"])
+        )
+        expect(taggedServed.compactMap(\.infoHash) == [secondHash, lower],
+               "a free-form tag alone cannot promote a pooled row ahead of measured metadata")
+        expect(taggedServed.first(where: { $0.infoHash == lower }) == CoreStream(
+            name: "Singularity", description: "Singularity source", infoHash: lower
+        ), "an Instant RD tag cannot supply a cache marker on a pooled torrent")
+        expect(taggedServed.first(where: { $0.infoHash == secondHash }) == CoreStream(
+            name: "Singularity · RD", description: "1080p 2.50 GB 👤 47 Singularity source", infoHash: secondHash
+        ), "only bounded metadata and the configured provider hint reach the ranker")
 
-        // ---- All-kind CONTRIBUTION shapes + client-side credential strip ----
+        for (name, expectedBytes) in [("invalid-size", Int64(0)), ("infinite-size", 0),
+                                      ("huge-size", SourceIndexContract.maxSafeSizeBytes), ("ordinary-size", 268_435_456)] {
+            let values = SourceIndexClient.descriptors(from: [
+                CoreStreamSourceGroup(id: "size", addon: "addon", streams: [
+                    CoreStream(name: name, infoHash: lower), CoreStream(name: "other", infoHash: lower)
+                ])
+            ])
+            expect(values.count == 1 && values.first?.sizeBytes == expectedBytes,
+                   "the first reported size remains representable for " + name)
+        }
+
+        // Outbound contributions must match the kinds this client can reconstruct.
         let contributionGroups = [CoreStreamSourceGroup(id: "g", addon: "addon", streams: [
             CoreStream(name: "1080p", infoHash: lower),                                   // raw torrent
             CoreStream(name: "1080p", url: publicHTTP),                                   // public direct http
@@ -2131,35 +2283,42 @@ struct SourceIndexTorrentContractTests {
                && byKind["torrent"]?.contains(where: { $0.id == lower && $0.provider == "rd" }) == true
                && byKind["torrent"]?.contains(where: { $0.id == secondHash && $0.provider == "tb" }) == true,
                "torrents are contributed with the provider fact from the user's own cache-check")
-        expect(byKind["http"]?.count == 1 && byKind["http"]?.first?.id == publicHTTP,
-               "a public http link is contributed; a credential-bearing one is dropped before the boundary")
-        expect(byKind["usenet"]?.count == 1 && byKind["usenet"]?.first?.id == publicNZB,
-               "a public usenet nzb link is contributed; a credential-bearing one is dropped before the boundary")
+        expect(byKind["http"] == nil && byKind["usenet"] == nil,
+               "neither public nor credential-bearing links enter the contribution queue")
         let contributedIDs = Set(allKindDescriptors.map { $0.id })
         expect(!contributedIDs.contains(privateURL) && !contributedIDs.contains(privateNZB)
                && !contributedIDs.contains("https://cdn.debrid.example/dl/x/f.mkv"),
                "no credential link and no personal debrid CDN link ever crosses the contribution boundary")
 
-        // The upload boundary re-runs each kind's canonicalizer + provider validation on hand-built descriptors.
-        let handBuilt: [SourceIndexClient.Descriptor] = [
+        let legacyLinks: [SourceIndexClient.Descriptor] = [
             .init(kind: "http", id: publicHTTP, quality: "4K", sizeBytes: 1, seeders: nil, provider: "rd"),
+            .init(kind: "usenet", id: publicNZB, quality: "4K", sizeBytes: 1, seeders: nil),
             .init(kind: "usenet", id: privateNZB, quality: "4K", sizeBytes: 1, seeders: nil),
-            .init(kind: "torrent", id: upper, quality: "1080p", sizeBytes: 0, seeders: 5, provider: "realdebrid"),
         ]
-        let uploadableAllKind = SourceIndexClient.uploadableDescriptors(handBuilt)
-        expect(uploadableAllKind.count == 2
-               && uploadableAllKind.contains(where: { $0.kind == "http" && $0.id == publicHTTP && $0.provider == "rd" })
-               && uploadableAllKind.contains(where: { $0.kind == "torrent" && $0.id == lower && $0.provider == nil }),
-               "upload boundary keeps public http (valid provider) + normalized torrent (unknown provider -> nil), drops credential usenet")
-        let allKindWire = String(
-            data: SourceIndexClient.contributionBody(contentID: "tt1234567", descriptors: handBuilt) ?? Data(),
+        let handBuilt = legacyLinks + [
+            .init(kind: "torrent", id: upper, quality: "1080p", sizeBytes: 0, seeders: 5, provider: "realdebrid"),
+            .init(kind: "torrent", id: secondHash, quality: "4K", sizeBytes: 0, seeders: 7, provider: "rd"),
+        ]
+        let outgoing = SourceIndexClient.uploadableDescriptors(handBuilt)
+        expect(outgoing.map(\.id) == [lower, secondHash] && outgoing.first?.provider == nil && outgoing.last?.provider == "rd",
+               "the final filter keeps canonical hashes and validates providers on hand-built rows")
+        expect(SourceIndexClient.descriptorFingerprint(handBuilt) == SourceIndexClient.descriptorFingerprint(outgoing),
+               "unsupported kinds cannot restart a contribution")
+        let limited = SourceIndexClient.uploadBatches(handBuilt, batchSize: 1, perTitleCap: 1)
+        expect(limited.flatMap { $0.map(\.id) } == [lower], "links cannot take the first slot of a capped title")
+        let singleSlot = SourceUploadCoordinator(maxEntries: 1)
+        let reservation = await singleSlot.reserve(contentID: "tt1234567", descriptors: legacyLinks + outgoing)
+        expect(reservation?.descriptors.map(\.id) == [lower], "links cannot reserve a receipt ahead of a hash")
+        expect(SourceIndexClient.contributionBody(contentID: "tt1234567", descriptors: legacyLinks) == nil,
+               "a link-only batch produces no request")
+        let contributionWire = String(
+            data: SourceIndexClient.contributionBody(contentID: "tt1234567", descriptors: handBuilt, batchSize: 5) ?? Data(),
             encoding: .utf8
         ) ?? ""
-        // JSONEncoder escapes '/' as '\/' and does not preserve key order, so assert on slash-free substrings.
-        expect(allKindWire.contains("cdn.example.com") && allKindWire.contains("movie.mkv")
-               && allKindWire.contains(lower) && allKindWire.contains("\"provider\":\"rd\"")
-               && !allKindWire.contains("indexer.example") && !allKindWire.contains("apikey"),
-               "the wire body carries public http + torrent + a validated provider tag, never a credential link")
+        expect(!contributionWire.contains("cdn.example.com") && !contributionWire.contains("movie.mkv") && contributionWire.contains(secondHash)
+               && contributionWire.contains(lower) && contributionWire.contains("\"provider\":\"rd\"")
+               && !contributionWire.contains("indexer.example") && !contributionWire.contains("apikey"),
+               "the encoded request carries only hashes and valid provider facts")
 
         let rotated = SourceIndexClient.PooledSource(
             kind: "torrent", id: secondHash, quality: "Other", sizeBytes: 0,

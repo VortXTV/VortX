@@ -7,6 +7,7 @@
 // path is moved into the hash on start (adoptWatchPath) and read by the shared link parser (vortxLink.ts). It
 // opens the page with its episode and time, and never starts playback by itself.
 
+import { isLiveType } from "./liveGuide";
 import { parseWatchPath, watchPathFor } from "./vortxLink";
 
 export type Route =
@@ -17,6 +18,8 @@ export type Route =
       name: "detail";
       type: string;
       id: string;
+      /** A guide locator, never a source URL or a playback grant. */
+      station?: string;
       /** From a VortX link only; present together, on a series. */
       season?: number;
       episode?: number;
@@ -55,8 +58,10 @@ function parseHash(rawHash: string): Route {
       return { name: "search", query: decodeURIComponent(tail) };
     case "detail": {
       const type = decodeURIComponent(rest[0] ?? "");
-      const id = decodeURIComponent(rest.slice(1).join("/"));
-      if (type && id) return { name: "detail", type, id };
+      const raw = rest.slice(1).join("/");
+      const station = isLiveType(type) && /\?station=(station\.[a-f0-9]{64})$/.exec(raw);
+      const id = decodeURIComponent(station ? raw.slice(0, station.index) : raw);
+      if (type && id) return { name: "detail", type, id, ...(station ? { station: station[1] } : {}) };
       return { name: "home" };
     }
     case "watch":
@@ -133,7 +138,8 @@ export function hashFor(route: Route): string {
     case "search":
       return `#/search/${encodeURIComponent(route.query)}`;
     case "detail":
-      return watchHash(route) ?? `#/detail/${encodeURIComponent(route.type)}/${encodeURIComponent(route.id)}`;
+      return watchHash(route) ?? `#/detail/${encodeURIComponent(route.type)}/${encodeURIComponent(route.id)}` +
+        (isLiveType(route.type) && route.station && /^station\.[a-f0-9]{64}$/.test(route.station) ? "?station=" + route.station : "");
     case "addons":
       return "#/addons";
     case "library":

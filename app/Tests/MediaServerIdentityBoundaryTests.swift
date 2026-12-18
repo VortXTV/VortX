@@ -21,6 +21,14 @@ struct CoreStream: Codable, Equatable, Sendable {
     var mediaServerPlaybackURL: URL?
     var mediaServerSelectionID: UUID?
     var mediaServerLinkedFile: Bool?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+}
+
+enum PlexMultipartGrant {
+    @MainActor static func admits(_ route: URL, server: UUID, digest: String?) -> Bool {
+        CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
+    }
 }
 
 struct CommunityStreamGateway: Sendable {
@@ -45,6 +53,7 @@ struct MediaServerHit: Sendable, Equatable {
     var playbackRoute: URL?
     var editionKey = "jellyfin|movie|one"
     var editionName: String?
+    var editionDigest: String?
     var formatDetails: [String] = []
 }
 
@@ -82,7 +91,18 @@ final class MediaServerCoordinator {
     private var scriptedPending: [Int: CheckedContinuation<[MediaServerHit], Never>] = [:]
     private var scriptedCancellations: Set<Int> = []
 
-    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?, onOmission: (() -> Void)? = nil) async
+    struct Notice: Identifiable {
+        struct Stage { var message: String? }
+        let id: UUID, server: UUID
+        let name: String, stage: Stage
+        let canRetry: Bool
+        func renewed() -> Notice { self }
+        func current(for owner: MediaServerOwner) -> Notice { self }
+    }
+
+    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?,
+              only: UUID? = nil, onProgress: (([MediaServerHit], [Notice]) -> Void)? = nil,
+              onOmission: (() -> Void)? = nil) async
         -> [MediaServerHit] {
         calls += 1
         lastLookupID = imdb
@@ -244,6 +264,67 @@ struct MediaServerIdentityBoundaryTests {
         expect(MediaServerCoordinator.shared.lastLookupID == "tmdb:94997" && !tmdb.groups.isEmpty,
                "the selected TMDB episode identifies its series even under a different catalogue namespace")
         let count = MediaServerCoordinator.shared.calls
+        // The shared index intentionally reduces the selected video's ID to a title.
+        // Only the media server must verify it still refers to this exact episode.
+        let special = target("tt0903747", season: 0, episode: 3)
+        let otherSeason = SourceIndexIdentity.mediaServerTarget(
+            preferring: special, metaID: "tt0903747", videoID: "tt0903747:1:3")
+        tmdb.refresh(imdb: "tt0903747", season: 0, episode: 3, title: "Example", publicationTarget: otherSeason)
+        await Task.yield()
+        expect(MediaServerCoordinator.shared.calls == count && tmdb.groups.isEmpty &&
+               !tmdb.ownerStateForTesting.hasTask,
+               "a conflicting canonical episode ID cannot select a season-zero file")
+        func episodePage(_ meta: String, _ video: String, _ season: Int?, _ episode: Int?,
+                         defaultVideo: String? = nil) -> SourceIndexIdentity.MediaServerTarget? {
+            let selected = SourceIndexIdentity.Roles(catalogID: meta, defaultVideoID: defaultVideo,
+                                                      currentVideoID: video, kind: .series)
+            let page = SourceIndexIdentity.publicationTarget(selected, season: season ?? 0, episode: episode)
+            return SourceIndexIdentity.mediaServerTarget(preferring: page, metaID: meta, videoID: video,
+                                                         season: season, episode: episode)
+        }
+        for meta in ["tt0903747", "tmdb:94997", "local:71"] {
+            expect(episodePage(meta, meta + ":0:3", nil, nil) == nil &&
+                   episodePage(meta, meta + ":0:3", nil, 3) == nil &&
+                   episodePage(meta, meta + ":0:3", 0, nil) == nil,
+                   "a default season or an episode ID cannot fill absent selected coordinates")
+            expect(episodePage(meta, meta + ":1:3", 0, 3) == nil &&
+                   episodePage(meta, meta + ":0:4", 0, 3) == nil &&
+                   episodePage(meta, meta + ":00:3", 0, 3) == nil &&
+                   episodePage(meta, meta + ":0:0", 0, 0) == nil,
+                   "wrong or noncanonical episode identifiers remain unavailable")
+            let exact = episodePage(meta, meta + ":0:3", 0, 3)
+            let imdb = meta.hasPrefix("tt") ? meta : nil
+            expect(exact?.lookup(imdb: imdb, season: 0, episode: 3) != nil &&
+                   exact?.lookup(imdb: imdb, season: 1, episode: 3) == nil &&
+                   exact?.lookup(imdb: imdb, season: nil, episode: nil) == nil,
+                   "a proved special cannot be rebound to a different season or a movie")
+        }
+        let opaqueA = episodePage("local:71", "v8", 1, 8)
+        let opaqueB = episodePage("local:71", "v8", 2, 8)
+        expect(opaqueA != nil && opaqueB != nil &&
+               SourceIndexIdentity.mediaServerMergeAuthorization(published: opaqueA, page: opaqueB) == nil,
+               "a reused opaque video ID cannot merge a stale server episode")
+        expect(episodePage("tmdb:94997", "tt0903747:0:3", 0, 3, defaultVideo: "tt0903747:1:1")?.token ==
+               "tt0903747:0:3" &&
+               episodePage("kitsu:123", "tmdb:94997:0:3", 0, 3)?
+                .lookup(imdb: nil, season: 0, episode: 3)?.providerID == "tmdb:94997",
+               "a selected episode may provide the only external title ID independently of the default video")
+        expect(episodePage("tmdb:movie:94997", "tt0903747:0:3", 0, 3) == nil &&
+               episodePage("tt0903747:1:3", "tt0903747:0:3", 0, 3) == nil &&
+               episodePage("tt0903747", "tmdb:94997:1:3", 0, 3) == nil,
+               "an IMDb role cannot override another role's contradictory episode or title kind")
+        for (meta, video) in [("tt0903747", " tt0903747:1:3"), ("tt0903747", "tt0903747:0:3\n"),
+                              ("tmdb:94997", "\ttmdb:94997:1:3"), (" local:71", "E3"),
+                              ("local:71", "local:88:1:3"), ("local:71", "local:88:0:3"),
+                              ("local:71", "foreign:0:3"), ("local:71", "other:1:3"),
+                              ("local:71", "local:88:01:03")] {
+            expect(episodePage(meta, video, 0, 3) == nil,
+                   "padded identities and foreign episode pairs cannot be reinterpreted as opaque IDs")
+        }
+        expect(episodePage("kitsu:123", "kitsu:123:17", 2, 5) != nil &&
+               episodePage("local:71", "opaque-value", 1, 3) != nil &&
+               episodePage("local:71", "chapter:3", 1, 3) != nil,
+               "opaque selections and single absolute numbers have no contradictory season pair")
         for (meta, video) in [("tmdb:94997", "tmdb:777:1:2"), ("tmdb:94997", "tmdb:94997:1:3"),
                               ("tmdb:movie:94997", "tmdb:94997:1:2"), ("tmdb:0", "unknown"),
                               ("kitsu:123", "tmdb:94997:1:3"), ("kitsu:123", "tmdb:movie:94997"),
@@ -259,9 +340,11 @@ struct MediaServerIdentityBoundaryTests {
         let original = MediaServerCoordinator.shared.hits[0]
         var cinema = original
         cinema.editionName = "Cinema"
+        cinema.editionDigest = String(repeating: "a", count: 64)
         cinema.formatDetails = ["1920×800", "HLG"]
         var longer = original
         longer.editionName = "Extended"
+        longer.editionDigest = String(repeating: "b", count: 64)
         longer.editionKey = "jellyfin|movie|two"
         longer.playbackRoute = URL(string: "http://127.0.0.1:18000/jellyfin/another-ticket")!
         let sibling = MediaServerHit(serverId: UUID(), serverName: cinema.serverName,
@@ -273,6 +356,11 @@ struct MediaServerIdentityBoundaryTests {
         let first = cuts.groups.flatMap(\.streams)
         expect(first.count == 3 && Set(first.compactMap(\.url)).count == 3 && Set(cuts.groups.map(\.addon)).count == 2,
                "identical server names and paths still give distinct servers and cuts")
+        expect(first[0].mediaServerEditionDigest == cinema.editionDigest &&
+               first[1].mediaServerEditionDigest == longer.editionDigest &&
+               first[1].mediaServerGrantRevision == MediaServerOwner.current?.revision &&
+               first[2].mediaServerEditionDigest == nil,
+               "only the selected file carries its exact edition and current grant to the player")
         expect(first[0].name?.contains("Cinema") == true && first[0].description?.contains("HLG") == true &&
                first[1].name?.contains("Extended") == true && first[1].url?.contains("ticket") == false &&
                first[1].mediaServerPlaybackURL == longer.playbackRoute && cuts.needsVersionChoice(first[1]),
@@ -286,6 +374,11 @@ struct MediaServerIdentityBoundaryTests {
         let restored = cuts.groups[0].streams[1]
         expect(first[1].url == restored.url && !cuts.admits(first[1], for: validMedia) &&
                cuts.admits(restored, for: validMedia), "returning to cached A cannot revive an old tap")
+        expect(cuts.originalHit(restored, for: validMedia) == longer &&
+               cuts.originalHit(first[1], for: validMedia) == nil &&
+               cuts.originalHit(restored, for: fallback) == nil &&
+               cuts.originalHit(first[2], for: validMedia) == nil,
+               "only the fresh exact row can request download permission for that cut")
         cuts.invalidateCache()
         longer.playbackRoute = URL(string: "http://127.0.0.1:18000/jellyfin/retired")!
         MediaServerCoordinator.shared.hits = [cinema, longer, sibling]

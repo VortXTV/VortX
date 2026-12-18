@@ -48,6 +48,7 @@ data class VortXTypeScale(
 
 fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     hero = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 34.sp,
@@ -56,6 +57,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
         color = colors.textPrimary,
     ),
     screenTitle = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 28.sp,
@@ -64,6 +66,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
         color = colors.textPrimary,
     ),
     sectionTitle = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSans,
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
@@ -72,6 +75,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
         color = colors.textPrimary,
     ),
     cardTitle = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSans,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
@@ -79,6 +83,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
         color = colors.textPrimary,
     ),
     body = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSans,
         fontWeight = FontWeight.Normal,
         fontSize = 16.sp,
@@ -86,6 +91,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
         color = colors.textSecondary,
     ),
     label = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSans,
         fontWeight = FontWeight.Medium,
         fontSize = 14.sp,
@@ -93,6 +99,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
         color = colors.textPrimary,
     ),
     eyebrow = TextStyle(
+        shadow = VortXGlass.inkShadow,
         fontFamily = VortXSans,
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
@@ -110,7 +117,12 @@ val LocalVortXTypeScale = staticCompositionLocalOf { vortxTypeScale(vortxColors(
 /// the `VortXTheme.type` accessor in Theme.kt instead of `MaterialTheme.typography`.
 fun materialTypography(colors: VortXColors): Typography {
     val scale = vortxTypeScale(colors)
+    val standard = Typography()
     return Typography(
+        bodyLarge = standard.bodyLarge.copy(shadow = VortXGlass.inkShadow),
+        bodySmall = standard.bodySmall.copy(shadow = VortXGlass.inkShadow),
+        titleSmall = standard.titleSmall.copy(shadow = VortXGlass.inkShadow),
+        labelMedium = standard.labelMedium.copy(shadow = VortXGlass.inkShadow),
         headlineLarge = scale.hero,
         headlineMedium = scale.screenTitle,
         titleLarge = scale.sectionTitle,

@@ -44,6 +44,23 @@ private func require(_ condition: @autoclosure () -> Bool, _ name: String) {
     static func main() async throws {
         let base = try stream(#"{"url":"https://fixture.invalid/movie","name":"Film 2026 1080p WEB English"}"#)
         let plain = prefs(), preferred = prefs(prefer: ["web"])
+        var shared = prefs(behavior: "rank", regexMode: true)
+        shared.patternTerms = ["web"]
+        require(score(base, shared) == score(base, plain) - 20_000, "shared literals survive manual regex mode")
+        var overlapping = prefs(avoid: ["web"], behavior: "rank")
+        overlapping.patternTerms = ["web"]
+        require(score(base, overlapping) == score(base, shared), "one demotion for overlapping Avoid rules")
+        var removed = shared
+        removed.patternTerms = []
+        require(score(base, removed) == score(base, plain), "removing a shared rule retires the warm score")
+        var hide = prefs(regexMode: true)
+        hide.patternTerms = ["h.265"]
+        let literal = try stream(#"{"name":"Movie H.265"}"#)
+        let near = try stream(#"{"name":"Movie HX265"}"#)
+        SourcePreferences.readingOverride.withValue(hide) {
+            require(!StreamRanking.passesUserFilters(literal) && StreamRanking.passesUserFilters(near),
+                    "shared literal punctuation stays literal with regex enabled")
+        }
         let matchingDenied = try stream(#"{"url":"https://fixture.invalid/denied","name":"The.Bear.S02E03.2160p.mkv"}"#)
         let mismatchAllowed = try stream(#"{"url":"https://fixture.invalid/allowed","name":"Severance.S02E03.1080p.mkv"}"#)
         let unnamedAllowed = try stream(#"{"url":"https://fixture.invalid/unnamed","name":"Debridio 1080p"}"#)

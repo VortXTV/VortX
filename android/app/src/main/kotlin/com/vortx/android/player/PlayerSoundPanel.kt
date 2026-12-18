@@ -5,11 +5,14 @@ import com.vortx.android.player.audio.AudioRouteKind
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 
+internal const val ACTIVE_ANDROID_ROUTE = "Active Android audio route"
+
 /** Player output, independent of source codec, saved mode and receiver capability. */
 data class AudioOutputReading(
     val pcmChannels: Int? = null,
     val encoded: Boolean = false,
     val delaySeconds: Double? = null,
+    val activeRoute: AudioRouteKind? = null,
 )
 
 internal data class SoundPanelFacts(
@@ -19,7 +22,10 @@ internal data class SoundPanelFacts(
     fun requestLabel(selectable: Boolean, mode: AudioOutputMode): String =
         if (selectable) "Requested output · ${mode.label}" else "Media3 controls output automatically"
 
-    val routeLabel: String get() = when (route) {
+    val routeLabel: String get() = routeName(route)
+    val activeRouteLabel: String get() = routeName(output?.activeRoute)
+
+    private fun routeName(route: AudioRouteKind?): String = when (route) {
         AudioRouteKind.SPEAKER -> "Speakers"
         AudioRouteKind.WIRED -> "Wired"
         AudioRouteKind.BLUETOOTH -> "Bluetooth"

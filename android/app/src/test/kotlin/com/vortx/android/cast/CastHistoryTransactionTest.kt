@@ -7,6 +7,7 @@ import com.vortx.android.home.ContinueWatchingWindow
 import com.vortx.android.home.boundContinueWatching
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackProgressCache
+import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerProgressSnapshot
@@ -40,7 +41,9 @@ class CastHistoryTransactionTest {
             if (cast) {
                 f.start(); f.status(DURATION)
             }
-            f.timeline.exit(PlayerState(positionMs = DURATION, durationMs = DURATION), f.playable, viewerExit = true)
+            f.timeline.exit(PlayerState(positionMs = DURATION, durationMs = DURATION,
+                startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME),
+                f.playable, viewerExit = true)
             f.timeline.close()
             f.admitted = false
             assertEquals(100.0, requireNotNull(f.timeline.scrobbleStopProgress(rejected = false)), 0.0)
@@ -215,7 +218,8 @@ class CastHistoryTransactionTest {
                 f.start()
                 f.status(duration, duration)
             }
-            f.timeline.exit(PlayerState(positionMs = 2_610_000L, durationMs = duration, hasEnded = cast),
+            f.timeline.exit(PlayerState(positionMs = 2_610_000L, durationMs = duration, hasEnded = cast,
+                startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME),
                 f.playable, viewerExit = true)
             f.timeline.close()
             f.end(); advanceUntilIdle()

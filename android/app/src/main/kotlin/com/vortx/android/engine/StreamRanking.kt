@@ -1,10 +1,14 @@
 package com.vortx.android.engine
 
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.SeriesSourceSticky
+import com.vortx.android.sources.SourceLimits
+import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.sources.SourcePinStore
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceType
@@ -75,20 +79,22 @@ object StreamRanking {
 
     /// What this device remembers about a usenet row, null for any other row or a release it never tried.
     fun releaseVerdict(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): UsenetReleaseMemory.Verdict? =
-        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)?.takeUnless {
+        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls, s.fileIdx, includesMissing = s.usenetServers.isEmpty())?.takeUnless {
             // A saved-only lookup may have answered a different row sharing this link.
             it == UsenetReleaseMemory.Verdict.DEAD && s.usenetServers.isNotEmpty()
         }
 
     /// The row labels for what this device remembers about a usenet release.
     const val RELEASE_DEAD_LABEL = "Unavailable"
-    const val RELEASE_PLAYED_LABEL = "Played fine"
+    const val RELEASE_PLAYED_LABEL = "Opened"
+    const val RELEASE_STARTED_LABEL = "Playback started"
 
     /// The row's plain label for what this device remembers: [RELEASE_DEAD_LABEL] or [RELEASE_PLAYED_LABEL].
     fun releaseLabel(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): String? =
         when (releaseVerdict(s, releases)) {
             UsenetReleaseMemory.Verdict.DEAD -> RELEASE_DEAD_LABEL
-            UsenetReleaseMemory.Verdict.PLAYED -> RELEASE_PLAYED_LABEL
+            UsenetReleaseMemory.Verdict.OPENED -> RELEASE_PLAYED_LABEL
+            UsenetReleaseMemory.Verdict.PLAYED -> if (releases.releaseOutcomes) RELEASE_STARTED_LABEL else RELEASE_PLAYED_LABEL
             null -> null
         }
 
@@ -121,22 +127,32 @@ object StreamRanking {
         prefs: SourcePrefsSnapshot = installedReading,
         pin: ResolvedPin? = null,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
+        orderRows: ((List<Int>, List<Int>) -> List<Int>?)? = null,
     ): List<StreamGroup> {
         val filtered = applyUserFilters(groups, prefs)
         if (prefs.useAddonOrder) {
             return if (releases.isEmpty) filtered else filtered.map { it.copy(streams = knownDeadLast(it.streams, releases)) }
         }
+        fun value(stream: StreamSource, group: StreamGroup) =
+            score(stream, prefs) + pinBonus(stream, group.pinOrigin, pin) + releaseSink(stream, releases)
+        val scores = if (orderRows != null && filtered.sumOf { it.streams.size } in 2..4096)
+            filtered.flatMap { group -> group.streams.map { value(it, group) } } else null
+        val order = scores?.let { orderRows?.invoke(it, filtered.map { group -> group.streams.size }) }
+        var offset = 0
         val ranked = filtered.map { group ->
-            val sorted = group.streams
+            val sorted = if (order != null) {
+                group.streams.indices.map { group.streams[order[offset + it] - offset] }
+            } else group.streams
                 .mapIndexed { index, s ->
-                    ScoredStream(s, score(s, prefs) + pinBonus(s, group.addon, pin) + releaseSink(s, releases), index)
+                    ScoredStream(s, scores?.get(offset + index) ?: value(s, group), index)
                 }
                 .sortedWith(compareByDescending<ScoredStream> { it.score }.thenBy { it.index })
                 .map { it.stream }
+            offset += group.streams.size
             group.copy(streams = sorted)
         }
         return ranked.sortedByDescending { g ->
-            g.streams.firstOrNull()?.let { score(it, prefs) + pinBonus(it, g.addon, pin) + releaseSink(it, releases) }
+            g.streams.firstOrNull()?.let { score(it, prefs) + pinBonus(it, g.pinOrigin, pin) + releaseSink(it, releases) }
                 ?: Int.MIN_VALUE
         }
     }
@@ -156,7 +172,7 @@ object StreamRanking {
             return firstPlayable(filtered, releases)
         }
         return playablePairs(filtered)
-            .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.addon, pin) + releaseSink(it.stream, releases) }
+            .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.pinOrigin, pin) + releaseSink(it.stream, releases) }
             ?.stream
     }
 
@@ -194,7 +210,7 @@ object StreamRanking {
         return playablePairs(filtered).maxByOrNull {
             score(it.stream, prefs) +
                 callerBonuses(it.stream, it.addon, continuity, binge, sticky) +
-                pinBonus(it.stream, it.addon, pin) +
+                pinBonus(it.stream, it.pinOrigin, pin) +
                 healthPenalty(it.addon, providerPenalty) +
                 releaseSink(it.stream, releases)
         }?.stream
@@ -233,7 +249,7 @@ object StreamRanking {
                     pair.stream,
                     score(pair.stream, prefs) +
                         callerBonuses(pair.stream, pair.addon, continuity, binge, sticky) +
-                        pinBonus(pair.stream, pair.addon, pin) +
+                        pinBonus(pair.stream, pair.pinOrigin, pin) +
                         healthPenalty(pair.addon, providerPenalty) +
                         releaseSink(pair.stream, releases),
                 )
@@ -241,16 +257,17 @@ object StreamRanking {
                 .sortedWith(compareByDescending<Triple<Int, StreamSource, Int>> { it.third }.thenBy { it.first })
                 .map { it.second }
         }
-        val seenHandles = HashSet<String>()
-        val distinct = ordered.filter { seenHandles.add(handleOf(it)) }
-        if (!binged) return distinct
+        if (!binged) return ordered.distinctBy(::handleOf)
         // The watched add-on and release lead, then the watched class: after an instant episode a hash the debrid
         // service still has to prove follows every instant row, inside and outside the watched release. Every
         // other admitted source keeps its rank. Mirrors Apple `ChosenReleaseContinuityPolicy.precedesAutomatic`.
         val watched = pairs.filter { continuesWatchedRelease(it.stream, it.addon, sticky, binge, continuity) }
             .mapTo(HashSet()) { it.stream }
         val keepsInstant = keepInstantSource || sticky?.keepsInstantSource == true
-        return distinct.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
+        // Several installations may return the same handle with different playback tokens. Preserve
+        // the winning row and its token before collapsing duplicates for retries.
+        return ordered.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
+            .distinctBy(::handleOf)
     }
 
     /// The full ranked candidate list, best-first, de-duplicated by playable handle and capped per add-on
@@ -287,6 +304,67 @@ object StreamRanking {
     /// carries between episodes). Mirrors Apple `signature`.
     fun signature(s: StreamSource): String = qualityText(s)
 
+    // A single source ladder for the score, row, picker and comparison. A title word like
+    // "Web" cannot overrule an explicit HDTV tag. A qualified WEB-DL or WebRip can.
+    private enum class ReleaseClass(val score: Int, val tag: String? = null, val comparison: String? = tag) {
+        REMUX(230, "Remux"), BLURAY(150, "BluRay"), WEB(75, "WEB", "WEB-DL"), RIP(50, "WEB", "WebRip"),
+        HDTV(-150, comparison = "HDTV"), DVD(-200), TV(-300),
+    }
+
+    private fun releaseClass(text: String): ReleaseClass? = when {
+        "remux" in text && boundedMatch(text, "remux") -> ReleaseClass.REMUX
+        ("blu" in text || "rip" in text) && boundedMatch(text, "blu[ ._-]?ray|b[dr][ ._-]?rip") -> ReleaseClass.BLURAY
+        "web" in text && boundedMatch(text, "web[ ._-]?(?:dl|hd|cap)") -> ReleaseClass.WEB
+        "web" in text && boundedMatch(text, "web[ ._-]?rip") -> ReleaseClass.RIP
+        "hdtv" in text && boundedMatch(text, "hdtv") -> ReleaseClass.HDTV
+        "dvd" in text && boundedMatch(text, "dvd[ ._-]?rip") -> ReleaseClass.DVD
+        text.contains("tvrip") || text.contains("satrip") || "pdtv" in text && boundedMatch(text, "pdtv") -> ReleaseClass.TV
+        "web" in text && bareWeb.containsMatchIn(text) -> ReleaseClass.WEB
+        else -> null
+    }
+
+    // A WEB tag after the height may precede a codec, container or file size.
+    private val bareWeb = Regex(
+        """(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:(?:aac|eac3|ac3|dts|ddp?)(?:[12567][.][01])?|[xh][._-]?26[45]|av1|hevc|atmos|hdr10\+?|dv)(?![a-z0-9])|[\s·]+(?:💾\s*)?[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/)))(?![a-z0-9])""",
+    )
+
+    private fun sourceGrade(text: String): Int? = releaseClass(text)?.score
+
+    internal data class EpisodeFile(val height: Int?, val grade: Int?, val team: String?) {
+        fun accepts(next: EpisodeFile, floor: Int, multiple: Boolean = false): Boolean =
+            (next.height == null || next.height >= floor) &&
+                (grade == null || if (next.grade == null) !multiple else next.grade >= grade) &&
+                (team == null || if (next.team == null) !multiple else team == next.team)
+
+        fun retaining(previous: EpisodeFile?) = copy(grade = grade ?: previous?.grade, team = team ?: previous?.team)
+    }
+
+    internal fun episodeFile(stream: StreamSource): EpisodeFile {
+        val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+        val file = mediaFileTags(base)
+        return if (file.grade != null) file else file.copy(grade = sourceGrade(technicalTags(signature(stream))))
+    }
+
+    /** Only explicit technical tags in a filename. A bare episode number is not a resolution. */
+    internal fun mediaFileTags(base: String, direct: Boolean = false): EpisodeFile {
+        val name = stripTemplateBlobs(base.lowercase())
+        val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])""")
+        val height = sizes.findAll(name).minOfOrNull { it.groupValues[1].toInt() }
+            ?: if (boundedMatch(name, "4k|uhd")) 2160 else null
+        // Direct leaves always have a recognised container. A trailing WEB tag ends just before it.
+        val grade = sourceGrade(if (direct) name.substringBeforeLast('.') else name)
+        return EpisodeFile(height, grade, fileTeam(name))
+    }
+
+    private fun fileTeam(file: String): String? {
+        val prefix = firstMatch(file, """(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])""")
+        val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)""")?.substringAfterLast('-')
+        return listOfNotNull(prefix, suffix).filterNot { value ->
+            re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
+                langTokens.values.any { value in it }
+        }.distinct().sorted().joinToString("|").ifEmpty { null }
+    }
+
     /// Prefer the next episode from the same release family as what is playing: same resolution and flavor
     /// usually means the same release group, which the provider often already has hot. Mirrors Apple
     /// `continuityBonus`.
@@ -294,19 +372,17 @@ object StreamRanking {
         if (hint.isNullOrEmpty()) return 0
         val text = qualityText(s)
         var bonus = 0
-        for (res in listOf("2160", "1080", "720")) {
-            if (boundedMatch(hint, "${res}p?")) {
-                if (boundedMatch(text, "${res}p?")) bonus += 800
-                break
+        val previous = highestHeight(hint) { it == 2160 || it == 1080 || it == 720 }
+        if (previous != 0 && highestHeight(text) { it == previous } == previous) bonus = 800
+        // Title words are not release continuity. Use the same precedence as the picker.
+        if ("remux" in hint || "web" in hint) {
+            val previousTag = releaseClass(hint)?.tag
+            if (previousTag != null && previousTag == releaseClass(text)?.tag) {
+                if (previousTag == "Remux") bonus += 500
+                else if (previousTag == "WEB") bonus += 300
             }
         }
-        if (hint.contains("remux") && text.contains("remux")) {
-            bonus += 500
-        } else if (hint.contains("web") && text.contains("web")) {
-            bonus += 300
-        }
-        val hdrTokens = listOf("hdr", "dovi", "dolby vision", "dolbyvision")
-        if (hdrTokens.any { hint.contains(it) } && hdrTokens.any { text.contains(it) }) bonus += 300
+        if (rangeTag(hint.lowercase()) != null && rangeTag(text) != null) bonus += 300
         return bonus
     }
 
@@ -369,20 +445,14 @@ object StreamRanking {
     /// spread 4313, cached +8000, source-type tier gap 15000) so a matching stream wins the one-press
     /// auto-pick and tops the list, yet it is still only a *score*, so the player's invisible failover hops
     /// straight off it if it turns out to be dead. Mirrors Apple `pinBonus`.
-    fun pinBonus(s: StreamSource, addon: String, pin: ResolvedPin?): Int {
-        if (pin == null || !SourcePinStore.matches(s, addon, pin)) return 0
+    fun pinBonus(s: StreamSource, origin: SourcePinOrigin?, pin: ResolvedPin?): Int {
+        if (pin == null || !SourcePinStore.matches(s, origin, pin)) return 0
         return 1_000_000
     }
 
     /// Coarse release flavor for a pin's human label only: Remux > BluRay > WEB, "" when none is tagged.
     /// Mirrors Apple `releaseFlavor`.
-    fun releaseFlavor(s: StreamSource): String {
-        val text = qualityText(s)
-        if (text.contains("remux")) return "Remux"
-        if (text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, """b[dr][ .\-_]?rip""")) return "BluRay"
-        if (boundedMatch(text, "web")) return "WEB"
-        return ""
-    }
+    fun releaseFlavor(s: StreamSource): String = releaseClass(qualityText(s))?.tag.orEmpty()
 
     /// Whether a streams-loading wait should stop now and hand the result to [best]. For a RESUME
     /// ([rememberedQuality] set), it holds out until a stream MATCHING that quality has loaded, and (unless
@@ -405,14 +475,14 @@ object StreamRanking {
         if (!wantedAddon.isNullOrEmpty()) {
             val wantedReady = groups.any { group ->
                 group.addon.equals(wantedAddon, ignoreCase = true) &&
-                    group.streams.any { !it.isYouTubeTrailer }
+                    group.streams.any { it.isFeatureCandidate }
             }
             return wantedReady || secondsSinceFirstPlayable > WANTED_SOURCE_DEADLINE_SECONDS
         }
         val torrentOK = prefs.useAddonOrder || prefs.typeOrder.firstOrNull() == SourceType.TORRENT
         val qualityReady = groups.any { group ->
             group.streams.any { s ->
-                !s.isYouTubeTrailer && continuityBonus(s, hint) > 0 && (torrentOK || !s.isTorrent)
+                s.isFeatureCandidate && continuityBonus(s, hint) > 0 && (torrentOK || !s.isTorrent)
             }
         }
         return qualityReady || secondsSinceFirstPlayable > 16
@@ -424,22 +494,22 @@ object StreamRanking {
     /// loses which add-on it came from, which a `global`/provider pin keys on). Excludes YouTube-trailer
     /// sources (a trailer is never the feature auto-pick). Mirrors Apple `playablePairs`.
     ///
-    /// Note the Android predicate is `!isYouTubeTrailer`, where Apple's is `playableURL != nil &&
+    /// Note the Android predicate is `isFeatureCandidate`, where Apple's is `playableURL != nil &&
     /// !isYouTubeTrailer`: on Android a raw torrent has no pre-resolved playable URL (it resolves through
     /// the debrid path at play time, not a local streaming server), yet is still rankable + playable, so
     /// requiring a URL here would wrongly drop every torrent.
     private fun playablePairs(groups: List<StreamGroup>): List<PlayablePair> =
-        groups.flatMap { g -> g.streams.map { PlayablePair(g.addon, it) } }
-            .filter { !it.stream.isYouTubeTrailer }
+        groups.flatMap { g -> g.streams.map { PlayablePair(g.addon, it, g.pinOrigin) } }
+            .filter { it.stream.isFeatureCandidate }
 
     /// The first playable stream that matches a pin, in add-on/list order. Used by the add-on-order path.
     /// Mirrors Apple `firstPinned`.
     private fun firstPinned(groups: List<StreamGroup>, pin: ResolvedPin?): StreamSource? {
         if (pin == null) return null
-        return playablePairs(groups).firstOrNull { SourcePinStore.matches(it.stream, it.addon, pin) }?.stream
+        return playablePairs(groups).firstOrNull { SourcePinStore.matches(it.stream, it.pinOrigin, pin) }?.stream
     }
 
-    private data class PlayablePair(val addon: String, val stream: StreamSource)
+    private data class PlayablePair(val addon: String, val stream: StreamSource, val pinOrigin: SourcePinOrigin?)
 
     /**
      * Whether an automatic binge pick may use [source]: the watched class (instant playback never trades down to a
@@ -494,15 +564,10 @@ object StreamRanking {
     private fun releaseSignature(text: String?): ReleaseSignature? {
         val t = text?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
         val resolution = knownResolution(t) ?: return null
-        val flavor = when {
-            t.contains("remux") -> "remux"
-            t.contains("bluray") || t.contains("blu-ray") || boundedMatch(t, """b[dr][ .\-_]?rip""") -> "bluray"
-            boundedMatch(t, WEB_CLASS) -> "web"
-            else -> ""
-        }
+        val flavor = releaseClass(t)?.tag.orEmpty()
         val range = when {
             isDolbyVisionDisplayText(t) -> "dv"
-            t.contains("hdr") -> "hdr"
+            hdrTag(t) != null -> "hdr"
             else -> "sdr"
         }
         return ReleaseSignature(resolution, flavor, codecTag(t), range)
@@ -525,12 +590,9 @@ object StreamRanking {
     fun qualityLabel(source: StreamSource): String = qualityLabel(qualityText(source))
 
     private fun qualityLabel(t: String): String {
-        explicitResolution(t)?.let { r ->
-            if (r >= 4000) return if (implausibleForResolution(t)) "Other" else "4K"
-            return "${r}p"
-        }
-        if ((boundedMatch(t, "4k") || boundedMatch(t, "uhd")) && !implausibleForResolution(t)) return "4K"
-        return "Other"
+        val height = knownResolution(t) ?: return "Other"
+        if (height < 4000) return "${height}p"
+        return if (implausibleForResolution(t, height)) "Other" else "4K"
     }
 
     /// The flavour tags WITHOUT the resolution label (Remux · HDR · Atmos · HEVC · Cached, plus a junk
@@ -540,14 +602,9 @@ object StreamRanking {
 
     private fun flavorTags(source: StreamSource, t: String): List<String> {
         val tags = mutableListOf<String>()
-        if (t.contains("remux")) tags += "Remux"
-        else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (boundedMatch(t, WEB_CLASS)) tags += "WEB"
-        // The display test, not the router's wide one: a bare "p5" or "p8" is not a Dolby Vision pill.
+        releaseClass(t)?.tag?.let { tags += it }
         if (isDolbyVisionDisplayText(t)) tags += "DV"
-        if (t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p")) tags += "HDR10+"
-        else if (t.contains("hdr10")) tags += "HDR10"
-        else if (t.contains("hdr")) tags += "HDR"
+        hdrTag(t)?.let { tags += it }
         audioFormatTag(t)?.let { tags += it }
         channelTag(t)?.let { tags += it }
         codecTag(t)?.let { tags += it }
@@ -616,7 +673,7 @@ object StreamRanking {
 
     internal fun downloadSizeHint(source: StreamSource): String {
         if (source.isMediaServer) return "Download unavailable"
-        if (source.isYouTubeTrailer || (!source.isTorrent && source.url?.let(DownloadManager::isHLSPlaylistURL) == true))
+        if (!source.isFeatureCandidate || (!source.isTorrent && source.url?.let(DownloadManager::isHLSPlaylistURL) == true))
             return "Size unknown"
         source.videoSize?.let { bytes ->
             if (bytes <= 0) return "Size unknown"
@@ -665,10 +722,8 @@ object StreamRanking {
         val t = qualityText(source)
         val tags = mutableListOf(qualityLabel(source))
         if (isDolbyVisionDisplayText(t)) tags += "DV"
-        else if (t.contains("hdr")) tags += "HDR"
-        if (t.contains("remux")) tags += "Remux"
-        else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (boundedMatch(t, WEB_CLASS)) tags += "WEB"
+        else if (hdrTag(t) != null) tags += "HDR"
+        releaseClass(t)?.tag?.let { tags += it }
         return tags.joinToString(" · ")
     }
 
@@ -685,7 +740,7 @@ object StreamRanking {
         prefs.preferTerms.firstOrNull { t.contains(it) }?.let { why += "preferred: $it" }
         if (prefs.avoidBehavior == "rank") {
             if (!prefs.useAddonOrder && prefs.patterns.matches(t)) {
-                why += "ranked down by your imported list"
+                why += "ranked down by your Avoid list"
             } else if (prefs.keywordsAreRegex) {
                 prefs.excludeRegex?.let { if (it.containsMatchIn(t)) why += "ranked down" }
             } else {
@@ -699,17 +754,17 @@ object StreamRanking {
     fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
         rowFacts(source, prefs, exact = false)
 
-    internal fun badgeFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
-        rowFacts(source, prefs, exact = true)
+    internal fun badgeFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading, showSwarm: Boolean = true): SourceRowFacts =
+        rowFacts(source, prefs, exact = true, showSwarm = showSwarm)
 
-    private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean): SourceRowFacts {
+    private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean, showSwarm: Boolean = true): SourceRowFacts {
         val text = qualityText(source)
         val tags = flavorTags(source, text)
         return SourceRowFacts.from(
             tags = tags,
             qualityLabel = qualityLabel(text),
             size = sizeText(source),
-            seeders = swarmCount(source, tags, exact),
+            seeders = if (showSwarm) swarmCount(source, tags, exact) else null,
             languageCodes = audioLanguageCodes(source),
             viewerLanguages = prefs.audioLanguages,
         )
@@ -719,6 +774,16 @@ object StreamRanking {
      * Read the whole integer token once. The sorting parser can truncate fractions and cap overflow. */
     private fun swarmCount(source: StreamSource, tags: List<String>, exact: Boolean): Int? {
         if ("Cached" in tags || !SourceRowFacts.rawSwarm(source)) return null
+        if (exact) {
+            val fact = source.measurement as? SourceMeasurement.Swarm ?: return null
+            if (source.fileIdx != null || source.nativePlaybackToken != null || source.sourceInstallation != null ||
+                source.communityJsTransport || source.requestHeaders.isNotEmpty() || fact.hash.all { it == '0' } ||
+                !fact.hash.equals(source.infoHash, ignoreCase = true) || fact.observedMs < 0 ||
+                fact.currentViewer?.invoke() != true || fact.currentPublication?.invoke() != true) return null
+            val age = android.os.SystemClock.elapsedRealtime() - fact.observedMs
+            if (age !in 0L until SourceLimits.SWARM_WINDOW_MS) return null
+            return fact.seeders?.takeIf { it in 1L..1_000_000L }?.toInt()
+        }
         // An unnamed stream repeats its description as its title. Never splice a label in one
         // field to unrelated digits in another or read a grouped/fractional number as a prefix.
         val labelled = re("""(?:👤[:\s]*|(?<![a-z0-9])seed(?:er)?s?\s*:\s*)([0-9]+)(?=$|\s|[|/,])(?![\s,/]+[0-9])""")
@@ -730,7 +795,7 @@ object StreamRanking {
         }
         val digits = reports.singleOrNull()?.groupValues?.get(1) ?: return null
         val count = digits.toIntOrNull()?.takeIf { it > 0 } ?: return null
-        return if (exact) count.takeIf { it <= 1_000_000 } else count.coerceAtMost(1_000_000)
+        return count.coerceAtMost(1_000_000)
     }
 
     /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical
@@ -748,8 +813,28 @@ object StreamRanking {
         if (boundedMatch(text, """(?:multi|hard|soft)?[ ._-]?sub(?:s|bed|titles?|titling)?|cc|sdh|captions?|vostfr|korsub|legendado""") ||
             text.contains("中字") || text.contains("字幕")) return null
         val tags = streamTechnicalTags(source)
+        // Only an explicit audio field can turn an ISO code into track evidence.
+        var labeled: String? = null
+        if ("audio" in text) {
+            val field = re("""(?<![a-z0-9])audio[\t\p{Zs}.:_=\[(-]+([a-z]{2,3})(?![a-z0-9])""")
+            val values = listOfNotNull(source.title, source.description, source.quality, source.filename)
+            for (value in values) {
+                // Keep the field boundaries. Audio: ENG must not consume the start
+                // of a filename, nor can a second or unknown code be discarded.
+                val normalized = stripTemplateBlobs(value.lowercase())
+                for (match in field.findAll(normalized)) {
+                    val raw = match.groupValues[1]
+                    if (raw in setOf("aac", "ac3", "dts", "hdr", "web")) continue
+                    val language = LanguageIndexClient.foldLanguage(raw) ?: return null
+                    if (language !in langTokens || labeled != null && labeled != language) return null
+                    val end = normalized.substring(match.range.last + 1).trimStart(' ', '\t', ']', ')').firstOrNull()
+                    if (end != null && end !in "\r\n") return null
+                    labeled = language
+                }
+            }
+        }
         return langTokens.keys.singleOrNull { code ->
-            langTokens.getValue(code).any { token ->
+            code == labeled || langTokens.getValue(code).any { token ->
                 token !in subtitleContextTokens && token.any(Char::isLetter) && boundedMatch(tags, token)
             }
         }
@@ -790,7 +875,7 @@ object StreamRanking {
     /// The best stream per distinct resolution label (4K, 1080p, …), best-first. Mirrors Apple
     /// `resolutionOptions`.
     fun resolutionOptions(groups: List<StreamGroup>): List<Pair<String, StreamSource>> {
-        val playable = groups.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+        val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val bestByLabel = HashMap<String, StreamSource>()
         for (s in playable) {
             val label = qualityLabel(s)
@@ -804,7 +889,7 @@ object StreamRanking {
     /// Distinct choices for the visible quality picker: the best stream per resolution-and-flavor
     /// combination, labelled "4K · Dolby Vision · Remux" etc. Best-first. Mirrors Apple `qualityOptions`.
     fun qualityOptions(groups: List<StreamGroup>): List<Pair<String, StreamSource>> {
-        val playable = groups.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+        val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val best = HashMap<String, Pair<Int, StreamSource>>()
         for (s in playable) {
             val label = pickerLabel(s)
@@ -819,7 +904,7 @@ object StreamRanking {
     /// The resolution tiers that actually have playable sources, in fixed order, for the first level of the
     /// quality picker. Everything that is not 4K/1080p/720p lands in "Others". Mirrors Apple `tiers`.
     fun tiers(groups: List<StreamGroup>): List<String> {
-        val playable = groups.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+        val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val present = HashSet<String>()
         for (s in playable) present += tier(s)
         return listOf("4K", "1080p", "720p", "Others").filter { present.contains(it) }
@@ -829,19 +914,10 @@ object StreamRanking {
     /// variant of each, best-first, capped at 8. Mirrors Apple `variantOptions`.
     fun variantOptions(groups: List<StreamGroup>, wantedTier: String): List<Pair<String, StreamSource>> {
         val playable = groups.flatMap { it.streams }
-            .filter { !it.isYouTubeTrailer && tier(it) == wantedTier }
+            .filter { it.isFeatureCandidate && tier(it) == wantedTier }
         val best = HashMap<String, Pair<Int, StreamSource>>()
         for (s in playable) {
-            val t = qualityText(s)
-            val tags = mutableListOf<String>()
-            if (isDolbyVisionText(t)) tags += "Dolby Vision"
-            else if (t.contains("hdr")) tags += "HDR"
-            if (t.contains("remux")) tags += "Remux"
-            else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-            else if (t.contains("web")) tags += "WEB"
-            if (t.contains("atmos")) tags += "Atmos"
-            else if (t.contains("truehd")) tags += "TrueHD"
-            else if (t.contains("dts-hd") || t.contains("dts hd")) tags += "DTS-HD"
+            val tags = pickerTags(qualityText(s))
             val label = if (tags.isEmpty()) "Standard" else tags.joinToString(" · ")
             val sc = score(s)
             val current = best[label]
@@ -860,16 +936,18 @@ object StreamRanking {
     /// tag-building in those builders).
     private fun pickerLabel(s: StreamSource): String {
         val t = qualityText(s)
-        val tags = mutableListOf(qualityLabel(s))
-        if (isDolbyVisionText(t)) tags += "Dolby Vision"
-        else if (t.contains("hdr")) tags += "HDR"
-        if (t.contains("remux")) tags += "Remux"
-        else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (t.contains("web")) tags += "WEB"
+        return (listOf(qualityLabel(t)) + pickerTags(t)).joinToString(" · ")
+    }
+
+    private fun pickerTags(t: String): List<String> {
+        val tags = mutableListOf<String>()
+        if (isDolbyVisionDisplayText(t)) tags += "Dolby Vision"
+        else if (hdrTag(t) != null) tags += "HDR"
+        releaseClass(t)?.tag?.let { tags += it }
         if (t.contains("atmos")) tags += "Atmos"
         else if (t.contains("truehd")) tags += "TrueHD"
         else if (t.contains("dts-hd") || t.contains("dts hd")) tags += "DTS-HD"
-        return tags.joinToString(" · ")
+        return tags
     }
 
     private fun tier(s: StreamSource): String = when (qualityLabel(s)) {
@@ -890,15 +968,27 @@ object StreamRanking {
     /// Mirrors Apple `isCachedSource`.
     fun isCachedSource(s: StreamSource): Boolean = isCached(s, qualityText(s))
 
-    /** Read this exact occurrence without consulting or populating the host's text cache. */
-    internal fun comparisonTokens(source: StreamSource): Pair<String, Boolean> {
+    /** Project this exact occurrence with a closed vocabulary, without consulting the host text cache. */
+    internal fun comparisonTokens(source: StreamSource, grades: Boolean = false): Pair<String, Boolean> {
         val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
-        val grade = qualityLabel(text)
-        val tags = flavorTags(source, text)
-        val allowed = listOf("Remux", "BluRay", "WEB", "DV", "HDR10+", "HDR10", "HDR", "Atmos", "HEVC", "AV1", "H.264")
-        val tokens = mutableListOf(if (grade == "4K") "2160p" else grade)
-        for (tag in allowed) if (tag in tags) tokens += if (tag == "WEB") "WEB-DL" else tag
-        return tokens.joinToString(" ") to isCached(source, text)
+        val quality = qualityLabel(text)
+        val tokens = mutableListOf(if (quality == "4K") "2160p" else quality)
+        val release = releaseClass(text)
+        if (grades) release?.comparison?.let { tokens += it }
+        else release?.tag?.let { tokens += if (it == "WEB") "WEB-DL" else it }
+        if (isDolbyVisionDisplayText(text)) tokens += "DV"
+        hdrTag(text)?.let { tokens += it }
+        if (boundedMatch(text, "atmos")) tokens += "Atmos"
+        when {
+            boundedMatch(text, """hevc|[xh]\.?265""") -> tokens += "HEVC"
+            boundedMatch(text, "av1") -> tokens += "AV1"
+            boundedMatch(text, """[xh]\.?264|avc""") -> tokens += "H.264"
+        }
+        // A proposed grade observes only direct rows. Cache markers and unverified revisions do not count.
+        val instant = if (!grades) isCached(source, text) else !source.url.isNullOrBlank() && source.infoHash == null &&
+            !boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
+            !matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+        return tokens.joinToString(" ") to instant
     }
 
     /// A raw torrent that would play peer to peer: no add-on link, and not marked cached by the viewer's debrid
@@ -914,7 +1004,7 @@ object StreamRanking {
         var best = 0
         for (group in groups) {
             for (s in group.streams) {
-                if (s.isYouTubeTrailer) continue
+                if (!s.isFeatureCandidate) continue
                 val text = qualityText(s)
                 if (!isCached(s, text)) continue
                 best = maxOf(best, resolution(text))
@@ -1006,10 +1096,7 @@ object StreamRanking {
             if (seeders == 0) return false // explicitly-dead swarm
         }
         if (prefs.excludeAV1 && boundedMatch(text, "av1")) return false // no Apple AV1 hw decode
-        if (prefs.hdrOnly && !(text.contains("hdr") || text.contains("dolby vision") ||
-                text.contains("dolbyvision") || text.contains("dovi"))) {
-            return false
-        }
+        if (prefs.hdrOnly && rangeTag(text) == null) return false
         if (prefs.maxResolution > 0 && resolution(text) > prefs.maxResolution) return false // cap known res
         if (prefs.minResolution > 0) {
             val res = knownResolution(text)
@@ -1045,11 +1132,12 @@ object StreamRanking {
         if (threshold <= 0 || target == null) return groups
         val kept = groups.mapNotNull { group ->
             val streams = group.streams.filter {
-                SourceTitleMatch.passes(listOf(it.filename, it.description, it.title), target, threshold)
+                it.archive != null || SourceTitleMatch.passes(listOf(it.filename, it.description, it.title), target, threshold)
             }
             if (streams.isEmpty()) null else group.copy(streams = streams)
         }
-        return kept.ifEmpty { groups }
+        // Keep refusal rows visible, but they cannot suppress the fallback for ordinary sources.
+        return if (kept.any { group -> group.streams.any { it.archive == null } }) kept else groups
     }
 
     fun applyUserFilters(
@@ -1224,7 +1312,15 @@ object StreamRanking {
     /// sources cannot bury every other add-on's answers.
     private const val PER_ADDON_CAP = 12
 
-    private val scoreCache = ConcurrentHashMap<String, Int>()
+    // Add-ons can reuse an ID across episodes, refreshed files and delivery types.
+    // Preserve field boundaries for language detection. No URL, hash or request headers are retained.
+    private data class ScoreKey(
+        val title: String, val description: String?, val quality: String?, val filename: String?,
+        val mediaServer: Boolean, val usenet: Boolean, val torrent: Boolean,
+        val hasUrl: Boolean, val hasHash: Boolean, val preferences: String, val demoted: Boolean,
+    )
+
+    private val scoreCache = ConcurrentHashMap<ScoreKey, Int>()
 
     /// Drop memoized scores; called when ranking preferences or pins change (scores embed them). Mirrors
     /// Apple `invalidateCaches`.
@@ -1232,12 +1328,16 @@ object StreamRanking {
         scoreCache.clear()
     }
 
-    /// The score for [source] under [prefs]. Memoized by (stream id + preference fingerprint) so two
-    /// different snapshots never share a cached score, mirroring Apple's per-preference cache invalidation.
+    /// A score is reusable only when the fields read by computeScore and the preferences agree.
     fun score(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): Int {
+        if (source.archive != null) return -1_000_000
         // Add-ons may reuse a handle for a changed title. Never reuse a demotion after a list match changes.
         val demoted = prefs.patterns.active && prefs.avoidBehavior == "rank" && prefs.patterns.matches(qualityText(source))
-        val key = source.id + "\u0000" + prefs.cacheTag + if (demoted) "|imported" else ""
+        val key = ScoreKey(
+            source.title, source.description, source.quality, source.filename,
+            source.isMediaServer, source.isUsenet, source.isTorrent,
+            source.url != null, source.infoHash != null, prefs.cacheTag, demoted,
+        )
         scoreCache[key]?.let { return it }
         val value = computeScore(source, prefs)
         if (scoreCache.size > 32_768) scoreCache.clear()
@@ -1247,20 +1347,17 @@ object StreamRanking {
 
     private fun computeScore(source: StreamSource, prefs: SourcePrefsSnapshot): Int {
         val text = qualityText(source)
-        var score = resolution(text)
+        val height = resolution(text)
+        var score = height
         // Source ladder: STRICT, the dominant within-resolution key (a remux must beat a bigger WEB-DL).
-        if (text.contains("remux")) score += 230
-        else if (text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, """b[dr][ .\-_]?rip""")) score += 150
-        else if (boundedMatch(text, """web[ .\-_]?dl""")) score += 75
-        else if (boundedMatch(text, """web[ .\-_]?rip""")) score += 50
-        else if (boundedMatch(text, "web")) score += 75
-        else if (text.contains("hdtv")) score -= 150
-        else if (boundedMatch(text, """dvd[ .\-_]?rip""")) score -= 200
-        else if (text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv")) score -= 300
-        // Video range: DV > HDR10+ > HDR10/HLG > SDR. DV uses the wide predicate the router trusts.
-        if (isDolbyVisionText(text)) score += 45
-        else if (text.contains("hdr10+") || text.contains("hdr10plus")) score += 24
-        else if (text.contains("hdr") || text.contains("hlg")) score += 18
+        score += sourceGrade(text) ?: 0
+        // Only a positive display tag earns range credit. A bare profile can still guide the decoder.
+        score += when (rangeTag(text)) {
+            "DV" -> 45
+            "HDR10+" -> 24
+            "HDR10", "HDR" -> 18
+            else -> 0
+        }
         // File size: a small final tiebreak (cap +12), never a primary signal.
         score += minOf((sizeGB(text) * 0.15), 12.0).toInt()
         // Audio ladder (object-based > lossless > lossy).
@@ -1274,7 +1371,7 @@ object StreamRanking {
         else if (text.contains("ac3") || boundedMatch(text, "dd") || text.contains("dolby digital")) score += 4
         // AV1: many Android TV boxes still software-decode 4K AV1; nudge toward HEVC/H.264 peers.
         if (boundedMatch(text, "av1")) {
-            score -= if (text.contains("2160") || text.contains("4k") || text.contains("uhd")) 1500 else 150
+            score -= if (height == 4000) 1500 else 150
         }
         // 3D releases render as a split frame on a flat panel.
         if (boundedMatch(text, "3d") || boundedMatch(text, """hsbs|half[ .\-_]?sbs|sbs[ .\-_]?3d""")) score -= 2000
@@ -1302,7 +1399,7 @@ object StreamRanking {
         // Fake-quality + junk guards sink a source below every legitimate stream. NOT applied to a
         // media-server source: that is the user's OWN file on their OWN box.
         if (!source.isMediaServer) {
-            if (implausibleForResolution(text)) score -= 100_000
+            if (implausibleForResolution(text, height)) score -= 100_000
             if (junkClass(text) != null) score -= 100_000
         }
         return score
@@ -1394,14 +1491,36 @@ object StreamRanking {
         return text
     }
 
-    /// The given stream fields joined and lowercased, cleaned the way [qualityText] reads a whole stream.
-    private fun cleanedText(fields: List<String?>): String {
-        var text = fields.filterNotNull()
-            .joinToString(" ")
-            .lowercase()
-            .replace("\uFE0F", "") // strip the emoji variation selector so "bolt+VS16" matches a bare bolt
-        text = stripTemplateBlobs(text)
-        return re("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""").replace(text, "")
+    // A line break inside a field may wrap a measurement. Separate fields cannot complete
+    // one another, e.g. a description ending in "Seeders:" and a file named "2160.mkv".
+    private val countTail = Regex("""(?:👤|(?<![a-z0-9])(?:seed(?:er)?s?|peers?|leechers?))[:\s\p{Zs}]*\z""")
+    private val unitHead = Regex("""^[\s\p{Zs}]*(?:[gm]i?b|seed(?:er)?s|peers?|leechers?)(?![a-z0-9])""")
+    private val explicitUncached = Regex("""\{\s*uncached\s*\}""")
+    private val containerExtension = Regex("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""")
+
+    private fun couldJoinMeasurement(left: String, right: String): Boolean {
+        val first = right.firstOrNull { !it.isWhitespace() } ?: return false
+        val last = left.lastOrNull { !it.isWhitespace() } ?: return false
+        if (first.isDigit()) return !last.isDigit() && countTail.containsMatchIn(left)
+        return last.isDigit() && unitHead.containsMatchIn(right)
+    }
+
+    /// Clean first so stripping an extension or template cannot reveal a new measurement
+    /// across fields. Keep ordinary joined signatures intact for keyword and continuity checks.
+    private fun cleanedText(fields: List<String?>): String = buildString {
+        var previous: String? = null
+        for (raw in fields) {
+            if (raw == null) continue
+            val lower = raw.lowercase().replace("\uFE0F", "")
+            // An explicit {uncached} warning overrides a direct-looking link. Other template
+            // content, including {cached} or suggested quality, still grants nothing.
+            val text = stripTemplateBlobs(if ('{' in lower && "uncached" in lower)
+                explicitUncached.replace(lower, " uncached ") else lower)
+            val field = if ('.' in text) containerExtension.replace(text, "") else text
+            if (previous != null) append(if (couldJoinMeasurement(previous, field)) " | " else " ")
+            append(field)
+            if (previous == null || field.isNotBlank()) previous = field
+        }
     }
 
     /// Remove add-on template blobs (any `{ … }` run) before classification. Bounded passes so a
@@ -1447,38 +1566,91 @@ object StreamRanking {
         return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 
-    /// Explicit numeric resolution token, boundary-checked, winning over marketing tokens. Mirrors Apple
-    /// `explicitResolution`.
-    private fun explicitResolution(t: String): Int? {
-        val tokens = listOf("2160" to 4000, "1440" to 1440, "1080" to 1080, "720" to 720, "576" to 576, "540" to 540, "480" to 480)
-        for ((token, value) in tokens) if (boundedMatch(t, "${token}p?")) return value
-        return null
+    // Consume width and height together so even a recognised width (720 × 576) is never
+    // treated as a second height. Token boundaries still exclude embedded ids like x1080p.
+    private val heightToken = Regex(
+        """(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*)?(2160|1440|1080|720|576|540|480)[pi]?(?![a-z0-9])""",
+    ).toPattern()
+    private val measurementSuffix = Regex(
+        """(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
+            // An unsupported height still makes the first number a width. Keep '720 x264' intact.
+            """|[\p{Zs}\s]*(?:×|x(?!26[45](?![a-z0-9])))[\p{Zs}\s]*[0-9]{3,5}""" +
+            // A count followed by a size ("540 seeds 576 MB") contains no video height.
+            """|[\p{Zs}\s]+(?:seed(?:er)?s|peers?|leechers?)[\p{Zs}\s]+[0-9]+(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
+            // Counts can precede both names ("2160 seeders 7 peers") or follow them
+            // ("1080 Seeds 2160 | Peers 7" still starts with a bare height).
+            """|[\p{Zs}\s]+seed(?:er)?s[\p{Zs}\s]+[0-9]+[\p{Zs}\s]+(?:peers?|leechers?)(?![a-z0-9]|[\p{Zs}\s]*[:0-9])""" +
+            """|[\p{Zs}\s]+(?:seed(?:er)?s|peers?|leechers?)(?![a-z0-9]|[\p{Zs}\s]*[:0-9])""",
+        RegexOption.IGNORE_CASE,
+    ).toPattern()
+    private val countLabel = Regex(
+        """(?<![a-z0-9])(?:seed(?:er)?s?[\p{Zs}\s]*:[\p{Zs}\s]*|(?:peers?|leechers?)[:\p{Zs}\s]+)[0-9]+|""" +
+            DISPLAY_SEEDERS, RegexOption.IGNORE_CASE,
+    ).toPattern()
+
+    /** Only inspect bare heights. Keep the original measurements intact for size and swarm scoring. */
+    private fun measuredNumber(text: String, start: Int, end: Int): Boolean {
+        if (end < text.length && measurementSuffix.matcher(text).region(end, text.length).lookingAt()) return true
+        var before = start
+        while (before > 0 && (text[before - 1] == ':' || text[before - 1].isWhitespace())) before--
+        if (before > 0 && text[before - 1] == '\uFE0F') before--
+        if (before >= 2 && text.startsWith("👤", before - 2)) return true
+        var word = before
+        while (word > 0 && text[word - 1].isLetter()) word--
+        return before - word in 4..8 && countLabel.matcher(text).region(word, text.length).useTransparentBounds(true).lookingAt()
     }
 
-    /// The parsed resolution when the text carries a recognizable token, null when none. Mirrors Apple
-    /// `knownResolution`.
-    private fun knownResolution(t: String): Int? {
-        explicitResolution(t)?.let { return it }
-        if (boundedMatch(t, "4k") || boundedMatch(t, "uhd")) return 4000
-        return null
+    private inline fun highestHeight(text: String, accepts: (Int) -> Boolean): Int {
+        var highest = 0
+        val matcher = heightToken.matcher(text)
+        while (matcher.find()) {
+            if (matcher.start(1) == matcher.start() && matcher.end(1) == matcher.end() &&
+                measuredNumber(text, matcher.start(), matcher.end())) continue
+            val height = matcher.group(1)!!.toInt()
+            if (!accepts(height)) continue
+            if (height == 2160) return height
+            highest = maxOf(highest, height)
+        }
+        return highest
+    }
+
+    /// The highest explicit height wins over marketing tokens, including a 1080p encode of a UHD disc.
+    internal fun knownResolution(t: String): Int? = when (val height = highestHeight(t) { true }) {
+        2160 -> 4000
+        0 -> if (boundedMatch(t, "4k|uhd")) 4000 else null
+        else -> height
     }
 
     private fun resolution(t: String): Int = knownResolution(t) ?: 100
 
-    /// True when the text advertises Dolby Vision, via the SAME wide predicate the Apple router trusts.
-    /// Mirrors Apple `isDolbyVision`.
-    private fun isDolbyVisionText(text: String): Boolean =
-        matches(text, """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bp(?:rofile[ ._-]?)?[578](?:\.[0-9])?\b|\bdv[ ._-]?p?[578]\b)""")
-
-    /// The display Dolby Vision test on lowercase text (see [isDolbyVisionDisplay]).
-    private fun isDolbyVisionDisplayText(text: String): Boolean = matches(text, DISPLAY_DOLBY_VISION)
-
-    /// Bounded release-class "WEB" token (WEB, WEB-DL, WEBRip, WEBHD, WEBCap), the same form [watchLabel]
-    /// reads. Bounded, so a title word such as "Webster" is not the WEB class (Apple still reads any "web").
-    private const val WEB_CLASS = """web[ .\-_]?(dl|rip|hd|cap)?"""
-
+    // Release tags may use underscores. A bare profile number is routing evidence only.
     private const val DISPLAY_DOLBY_VISION =
-        """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"""
+        """dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr|[ ._-]?p?[578])?|bl\+?rpu|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"""
+    private val deniedRange = Regex(
+        """(?<![a-z0-9])(?:no|not|non|without)[ ._-]+(?:$DISPLAY_DOLBY_VISION|hdr(?:10(?:\+|p|plus)?)?|hlg)(?![a-z0-9])""",
+    )
+
+    // Remove just the negated marker. "No.DV.HDR10" still advertises an HDR10 fallback.
+    private fun positiveRangeText(text: String): String =
+        if ("no" in text || "without" in text) deniedRange.replace(text, " ") else text
+
+    private fun isDolbyVisionText(text: String): Boolean =
+        boundedMatch(positiveRangeText(text), """$DISPLAY_DOLBY_VISION|p(?:rofile[ ._-]?)?[578](?:\.[0-9])?""")
+
+    private fun isDolbyVisionDisplayText(text: String): Boolean = boundedMatch(positiveRangeText(text), DISPLAY_DOLBY_VISION)
+
+    private fun rangeTag(text: String): String? = if (isDolbyVisionDisplayText(text)) "DV" else hdrTag(text)
+
+    private fun hdrTag(text: String): String? {
+        if ("hdr" !in text && "hlg" !in text) return null
+        val positive = positiveRangeText(text)
+        return when {
+            boundedMatch(positive, """hdr10(?:\+|p|plus)""") -> "HDR10+"
+            boundedMatch(positive, "hdr10") -> "HDR10"
+            boundedMatch(positive, "(?:dv|dovi)?hdr|hlg") -> "HDR"
+            else -> null
+        }
+    }
 
     private const val DISPLAY_SEEDERS =
         """(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))"""
@@ -1513,16 +1685,16 @@ object StreamRanking {
     /// True when the stream advertises a resolution but its KNOWN file size is far too small to be real at
     /// that resolution. Conservative floors; false when size is unknown. Mirrors Apple
     /// `implausibleForResolution`.
-    private fun implausibleForResolution(text: String): Boolean {
+    private fun implausibleForResolution(text: String, height: Int = resolution(text)): Boolean {
         val gb = sizeGB(text)
         val mb = if (gb > 0) gb * 1024 else sizeMB(text)
         if (mb <= 0) return false
         val isEpisode = firstMatch(text, """s\d{1,2}[ ._-]?e\d{1,2}""") != null ||
             text.contains("season") || text.contains("episode")
-        if (text.contains("2160") || boundedMatch(text, "4k") || boundedMatch(text, "uhd")) {
+        if (height == 4000) {
             return mb < (if (isEpisode) 700 else 1800)
         }
-        if (boundedMatch(text, "1080p?")) {
+        if (height == 1080) {
             return mb < (if (isEpisode) 150 else 600)
         }
         return false

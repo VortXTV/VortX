@@ -91,9 +91,22 @@ check("dur: no duration and a non-finite fallback yields nil",
 
 func edit(_ type: String = "movie", _ season: Int? = nil, _ episode: Int? = nil, _ kind: String = "intro",
           _ start: Double = 0, _ end: Double = 15, _ duration: Int? = nil) -> SkipEditPolicy.Submission {
-    .init(mediaType: type, imdbId: "tt1234567", season: season, episode: episode, kind: kind,
+    let video = season.flatMap { s in episode.map { "tt1234567:\(s):\($0)" } } ?? "tt1234567"
+    return .init(mediaType: type, imdbId: "tt1234567", videoId: video, saved: false, declaredSeason: season, episode: episode, kind: kind,
           startSeconds: start, endSeconds: end, durationMs: duration)
 }
+let intro = edit("series", 0, 2, "intro", 1.2, 90, 400_000)
+check("a recap before an intro cannot shift its recorded end",
+      intro.suggestedIntroEnd(timestampMs: 12_450) == 12.45)
+check("do not offer unchanged, absent, too short or unbounded timings",
+      [nil, -1, 0, 6_199, 90_000, 301_201, Int.max].allSatisfy { intro.suggestedIntroEnd(timestampMs: $0) == nil })
+check("a timestamp cannot cross the mounted cut",
+      edit("movie", nil, nil, "intro", 35, 40, 45000).suggestedIntroEnd(timestampMs: 52_000) == nil)
+check("only a valid intro contribution with a known cut can offer a timestamp",
+      [edit(), edit("series", nil, 2, "intro", 1, 90, 400000), edit("series", 1, 2, "recap", 1, 90, 400000)]
+        .allSatisfy { $0.suggestedIntroEnd(timestampMs: 12_000) == nil })
+check("do not move an earlier timestamp past a newly edited start",
+      edit("series", 1, 4, "intro", 50, 60, 450_000).suggestedIntroEnd(timestampMs: 35_000) == nil)
 check("film and unknown runtime", edit().issue == nil)
 check("season zero is episodic", edit("series", 0, 1, "recap").issue == nil)
 check("movie recap", edit("movie", nil, nil, "recap").issue != nil)

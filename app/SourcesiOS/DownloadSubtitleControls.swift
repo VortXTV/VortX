@@ -141,7 +141,7 @@ struct DownloadSubtitleButton: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Theme.Palette.accent)
-            .sheet(item: $editor) { DownloadSubtitleEditor(owner: $0) }
+            .sheet(item: $editor) { DownloadSubtitleEditor(owner: $0).vortxDialogSurface() }
             .alert("Reopen Downloads to check this copy.", isPresented: $unavailable) {
                 Button("OK", role: .cancel) {}
             }

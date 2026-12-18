@@ -284,7 +284,25 @@ extension CoreCWItem {
         artworkID = UUID()
     }
 
+    // A selected server card can gain or lose its poster without another focus movement.
+    private var serverSelection: String?
+
+    func focusServer(_ key: String, hero: FocusedHero?) {
+        if let hero { focus(hero) } else { resetFocus() }
+        serverSelection = key
+    }
+
+    func refreshServer(_ key: String, hero: FocusedHero?) {
+        guard serverSelection == key else { return }
+        focusServer(key, hero: hero)
+    }
+
+    func retireServer(_ key: String) {
+        if serverSelection == key { resetFocus() }
+    }
+
     func resetFocus() {
+        serverSelection = nil
         pending?.cancel()
         pending = nil
         pendingEnrichment?.cancel()
@@ -301,6 +319,7 @@ extension CoreCWItem {
     }
 
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
+        serverSelection = nil
         // Cancel before the fast path: A -> B -> A must never allow the pending B to publish.
         pending?.cancel()
         guard let access = accessForFocus() else { return }
@@ -320,6 +339,7 @@ extension CoreCWItem {
 
     /// First render: show something immediately instead of an empty canvas.
     func seedIfEmpty(_ hero: FocusedHero?) {
+        guard serverSelection == nil else { return }
         guard let access = accessForFocus(), self.hero == nil, let hero else { return }
         self.hero = Self.resolve(hero, access: access)
         detailsVisible = true
@@ -899,6 +919,7 @@ struct PosterCard: View {
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
+    var serverTitleOnly = false
     var onFocus: (() -> Void)? = nil   // browse pages report focus to drive the hero backdrop
     var directPlay: (() -> Void)? = nil   // Continue Watching: resume the same link straight into the player
     var onDetails: (() -> Void)? = nil    // Continue Watching: open the full detail page from the long-press menu
@@ -914,7 +935,7 @@ struct PosterCard: View {
     /// Cinematic 16:9 landscape pill vs legacy 2:3 portrait poster, per the Appearance setting. Gated on
     /// a TMDB key: without one every backdrop falls back to the blurred-poster composite, so keyless
     /// users keep the clean portrait grid until they add a key (Settings > API keys).
-    private var landscape: Bool { !privateArtwork && catalogPrefs.landscapeCards && apiKeys.hasTMDB }
+    private var landscape: Bool { (!privateArtwork || serverTitleOnly) && catalogPrefs.landscapeCards && apiKeys.hasTMDB }
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the
     /// backing board/discover/search page has been unloaded. CoreBridge still prefers its resident raw
     /// engine preview and accepts this only after canonical id/type validation.
@@ -958,7 +979,12 @@ struct PosterCard: View {
         Group {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Group {
-                    if landscape {
+                    if serverTitleOnly {
+                        ServerTitleArt(title: displayTitle, type: type, accent: Theme.Palette.accent,
+                                       showTitle: catalogPrefs.hidePosterLabels)
+                            .frame(width: cardWidth, height: landscape ? (cardWidth * 9 / 16).rounded() : cardWidth * 1.5)
+                            .clipShape(RoundedRectangle(cornerRadius: catalogPrefs.posterRadius.radius, style: .continuous))
+                    } else if landscape {
                         LandscapeArt(id: id, type: type, title: displayTitle, poster: displayPoster ?? poster,
                                      width: cardWidth, radius: catalogPrefs.posterRadius.radius)
                     } else if privateArtwork, TraktArtworkPolicy.isFirstPartyArtwork(displayPoster) {
@@ -985,7 +1011,7 @@ struct PosterCard: View {
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 // glass-Browse: the on-poster badge alpha (never the poster image itself),
                                 // so the resume timecode reads as VortX chrome instead of a flat black pill.
-                                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
+                                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
                                 .padding(Theme.Space.sm)
                                 .accessibilityLabel("Resumes at \(timecode)")
                         }

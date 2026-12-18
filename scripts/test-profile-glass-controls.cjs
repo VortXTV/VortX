@@ -35,6 +35,8 @@ const shell = block(root, 'struct CinemaCompactNavigationShell<');
 // Exercise the production palette and its ink calculation without reading defaults.
 const appearance = manager.slice(manager.indexOf('    struct LocalAppearance {'), manager.indexOf('    @Published var accentID:'));
 const members = manager.slice(manager.indexOf('    private var option:'), manager.lastIndexOf('}'));
+const detail = read('app/SourcesiOS/iOSDetailView.swift');
+const badges = read('app/SourcesShared/SourceRowBadges.swift');
 const generated = `import SwiftUI\nimport AppKit\n
 ${block(manager, 'private func themeRGB(')}
 ${block(manager, 'struct AccentOption:')}
@@ -48,9 +50,18 @@ ${block(manager, 'struct AccentOption:')}
   ${accents}
   ${members}
 }
+${block(root, 'private enum CinemaCompactBottomInsetKey:')}
+${block(root, 'extension EnvironmentValues {')}
 ${shell}
+${block(badges, 'private struct SourceBadgeHighlightedKey:')}
+extension EnvironmentValues {
+  ${block(badges, 'var sourceBadgeHighlighted: Bool')}
+}
+${block(detail, 'private struct iOSSourceRowFocusStyle:').replace(/^private /, '')}
+${block(detail, 'private struct iOSSourceRowFocusContent:')}
 ${block(root, 'struct CinemaTabBarChrome<')}
 ${block(root, 'struct CinemaCompactTabLabel:')}
+${block(read('app/Sources/PlayerScreen.swift'), 'private struct PlayerUpNextCard:').replace(/^private /, '')}
 `;
 fs.writeFileSync(path.join(out, 'ProductionControls.swift'), generated);
 // Compile the whole Theme with the same collaborators as the glass-tier gate.
@@ -60,7 +71,7 @@ const swiftInputs = [
   'app/SourcesShared/VisualEffects.swift', 'app/SourcesShared/ReducedMotion.swift', 'app/Sources/Player/PerformanceMode.swift',
   'app/Tests/ProfileGlassControlRenderingTests.swift'
 ];
-const files = [...swiftInputs, 'app/SourcesShared/ThemeManager.swift', 'app/SourcesiOS/iOSRootView.swift'];
+const files = [...swiftInputs, 'app/Sources/PlayerScreen.swift', 'app/SourcesiOS/iOSDetailView.swift', 'app/SourcesShared/SourceRowBadges.swift', 'app/SourcesShared/ThemeManager.swift', 'app/SourcesiOS/iOSRootView.swift'];
 const hashes = Object.fromEntries(files.map(file => [file, crypto.createHash('sha256').update(read(file)).digest('hex')]));
 fs.writeFileSync(path.join(out, 'profile-controls-extraction.json'), JSON.stringify({
   sourceHead:cp.execFileSync('git',['-C',repo,'rev-parse','HEAD'],{encoding:'utf8'}).trim(), hashes,

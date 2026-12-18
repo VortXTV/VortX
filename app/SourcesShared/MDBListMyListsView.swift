@@ -149,7 +149,7 @@ struct MDBListMyListsView: View {
             .foregroundStyle(Theme.Palette.textTertiary)
             .padding(.horizontal, Theme.Space.xs)
             .padding(.vertical, 4)
-            .background(Theme.Palette.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+            .vortxGlassControl(in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
     }
 
     @ViewBuilder private func notice(_ text: String, isWarning: Bool = false) -> some View {

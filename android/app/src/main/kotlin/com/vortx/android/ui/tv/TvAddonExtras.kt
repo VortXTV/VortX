@@ -44,7 +44,10 @@ import com.vortx.android.ui.components.qrBitmap
 import com.vortx.android.ui.screens.AddonHealthIndicator
 import com.vortx.android.ui.screens.AddonPairingSession
 import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
 
@@ -142,19 +145,22 @@ private fun TvStoreRow(
     onInstall: (() -> Unit)?,
 ) {
     val colors = VortXTheme.colors
+    val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
     Surface(
         enabled = onInstall != null && !isInstalled && !isInstalling,
         onClick = { if (!isInstalled && !isInstalling) onInstall?.invoke() },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().vortxControlLift(VortXShapes.control),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = fill,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = fill,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
             focusedBorder = Border(border = BorderStroke(2.dp, colors.accentBright), shape = VortXShapes.control),
         ),
     ) {
@@ -199,7 +205,7 @@ internal fun TvAddonConfigureDialog(addon: InstalledAddon, onDismiss: () -> Unit
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(20.dp))
-                .background(colors.surface1)
+                .background(colors.control)
                 .padding(VortXTheme.spacing.xl),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
@@ -237,18 +243,21 @@ internal fun TvAddonConfigureDialog(addon: InstalledAddon, onDismiss: () -> Unit
 @Composable
 internal fun TvAddonActionButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val colors = VortXTheme.colors
+    val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
     Surface(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.vortxControlLift(VortXShapes.control),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = fill,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.accent,
-            focusedContentColor = colors.onAccent,
+            focusedContainerColor = fill,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
             focusedBorder = Border(border = BorderStroke(2.dp, colors.accentBright), shape = VortXShapes.control),
         ),
     ) {

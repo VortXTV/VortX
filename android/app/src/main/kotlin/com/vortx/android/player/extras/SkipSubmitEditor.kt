@@ -1,6 +1,7 @@
 package com.vortx.android.player.extras
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,8 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.formatTime
 import com.vortx.android.skip.SkipDBClient
 import com.vortx.android.skip.SkipTimestampService
+import com.vortx.android.skip.mountedSkipIdentity
+import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -56,18 +59,43 @@ internal fun skipSubmissionSeason(playable: Playable): Int? {
     return 0
 }
 
-/** A cached length is only an offer to change the end. The same checks run again on explicit use. */
+/** Do not let one mounted identifier hide a conflict with the saved or active playback context. */
+internal fun skipSubmissionVideoId(playable: Playable): String? {
+    val ref = playable.mediaRef ?: return null
+    val context = playable.playbackContext
+    val video = playable.watchPartyVideoId ?: context?.videoId ?: return null
+    val admission = playable.downloadedPlaybackAdmission
+    if (admission != null && (!admission.ownerToken.isActive || admission.target != context)) return null
+    val season = skipSubmissionSeason(playable)
+    // A saved row has no online catalogue selection to corroborate an opaque episode ID.
+    val saved = admission != null || (playable.watchPartyVideoId == null && context?.nativeSessionRevision == null)
+    if (ref.isSeries && video != "${ref.imdb}:$season:${ref.episode}") {
+        // An opaque online ID can name more than one catalogue row. Verify the selection,
+        // keeping the original IMDb reference as the only submission key.
+        if (saved) return null
+        val selected = playable.mountedSkipIdentity() ?: return null
+        if (selected.metaId != ref.imdb || selected.videoId != video ||
+            selected.season != season || selected.episode != ref.episode) return null
+    }
+    if (context != null && (context.contentId != ref.imdb || context.videoId != video ||
+            context.type != (if (ref.isSeries) "series" else "movie") ||
+            (context.season != null && context.season != season) ||
+            (context.episode != null && context.episode != ref.episode))
+    ) return null
+    return video
+}
+
+/** Offer the recorded end, independent of a recap or an edited start. The same checks run again on explicit use. */
 internal suspend fun checkedIntroEnd(
     edit: SkipEditPolicy.Submission,
     current: () -> Boolean,
-    read: suspend (String, Int?, Int?, Long) -> Int? = SkipTimestampService::cachedIntroEstimate,
+    read: suspend (String, Int?, Int?, Long) -> Int? = SkipTimestampService::cachedIntroEnd,
 ): Long? {
     val duration = edit.durationMs ?: return null
     if (edit.kind != "intro" || edit.issue != null || !current()) return null
-    val length = read(edit.imdbId, edit.season, edit.episode, duration) ?: return null
+    val end = read(edit.imdbId, edit.season, edit.episode, duration)?.toLong() ?: return null
     currentCoroutineContext().ensureActive()
     if (!current()) return null
-    val end = edit.startMs + length
     return end.takeIf { edit.copy(endMs = end).compatible && abs(end - edit.endMs) > 3_000L }
 }
 
@@ -84,6 +112,7 @@ internal suspend fun checkedIntroEnd(
 fun SkipSubmitEditor(
     isSeries: Boolean,
     imdbId: String,
+    videoId: String?,
     season: Int?,
     episode: Int?,
     currentPositionMs: Long,
@@ -111,7 +140,8 @@ fun SkipSubmitEditor(
         else endMs = (endMs + deltaMs).coerceIn(0L, upper)
     }
 
-    val edit = SkipEditPolicy.Submission(isSeries, imdbId, season, episode, kind.wire, startMs, endMs, durationMs.takeIf { it > 0 })
+    val edit = SkipEditPolicy.Submission(isSeries, imdbId, season, episode, kind.wire, startMs, endMs,
+        durationMs.takeIf { it > 0 }, videoId)
     val issue = edit.issue
     val latestOwner by rememberUpdatedState(current)
     val latestDraft by rememberUpdatedState(edit)
@@ -130,10 +160,6 @@ fun SkipSubmitEditor(
         scope.launch {
             val result = SkipDBClient.submit(edit, destinations, current)
             if (!current()) return@launch
-            if (result.stored) {
-                SkipDBClient.invalidateCache(imdbId, season, episode, durationMs / 1000.0)
-                if (!current()) return@launch
-            }
             report = result
             submitting = false
         }
@@ -150,7 +176,7 @@ fun SkipSubmitEditor(
                 .align(Alignment.Center)
                 .fillMaxWidth(0.92f)
                 .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF15171B))
+                .background(VortXTheme.colors.control)
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp)
                 // Swallow taps so a click inside the panel does not dismiss via the scrim.
@@ -177,12 +203,13 @@ fun SkipSubmitEditor(
                     val selected = kind == candidate
                     Text(
                         text = candidate.label,
-                        color = if (selected) Color.Black else Color.White,
+                        color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) emberAccent else Color.White.copy(alpha = 0.10f))
+                            .background(VortXTheme.colors.control)
+                            .then(if (selected) Modifier.border(2.dp, emberAccent, RoundedCornerShape(8.dp)) else Modifier)
                             .clickable {
                                 editRevision++
                                 kind = candidate
@@ -202,7 +229,7 @@ fun SkipSubmitEditor(
             })
 
             suggestion?.let { offered ->
-                PanelButton("Use estimated intro end · ${editorTime(offered)}", emberAccent, filled = false) {
+                PanelButton("Use recorded intro end · ${editorTime(offered)}", emberAccent, filled = false) {
                     scope.launch {
                         val confirmed = checkedIntroEnd(edit, ::sameDraft)
                         if (!sameDraft() || suggestion != offered) return@launch
@@ -266,7 +293,7 @@ private fun NudgeChip(label: String, accent: Color, onClick: () -> Unit) {
         fontSize = 12.sp,
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(Color.White.copy(alpha = 0.10f))
+            .background(VortXTheme.colors.control)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
@@ -283,12 +310,13 @@ private fun PanelButton(
 ) {
     Text(
         text = label,
-        color = if (filled) Color.Black else Color.White,
+        color = Color.White,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(if (filled) accent.copy(alpha = if (enabled) 1f else 0.4f) else Color.White.copy(alpha = 0.12f))
+            .background(VortXTheme.colors.control)
+            .then(if (filled) Modifier.border(1.dp, accent.copy(alpha = if (enabled) 1f else 0.4f), RoundedCornerShape(10.dp)) else Modifier)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 10.dp),
     )

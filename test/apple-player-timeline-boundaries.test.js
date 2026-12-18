@@ -19,45 +19,38 @@ function assertCurrentPlayerGlass(player, glass) {
     for (const contract of [
         "@Environment(\\.accessibilityReduceTransparency)", "@Environment(\\.colorSchemeContrast)",
         "@Environment(\\.isEnabled)", "reduceTransparencyOverride ?? systemReduceTransparency",
-        "contrastOverride ?? systemContrast", ".background { surface }",
-        ".overlay { shape.strokeBorder(border, lineWidth: 1) }", ".clipShape(shape)",
-        ".contentShape(shape)", ".shadow(color: .black.opacity(shadowOpacity)",
-        "if reduceTransparency", "|| !VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)",
-        "|| contrast == .increased || !isEnabled", "shape.fill(neutral)",
-        "if isEnabled { shape.fill(Theme.Palette.accent.opacity(active ? 0.22 : 0.12)) }",
-        "Color(.sRGB, white: 0.08, opacity: 1)", "isEnabled ? .white : .white.opacity",
-        ".glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)).interactive(), in: shape)",
-        "shape.fill(.ultraThinMaterial)", "VortXPlayerChromePolicy.controlTintAlpha(",
-        "active: active, crimson: Theme.Palette.playerGlassUsesCrimson",
-        "VortXPlayerChromePolicy.controlVeilAlpha(", "crimson: Theme.Palette.playerGlassUsesCrimson",
-        "contrast == .increased ? .white : Theme.Palette.playerGlassAccent"
+        "contrastOverride ?? systemContrast", ".vortxGlassInk(!selected)",
+        "shape.strokeBorder(border,", ".allowsHitTesting(false)", ".contentShape(shape)",
+        "VortXPlayerChromePolicy.requiresContrast(", "reduceTransparency: reduceTransparency, highContrast: contrast == .increased",
+        "glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false)",
+        "if opaque {", "shape.fill(neutral)", "Color(.sRGB, white: 0.08, opacity: 1)",
+        "isEnabled ? .white : .white.opacity",
+        "VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled, tint: tint)",
+        "shape.fill(.ultraThinMaterial).opacity(VortXGlass.frostOpacity)",
+        "active && isEnabled ? Theme.Palette.playerGlassAccent : Color.white"
     ]) assert(surface.includes(contract), "current player surface contract: " + contract);
-    assert(!surface.includes("Theme.Palette.onAccent"), "playback glyphs remain white");
+    assert(surface.includes("selected ? Theme.Palette.onAccent : foreground"), "selected glyphs adapt to the filled face");
     assert(!surface.includes("return Theme.Palette.accent"), "transport cannot become a solid accent disc");
     assert(!surface.includes("shadow(color: Theme.Palette.accent"), "no accent-colored outer shadow");
-    assert(surface.indexOf("VortXPlayerChromePolicy.controlTintAlpha(") <
-        surface.indexOf("VortXPlayerChromePolicy.controlVeilAlpha("), "dark veil remains above profile tint");
+    assert.doesNotMatch(surface, /controlVeilAlpha|controlTintAlpha|shape\.fill\(Theme\.Palette/);
 
     const policy = section("enum VortXPlayerChromePolicy", "/// The actual large video backplate", glass);
     assert(policy.includes("reduceTransparency || highContrast || !glassEnabled"));
     const plate = section("private struct VortXPlayerBottomBackplateModifier:", "extension View {", glass);
     for (const contract of [
         "reduceTransparency: reduceTransparency, highContrast: contrast == .increased",
-        "glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)",
+        "glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false)",
         "shape: RoundedRectangle(cornerRadius: 22, style: .continuous)",
         "highlightTop: 0.14, shadow: .bar", "forceOpaque: requiresContrast",
         "VortXPlayerChromePolicy.backplateFillAlpha(requiresContrast: requiresContrast)",
         "VortXPlayerChromePolicy.backplateMaterialOpacity(requiresContrast: requiresContrast)", "tone: .scrim"
     ]) assert(plate.includes(contract), "shared backplate contract: " + contract);
-    const shared = section("private struct VortXGlassModifier", "// MARK: - The prominent", glass);
-    // The opaque request folds into the tier gate. The Solid layer is an opaque face that never reads
-    // the material opacity or a translucent fill; only the Frost layer applies the material opacity.
+    const shared = section("private struct VortXGlassModifier", "private struct SolidRim", glass);
     assert(shared.includes("reduceTransparency: reduceTransparency || forceOpaque"));
-    const solid = section("private var solidLayer: some View {", "/// The ambient profile wash", shared);
+    const solid = section("if resolved == .solid", "SolidRim(shape:", shared);
     assert(solid.includes("shape.fill(VortXGlass.solidFace(opaqueTVFill))"));
     assert(!solid.includes("materialOpacity") && !solid.includes("VortXGlass.fill("));
-    const frost = section("private var frostLayer: some View {", "/// Tint:", shared);
-    assert(frost.includes("shape.fill(.ultraThinMaterial).opacity(materialOpacity)"));
+    assert(shared.includes("shape.fill(.ultraThinMaterial).opacity(min(materialOpacity, VortXGlass.frostOpacity))"));
 
     const layout = section("private struct PlayerBottomBarLayout:", "/// Pinch is a mode change", player);
     for (const contract of ["VStack(spacing: 10)", "VStack(spacing: 14)",
@@ -96,7 +89,9 @@ test("the entire bottom bar terminates metadata at concrete rendering boundaries
         "hover: seekHoverPreview", "buffer: bufferClock", "thumbnails: scrubThumbnails"]) {
         assert(factory.includes(binding), `retained timeline input: ${binding}`);
     }
-    for (const operation of ["issueSeek(to: target, reason: \"scrub\")", "reportSeek(target)",
+    assert.match(factory, /issueSeek\(to: target, reason: "scrub"\)\s+reportSeek\(currentTime\)\s+publishWatchPartyControl\("seek", position: currentTime\)/,
+        "report and share the accepted scrub position even if resume clamped the request");
+    for (const operation of ["issueSeek(to: target, reason: \"scrub\")",
         "scrubThumbnails.clear()", "scheduleHide()", "trickplayBubbleOffset(sliderWidth: width)"]) {
         assert(factory.includes(operation), `retained transport/preview operation: ${operation}`);
     }
@@ -144,8 +139,8 @@ test("player-glass regression compiles actual prepared source and renders access
         assert(prepare.includes(productionInput), "accent preparation must compile " + productionInput);
     }
     for (const runtimeProbe of ["NSHostingView", "cacheDisplay(in: host.bounds, to: bitmap)",
-        "dark.alpha >= 0.98 && bright.alpha >= 0.98", "white player controls must keep 4.5:1 contrast",
-        "normal off/selected controls must retain an accent cue", "disabled controls must dim their white glyph",
+        "dark.alpha >= 0.98 && bright.alpha >= 0.98", "ink edge must clear 4.5:1 over white",
+        "selected rim cue", "disabled controls must dim their white glyph",
         ".environment(\\.playerControlReduceTransparencyOverride, reduceTransparency)",
         ".environment(\\.playerControlContrastOverride, contrast)", "assertOpaqueInvariant(increasedOffDark",
         "assertOpaqueInvariant(reducedOffDark"]) {
@@ -182,7 +177,9 @@ test("pinch owns its multi-touch cycle without also delivering a tap", () => {
         "coordinator.pinch?.isEnabled = pinchEnabled && !locked", "coordinator.ownership.invalidate()",
         "ownership.consumeTap(tapCycle)", "pinchCycle = ownership.claimPinch()",
         "guard attached, pinchEnabled, !locked, let pinchCycle,",
-        "ownership.consumePinch(pinchCycle)", "onPinch(recognizer.scale)"]) {
+        "ownership.consumePinch(pinchCycle)", "zoom.update(recognizer.scale, for: owner)",
+        "updateZoom(recognizer, commit: false)", "updateZoom(recognizer, commit: true)",
+        "onPinch(owner, scale, false)", "onPinch(before.owner, before.scale, true)"]) {
         assert(interaction.includes(contract), "retained actual touch ownership: " + contract);
     }
     const ownership = section("private struct PlayerVideoTouchPolicy<", "\n}\n");
@@ -196,6 +193,11 @@ test("pinch owns its multi-touch cycle without also delivering a tap", () => {
     }
     const apply = source.slice(source.indexOf("private func applyVideoSize("),
         source.indexOf("private func restartFromBeginning("));
+    assert(apply.includes("coordinator.player?.setPictureZoom(1)"));
+    assert(enabled.includes("pictureZoomOwner == owner"));
+    assert(enabled.includes("pictureInputOwner == owner.token"));
+    assert(enabled.includes("!av.isPictureInPictureActive") && enabled.includes("!av.player.isExternalPlaybackActive"));
+    assert(!enabled.includes("applyVideoSize(mode)"));
     assert(apply.includes("videoSize = mode"));
     assert(apply.includes("coordinator.player?.setVideoSize(mode)"));
     assert(!apply.includes("scaleEffect") && !apply.includes("load("));
@@ -221,7 +223,7 @@ test("decorative layers preserve order, identities and non-interactive hit testi
     }
 });
 
-test("player controls retain clipped profile glass, white glyphs and shared opaque accessibility fallbacks", () => {
+test("player controls retain clear glass and a profile rim, white glyphs and shared opaque accessibility fallbacks", () => {
     assertCurrentPlayerGlass(source, glassSource);
 
     const controls = [
@@ -232,7 +234,7 @@ test("player controls retain clipped profile glass, white glyphs and shared opaq
         ["legacy center", section("private var legacyCenterTransport:", "/// The seek-step setting")],
         ["legacy seek", section("private func seekButton(", "private var skipEditorTimelineValues:")],
         ["legacy top icon", section("private func iconButton(", "#if os(iOS) || os(macOS)")],
-        ["PiP", section("private struct AVPlayerPictureInPictureButton:", "// MARK: - Skip intro / outro")]
+        ["PiP", section("private struct AVPlayerPictureInPictureButton<", "// MARK: - Skip intro / outro")]
     ];
     for (const [name, body] of controls) {
         assert(body.includes(".buttonStyle(.plain)"), `${name} must explicitly use plain button style`);
@@ -254,18 +256,20 @@ test("player controls retain clipped profile glass, white glyphs and shared opaq
     assert(source.includes("struct AirPlayRoutePickerButton: View"), "native AirPlay wrapper remains present");
     assert(source.includes(".playerControlSurface(in: Circle())\n            .accessibilityLabel(\"AirPlay\")"),
         "AirPlay wrapper keeps the player glass surface without replacing AVRoutePickerView");
-    assert(source.includes("private struct AVPlayerPictureInPictureButton: View"),
-        "native PiP wrapper remains present");
+    assert(source.includes("private struct AVPlayerPictureInPictureButton<Controller: PlayerPictureInPictureControlling>: View")
+        && source.includes("extension AVPlayerEngineController: PlayerPictureInPictureControlling")
+        && source.includes("extension AetherPictureInPicture: PlayerPictureInPictureControlling"),
+        "native and Aether PiP use the same AVKit-capability wrapper");
 });
 
 
-test("current glass contracts reject missing accessibility, clipping, tint order and layout wiring", () => {
+test("glass contracts reject missing accessibility, shaped glass, ink protection and layout wiring", () => {
     const mutations = [
-        ["Reduce Transparency", source.replace("if reduceTransparency\n", "if false\n"), glassSource],
-        ["increased contrast", source.replace("|| contrast == .increased || !isEnabled", "|| !isEnabled"), glassSource],
-        ["disabled controls", source.replace("|| contrast == .increased || !isEnabled", "|| contrast == .increased"), glassSource],
-        ["shape clipping", source.replaceAll(".clipShape(shape)", ".unclippedFixture()"), glassSource],
-        ["profile tint below veil", source.replace("VortXPlayerChromePolicy.controlTintAlpha(", "removedControlTint("), glassSource],
+        ["Reduce Transparency", source.replaceAll("reduceTransparency: reduceTransparency,", "reduceTransparency: false,"), glassSource],
+        ["increased contrast", source.replaceAll("highContrast: contrast == .increased", "highContrast: false"), glassSource],
+        ["disabled controls", source.replace("active && isEnabled ? Theme.Palette.playerGlassAccent", "active ? Theme.Palette.playerGlassAccent"), glassSource],
+        ["shape", source.replace("VortXGlass.liquidGlass(Color.clear, in: shape", "VortXGlass.liquidGlass(Color.clear, in: Rectangle()"), glassSource],
+        ["ink protection", source.replaceAll(".vortxGlassInk(!selected)", ""), glassSource],
         ["opaque shared face", source, glassSource.replace("forceOpaque: requiresContrast", "forceOpaque: false")],
         ["opaque material opacity", source, glassSource.replace("shape.fill(VortXGlass.solidFace(opaqueTVFill))",
             "shape.fill(VortXGlass.solidFace(opaqueTVFill)).opacity(materialOpacity)")],
@@ -282,4 +286,20 @@ test("current glass contracts reject missing accessibility, clipping, tint order
         assert.throws(() => assertCurrentPlayerGlass(mutatedPlayer, mutatedGlass), undefined,
             "current contracts must reject removal of " + name);
     }
+});
+
+test("native AV item replacement and visible system captions retire picture zoom", () => {
+    const av = fs.readFileSync(path.join(__dirname, "../app/Sources/Player/AVPlayerEngine.swift"), "utf8");
+    const advance = section("private func advanceContributionItemGeneration()", "private func replaceContributionPlayerItem", av);
+    assert(advance.includes("setPictureZoom(1)"));
+    const zoom = section("var pictureZoomAllowed:", "private func syncSubtitleVideoInset(", av);
+    assert(zoom.includes("zoomLegibleGeneration == itemGeneration"));
+    assert(zoom.includes("item.currentMediaSelection.selectedMediaOption(in: group) == nil"));
+    assert(zoom.includes("scale == 1 || pictureZoomAllowed"));
+    const selected = section("private func handleMediaSelectionDidChange(", "externalSubtitleSettlement", av);
+    assert(selected.includes("retireZoomForCaptionSelection()"));
+    const requested = section("private func selectNativeSubtitle(", "let revision = subtitleSelectionRevision", av);
+    assert(requested.includes("if requested != nil { retireZoomForCaptionSelection() }"));
+    assert(source.includes("av.pictureZoomAllowed"));
+    assert(source.includes("captionRevision: av?.zoomCaptionRevision"));
 });

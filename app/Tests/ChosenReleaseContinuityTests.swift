@@ -164,7 +164,7 @@ import Foundation
             precondition(untried.contains("guard let key = seriesStickyKey")
                          && untried.contains("seriesItemAnchored || decodedQualityGateApplies")
                          && untried.contains("origin.installation == choice.installation")
-                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true)")
+                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil)")
                          && !failover.contains("StreamRanking.best("),
                          "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")
             precondition(player.contains("nativeUsenetLease?.isClosed == true")
@@ -190,12 +190,14 @@ import Foundation
         let batch = try String(contentsOfFile: paths[2], encoding: .utf8)
         precondition(!batch.contains("keepInstantSource"), "downloads are not binge picks")
         precondition(batch.contains("sticky: job.sticky"))
-        precondition(batch.contains("let downloadCandidates = candidates.filter { job.downloadOwner.allows($0) }"),
-                     "batch candidates must retain the captured download owner")
-        precondition(batch.contains("iOSResolveRankedEpisodeCandidate(\n            downloadCandidates, episode: ep"),
-                     "the selected index must belong to the owner-filtered candidate list")
-        precondition(batch.contains("downloadCandidates.dropFirst(selected.index + 1)"),
-                     "transfer retry must use that same list and not resurrect earlier resolution failures")
+        precondition(batch.contains("let index = candidates.firstIndex(where: { job.downloadOwner.allows($0) })")
+                     && batch.contains("let first = candidates[index]"),
+                     "the initial candidate must retain the captured download owner")
+        precondition(batch.contains("iOSResolveRankedEpisodeCandidate(\n            [first], episode: ep"),
+                     "a resolution miss cannot authorize another row")
+        precondition(batch.contains("BatchDownloadMirror.find(for: best, in: candidates.dropFirst(index + 1)")
+                     && batch.contains("plan.owner.allows(plan.alternate)"),
+                     "only a verified mirror after the ranked selection can retry for the original owner")
         print("PASS production release priority/comparator, quality floor, provenance wiring, binge/preload/CW/batch fallback opt-in")
     }
 }

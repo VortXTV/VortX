@@ -115,6 +115,8 @@ data class DownloadRecord(
     /** An optional exact canonical season boundary retained only in the local download index. */
     val seasonBoundary: DownloadedSeasonBoundary? = null,
     val serverOriginal: ServerOriginalReference? = null,
+    /** Device-local evidence for a stopped peer partial. Never a source or a background grant. */
+    val peerCheckpoint: String? = null,
 ) {
     /** Display title, episode-aware (matches the streaming episode title format). */
     val displayTitle: String

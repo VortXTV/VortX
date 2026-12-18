@@ -253,6 +253,48 @@ class SimklContinueWatchingModelTest {
         }
     }
 
+    @Test fun `a cancelled artwork child cannot commit the cursor or throttle retries`() = runBlocking {
+        val source = FakeSource(library = payload(watching("tt1111111", 1, 2)))
+        var cancel = true
+        val model = SimklContinueWatchingModel(source, { 0L }) { seed ->
+            if (cancel) throw kotlinx.coroutines.CancellationException("artwork cancelled")
+            card(seed)
+        }
+        val failure = runCatching { model.refresh(true) }.exceptionOrNull()
+        assertTrue(failure is kotlinx.coroutines.CancellationException)
+        assertNull(model.acceptedCursor())
+        cancel = false
+        assertEquals("tt1111111", model.refresh(true).items.single().id)
+        assertEquals(oldAt, model.acceptedCursor())
+        assertEquals(2, source.calls.count { it == "/sync/activities" })
+    }
+
+    @Test fun `artwork follows the displayed window but complete playback stays available`() = runBlocking {
+        val records = JSONArray()
+        for (idx in 1..40) {
+            val imdb = "tt" + (1000000 + idx)
+            records.put(pause(imdb, 1, idx).put("show", media(imdb, idx)))
+        }
+        val source = FakeSource(playback = records.toString())
+        val requests = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val model = SimklContinueWatchingModel(source, { 0L }) { seed ->
+            requests += seed.id
+            card(seed)
+        }
+        val items = model.refresh(true).items
+        assertEquals(40, items.size)
+        assertEquals(boundContinueWatching(items, ContinueWatchingWindow.ITEMS_20, 0L).map { it.id }.sorted(), requests.sorted())
+        assertEquals(40, items.last().preferredEpisode?.episode)
+        requests.clear()
+        val expanded = model.refresh(true, ContinueWatchingWindow.ITEMS_100)
+        assertEquals(40, requests.size)
+        assertEquals(items, expanded.items)
+        requests.clear()
+        assertEquals(items, model.refresh(true, ContinueWatchingWindow.ITEMS_100).items)
+        assertTrue(requests.isEmpty())
+        assertEquals(oldAt, model.acceptedCursor())
+    }
+
     private fun model(source: FakeSource, clock: () -> Long) = SimklContinueWatchingModel(source, clock, ::card)
     private fun card(seed: SimklContinueWatchingSeed) = simklContinueWatchingPresentation(seed, traktContinueWatchingFallback(seed.artworkSeed()))
 

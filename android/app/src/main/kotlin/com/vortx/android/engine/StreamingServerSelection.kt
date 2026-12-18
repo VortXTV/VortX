@@ -15,12 +15,18 @@ class StreamingServerSelection internal constructor(
 ) {
     private var selected = normalizedBase(initialBase)?.let(::ChosenStreamingServer)
 
+    @Volatile private var revision = Any()
     @Synchronized internal fun capture(): ChosenStreamingServer? = selected
+    @Synchronized internal fun movieSelection(): Pair<ChosenStreamingServer?, () -> Boolean> {
+        val token = revision
+        return selected to { revision === token }
+    }
     @Synchronized fun currentBase(): String? = selected?.base
 
     @Synchronized fun save(raw: String): Boolean {
         val base = normalizedBase(raw) ?: return false
         if (!persist(base)) return false
+        revision = Any()
         selected?.retire()
         selected = ChosenStreamingServer(base)
         return true
@@ -28,6 +34,7 @@ class StreamingServerSelection internal constructor(
 
     @Synchronized fun useEmbedded(): Boolean {
         if (!persist(null)) return false
+        revision = Any()
         selected?.retire()
         selected = null
         return true
@@ -92,6 +99,10 @@ class StreamingServerRoute private constructor(
     }
 }
 
+// Keep the suspend reference outside the default argument for Kotlin 2.4.x JVM lowering.
+private val prepareStreamingServerFile: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile =
+    StreamingServerTransport::prepare
+
 /** Common producer used by the actual native resolver; tests inject only the HTTP preparation effect. */
 internal suspend fun resolveSelectedStreamingServerTorrent(
     selection: ChosenStreamingServer,
@@ -100,7 +111,7 @@ internal suspend fun resolveSelectedStreamingServerTorrent(
     title: String,
     isCurrent: () -> Boolean,
     playbackIsCurrent: () -> Boolean,
-    prepare: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile = StreamingServerTransport::prepare,
+    prepare: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile = prepareStreamingServerFile,
 ): Playable {
     fun requireCurrent() {
         if (!selection.isCurrent() || !isCurrent() || !playbackIsCurrent())

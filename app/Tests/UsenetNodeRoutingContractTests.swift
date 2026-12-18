@@ -110,11 +110,19 @@ private enum UsenetNodeRoutingContractTests {
         let refusals = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/UsenetIndexerRefusals.swift"), encoding: .utf8)
         let sourceList = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/SourceListModel.swift"), encoding: .utf8)
         check("saved-only release lookups exclude original add-on hints before validation",
-              sourceList.contains("(nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? [])"))
-        check("an indexer refusal demotes exactly the own-indexer groups CoreBridge builds",
-              bridge.contains("id: \"nzbindexer:\" + config.id") && refusals.contains("indexerGroupPrefix = \"nzbindexer:\"")
-                && sourceList.contains("UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)")
-                && sourceList.contains("refusedIndexers.contains($0.lowercased())"))
+              sourceList.contains("let releaseLinks = UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in")
+                && sourceList.contains("group.streams.compactMap { stream -> (nzbURLs: [String], addonServers: [String])? in")
+                && sourceList.contains("let urls = stream.usenetURLs")
+                && sourceList.contains("return urls.isEmpty ? nil : (urls, stream.servers ?? [])")
+                && sourceList.contains("publicationOwner.releaseLookups.ask(nzbURLs: releaseLinks,"))
+        let ranker = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/StreamRanking.swift"), encoding: .utf8)
+        check("only an issued indexer row can inherit its own refusal, independent of host or display label",
+              bridge.contains("id: \"nzbindexer:\" + config.id") && bridge.contains("stream.indexerEvidence = UsenetIndexerRefusals.evidence(")
+                && !sourceList.contains("refusedHosts") && sourceList.contains("indexerRefused: { refusals.penalizes($0) }")
+                && ranker.contains("preferences.indexerRefused(stream)"))
+        check("indexer failures are attempt-local, bounded and rechecked before recording and ranking",
+              coordinator.contains("viewer.displayCurrent?() == true") && !coordinator.contains("lastLocalUsenetFailure")
+                && sourceList.contains("UsenetIndexerRefusals.shared.accepts(") && refusals.contains("if entries.count >= 64"))
         for (path, title) in [("app/SourcesiOS/iOSDetailView.swift", "titleID: id,"),
                               ("app/SourcesiOS/iOSDetailView.swift", "titleID: meta.id,"),
                               ("app/SourcesTV/DetailView.swift", "titleID: meta?.libraryId,")] {

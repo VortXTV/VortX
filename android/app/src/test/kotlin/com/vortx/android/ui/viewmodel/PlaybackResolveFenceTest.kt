@@ -15,6 +15,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun onlyAnExplicitRestartOrValidLinkCanSkipTheSavedPositionLookup() {
+        assertEquals(0L, requestedServerStart(true, true, 42000L))
+        assertEquals(42000L, requestedServerStart(true, false, 42000L))
+        assertEquals(0L, requestedServerStart(true, false, 0L))
+        assertNull(requestedServerStart(true, false, null))
+        assertNull(requestedServerStart(true, false, -1L))
+        assertNull(requestedServerStart(false, false, 42000L))
+        assertNull(requestedServerStart(false, true, 42000L))
+    }
+
+    @Test fun savedProviderTimeCannotReplaceAVerifiedServerTimeOrAConfirmedZero() {
+        val priorProviderPosition = 42000L
+        val requestedStart = requestedServerStart(false, false, priorProviderPosition)
+        for (verified in listOf(0L, 20001L)) {
+            assertEquals(verified, selectedPlaybackStartPosition(true, verified, 90000L, requestedStart))
+        }
+        assertEquals(priorProviderPosition, selectedPlaybackStartPosition(true, 20001L, 90000L, priorProviderPosition))
+    }
+
+    @Test fun serverPositionFailureRevealsThePickerOnlyForTheCurrentPlaybackAttempt() {
+        val unavailable = Playback.Failed(com.vortx.android.engine.ServerPositionUnavailable())
+        assertTrue(unavailable.retryServerVersion)
+        assertFalse(Playback.Failed(IllegalStateException(unavailable.message)).retryServerVersion)
+        val source = detailViewModelSource()
+        assertEquals(2, source.split("Playback.Failed(it)").size - 1)
+        val path = "src/main/kotlin/com/vortx/android/ui/screens/DetailScreen.kt"
+        val screen = listOf(File(path), File("app/$path"), File("android/app/$path")).first(File::isFile).readText()
+        val recovery = screen.substringAfter("if ((playback as? Playback.Failed)?.retryServerVersion == true", "")
+            .substringBefore("LaunchedEffect(episodeBrowseAnchor")
+        assertTrue("viewModel.playback.value === playback" in recovery)
+        assertTrue("viewModel.isRouteAdmissionCurrent()" in recovery)
+        assertTrue("sourcesOpen = true" in recovery)
+        assertTrue("detailListState.requestScrollToItem(" in recovery)
+        assertFalse("playBest(" in recovery || "resolveExplicitPick(" in recovery)
+    }
+
     @Test fun aTransferredPlayerSurvivesVmClearAndAnUncollectedPlayerClosesOnce() {
         var closed = 0
         val ready = Playback.Ready(Playable("https://example.invalid/video", "Episode",

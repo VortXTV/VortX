@@ -27,6 +27,8 @@ data class DiscoverFilters(
     val catalogs: List<DiscoverCatalogOption> = emptyList(),
     val genres: List<DiscoverGenreOption> = emptyList(),
     val hasNextPage: Boolean = false,
+    /** A non-null generation also makes a false hasNextPage authoritative. */
+    val pageGeneration: java.util.UUID? = null,
 )
 
 /// One Library type chip (All/Movie/Series/...).

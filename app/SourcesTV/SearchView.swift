@@ -142,7 +142,7 @@ private struct TVSearchContent: View {
                         Label(directLinksOnly ? "Play a direct link" : "Play a link or magnet", systemImage: "link")
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .sheet(isPresented: $showOpenLink) { OpenLinkView() }
+                    .sheet(isPresented: $showOpenLink) { OpenLinkView().vortxDialogSurface() }
 
                     #if !VORTX_NO_EMBEDDED_SERVER
                     NavigationLink { DebridLibraryView() } label: {
@@ -154,6 +154,10 @@ private struct TVSearchContent: View {
                 .focusSection()
             }
             resultGrid
+            if hasSearchQuery && !searchDebouncePending {
+                SearchCatalogActions(query: query)
+                    .focusSection()
+            }
         }
         .padding(.horizontal, Theme.Space.screenEdge)
         .padding(.top, Theme.Space.lg)
@@ -346,6 +350,7 @@ private struct TVSearchContent: View {
 
     private var emptyText: String {
         if isWaitingForCurrentQuery { return "Searching..." }
+        if core.searchPages(for: query).contains(where: \.retry) { return "Some catalogs could not load. Retry below." }
         return hasSearchQuery ? "No matches for \"\(query)\"."
             : "Start typing to search across everything your add-ons cover."
     }

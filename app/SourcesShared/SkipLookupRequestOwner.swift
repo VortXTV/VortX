@@ -3,6 +3,7 @@ import CryptoKit
 
 struct SkipLookupRequestOwner<Load: Hashable & Sendable>: Equatable, Sendable {
     let metaId: String
+    private let videoId: String?
     let season: Int?
     let episode: Int?
     let durationSeconds: Double
@@ -11,17 +12,15 @@ struct SkipLookupRequestOwner<Load: Hashable & Sendable>: Equatable, Sendable {
     let loadToken: Load
 
     static func usableMilliseconds(_ seconds: Double) -> Int? {
-        guard seconds.isFinite, seconds > 0,
-              let milliseconds = Int(exactly: (seconds * 1000).rounded(.towardZero)),
-              milliseconds > 0 else { return nil }
-        return milliseconds
+        SkipDBLookup.cutMilliseconds(seconds)
     }
 
     init?(metaId: String, season: Int?, episode: Int?, durationSeconds: Double,
-          sourceGeneration: Int, loadToken: Load?) {
+          sourceGeneration: Int, loadToken: Load?, videoId: String? = nil) {
         guard !metaId.isEmpty, let milliseconds = Self.usableMilliseconds(durationSeconds),
               let loadToken else { return nil }
         self.metaId = metaId
+        self.videoId = videoId
         self.season = season
         self.episode = episode
         self.durationSeconds = durationSeconds
@@ -42,10 +41,16 @@ struct SkipLookupRequestOwner<Load: Hashable & Sendable>: Equatable, Sendable {
     }
 }
 
-/// Keep the public estimate reader and both direct providers on exactly the request's wire identity.
+/// Keep the editor, both direct providers and edit invalidation on the same cut and wire identity.
 struct SkipDBLookup {
     let queryItems: [URLQueryItem]
     let cacheKey: String
+
+    // An integer millisecond clock can round-trip through Double a fraction below its original value.
+    static func cutMilliseconds(_ seconds: Double) -> Int? {
+        guard seconds.isFinite, seconds * 1000 >= 1 else { return nil }
+        return Int(exactly: (seconds * 1000).rounded())
+    }
 
     init?(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double, customBase: String? = nil) {
         guard imdbId.range(of: #"^tt\d{7,8}$"#, options: .regularExpression) != nil,
@@ -75,11 +80,13 @@ struct SkipDBLookup {
             }
             guard let normalized = parts.string else { return nil }
             let digest = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
-            prefix = "customskip:v2:\(digest)"
+            prefix = "customskip:v3:\(digest)"
         } else {
-            prefix = "skipdb:v2"
+            prefix = "skipdb:v3"
         }
         queryItems = items
-        cacheKey = "\(prefix):\(imdbId):\(coordinates):\(duration)"
+        // Keep both the whole seconds sent to this endpoint and the local millisecond runtime.
+        let cut = Self.cutMilliseconds(durationSeconds).map(String.init) ?? "none"
+        cacheKey = "\(prefix):\(imdbId):\(coordinates):\(duration):\(cut)"
     }
 }

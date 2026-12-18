@@ -58,6 +58,17 @@ private typealias C = SubtitleTimingContract
     check(TrackPreferences.Key.autoSubtitleTiming.hasPrefix("stremiox.tracks."),
           "the setting sits beside its track siblings, so the settings blob carries it")
     let setting = StoredSetting(freshDefaults())
+    let profile = UUID(), other = UUID()
+    let key = TrackPreferences.Key.preferAddonSDH(profile)
+    check(!TrackPreferences.prefersAddonSDH(for: profile, in: setting.defaults), "add-on SDH starts off")
+    for value in ["true" as Any, 1, false] {
+        setting.defaults.set(value, forKey: key)
+        check(!TrackPreferences.prefersAddonSDH(for: profile, in: setting.defaults), "only an explicit switch enables SDH")
+    }
+    setting.defaults.set(true, forKey: key)
+    check(TrackPreferences.prefersAddonSDH(for: profile, in: setting.defaults) &&
+          !TrackPreferences.prefersAddonSDH(for: other, in: setting.defaults), "the SDH preference is profile-local")
+    setting.defaults.removeObject(forKey: key)
     setting.set(nil)
     check(TrackPreferences.autoSubtitleTiming(in: setting.defaults) == C.AUTO_TIMING_DEFAULT,
           "a device that never chose reads the contract default")

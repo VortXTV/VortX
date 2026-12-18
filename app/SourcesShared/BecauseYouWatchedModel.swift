@@ -27,6 +27,7 @@ final class BecauseYouWatchedModel: ObservableObject {
     /// The profile UUID is not sufficient to identify the history owner: a signed-in account, local
     /// history slot, or engine principal can change while the selected profile remains the same.
     private var activeOwnerKey: String?
+    private var currentPermit: HomeTaste.Permit?
     /// Foundation-only owner/revision admission keeps account-boundary correctness independent from
     /// SwiftUI and gives delayed recommendation work one reusable completion fence.
     private var historyAdmission = BecauseYouWatchedHistoryAdmission()
@@ -42,8 +43,6 @@ final class BecauseYouWatchedModel: ObservableObject {
         activeKeychainAccount: String? = nil,
         historySnapshot: BecauseYouWatchedHistoryPolicy.Snapshot? = nil,
     ) {
-        let signature = ownerKey + "|" + (profileID?.uuidString ?? "main") + "|" +
-            Self.seedSignature(cw: cw, library: library)
         let ownerChanged = activeProfileID != profileID || activeOwnerKey != ownerKey
 
         if ownerChanged {
@@ -71,6 +70,16 @@ final class BecauseYouWatchedModel: ObservableObject {
             return
         }
 
+        guard let permit = HomeTaste.shared.permit(.becauseYouWatched, profile: profileID) else {
+            retireRecommendationWork()
+            return
+        }
+        let signature = ownerKey + "|" + (profileID?.uuidString ?? "main") + "|" +
+            Self.seedSignature(cw: cw, library: library)
+        if currentPermit != permit || (lastSignature != nil && lastSignature != signature) {
+            retireRecommendationWork()
+        }
+        currentPermit = permit
         let seeds = Self.eligibleSeeds(cw: cw, library: library)
 
         if !ownerChanged, signature == lastSignature, rail != nil {
@@ -105,14 +114,14 @@ final class BecauseYouWatchedModel: ObservableObject {
         // valid ownership evidence and are ignored on both the seed and exclusion paths.
         let owned = Set((cw + library)
             .filter { !$0.id.isEmpty && $0.removed != true && $0.temp != true }
-            .map(\.id))
+            .map { $0.type + ":" + $0.id })
         loadTask = Task { [seeds, owned, signature, generation, admissionGeneration, profileID, ownerKey] in
-            let built = await Self.build(seeds: seeds, owned: owned)
-            guard !Task.isCancelled,
-                  self.requestGeneration == generation,
-                  self.historyAdmission.isCurrent(admissionGeneration) else { return }
-
+            let built = await Self.build(seeds: seeds, owned: owned, permit: permit)
+            guard self.requestGeneration == generation else { return }
             self.inFlightSignature = nil
+            self.loadTask = nil
+            guard !Task.isCancelled, permit.current(),
+                  self.historyAdmission.isCurrent(admissionGeneration) else { return }
             guard let built else {
                 // A transient network/provider failure must not replace a valid rail with an error/empty
                 // result. The next input mutation retries because the successful signature was not saved.
@@ -128,6 +137,12 @@ final class BecauseYouWatchedModel: ObservableObject {
             self.activeProfileID = profileID
             self.activeOwnerKey = ownerKey
         }
+    }
+
+    func currentRail(profileID: UUID?, ownerKey: String) -> CuratedCollection? {
+        guard activeProfileID == profileID, activeOwnerKey == ownerKey, historyInputReady,
+              currentPermit?.current() == true else { return nil }
+        return rail
     }
 
     /// Clear when the profile signs out or switches to one with no eligible history.
@@ -160,6 +175,7 @@ final class BecauseYouWatchedModel: ObservableObject {
     }
 
     private func retireRecommendationWork() {
+        currentPermit = nil
         requestGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
@@ -168,7 +184,7 @@ final class BecauseYouWatchedModel: ObservableObject {
         lastSignature = nil
     }
 
-    // MARK: - Shared build (also used by HomeCollectionGroups' nested-group path)
+    // MARK: - Recommendation seeds
 
     /// A recent-watch seed: the original catalog id/type/name. The id is resolved immediately before the
     /// recommendation request, so callers do not need to fabricate replacement identifiers.
@@ -185,10 +201,10 @@ final class BecauseYouWatchedModel: ObservableObject {
         var seen = Set<String>()
         return (cw + library)
             .filter { item in
-                !item.id.isEmpty && item.removed != true && item.temp != true &&
+                (item.type == "movie" || item.type == "series") && !item.id.isEmpty && item.removed != true && item.temp != true &&
                     hasWatchEvidence(item) && supportsResolution(item.id)
             }
-            .filter { seen.insert($0.id).inserted }
+            .filter { seen.insert($0.type + ":" + $0.id).inserted }
             .prefix(maxSeeds)
             .map { Seed(id: $0.id, type: $0.type, name: $0.name) }
     }
@@ -203,7 +219,7 @@ final class BecauseYouWatchedModel: ObservableObject {
             .joined(separator: ",")
         let owned = history
             .filter { !$0.id.isEmpty && $0.removed != true && $0.temp != true }
-            .map(\.id)
+            .map { $0.type + ":" + $0.id }
             .sorted()
             .joined(separator: ",")
         let watchState = history
@@ -242,26 +258,18 @@ final class BecauseYouWatchedModel: ObservableObject {
                 principal, generation, String(credentialBoundaryGeneration)].joined(separator: "|")
     }
 
-    /// Build the rail straight from raw CW + library (used by HomeCollectionGroups' nested-group path).
-    /// Resolver/recommendation failures remain fail-soft and return nil.
-    static func build(cw: [CoreCWItem], library: [CoreCWItem]) async -> CuratedCollection? {
-        let seeds = eligibleSeeds(cw: cw, library: library)
-        guard !seeds.isEmpty else { return nil }
-        let owned = Set((cw + library)
-            .filter { !$0.id.isEmpty && $0.removed != true && $0.temp != true }
-            .map(\.id))
-        return await build(seeds: seeds, owned: owned)
-    }
-
     /// Resolve the bounded seed set, fetch each supported seed in parallel, then round-robin merge the
     /// recommendation buckets. Results are stable by seed order, deduplicated, owned/self-filtered, and capped.
-    static func build(seeds: [Seed], owned: Set<String>) async -> CuratedCollection? {
+    private static func build(seeds: [Seed], owned: Set<String>, permit: HomeTaste.Permit) async -> CuratedCollection? {
         let resolved: [(seed: Seed, imdbID: String)] = await withTaskGroup(
             of: (Int, (Seed, String)?).self
         ) { group in
             for (index, seed) in seeds.enumerated() {
                 group.addTask {
-                    guard let imdbID = await TMDBClient.imdbID(forCatalogID: seed.id, type: seed.type) else {
+                    guard !Task.isCancelled, await permit.current(),
+                          let imdbID = await TMDBClient.imdbID(forCatalogID: seed.id, type: seed.type,
+                                                              recommendation: { permit.current() }),
+                          HomeProjection.identity(type: seed.type, id: imdbID) != nil else {
                         return (index, nil)
                     }
                     return (index, (seed, imdbID))
@@ -271,12 +279,12 @@ final class BecauseYouWatchedModel: ObservableObject {
             for await (index, item) in group { ordered[index] = item }
             return ordered.compactMap { $0 }.map { (seed: $0.0, imdbID: $0.1) }
         }
-        guard !resolved.isEmpty else { return nil }
+        guard !resolved.isEmpty, !Task.isCancelled, permit.current() else { return nil }
 
         let perSeed: [[MetaPreview]] = await withTaskGroup(of: (Int, [MetaPreview]).self) { group in
             for (index, entry) in resolved.enumerated() {
                 group.addTask {
-                    (index, await AddonClient.tmdbSimilar(type: entry.seed.type, imdbID: entry.imdbID))
+                    (index, await AddonClient.tmdbSimilar(type: entry.seed.type, imdbID: entry.imdbID, current: { permit.current() }))
                 }
             }
             var buckets = [[MetaPreview]](repeating: [], count: resolved.count)
@@ -284,20 +292,23 @@ final class BecauseYouWatchedModel: ObservableObject {
             return buckets
         }
 
-        let seedIDs = Set(seeds.map(\.id) + resolved.map(\.imdbID))
+        let seedIDs = Set(resolved.map { $0.seed.type + ":" + $0.imdbID })
         var merged: [MetaPreview] = []
         var added = Set<String>()
+        var primary: Seed?
         let maxDepth = perSeed.map(\.count).max() ?? 0
         outer: for depth in 0..<maxDepth {
-            for bucket in perSeed where depth < bucket.count {
+            for (index, bucket) in perSeed.enumerated() where depth < bucket.count {
                 let preview = bucket[depth]
-                guard !owned.contains(preview.id), !seedIDs.contains(preview.id),
-                      added.insert(preview.id).inserted else { continue }
+                guard let identity = HomeProjection.identity(type: preview.type, id: preview.id),
+                      !owned.contains(identity), !seedIDs.contains(identity),
+                      added.insert(identity).inserted else { continue }
+                if primary == nil { primary = resolved[index].seed }
                 merged.append(preview)
                 if merged.count >= maxItems { break outer }
             }
         }
-        guard !merged.isEmpty, let primary = resolved.first?.seed else { return nil }
+        guard !merged.isEmpty, let primary else { return nil }
 
         let title = String(localized: "Because you watched \(primary.name)")
         return CuratedCollection(
@@ -329,9 +340,9 @@ final class BecauseYouWatchedModel: ObservableObject {
         from previous: CuratedCollection?
     ) -> CuratedCollection {
         guard let previous else { return newRail }
-        let oldByID = Dictionary(uniqueKeysWithValues: previous.items.map { ($0.id, $0) })
+        let oldByID = Dictionary(uniqueKeysWithValues: previous.items.map { ($0.type + ":" + $0.id, $0) })
         let items = newRail.items.map { item -> MetaPreview in
-            guard item.poster == nil, let old = oldByID[item.id], old.poster != nil else { return item }
+            guard item.poster == nil, let old = oldByID[item.type + ":" + item.id], old.poster != nil else { return item }
             return MetaPreview(
                 id: item.id,
                 type: item.type,

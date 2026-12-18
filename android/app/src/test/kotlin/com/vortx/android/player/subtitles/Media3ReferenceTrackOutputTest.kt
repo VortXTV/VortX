@@ -16,6 +16,7 @@ class Media3ReferenceTrackOutputTest {
     private class RecordingOutput : TrackOutput {
         var byteCount = 0
         var lastFormat: Format? = null
+        var metadataCount = 0
         override fun format(format: Format) { lastFormat = format }
         override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
             val actual = input.read(ByteArray(length), 0, length)
@@ -26,7 +27,7 @@ class Media3ReferenceTrackOutputTest {
             data.skipBytes(length)
             byteCount += length
         }
-        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {}
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) { metadataCount++ }
     }
 
     private class Fixture {
@@ -54,6 +55,34 @@ class Media3ReferenceTrackOutputTest {
             capture.endRead(extractor, 100, Media3EmbeddedReferenceCapture.ReadResult.END_OF_INPUT)
         }
         fun snapshot() = capture.snapshot(load, "real-track")
+    }
+
+    @Test fun bitmapTracksPassBothInputRoutesWithoutDisturbingTheTextReference() {
+        val f = Fixture()
+        repeat(12) { id ->
+            val output = RecordingOutput()
+            val track = requireNotNull(f.capture.track(f.extractor, id))
+            val tee = Media3ReferenceTrackOutput(output, f.capture, track)
+            val format = Format.Builder().setId("pgs-$id").setSampleMimeType(
+                if (id == 0) MimeTypes.APPLICATION_PGS else MimeTypes.APPLICATION_MEDIA3_CUES,
+            ).setCodecs(MimeTypes.APPLICATION_PGS).build()
+            tee.format(format)
+            val buffer = ParsableByteArray(ByteArray(256))
+            repeat(16) { i ->
+                buffer.setPosition(0)
+                tee.sampleData(buffer, 256, TrackOutput.SAMPLE_DATA_PART_MAIN)
+                assertEquals(256, buffer.position)
+                assertEquals(8, tee.sampleData(DataReader { _, _, size -> size }, 8, true, TrackOutput.SAMPLE_DATA_PART_MAIN))
+                tee.sampleMetadata(i * 1_000_000L, 0, 264, 0, null)
+            }
+            tee.endOfInput()
+            assertSame(format, output.lastFormat)
+            assertEquals(16 * 264, output.byteCount)
+            assertEquals(16, output.metadataCount)
+            assertFalse(f.capture.acceptsSamples(track))
+        }
+        f.complete()
+        assertNotNull(f.snapshot())
     }
 
     @Test fun danglingFutureSampleMustNotBecomeACompleteReferenceAtExtractorEos() {

@@ -36,14 +36,28 @@ struct GoogleCastPlaybackOverlay: View {
     @State private var seekTarget = 0.0
     @State private var scrubbing = false
     var body: some View {
-        if manager.state.owned {
+        if let approval = manager.state.approval {
+            ZStack {
+                VortXModalShield().ignoresSafeArea()
+                ViewThatFits(in: .vertical) {
+                    prompt(approval)
+                    ScrollView { prompt(approval) }
+                }
+                .padding(16)
+            }
+            .accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape) { manager.cancelLoad(approval) }
+        } else if manager.state.owned {
             ScrollView {
             VStack(spacing: 24) {
                 HStack {
-                    Button("Close player", action: close).frame(minHeight: 44)
+                    Button("Close player", action: close).padding(.horizontal, 10).frame(minHeight: 44)
+                        .vortxGlassControl(in: Capsule())
                     Spacer()
                     GoogleCastActionButton(enabled: true, action: {}).frame(width: 44, height: 44)
-                    Button("Stop casting") { manager.stopCasting() }.frame(minHeight: 44)
+                        .vortxGlassControl(in: Circle())
+                    Button("Stop casting") { manager.stopCasting() }.padding(.horizontal, 10).frame(minHeight: 44)
+                        .vortxGlassControl(in: Capsule())
                 }
                 Spacer()
                 Image(systemName: "tv.and.wifisignal").font(.system(size: 52))
@@ -52,22 +66,25 @@ struct GoogleCastPlaybackOverlay: View {
                     Text("Reconnecting to receiver…").font(.body)
                 } else {
                     HStack(spacing: 32) {
-                        Button { manager.seek(to: max(0, manager.state.position - 10)) } label: {
+                        Button { manager.seek(by: -10) } label: {
                             Image(systemName: "gobackward.10").font(.largeTitle).frame(width: 60, height: 60)
+                                .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip back 10 seconds")
                         Button { manager.togglePause() } label: {
                             Image(systemName: manager.state.paused ? "play.fill" : "pause.fill")
                                 .font(.largeTitle).frame(width: 60, height: 60)
+                                .vortxGlassControl(in: Circle())
                         }.accessibilityLabel(manager.state.paused ? "Play" : "Pause")
-                        Button { manager.seek(to: manager.state.position + 10) } label: {
+                        Button { manager.seek(by: 10) } label: {
                             Image(systemName: "goforward.10").font(.largeTitle).frame(width: 60, height: 60)
+                                .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip forward 10 seconds")
                     }
                     switch manager.state.caption {
                     case .off:
                         EmptyView()
                     case .unavailable:
-                        Text("These captions stay on this device. Choose a subtitle track on the receiver if available.")
+                        Text("The receiver hasn’t confirmed these captions. Choose a subtitle track there if available.")
                     case .active:
                         Text("Matching captions are on.")
                     case .offer(let owner, let ids):
@@ -75,7 +92,8 @@ struct GoogleCastPlaybackOverlay: View {
                             manager.useSelectedCaption(.offer(owner: owner, ids: ids))
                         }
                         .disabled(manager.state.choosingCaption)
-                        .frame(minHeight: 44)
+                        .padding(.horizontal, 16).frame(minHeight: 44)
+                        .vortxGlassControl(in: Capsule())
                     }
                     if manager.state.duration > 0 {
                         Slider(value: Binding(get: { scrubbing ? seekTarget : manager.state.position }, set: { seekTarget = $0 }),
@@ -93,9 +111,47 @@ struct GoogleCastPlaybackOverlay: View {
             .padding(24).frame(maxWidth: .infinity, minHeight: 280)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black).foregroundStyle(.white)
+            .background(Theme.Palette.canvas).foregroundStyle(Theme.Palette.textPrimary)
             .buttonStyle(.plain)
         }
+    }
+
+    private func prompt(_ approval: GoogleCastLoadApproval) -> some View {
+        VStack(spacing: 16) {
+            Text("Cast to \(manager.state.device)?").font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            if approval.preview != nil {
+                Text("You can also send the address of the public WebVTT file you previewed. The receiver downloads that file separately.")
+                Button {
+                    manager.confirmLoad(approval, sharing: true)
+                } label: {
+                    promptLabel(manager.state.verifyingPreview ? "Checking subtitles…" : "Send video and public subtitles")
+                }
+                .disabled(manager.state.verifyingPreview)
+            }
+            Button {
+                manager.confirmLoad(approval, sharing: false)
+            } label: {
+                promptLabel(approval.preview == nil ? "Send video" : "Send video only", active: true)
+            }
+            .disabled(manager.state.verifyingPreview)
+            Button(role: .cancel) { manager.cancelLoad(approval) } label: { promptLabel("Cancel") }
+        }
+        .padding(24).frame(maxWidth: 440)
+        .multilineTextAlignment(.center)
+        .vortxGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                    fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .buttonStyle(.plain)
+    }
+
+    private func promptLabel(_ title: LocalizedStringKey, active: Bool = false) -> some View {
+        Text(title).font(.headline)
+            .foregroundStyle(active ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .vortxGlassControl(in: Capsule(), active: active)
     }
 }
 #endif

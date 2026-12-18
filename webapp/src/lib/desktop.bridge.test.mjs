@@ -1,0 +1,179 @@
+import "./fixtures/desktopImports.mjs";
+import { test, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+const desktop = await import("./desktop.ts");
+
+const base = "http://127.0.0.1:8342";
+const stream = { infoHash: "f".repeat(40), fileIdx: 3 };
+const methods = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"];
+const reply = { contract: 1, base, methods };
+const calls = [];
+const shell = (response = reply) => ({ core: { async invoke(name, args) {
+  calls.push([name, args]);
+  if (name === "server_base_url") return response;
+  if (name === "mpv_play") return "53";
+  if (name === "mpv_status") return { state: "playing" };
+} } });
+const originalFetch = globalThis.fetch;
+beforeEach(() => {
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = shell();
+  globalThis.fetch = async () => { throw Error("unexpected request"); };
+  calls.length = 0;
+});
+afterEach(async () => {
+  await desktop.stopTorrent();
+  delete globalThis.location;
+  delete globalThis.__TAURI__;
+  globalThis.fetch = originalFetch;
+});
+
+test("ordinary browsers, unknown origins and unsupported methods cannot discover a loopback service", async () => {
+  const known = globalThis.location.origin;
+  for (const origin of ["https://web.vortx.tv.example", "http://web.vortx.tv", "null", "https://another.invalid", undefined]) {
+    globalThis.location.origin = origin;
+    globalThis.__TAURI__ = shell(base);
+    assert.equal(desktop.isDesktop(), false);
+    assert.equal(await desktop.primeTorrentServer(), false);
+    assert.equal(desktop.torrentUrl(stream), null);
+  }
+  globalThis.location.origin = known;
+  for (const bridge of [undefined, {}, { core: { invoke: "not a function" } }]) {
+    globalThis.__TAURI__ = bridge;
+    assert.equal(await desktop.primeTorrentServer(), false);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("the declared transport is narrow, accepts exact legacy replies and never uses web storage", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { get() { throw Error("storage blocked"); }, configurable: true });
+  try {
+    for (const valid of [reply, base]) {
+      globalThis.__TAURI__ = shell(valid);
+      assert.equal(await desktop.primeTorrentServer(), true);
+      assert.deepEqual(calls.at(-1), ["server_base_url", { contract: 1 }]);
+      assert.equal(desktop.torrentUrl(stream), base + "/" + stream.infoHash + "/3");
+    }
+    for (const invalid of [[base], null, { ...reply, contract: 2 }, { ...reply, contract: "1" },
+      { ...reply, methods: methods.slice(1) }, { ...reply, methods: [] }, { ...reply, base: [base] },
+      { ...reply, base: base + "/media" }, { ...reply, base: "http://127.0.0.1:00123" }]) {
+      globalThis.__TAURI__ = shell(invalid);
+      assert.equal(await desktop.primeTorrentServer(), false);
+      assert.equal(desktop.torrentUrl(stream), null);
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  }
+});
+
+test("later discovery wins even if a previous result arrives late or the shell disappears", async () => {
+  const deferred = Promise.withResolvers();
+  globalThis.__TAURI__ = shell(deferred.promise);
+  const older = desktop.primeTorrentServer();
+  globalThis.__TAURI__ = shell(base);
+  assert.equal(await desktop.primeTorrentServer(), true);
+  deferred.resolve("http://127.0.0.1:9001");
+  assert.equal(await older, false);
+  assert.equal(desktop.torrentUrl(stream), base + "/" + stream.infoHash + "/3");
+  delete globalThis.__TAURI__;
+  assert.equal(desktop.torrentsAvailable(), false);
+  assert.equal(await desktop.playTorrent(stream), false);
+  assert.equal(calls.length, 2);
+});
+
+test("unresponsive shell discovery times out and never reactivates a late result", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const response = Promise.withResolvers();
+  globalThis.__TAURI__ = shell(response.promise);
+  const getting = desktop.primeTorrentServer();
+  t.mock.timers.tick(3100);
+  response.resolve(base);
+  assert.equal(await getting, false);
+  assert.equal(desktop.torrentsAvailable(), false);
+});
+
+test("replacing the shell while preparing never forwards the old file or controls to its successor", async () => {
+  const pending = Promise.withResolvers(), capture = Promise.withResolvers();
+  globalThis.__TAURI__ = shell(base);
+  assert.equal(await desktop.primeTorrentServer(), true);
+  globalThis.fetch = (_, options) => { capture.resolve(options); return pending.promise; };
+  const playing = desktop.playTorrent(stream);
+  const request = await capture.promise;
+  const next = [];
+  globalThis.__TAURI__ = { core: { invoke: async command => next.push(command) } };
+  pending.resolve({ ok: true });
+  assert.equal(await playing, false);
+  await desktop.setNativePaused(true);
+  await desktop.stopTorrent();
+  assert.deepEqual(next, []);
+  assert.equal(request.redirect, "error");
+  assert.equal(request.credentials, "omit");
+  assert.equal(request.referrerPolicy, "no-referrer");
+});
+
+test("stopping aborts an outstanding discovery post and suppresses the late play command", async () => {
+  const pending = Promise.withResolvers(), capture = Promise.withResolvers();
+  globalThis.__TAURI__ = shell(base);
+  assert.equal(await desktop.primeTorrentServer(), true);
+  globalThis.fetch = (_, options) => { capture.resolve(options); return pending.promise; };
+  const playing = desktop.playTorrent(stream);
+  const request = await capture.promise;
+  const stopped = desktop.stopTorrent();
+  pending.resolve({ ok: true });
+  assert.equal(await playing, false);
+  await stopped;
+  assert.equal(request.signal?.aborted, true);
+  assert.equal(calls.some(([command]) => command === "mpv_play"), false);
+});
+
+test("a versioned native session ignores malformed and retired progress and stops once", async () => {
+  let progress;
+  const seen = [];
+  globalThis.__TAURI__.event = { async listen(name, handler) {
+    assert.equal(name, "vortx://player-progress");
+    progress = handler;
+    return () => {};
+  } };
+  globalThis.fetch = async () => ({ ok: true });
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(await desktop.playTorrent(stream), true);
+  const off = await desktop.onNativeProgress(value => seen.push(value));
+  for (const positionMs of [undefined, -1, 5000.5, 21000, Infinity, "9900"]) {
+    progress({ payload: { sessionId:"53", positionMs, durationMs: 10000 } });
+  }
+  for (const sessionId of ["52", 53, "", undefined]) {
+    progress({ payload: { sessionId, positionMs: 9900, durationMs: 10000 } });
+  }
+  assert.equal(seen.length, 0, "a queued event from the previous play must not credit this file");
+  progress({ payload: { sessionId:"53", positionMs: 9900, durationMs: 10000 } });
+  assert.equal(seen.length, 1);
+  assert.equal((await desktop.nativeStatus()).state, "playing");
+  calls.length = 0;
+  await Promise.all([desktop.stopTorrent(), desktop.stopTorrent()]);
+  progress({ payload: { sessionId:"53", positionMs: 10000, durationMs: 10000 } });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(calls.map(([name]) => name), ["mpv_stop"]);
+  off();
+});
+
+test("the native command boundary follows the published desktop manifest", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const config = JSON.parse(await readFile(new URL("../../../desktop/src-tauri/capabilities/default.json", import.meta.url)));
+  assert.deepEqual(config.remote.urls, [globalThis.location.origin + "/*"]);
+  assert.deepEqual(config.windows, ["main"]);
+  for (const name of ["server_base_url", ...methods]) {
+    assert.ok(config.permissions.includes("allow-" + name.replaceAll("_", "-")));
+  }
+});
+
+test("a repeated startup check cannot strand a playing session or invalidate its controls", async () => {
+  globalThis.fetch = async () => ({ ok:true });
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(await desktop.playTorrent(stream), true);
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(desktop.nativePlaybackOwned(), true);
+  await desktop.setNativePaused(true);
+  assert.equal(calls.at(-1)[0], "mpv_set_paused");
+});

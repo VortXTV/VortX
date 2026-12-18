@@ -143,6 +143,7 @@ struct NZBIndexerEditor: View {
         .formStyle(.grouped)
         .frame(minWidth: 460, idealWidth: 520, minHeight: 360)
         #endif
+        .vortxDialogSurface()
     }
     private func save() {
         guard NZBIndexerStore.isCurrent(scope) else { apiKey = ""; dismiss(); return }

@@ -118,7 +118,6 @@ import com.vortx.android.player.captionGroups
 import com.vortx.android.player.rememberCaptionSettings
 import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
-import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.UserProfile
@@ -432,7 +431,7 @@ fun TvSettingsScreen(
 
     if (route == TvSettingsRoute.USENET_SERVERS) {
         BackHandler { route = TvSettingsRoute.ROOT }
-        ConfiguredUsenetServersSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
+        ConfiguredUsenetServersSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showDownloadRepair = true)
         return
     }
 
@@ -633,6 +632,17 @@ fun TvSettingsScreen(
                         detail = "Reorder or hide Home rows",
                         onClick = { route = TvSettingsRoute.CUSTOMIZE_HOME },
                     )
+                    (appContext as? com.vortx.android.VortXApplication)?.tvLists?.let { lists ->
+                        val pinned by lists.pinned.collectAsStateWithLifecycle()
+                        pinned?.let { displayed ->
+                            TvSettingsNavigationRow(
+                                label = if (displayed.cleanupPending) "Retry removing TV list" else "Remove pinned list from Android TV",
+                                detail = if (displayed.cleanupPending) "Android TV did not confirm removal. Try again."
+                                    else "Remove the public Collections row. Play Next stays separate.",
+                                onClick = { lists.unpin(displayed) },
+                            )
+                        }
+                    }
                     TvToggleRow(
                         label = "Continue Watching on the TV home screen",
                         detail = "Show your Continue Watching titles on the Android TV Play Next row.",
@@ -829,18 +839,7 @@ fun TvSettingsScreen(
 
             if (show("loudness", "normalization", "audio", "sound")) item {
                 TvSettingsSection("Loudness normalization") {
-                    var loudnessOn by remember {
-                        mutableStateOf(LoudnessNormalizationSetting.isEnabled(appContext))
-                    }
-                    TvToggleRow(
-                        label = "Normalize loudness",
-                        detail = loudnessNormalizationFooter(),
-                        checked = loudnessOn,
-                        onToggle = {
-                            loudnessOn = !loudnessOn
-                            LoudnessNormalizationSetting.setEnabled(appContext, loudnessOn)
-                        },
-                    )
+                    Text(loudnessNormalizationFooter(), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
                 }
             }
 
@@ -1246,10 +1245,11 @@ private fun TvOptionRow(label: String, detail: String?, selected: Boolean, onCli
             },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(
@@ -1339,10 +1339,11 @@ private fun TvToggleRow(label: String, detail: String?, checked: Boolean, onTogg
             },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(
@@ -1409,10 +1410,11 @@ private fun TvSettingsNavigationRow(
             ),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(

@@ -2,6 +2,8 @@ package com.vortx.android.iptv
 
 import com.vortx.android.data.AddonViewer
 import com.vortx.android.model.InstalledAddon
+import java.net.URI
+import java.net.URISyntaxException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -72,6 +74,10 @@ internal class IPTVAddCoordinator(
         playlist: IPTVPlaylist,
         credentials: IPTVCredentials,
     ): IPTVAddOutcome {
+        if (!IPTVConverterClient.matchesRegistration(registration.slug, registration.manifestUrl) ||
+            registration.slug != playlist.id || registration.manifestUrl != playlist.transportUrl) {
+            return IPTVAddOutcome.Failed("Could not confirm this playlist.", IPTVCleanupFailureState.UNCONFIRMED)
+        }
         when (store.registrationSlot(registration.slug)) {
             IPTVRegistrationSlot.CONFLICT ->
                 return IPTVAddOutcome.Failed(
@@ -92,7 +98,14 @@ internal class IPTVAddCoordinator(
             ownerDigest = cleanupActions.ownerDigest,
         )
         if (!store.beginCleanup(pending)) {
-            val revoked = attemptRevoke(cleanupActions, registration.slug)
+            // A failed journal write is not evidence this capability is unused. Check again
+            // after the inventory read, including any local recovery or concurrent import.
+            val revoked = cleanupActions.isCurrent() &&
+                cleanupActions.inventory()?.none { usesConverterSlug(it.transportUrl, registration.slug) } == true &&
+                store.pendingCleanupState() !is IPTVPendingCleanupRead.UnavailableOrCorrupt &&
+                store.registrationSlot(registration.slug) == IPTVRegistrationSlot.AVAILABLE &&
+                store.playlists().none { usesConverterSlug(it.transportUrl, registration.slug) } &&
+                attemptRevoke(cleanupActions, registration.slug)
             return IPTVAddOutcome.Failed(
                 message = if (revoked) {
                     "Could not safely stage this playlist. It was not installed. Try again."
@@ -189,24 +202,36 @@ internal class IPTVCleanupCoordinator(
             return store.whilePending(cleanup) { store.finishCleanup(slug) }
         }
 
-        if (!cleanup.localRemoved) {
-            if (!store.whilePending(cleanup) { store.remove(slug) && store.markCleanupLocalRemoved(slug) }) return false
+        if (!IPTVConverterClient.matchesRegistration(slug, cleanup.transportUrl)) return false
+
+        // A saved native acknowledgement belongs to the previous installation. Before a
+        // retry, verify that no newer add-on or URL alias is using the same converter slug.
+        suspend fun inventory() = actions.inventory()?.takeIf { admitted() }
+        var installed: InstalledAddon? = null
+        if (!cleanup.addonRemoved || !cleanup.workerRevoked) {
+            val addons = inventory() ?: return false
+            for (addon in addons) {
+                if (addon.transportUrl == cleanup.transportUrl) {
+                    if (cleanup.addonRemoved || installed != null) return false
+                    installed = addon
+                } else if (usesConverterSlug(addon.transportUrl, slug)) return false
+            }
+        }
+        fun stillAbsent() = store.playlists().none { it.id == slug || usesConverterSlug(it.transportUrl, slug) }
+        if (cleanup.localRemoved) {
+            if (!stillAbsent()) return false
+        } else {
+            val removed = store.whilePending(cleanup) {
+                store.playlists().none { row ->
+                    if (row.id == slug) row.transportUrl != cleanup.transportUrl else usesConverterSlug(row.transportUrl, slug)
+                } && store.remove(slug) && store.markCleanupLocalRemoved(slug)
+            }
+            if (!removed) return false
             cleanup = cleanup.copy(localRemoved = true)
         }
 
         if (!cleanup.addonRemoved) {
             if (!admitted()) return false
-            val addons = try {
-                actions.installedAddons().getOrElse { return false }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                return false
-            }
-            if (!admitted()) return false
-            val matches = addons.filter { it.transportUrl == cleanup.transportUrl }
-            if (matches.size > 1) return false
-            val installed = matches.singleOrNull()
             if (installed != null) {
                 val removed = try {
                     actions.removeAddon(installed)
@@ -222,7 +247,9 @@ internal class IPTVCleanupCoordinator(
         }
 
         if (!cleanup.workerRevoked) {
-            if (!admitted() || !attemptRevoke(actions, slug) || !admitted()) return false
+            // A reinstall can also race the suspended native removal itself.
+            if (installed != null && inventory()?.none { usesConverterSlug(it.transportUrl, slug) } != true) return false
+            if (!admitted() || !stillAbsent() || !attemptRevoke(actions, slug) || !admitted()) return false
             if (!store.whilePending(cleanup) { store.markCleanupWorkerRevoked(slug) }) return false
             cleanup = cleanup.copy(workerRevoked = true)
         }
@@ -245,6 +272,23 @@ internal class IPTVCleanupCoordinator(
         data object Absent : CurrentCleanup
         data object Unavailable : CurrentCleanup
     }
+}
+
+private suspend fun IPTVCleanupActions.inventory(): List<InstalledAddon>? = try {
+    installedAddons().getOrNull()
+} catch (error: CancellationException) {
+    throw error
+} catch (_: Exception) {
+    null
+}
+
+private fun usesConverterSlug(raw: String, slug: String): Boolean {
+    val url = try { URI(raw.trim()).normalize() } catch (_: URISyntaxException) { return true }
+    val host = url.host ?: return true
+    if (!host.trimEnd('.').equals("iptv.vortx.tv", ignoreCase = true)) return false
+    val path = url.path?.split('/')?.filter(String::isNotEmpty) ?: return true
+    if (path.any { it == "." || it == ".." || '\\' in it }) return true
+    return path.firstOrNull() == "c" && path.getOrNull(1) == slug
 }
 
 private suspend fun attemptRevoke(actions: IPTVCleanupActions, slug: String): Boolean =

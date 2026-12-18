@@ -16,6 +16,60 @@ import Foundation
 /// Apple target that compiles `SourcesShared` can compile it.
 enum TopShelfPlan {
 
+    // Only closed diagnostic reasons reach Settings. Never include group names, paths or titles.
+    static func settingsIssue(_ input: GateInput, source: String, decision: String) -> String? {
+        if source == "signedMalformed" {
+            return "Couldn’t read the extension’s signing information. Sign the app and extension together with the same App Group."
+        }
+        if decision == "containerDenied" {
+            return "Shared storage is inaccessible. Check that the app and extension can use the same App Group."
+        }
+        guard decision == "selected", input.group != .none else {
+            return "No shared App Group found. Enable the same App Group when signing VortX and its Top Shelf extension."
+        }
+        guard gate(input).isClosed else { return nil }
+        if input.profileHasPIN && !input.pinOptInOn {
+            return "PIN privacy is on. Choose Show for this profile to include it on Apple TV Home."
+        }
+        if input.isKids && input.showRecommended {
+            return "Kids profiles can only use Continue Watching. Choose Show to include that row."
+        }
+        return "Both rows are set to Hide. Choose Show for a row to include it on Apple TV Home."
+    }
+
+    static func settingsPublication(_ status: TopShelfSnapshot.ReadStatus, last: TopShelfSnapshot.ProviderReceipt?,
+                                    written: TopShelfSnapshot.PublicationID? = nil,
+                                    read: TopShelfSnapshot.PublicationID? = nil) -> String {
+        switch status {
+        case .noContainer:
+            return "Shared storage is unavailable. Sign the app and extension with the same App Group."
+        case .empty:
+            if let last, last.output == .empty, last.matches(written: written, read: read) {
+                return "No eligible titles. The extension read this empty update."
+            }
+            return "No eligible titles yet. Refresh after watching a title or updating your recommendations."
+        case .ready:
+            guard let written, let read else {
+                return "Earlier shelf format. The extension’s response can’t be matched until the titles change."
+            }
+            guard let last else { return "VortX saved titles. No recent response from the extension." }
+            guard last.publicationID != nil else {
+                return "VortX saved titles. The extension’s last response didn’t identify an update."
+            }
+            guard last.matches(written: written, read: read) else {
+                return "VortX saved titles. The last response was for a different update."
+            }
+            switch last.output {
+            case .rows, .spotlight:
+                return "The extension read this update and prepared titles. Check Apple TV Home to see the result."
+            case .empty, .unavailable:
+                return "The extension read this update but found no usable titles."
+            }
+        default:
+            return "Couldn’t read the saved titles. Refresh and check shared storage."
+        }
+    }
+
     // MARK: Gate
 
     /// Everything the gate looks at. The two show values are the effective settings (see
