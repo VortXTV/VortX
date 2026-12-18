@@ -33,7 +33,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             switch shown {
             case .rows: return .rows
             case .spotlight: return .spotlight
-            case .nothing: return status == .empty ? .empty : .unavailable
+            case .nothing: return TopShelfSnapshot.ProviderOutput.noContent(for: status)
             }
         }
     }

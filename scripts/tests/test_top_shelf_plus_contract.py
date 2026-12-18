@@ -4177,6 +4177,44 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
             "result != .written", "result != .unchanged", "if syncRefresh != nil", "guard lastAttemptResult != nil",
             "TopShelfSnapshot.readResult()")
     ordered(writer, PUBLISH_FUNCTION, "TopShelfSnapshot.writeOutcome(", "lastAttemptResult = result")
+    ordered(writer, PUBLISH_EMPTY, "syncRefresh = nil", "needsProfileRefresh = reason == .staleIntent || reason == .historyUnavailable",
+            "retainDuringLocalSync()", "selectedIntent = nil")
+    ordered(writer, "func refreshPendingPublication(", "guard needsProfileRefresh || syncRefresh != nil",
+            "!CoreBridge.shared.hasUnappliedTopShelfProfile", "publishCurrent()")
+    ordered(writer, PUBLISH_CURRENT, "guard snapshot.intent.isCurrent()", "needsProfileRefresh = false",
+            "guard gate.continueWatching", "publicationRows(for: snapshot, acknowledged: CoreBridge.shared.acknowledgedShelfItems(for:))",
+            "publishEmpty(.historyUnavailable)", "shelfCandidates(from: rows, source: selection.source)")
+    ordered(writer, "func publicationRows(", "guard !snapshot.awaitsProducer", "snapshot.selection.source == .local",
+            "snapshot.intent.isCurrent()", "let items = acknowledged(target)", "localItemsOverride: items",
+            "!current.awaitsProducer", "current.intent == snapshot.intent", "current.intent.isCurrent()")
+    ordered(bridge, "func acknowledgedShelfItems(", 'let field = "continue_watching_preview"',
+            "nativePlaybackBinding(target)", "facade.topShelfProjection == nil", "facade.captureHostChange(fields: [field])",
+            "receipt.profileID == profile.uuidString", "nativeLegacyDecode(CoreCWPreview.self, value: receipt.values[field])",
+            "facade.acceptsChange(receipt, field: field)", "facade.topShelfProjection == nil",
+            "nativePlaybackBinding(target)?.0 === facade", "return preview.items")
+    ordered(bridge, "func publishNativeLegacyHistory(", "continueWatching = preview?.items",
+            "if preview != nil, stillLatest", "recordAcceptedHistoryReceipt(", "TopShelfSnapshotWriter.refreshPendingPublication()")
+    ordered(bridge, "func refreshNativeProfiles(", "facade.didApplyShelfProjection(shelfProjection)",
+            "if projection.stillOwnsCurrentContext(core: self)", "TopShelfSnapshotWriter.refreshPendingPublication()")
+
+
+@check("Home retries an unconfirmed publication and a pending sync can finish before suspension")
+def _() -> None:
+    shell = block(scan(read(APP_SHELL), keep_literals=False), WINDOW_SHELL)
+    leaving = squeeze(block(shell, SCENE_BACKGROUND))
+    if "TopShelfSnapshotWriter.prepareForHome() TopShelfSnapshotWriter.publishCurrent()" not in leaving:
+        raise ValueError("returning to Home no longer retries an unconfirmed update through the gated publisher")
+    writer = scan(read(WRITER), keep_literals=False)
+    if "contentNotification.prepareForHome(publicationID: lastPublicationID, last: TopShelfSnapshot.lastProviderReceipt())" not in squeeze(block(writer, "func prepareForHome(")):
+        raise ValueError("Home retry lost the last extension response or its publication identity")
+    sync = squeeze(block(scan(read(SYNC_MANAGER), keep_literals=False), "func syncUpOnBackground("))
+    for term in ("await self.flushBackgroundSync(", "if !Task.isCancelled, self.isCurrent(capture)",
+                 "TopShelfSnapshotWriter.refreshPendingPublication()", "lease.finish()"):
+        if term not in sync:
+            raise ValueError(f"background recovery no longer checks {term} in order")
+        sync = sync.split(term, 1)[1]
+    if "TopShelfSnapshot.ProviderOutput.noContent(for: status)" not in scan(read(PROVIDER), keep_literals=False):
+        raise ValueError("the extension no longer distinguishes unreadable snapshots from empty content")
 
 
 SYNC_BRIDGE = ROOT / "app/SourcesShared/CoreBridge.swift"

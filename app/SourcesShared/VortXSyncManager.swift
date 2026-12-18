@@ -7252,6 +7252,12 @@ final class VortXSyncManager: ObservableObject {
         guard lease.id != .invalid else { return }
         lease.worker = Task { @MainActor in
             await self.flushBackgroundSync(capture: capture, dataKey: capturedDataKey)
+            #if os(tvOS)
+            // A sync that finishes without a new profile projection can also release the shelf.
+            if !Task.isCancelled, self.isCurrent(capture) {
+                TopShelfSnapshotWriter.refreshPendingPublication()
+            }
+            #endif
             lease.finish()
         }
         #else

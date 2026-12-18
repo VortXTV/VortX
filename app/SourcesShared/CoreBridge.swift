@@ -393,6 +393,19 @@ final class CoreBridge: ObservableObject {
     #if os(tvOS)
     var hasUnappliedTopShelfProfile: Bool { nativeFacade?.topShelfProjection != nil }
 
+    /// A profile can be accepted before the detached history sample reaches Home.
+    /// Read the acknowledged preview for the original target. An empty preview is a real removal.
+    @MainActor func acknowledgedShelfItems(for target: PlaybackMutationTarget) -> [CoreCWItem]? {
+        let field = "continue_watching_preview"
+        guard let (facade, profile) = nativePlaybackBinding(target), facade.topShelfProjection == nil,
+              let receipt = facade.captureHostChange(fields: [field]),
+              receipt.profileID == profile.uuidString,
+              let preview = Self.nativeLegacyDecode(CoreCWPreview.self, value: receipt.values[field]),
+              facade.acceptsChange(receipt, field: field), facade.topShelfProjection == nil,
+              nativePlaybackBinding(target)?.0 === facade else { return nil }
+        return preview.items
+    }
+
     /// If the merge committed but publication failed, clear immediately. The
     /// next successful projection can still satisfy the queued refresh.
     @MainActor private func protectTopShelfAfterMerge(_ facade: VortxNativeCoreFacade) {
@@ -766,6 +779,10 @@ final class CoreBridge: ObservableObject {
         }
         #if os(tvOS)
         facade.didApplyShelfProjection(shelfProjection)
+        // The queued waiter may not get another main-queue turn before suspension.
+        if projection.stillOwnsCurrentContext(core: self) {
+            TopShelfSnapshotWriter.refreshPendingPublication()
+        }
         #endif
         homeProfilePublished.send(projection)
     }
@@ -6655,6 +6672,9 @@ final class CoreBridge: ObservableObject {
                    CredentialScopeRegistry.shared.isCurrent(origin.credential) {
                     recordAcceptedHistoryReceipt(fields: ["continue_watching_preview"],
                         publicationToken: origin.publication, credentialCapture: origin.credential)
+                    #if os(tvOS)
+                    TopShelfSnapshotWriter.refreshPendingPublication()
+                    #endif
                 }
             }
         }

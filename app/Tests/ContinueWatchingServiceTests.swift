@@ -463,6 +463,38 @@ struct ContinueWatchingServiceTests {
             return FixtureTopShelfMapper.publicationKey(for:
                 HomeContinueWatchingSelection.current(core: .shared, profiles: .shared))
         }
+        // Roster acknowledgement can precede the asynchronous Home history update.
+        let pending = HomeContinueWatchingSelection.current(core: .shared, profiles: .shared)
+        require(pending.selection.items.first?.id == "local", "Home still shows the previous sample")
+        let changed = FixtureTopShelfMapper.publicationRows(for: pending) { (target: PlaybackMutationTarget) -> [CoreCWItem]? in
+            target == pending.context.nativeTarget ? [row("new")] : nil
+        }
+        require(changed?.map(\.id) == ["new"], "Top Shelf uses the acknowledged rows even while Home is behind")
+        let removed = FixtureTopShelfMapper.publicationRows(for: pending) { (_: PlaybackMutationTarget) -> [CoreCWItem]? in [] }
+        require(removed?.isEmpty == true, "a confirmed removal cannot resurrect the old Home row")
+        let refused = FixtureTopShelfMapper.publicationRows(for: pending) { (_: PlaybackMutationTarget) -> [CoreCWItem]? in nil }
+        require(refused == nil, "an unavailable read cannot borrow the previous history")
+        CoreBridge.shared.continueWatching = []
+        let waiting = HomeContinueWatchingSelection.current(core: .shared, profiles: .shared)
+        let reloaded = FixtureTopShelfMapper.publicationRows(for: waiting) { (_: PlaybackMutationTarget) -> [CoreCWItem]? in [row("added")] }
+        require(reloaded?.first?.id == "added", "an empty UI during profile activation cannot erase acknowledged titles")
+        let retired = FixtureTopShelfMapper.publicationRows(for: waiting) { (_: PlaybackMutationTarget) -> [CoreCWItem]? in
+            configure(source: "local")
+            return [row("stale")]
+        }
+        require(retired == nil, "a new owner during the read retires the original selection")
+        configure(source: "simkl")
+        let service = HomeContinueWatchingSelection.current(core: .shared, profiles: .shared)
+        let placeholder = HomeContinueWatchingSelection.Snapshot(
+            selection: .init(items: [], source: .local, sessionID: nil), context: service.context, awaitsProducer: true)
+        var accessedHistory = false
+        let blocked = FixtureTopShelfMapper.publicationRows(for: placeholder) { (_: PlaybackMutationTarget) -> [CoreCWItem]? in
+            accessedHistory = true
+            return [row("not-the-selected-service")]
+        }
+        require(placeholder.intent.isCurrent() && blocked == nil && !accessedHistory,
+                "a waiting service placeholder cannot request local history under a current account")
+        configure(source: "local")
         let initial = key([row("a"), row("b")])
         require(initial.items.map(\.id) == ["a", "b"], "shelf key carries actual selected rows")
         require(key([row("a"), row("b")]) == initial, "unchanged content and epoch deduplicate")

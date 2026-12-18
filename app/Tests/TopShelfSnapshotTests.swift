@@ -474,10 +474,11 @@ do {
     try! fm.createDirectory(at: cache, withIntermediateDirectories: true)
     let receipt = cache.appendingPathComponent("vortx-top-shelf-output-v1")
     check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == nil, "no invented provider response")
-    for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+    for output in TopShelfSnapshot.ProviderOutput.allCases {
         TopShelfSnapshot.noteProviderOutput(output, inContainer: feedback)
         check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == output, "last extension output retained")
     }
+    TopShelfSnapshot.noteProviderOutput(.unavailable, inContainer: feedback)
     check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil,
           "a day-old provider response is not current")
     let legacy = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
@@ -491,7 +492,7 @@ do {
     let retained = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
     check(retained.result == .unchanged && retained.publicationID == firstWrite.publicationID,
           "identical publications reuse the stored identifier")
-    for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+    for output in TopShelfSnapshot.ProviderOutput.allCases {
         TopShelfSnapshot.noteProviderOutput(output, publicationID: firstRead.publicationID, inContainer: feedback)
         let echo = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
         check((try? Data(contentsOf: receipt))?.count == 16 && echo?.output == output &&
@@ -513,6 +514,38 @@ do {
     check(returned.publicationID != firstWrite.publicationID &&
           late?.matches(written: returned.publicationID, read: returned.publicationID) == false,
           "restoring the same titles after a clear never reuses an earlier confirmation")
+    var notices = TopShelfSnapshot.ContentNotification()
+    check(notices.shouldNotify(after: returned.result), "the restored shelf requests a read")
+    notices.prepareForHome(publicationID: returned.publicationID, last: late)
+    check(notices.shouldNotify(after: .unchanged) && !notices.shouldNotify(after: .unchanged),
+          "leaving for Home retries an unconfirmed update once, without repeated progress notifications")
+    for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty] {
+        notices.prepareForHome(publicationID: returned.publicationID,
+                               last: .init(output: output, publicationID: returned.publicationID))
+        check(!notices.shouldNotify(after: .unchanged), "a matching read needs no further notification")
+    }
+    for missed in [nil, legacy, TopShelfSnapshot.ProviderReceipt(output: .noUsableTitles, publicationID: returned.publicationID)] {
+        notices.prepareForHome(publicationID: returned.publicationID, last: missed)
+        check(!notices.shouldNotify(after: .noContainer) && notices.shouldNotify(after: .unchanged)
+              && !notices.shouldNotify(after: .unchanged), "only a usable write consumes a Home retry")
+    }
+    let shelfFile = TopShelfSnapshot.snapshotFileURL(inContainer: feedback)
+    try fm.removeItem(at: shelfFile)
+    let missingRead = TopShelfSnapshot.readResult(inContainer: feedback)
+    let noFile = TopShelfSnapshot.ProviderOutput.noContent(for: missingRead.status)
+    check(noFile == .fileUnavailable && missingRead.publicationID == nil, "a missing cache differs from a privacy clear")
+    TopShelfSnapshot.noteProviderOutput(noFile, inContainer: feedback)
+    notices.prepareForHome(publicationID: returned.publicationID, last: TopShelfSnapshot.lastProviderReceipt(inContainer: feedback))
+    let restored = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    check(restored.result == .written && restored.publicationID != returned.publicationID
+          && notices.shouldNotify(after: restored.result) && !notices.shouldNotify(after: .unchanged)
+          && TopShelfSnapshot.readResult(inContainer: feedback).items == page.items,
+          "a fresh eligible publication recreates a purged snapshot and requests one read")
+    try Data("{}".utf8).write(to: shelfFile)
+    check(TopShelfSnapshot.ProviderOutput.noContent(for: TopShelfSnapshot.readResult(inContainer: feedback).status) == .invalidSnapshot
+          && TopShelfSnapshot.ProviderOutput.noContent(for: .empty) == .empty
+          && TopShelfSnapshot.ProviderOutput.noContent(for: .ready) == .noUsableTitles,
+          "invalid bytes, a deliberately empty shelf and unrenderable titles have distinct receipts")
     check(TopShelfSnapshot.lastProviderReceipt(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil &&
           TopShelfSnapshot.lastProviderReceipt(inContainer: feedback, now: Date().addingTimeInterval(-60)) == nil,
           "future and expired publication receipts are ignored")
