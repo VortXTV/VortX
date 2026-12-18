@@ -19,7 +19,10 @@ jobs:
       startsWith(github.event.workflow_run.display_title, 'VortX prerelease ') &&
       startsWith(github.event.workflow_run.head_branch, 'v') &&
       contains(github.event.workflow_run.head_branch, '-beta.') &&
-      !contains(github.event.workflow_run.head_branch, '-candidate.') &&
+      (!contains(github.event.workflow_run.head_branch, '-candidate.') ||
+       (github.event.workflow_run.head_branch == 'v0.5.8-beta.3-candidate.1' &&
+        github.event.workflow_run.path == '.github/workflows/release-tvos.yml' &&
+        github.event.workflow_run.display_title == 'VortX prerelease 487223362')) &&
       (github.event.workflow_run.path == '.github/workflows/release-tvos.yml' ||
        github.event.workflow_run.path == '.github/workflows/android-release.yml')
     runs-on: ${{ github.event.workflow_run.path == '.github/workflows/release-tvos.yml' && 'macos-26' || 'ubuntu-24.04' }}
@@ -75,13 +78,22 @@ jobs:
           PLAN: ${{ needs.verify.outputs.plan }}
           TAG: ${{ needs.verify.outputs.tag }}
           RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           python3 -I - <<'PYTHON'
           import json, os
           tag = os.environ["TAG"]
           plan = json.loads(os.environ["PLAN"] or "{}")
-          if not tag or tag != os.environ["RUN_TAG"] or plan.get("tag") != tag:
+          ref = os.environ["RUN_TAG"]
+          if ref == "v0.5.8-beta.3-candidate.1":
+              expected = {"build_tag": ref, "release_source": "c550fdd7d50e34af0a321f8a19836a587ea590f2",
+                          "test_source": "680eb6904eb9395dddc0b795211d02d250b54a28"}
+              if not (tag == plan.get("tag") == "v0.5.8-beta.3" and plan.get("lane") == "apple" and
+                      plan.get("release_id") == 487223362 and plan.get("build") == "307" and
+                      plan.get("source") == os.environ["RUN_SHA"] and plan.get("recovery") == expected):
+                  raise SystemExit("Missing or inconsistent Apple recovery outputs")
+          elif not tag or tag != ref or plan.get("tag") != tag or "recovery" in plan:
               raise SystemExit("Missing or inconsistent verified prerelease outputs")
           PYTHON
 
@@ -105,7 +117,7 @@ jobs:
           set -euo pipefail
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/VortXTV/VortX/contents/scripts/prerelease_assets.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/writer.py"
-          echo "c0ab6d969688717b8e758637931d9172fb7d609ec5de8204f6731a205b7b3cdf  $RUNNER_TEMP/writer.py" | sha256sum --check
+          echo "69694e606e9d8920cdda3b332874adb007c09bfcf414c0348444d3c6bb3bf4ff  $RUNNER_TEMP/writer.py" | sha256sum --check
       - name: Add missing assets and verify their public bytes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1288,7 +1288,12 @@ class NativeBeta058Contract(NativeBeta12Contract):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(verifier, "run", return_value=self.source):
             self.assertEqual(verifier.identity()["ref"], "refs/tags/" + self.candidate)
             self.assertEqual(verifier.release_build_mode(), "protected")
-            for ref in (self.tag, self.unreviewed, "v0.5.8-beta.3-candidate.1"):
+            recovery = "refs/tags/v0.5.8-beta.3-candidate.1"
+            self.assertIs(verifier.PACKAGES_BY_REF[recovery], verifier.AETHER_7_82)
+            with mock.patch.dict(os.environ, {"GITHUB_REF": recovery}):
+                self.assertEqual(verifier.identity()["ref"], recovery)
+                self.assertEqual(verifier.release_build_mode(), "protected")
+            for ref in (self.tag, self.unreviewed, "v0.5.8-beta.3-candidate.2"):
                 with self.subTest(ref=ref), mock.patch.dict(os.environ, {"GITHUB_REF": "refs/tags/" + ref}):
                     with self.assertRaisesRegex(ValueError, "exact candidate"):
                         verifier.identity()

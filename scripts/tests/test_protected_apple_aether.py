@@ -40,14 +40,15 @@ BETA2_782 = ("refs/tags/v0.5.8-beta.2-candidate.2",
                "refs/tags/v0.5.8-beta.2-candidate.3", "refs/tags/v0.5.8-beta.2-candidate.4",
                "refs/tags/v0.5.8-beta.2-candidate.5", BETA2)
 BETA3 = "refs/tags/v0.5.8-beta.3"
-REFS_782 = (*BETA2_782, BETA3)
+BETA3_RECOVERY = BETA3 + "-candidate.1"
+REFS_782 = (*BETA2_782, BETA3, BETA3_RECOVERY)
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 BETA1_PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
 BETA2_PRIOR = "refs/tags/v0.5.8-beta.2-candidate.1"
 PRIOR = (*BETA1_PRIOR, BETA2_PRIOR)
 # Unreviewed refs that must fail closed in every gate.
 UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.7",
-              "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.1",
+              "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.2",
               "refs/tags/v0.5.8-beta.03", "refs/tags/v0.5.8-beta.30", "refs/tags/v0.5.8-beta.4")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
@@ -549,7 +550,9 @@ class FailClosedReleaseRefs(unittest.TestCase):
     def test_beta_3_input_must_match_the_dispatch_ref_when_supplied(self):
         tag = "v0.5.8-beta.3"
         self.assertEqual(self.mode(BETA3, tag), "protected")
-        for ref, supplied in ((BETA3, tag + "-candidate.1"), (BETA3, "v0.5.8-beta.2"),
+        for ref, supplied in ((BETA3_RECOVERY, tag), (BETA3_RECOVERY, tag + "-candidate.1"),
+                              (BETA2, tag + "-candidate.1"), (BETA3_RECOVERY, "v0.5.8-beta.2"),
+                              (BETA3, tag + "-candidate.1"), (BETA3, "v0.5.8-beta.2"),
                               (BETA2, tag), ("refs/heads/" + tag, tag), (BETA3 + "-rc", tag)):
             with self.subTest(ref=ref, supplied=supplied), \
                     mock.patch.dict(os.environ, environment(ref, supplied), clear=True), \

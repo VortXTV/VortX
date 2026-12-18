@@ -21,6 +21,14 @@ MARKER = "<!-- vortx-distribution: incremental-beta -->"
 WORKFLOWS = {"apple": ".github/workflows/release-tvos.yml", "android": ".github/workflows/android-release.yml"}
 MAX_ARCHIVE = 5 * 1024**3
 
+# One test-only recovery, with separate public and hosted identities. Never retarget the release.
+RECOVERY_RELEASE = "v0.5.8-beta.3"
+RECOVERY_ID = 487223362
+RECOVERY = {"build_tag": "v0.5.8-beta.3-candidate.1",
+            "release_source": "c550fdd7d50e34af0a321f8a19836a587ea590f2",
+            "test_source": "680eb6904eb9395dddc0b795211d02d250b54a28"}
+ANDROID_INVENTORY = "5c2b7c54990ea20cb0645976ede79860863eacafd7b7a5dd53450bbf9eb3eadd"
+
 
 def require(condition, reason):
     if not condition:
@@ -80,20 +88,56 @@ def validate_release(row, rid, tag, source):
             "unexpected, duplicate or unfinished asset on prerelease")
 
 
+def build_tag(plan):
+    if "recovery" not in plan:
+        return plan["tag"]
+    require(plan["recovery"] == RECOVERY and plan["tag"] == RECOVERY_RELEASE and
+            plan["release_id"] == RECOVERY_ID and plan["lane"] == "apple" and
+            plan["attempt"] == 1 and
+            plan["source"] not in RECOVERY.values(), "unexpected Apple recovery identity")
+    return RECOVERY["build_tag"]
+
+
+def release_source(plan):
+    return plan["source"] if "recovery" not in plan else RECOVERY["release_source"]
+
+
+def checked_release(plan):
+    row = release(plan["release_id"], plan["tag"], release_source(plan))
+    if "recovery" in plan:
+        ref = api("git/ref/tags/" + build_tag(plan))["object"]
+        require(ref["type"] == "commit" and ref["sha"] == plan["source"], "Apple recovery tag moved")
+        android = {*packages(plan["tag"], "android").values(), *metadata("android")}
+        items = sorted([a["name"], a["id"], a["size"], a["digest"]] for a in row["assets"] if a["name"] in android)
+        require(hashlib.sha256(json.dumps(items, separators=(",", ":")).encode()).hexdigest() == ANDROID_INVENTORY,
+                "original Android assets changed")
+        require(plan["build"] == "307", "unexpected Apple recovery build")
+    require(release_build(row) == plan["build"], "published build marker differs from accepted packages")
+    return row
+
+
 def validate_run(run, plan):
     repo, head = run["repository"], run["head_repository"]
+    if "recovery" in plan:
+        require(repo["id"] == 1261501126 and plan["workflow_id"] == 293211344,
+                "unexpected recovery repository or workflow")
     require(repo["full_name"] == head["full_name"] == REPO and positive(repo["id"]) == positive(head["id"]) and
             run["id"] == plan["run"] and run["run_attempt"] == plan["attempt"] and
             run["workflow_id"] == plan["workflow_id"] and run["path"] == WORKFLOWS[plan["lane"]] and
-            run["head_branch"] == plan["tag"] and run["head_sha"] == plan["source"] and
+            run["head_branch"] == build_tag(plan) and run["head_sha"] == plan["source"] and
             run["display_title"] == f"VortX prerelease {plan['release_id']}" and
             run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success",
             "expected the same successful, opted-in hosted workflow dispatch and attempt")
 
 
 def validate_plan(plan):
-    require(set(plan) == {"tag", "source", "release_id", "lane", "build", "run", "attempt", "workflow_id",
-                          "artifact", "archive_sha256", "archive_size", "files"}, "unexpected approval plan")
+    keys = {"tag", "source", "release_id", "lane", "build", "run", "attempt", "workflow_id",
+            "artifact", "archive_sha256", "archive_size", "files"}
+    if "recovery" in plan:
+        build_tag(plan)
+        require(plan["build"] == "307" and plan["workflow_id"] == 293211344, "unexpected recovery build or workflow")
+        keys.add("recovery")
+    require(set(plan) == keys, "unexpected approval plan")
     for key in ("release_id", "run", "attempt", "artifact", "workflow_id", "archive_size"):
         positive(plan[key])
     require(re.fullmatch(r"[1-9][0-9]*", plan["build"]) and int(plan["build"]) > 306 and
@@ -125,9 +169,7 @@ def release(rid, tag, source):
 
 def current(plan):
     validate_run(api(f"actions/runs/{plan['run']}"), plan)
-    row = release(plan["release_id"], plan["tag"], plan["source"])
-    require(release_build(row) == plan["build"], "published build marker differs from accepted packages")
-    return row
+    return checked_release(plan)
 
 
 def digest(path):
@@ -213,7 +255,7 @@ def attach(plan, directory):
 
     def inventory():
         row = current(plan)
-        validate_release(row, plan["release_id"], tag, plan["source"])
+        validate_release(row, plan["release_id"], tag, release_source(plan))
         found = {item["name"]: (item["size"], item.get("digest")) for item in row["assets"]}
         for name in expected.keys() & found.keys():
             require(found[name] == expected[name], f"conflicting asset {name}, refusing replacement")
