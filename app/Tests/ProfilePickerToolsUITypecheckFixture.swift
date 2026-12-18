@@ -19,6 +19,9 @@ import SwiftUI
     var playerGlassUsesCrimson: Bool { preconditionFailure("typecheck-only theme") }
     var onAccent: Color { preconditionFailure("typecheck-only theme") }
 }
+extension EnvironmentValues {
+    var onDialogSurface: Bool { false }
+}
 enum VortXGlass {
     struct Shadow {
         static let disc = Shadow()

@@ -79,6 +79,7 @@ import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.dialogControl
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.artworkDetail
 import com.vortx.android.ui.theme.artworkFill
@@ -418,11 +419,13 @@ fun TvFilterChip(
     /** Optional leading glyph (the Trailer chip's clapperboard, as on Apple TV). */
     leadingIcon: ImageVector? = null,
     idleAlpha: Float = VortXGlass.pillFillAlpha,
+    dialog: Boolean = false,
 ) {
     val colors = VortXTheme.colors
+    val idle = if (dialog && enabled && !selected) colors.dialogControl() else null
     val selection = if (enabled && selected) colors.glassAction(VortXGlass.chipSelectedAlpha) else null
-    val fill = selection?.fill ?: colors.artworkFill(idleAlpha)
-    val ink = selection?.ink ?: if (enabled) colors.textPrimary else colors.artworkDetail
+    val fill = idle?.fill ?: selection?.fill ?: colors.artworkFill(idleAlpha)
+    val ink = idle?.ink ?: selection?.ink ?: if (enabled) colors.textPrimary else colors.artworkDetail
     val accessibilityStateDescription = stateDescription
     Surface(
         onClick = onClick,
@@ -444,7 +447,7 @@ fun TvFilterChip(
             border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.White.copy(alpha = 0.18f)),
                 shape = VortXShapes.pill),
             focusedBorder = Border(
-                border = BorderStroke(3.dp, selection?.ink ?: colors.textPrimary),
+                border = BorderStroke(3.dp, ink),
                 shape = VortXShapes.pill,
             ),
         ),

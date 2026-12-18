@@ -116,9 +116,15 @@ private enum TVSettingsCategoryPolicyTests {
         require(shelf.contains("if Self.isLite") && shelf.contains("missingShelfExtension")
                     && shelf.contains("same App Group"),
                 "Lite and a missing extension have distinct, actionable explanations")
+        let categoryRows = settings.components(separatedBy: "private var settingsCategories: some View").last?
+            .components(separatedBy: "private func settingsCategoryPage").first ?? ""
+        require(categoryRows.contains("Image(systemName: category.systemImage)") &&
+                !categoryRows.contains(".foregroundStyle(Theme.Palette.accent)") &&
+                categoryRows.contains(".buttonStyle(RowFocusStyle())"),
+                "TV category text and icons stay distinct from the profile-coloured focus ring")
         require(settings.contains(".fullScreenCover(item: $editingProfile)") &&
-                settings.contains("ProfileEditorView(original: profile)"),
-                "profile editing retains the existing PIN-gated editor")
+                settings.contains("ProfileEditorView(original: profile).vortxDialogSurface()"),
+                "TV Settings presents the PIN-gated editor with the same opaque canvas as the picker")
         require(settings.contains(".fullScreenCover(isPresented: $showDiagExport, onDismiss:") &&
                 settings.contains("VXDiagExport.shared.stop()"),
                 "diagnostic export retains its presentation and shutdown owner")

@@ -1,7 +1,7 @@
 package com.vortx.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -24,7 +26,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -36,7 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +63,11 @@ import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXShapes
+import com.vortx.android.ui.theme.dialogControl
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.viewmodel.NativeStreamingAccountViewModel
 import kotlinx.coroutines.CancellationException
 
@@ -198,10 +207,13 @@ fun ProfilesScreen(
         return
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
-        Scaffold(
+    val rosterScroll = rememberScrollState()
+    Box(modifier = modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
+        if (pinTarget == null) Scaffold(
+            containerColor = VortXTheme.colors.canvas,
             topBar = {
                 TopAppBar(
+                    colors = profileBarColors(),
                     title = { Text("Profiles", style = VortXTheme.type.cardTitle) },
                     navigationIcon = {
                         IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
@@ -214,7 +226,7 @@ fun ProfilesScreen(
                     .fillMaxSize()
                     .padding(padding)
                     .padding(VortXTheme.spacing.edge)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rosterScroll),
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {
                 SettingsSection(
@@ -342,7 +354,7 @@ internal fun ProfilePickerEditorRoute(
         captureAttempted = true
     }
     if (!captureAttempted) {
-        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas), contentAlignment = Alignment.Center) {
             Text("Opening profile editor…", style = VortXTheme.type.body)
         }
         return
@@ -372,10 +384,11 @@ private fun NativeStreamingSetup(state: NativeStreamingAccountViewModel.State, p
                                  retry: () -> Unit, cancel: () -> Unit,
                                  onBack: () -> Unit, modifier: Modifier) {
     var pinTarget by remember { mutableStateOf<NativeStreamingAccountViewModel.Prepared?>(null) }
-    Box(modifier.fillMaxSize()) {
-        Scaffold(topBar = { TopAppBar(title = { Text("Set up profile accounts") },
+    val setupScroll = rememberScrollState()
+    Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
+        if (pinTarget == null) Scaffold(containerColor = VortXTheme.colors.canvas, topBar = { TopAppBar(colors = profileBarColors(), title = { Text("Set up profile accounts") },
             navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } }) }) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge).verticalScroll(rememberScrollState()),
+            Column(Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge).verticalScroll(setupScroll),
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
                 Text(if (state.migration != null) "Authenticated setup is preserved securely. Episode metadata, profile sign-ins, or Watchlist attribution may need attention; no blank replacement is created."
                     else if (state.streaming.isEmpty()) "Sign into your VortX account to load its authenticated profiles. No device-local roster will be imported automatically."
@@ -408,15 +421,15 @@ private fun NativeStreamingAccountForm(profile: UserProfile, state: NativeStream
     // Deliberately not rememberSaveable: passwords are never placed in Bundle/saved state.
     var email by remember(profile.id) { mutableStateOf("") }
     var password by remember(profile.id) { mutableStateOf("") }
-    Scaffold(modifier, topBar = { TopAppBar(title = { Text("Sign in for ${profile.name}") },
+    Scaffold(modifier, containerColor = VortXTheme.colors.canvas, topBar = { TopAppBar(colors = profileBarColors(), title = { Text("Sign in for ${profile.name}") },
         navigationIcon = { IconButton(onClick = { password = ""; close() }) { Icon(VortXIcons.close, "Cancel") } }) }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge).verticalScroll(rememberScrollState()),
+        Column(Modifier.fillMaxSize().padding(padding).imePadding().padding(VortXTheme.spacing.edge).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
             Text("Use this profile's Stremio account. Its identity is verified before any library is imported. This does not sign the VortX owner into a different account.", style = VortXTheme.type.body)
             OutlinedTextField(email, { email = it }, label = { Text("Email") }, singleLine = true,
-                enabled = !state.busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
+                enabled = !state.busy, colors = profileFieldColors(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(password, { password = it }, label = { Text("Password") }, singleLine = true,
-                enabled = !state.busy, visualTransformation = PasswordVisualTransformation(),
+                enabled = !state.busy, colors = profileFieldColors(), visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
             state.message?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
             EditorButton(if (state.busy) "Verifying account…" else "Verify and link account",
@@ -435,6 +448,8 @@ private fun NativeStreamingAccountForm(profile: UserProfile, state: NativeStream
 @Composable
 private fun ProfileRow(profile: UserProfile, isActive: Boolean, onClick: () -> Unit) {
     val colors = VortXTheme.colors
+    val action = if (isActive) colors.glassAction(VortXGlass.chipSelectedAlpha, backdrop = colors.canvas)
+        else colors.dialogControl()
     val marks = buildList {
         if (isActive) add("Active")
         if (profile.isKids) add("Kids")
@@ -444,25 +459,25 @@ private fun ProfileRow(profile: UserProfile, isActive: Boolean, onClick: () -> U
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
+            .profileControl(action, enabled = true, onClick = onClick)
             .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ProfileDisc(profile)
         Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                 Text(
                     profile.name.ifBlank { "Profile" },
-                    style = VortXTheme.type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
+                    style = VortXTheme.type.cardTitle.copy(color = action.ink, fontWeight = FontWeight.SemiBold),
                 )
                 if (profile.isKids) KidsBadge()
             }
-            Text(subtitle, style = VortXTheme.type.label.copy(color = colors.textTertiary))
+            Text(subtitle, style = VortXTheme.type.label.copy(color = action.ink))
         }
         when {
-            isActive -> Icon(VortXIcons.checkmarkCircle, contentDescription = "Active profile", tint = colors.accent)
-            profile.hasPin -> Icon(VortXIcons.lock, contentDescription = "Locked", tint = colors.textTertiary)
+            isActive -> Icon(VortXIcons.checkmarkCircle, contentDescription = "Active profile", tint = action.ink)
+            profile.hasPin -> Icon(VortXIcons.lock, contentDescription = "Locked", tint = action.ink)
         }
     }
 }
@@ -506,25 +521,25 @@ private fun ProfileDisc(profile: UserProfile) {
 /// A small "Kids" pill beside a Kids profile's name (the explicit badge the picker calls for).
 @Composable
 private fun KidsBadge() {
-    val colors = VortXTheme.colors
+    val action = VortXTheme.colors.glassAction()
     Box(
         modifier = Modifier
             .clip(CircleShape)
-            .background(colors.control)
+            .background(action.fill)
             .padding(horizontal = VortXTheme.spacing.xs, vertical = 2.dp),
     ) {
-        Text("Kids", style = VortXTheme.type.eyebrow.copy(color = colors.accent))
+        Text("Kids", style = VortXTheme.type.eyebrow.copy(color = action.ink))
     }
 }
 
 /// The "Add profile" row at the foot of the roster (Apple `AddProfileCard`).
 @Composable
 private fun AddProfileRow(onClick: () -> Unit) {
-    val colors = VortXTheme.colors
+    val action = VortXTheme.colors.dialogControl()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
+            .profileControl(action, enabled = true, onClick = onClick)
             .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.sm),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically,
@@ -533,12 +548,12 @@ private fun AddProfileRow(onClick: () -> Unit) {
             modifier = Modifier
                 .size(52.dp)
                 .clip(CircleShape)
-                .background(colors.control),
+                .background(VortXTheme.colors.canvas),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(VortXIcons.add, contentDescription = null, tint = colors.textSecondary)
+            Icon(VortXIcons.add, contentDescription = null, tint = VortXTheme.colors.textPrimary)
         }
-        Text("Add profile", style = VortXTheme.type.cardTitle.copy(color = colors.textSecondary))
+        Text("Add profile", style = VortXTheme.type.cardTitle.copy(color = action.ink))
     }
 }
 
@@ -602,10 +617,34 @@ private fun ProfileEditor(
         onDone()
     }
 
+    val editorScroll = rememberScrollState()
+    if (confirmDelete && canDelete) {
+        BackHandler { confirmDelete = false }
+        Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas), contentAlignment = Alignment.Center) {
+            Column(
+                modifier = Modifier.widthIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(VortXTheme.spacing.edge),
+                verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+            ) {
+                Text("Delete " + original.name + "?", style = VortXTheme.type.sectionTitle)
+                Text("This removes the settings and watch history for this profile.", style = VortXTheme.type.body)
+                EditorButton("Keep", enabled = true, prominent = false, onClick = { confirmDelete = false })
+                EditorButton("Delete", enabled = true, prominent = false, destructive = true, onClick = {
+                    if (nativeCommit?.invoke { store.remove(original) } == true) onDone()
+                    else {
+                        confirmDelete = false
+                        saveError = "The profile changed. Reopen its editor before deleting."
+                    }
+                })
+            }
+        }
+        return
+    }
     Scaffold(
         modifier = modifier,
+        containerColor = VortXTheme.colors.canvas,
         topBar = {
             TopAppBar(
+                colors = profileBarColors(),
                 title = {
                     Text(if (isNew) "New profile" else "Edit ${original.name}", style = VortXTheme.type.cardTitle)
                 },
@@ -619,8 +658,9 @@ private fun ProfileEditor(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
                 .padding(VortXTheme.spacing.edge)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(editorScroll),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
             SettingsSection(title = "Name", footer = null) {
@@ -629,7 +669,7 @@ private fun ProfileEditor(
                     onValueChange = { name = it },
                     singleLine = true,
                     placeholder = { Text("Name", style = VortXTheme.type.body) },
-                    colors = editorFieldColors(),
+                    colors = profileFieldColors(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
@@ -643,7 +683,7 @@ private fun ProfileEditor(
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                 ) {
                     AVATARS.forEach { emoji ->
-                        Chip(label = emoji, selected = emoji == avatar, onClick = { avatar = emoji; customAvatar = "" })
+                        Chip(dialog = true, label = emoji, selected = emoji == avatar, onClick = { avatar = emoji; customAvatar = "" })
                     }
                 }
                 ProfileCustomAvatarField(
@@ -695,20 +735,21 @@ private fun ProfileEditor(
                     },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    visualTransformation = PasswordVisualTransformation(),
                     placeholder = {
                         Text(
                             if (original.hasPin) "PIN set. Enter a new one to change it" else "4 digits, empty for none",
                             style = VortXTheme.type.body,
                         )
                     },
-                    colors = editorFieldColors(),
+                    colors = profileFieldColors(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
                 )
                 if (original.hasPin && !removePin) {
                     Row(modifier = Modifier.padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs)) {
-                        Chip(label = "Remove PIN", selected = false, onClick = { removePin = true; pinText = "" })
+                        Chip(dialog = true, label = "Remove PIN", selected = false, onClick = { removePin = true; pinText = "" })
                     }
                 } else if (removePin) {
                     Text(
@@ -721,59 +762,56 @@ private fun ProfileEditor(
 
             if (!original.isOwner) {
                 SettingsSection(title = "Streaming library", footer = "Own account creates a separate, pending sign-in. Shared keeps this profile's separate watch history with the owner's add-ons. Existing account slots are retained when switching.") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm), modifier = Modifier.padding(VortXTheme.spacing.sm)) {
-                        Chip(label = "Shared", selected = !usesOwnAccount, onClick = { usesOwnAccount = false })
-                        Chip(label = "Own account", selected = usesOwnAccount, onClick = { usesOwnAccount = true })
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                        modifier = Modifier.padding(VortXTheme.spacing.sm),
+                    ) {
+                        Chip(dialog = true, label = "Shared", selected = !usesOwnAccount, onClick = { usesOwnAccount = false })
+                        Chip(dialog = true, label = "Own account", selected = usesOwnAccount, onClick = { usesOwnAccount = true })
                     }
                 }
             }
             saveError?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
             EditorButton(label = "Save", enabled = canSave, prominent = true, onClick = { save() })
             if (canDelete) {
-                if (!confirmDelete) {
-                    EditorButton(
-                        label = "Delete profile",
-                        enabled = true,
-                        prominent = false,
-                        destructive = true,
-                        onClick = { confirmDelete = true },
-                    )
-                } else {
-                    Text(
-                        "Delete ${original.name}? Its settings and this-profile history are removed.",
-                        style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
-                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.xs),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                        EditorButton(
-                            label = "Delete",
-                            enabled = true,
-                            prominent = false,
-                            destructive = true,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                if (nativeCommit?.invoke { store.remove(original) } == true) onDone()
-                                else saveError = "The profile changed. Reopen its editor before deleting."
-                            },
-                        )
-                        EditorButton(
-                            label = "Keep",
-                            enabled = true,
-                            prominent = false,
-                            modifier = Modifier.weight(1f),
-                            onClick = { confirmDelete = false },
-                        )
-                    }
-                }
+                EditorButton(
+                    label = "Delete profile",
+                    enabled = true,
+                    prominent = false,
+                    destructive = true,
+                    onClick = { confirmDelete = true },
+                )
             }
         }
     }
 }
 
-/// A full-width editor button, styled from the theme rather than a stock Material button so Save/Delete read
-/// as VortX. `prominent` fills with the accent; `destructive` tints the label with the danger color.
 @Composable
-private fun EditorButton(
+private fun Modifier.profileControl(
+    action: VortXGlass.Action,
+    enabled: Boolean,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    return heightIn(min = 48.dp)
+        .vortxGlass(
+            shape = VortXShapes.control,
+            fill = action.fill,
+            activeFill = when {
+                focused -> action.ink
+                destructive -> VortXTheme.colors.danger
+                else -> null
+            },
+            shadow = VortXGlass.Shadow.disc,
+        )
+        .onFocusChanged { focused = it.isFocused }
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+}
+
+@Composable
+internal fun EditorButton(
     label: String,
     enabled: Boolean,
     prominent: Boolean,
@@ -782,82 +820,22 @@ private fun EditorButton(
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
-    val labelColor = when {
-        !enabled -> colors.textTertiary
-        prominent -> colors.accentBright
-        destructive -> colors.danger
-        else -> colors.textPrimary
-    }
+    val action = if (prominent && enabled) colors.glassAction(backdrop = colors.canvas) else colors.dialogControl()
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(CircleShape)
-            .background(colors.control)
-            .then(if (enabled && prominent) Modifier.border(1.dp, colors.accentBright, CircleShape) else Modifier)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(vertical = VortXTheme.spacing.sm),
+            .profileControl(action, enabled, destructive, onClick)
+            .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, style = VortXTheme.type.body.copy(color = labelColor, fontWeight = FontWeight.SemiBold))
+        Text(label, style = VortXTheme.type.body.copy(color = action.ink, fontWeight = FontWeight.SemiBold))
     }
 }
 
-/// Centered 4-digit gate over a dimmed picker: the touch analogue of Apple `PinGateOverlay`. The caller
-/// decides what unlocking means (here: commit the switch). [UserProfile.pinMatches] does the check, so the
-/// stored salted hash never leaves the store.
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PinGateOverlay(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> Unit) {
-    val colors = VortXTheme.colors
-    var input by remember { mutableStateOf("") }
-    var wrong by remember { mutableStateOf(false) }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .clickable(role = Role.Button, onClick = onCancel),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .background(colors.control)
-                // Swallow taps on the panel so a tap inside it does not dismiss via the scrim above.
-                .clickable(enabled = false, onClick = {})
-                .padding(VortXTheme.spacing.xl),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
-        ) {
-            Text("Enter PIN for ${profile.name}", style = VortXTheme.type.sectionTitle)
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it.filter(Char::isDigit).take(4); wrong = false },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                placeholder = { Text("PIN", style = VortXTheme.type.body) },
-                colors = editorFieldColors(),
-            )
-            if (wrong) {
-                Text("Wrong PIN", style = VortXTheme.type.label.copy(color = colors.danger))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                EditorButton(
-                    label = "Unlock",
-                    enabled = input.length == 4,
-                    prominent = true,
-                    modifier = Modifier.weight(1f),
-                    onClick = { if (profile.pinMatches(input)) onUnlock() else wrong = true },
-                )
-                EditorButton(
-                    label = "Cancel",
-                    enabled = true,
-                    prominent = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = onCancel,
-                )
-            }
-        }
-    }
+    BackHandler(onBack = onCancel)
+    PinGate(profile, onUnlock, onCancel)
 }
 
 /// Fallback when the store is not up: the Profiles surface stays reachable but reports honestly, matching the
@@ -868,8 +846,10 @@ private fun ProfilesUnavailable(onBack: () -> Unit, modifier: Modifier,
                                 message: String = "Profiles are not available right now.") {
     Scaffold(
         modifier = modifier,
+        containerColor = VortXTheme.colors.canvas,
         topBar = {
             TopAppBar(
+                colors = profileBarColors(),
                 title = { Text("Profiles", style = VortXTheme.type.cardTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
@@ -877,7 +857,7 @@ private fun ProfilesUnavailable(onBack: () -> Unit, modifier: Modifier,
             )
         },
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge)) {
+        Column(modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(VortXTheme.spacing.edge)) {
             Text(
                 message,
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
@@ -886,12 +866,28 @@ private fun ProfilesUnavailable(onBack: () -> Unit, modifier: Modifier,
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun editorFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = VortXTheme.colors.accent,
-    unfocusedBorderColor = VortXTheme.colors.hairline,
-    cursorColor = VortXTheme.colors.accent,
+private fun profileBarColors() = TopAppBarDefaults.topAppBarColors(
+    containerColor = VortXTheme.colors.canvas,
+    scrolledContainerColor = VortXTheme.colors.canvas,
 )
+
+@Composable
+internal fun profileFieldColors(): TextFieldColors {
+    val action = VortXTheme.colors.dialogControl()
+    return OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = action.fill,
+        unfocusedContainerColor = action.fill,
+        focusedBorderColor = action.ink,
+        unfocusedBorderColor = action.ink.copy(alpha = 0.5f),
+        focusedTextColor = action.ink,
+        unfocusedTextColor = action.ink,
+        focusedLabelColor = action.ink,
+        unfocusedLabelColor = action.ink,
+        cursorColor = action.ink,
+    )
+}
 
 /// The avatar palette, byte-for-byte with Apple `ProfileEditorView.avatars` so a profile's emoji reads the
 /// same on every surface.

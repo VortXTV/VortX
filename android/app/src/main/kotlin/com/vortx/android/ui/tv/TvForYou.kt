@@ -29,7 +29,9 @@ import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
 /** The TV chip for the For You pickers: the same `TvFilterChip` every TV filter uses. */
-val tvForYouChip: ForYouChip = { label, selected, onClick, icon -> TvFilterChip(label = label, selected = selected, onClick = onClick, leadingIcon = icon) }
+val tvForYouChip: ForYouChip = { label, selected, onClick, icon ->
+    TvFilterChip(label = label, selected = selected, onClick = onClick, leadingIcon = icon, dialog = true)
+}
 
 /** "For you" heading with Tune above the interest rows on TV Home. Takes Home's first focus when it leads. */
 @Composable

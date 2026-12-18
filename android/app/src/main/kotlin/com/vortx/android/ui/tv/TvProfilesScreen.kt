@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,6 +54,8 @@ import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.screens.profileFieldColors
+import com.vortx.android.ui.theme.dialogControl
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.theme.vortxControlLift
@@ -165,10 +169,10 @@ internal fun rememberTvProfileGateway(admittedRoster: AdmittedPickerRoster? = nu
 fun TvProfilesScreen(onBack: () -> Unit, onSelected: (ProfileSelectionRequest) -> Unit, modifier: Modifier = Modifier) {
     val (gateway, loading) = rememberTvProfileGateway()
     if (gateway == null) {
-        Column(modifier.fillMaxSize().padding(TvDimens.edge), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(modifier.fillMaxSize().background(VortXTheme.colors.canvas).verticalScroll(rememberScrollState()).padding(TvDimens.edge), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(if (loading) "Opening profiles…" else "Profiles are unavailable. Open account setup, then try again.",
                 style = VortXTheme.type.body)
-            TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, onClick = onBack)
+            TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, dialog = true, onClick = onBack)
         }
         BackHandler(onBack = onBack)
         return
@@ -232,7 +236,7 @@ internal fun TvProfileManagement(
     }
     BackHandler(onBack = onBack)
     Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
-        LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(TvDimens.edge).testTag("tv-profile-list"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (pending == null) LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(TvDimens.edge).testTag("tv-profile-list"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item { Text("Profiles", style = VortXTheme.type.sectionTitle) }
             item { Text("Select a profile to switch. Select the active profile to edit it.", style = VortXTheme.type.label) }
             items(snapshot.profiles, key = { it.id }) { profile ->
@@ -240,6 +244,8 @@ internal fun TvProfileManagement(
                     label = "${profile.avatar}  ${profile.name.ifBlank { "Profile" }}",
                     detail = listOfNotNull(if (profile.id == snapshot.activeID) "Active · Edit" else "Switch profile", if (profile.isKids) "Kids" else null, if (profile.hasPin) "PIN set" else null).joinToString(" · "),
                     modifier = Modifier.focusRequester(requester(profile.id)).testTag("tv-profile-${profile.id}"),
+                    selectedTint = VortXTheme.colors.accent.takeIf { profile.id == snapshot.activeID },
+                    dialog = true,
                     onClick = {
                         if (profile.id == snapshot.activeID) edit(profile, false) else {
                             val captured = gateway.capture(profile, selection = true)
@@ -250,9 +256,9 @@ internal fun TvProfileManagement(
                     },
                 )
             }
-            item { TvProfileButton("Add profile", modifier = Modifier.focusRequester(requester("add")).testTag("tv-profile-add"), onClick = ::add) }
+            item { TvProfileButton("Add profile", modifier = Modifier.focusRequester(requester("add")).testTag("tv-profile-add"), dialog = true, onClick = ::add) }
             message?.let { item { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) } }
-            item { TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, onClick = onBack) }
+            item { TvProfileButton("Back", idleAlpha = VortXGlass.navigationFillAlpha, dialog = true, onClick = onBack) }
         }
         pending?.let { (profile, captured) ->
             TvWhosWatchingPinGate(profile, onUnlock = { select(profile, captured) }, onCancel = { pending = null; refresh++ })
@@ -311,47 +317,49 @@ private fun TvProfileEditor(
             item { Text(if (adding) "New profile" else "Edit profile", style = VortXTheme.type.sectionTitle) }
             item {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true,
+                    colors = profileFieldColors(),
                     modifier = Modifier.fillMaxWidth().focusRequester(nameFocus).testTag("tv-profile-name"))
             }
             item {
                 OutlinedTextField(avatar, { normalizeCustomAvatar(it)?.let { value -> avatar = value } }, label = { Text("Avatar · emoji or letter") }, singleLine = true,
+                    colors = profileFieldColors(),
                     modifier = Modifier.fillMaxWidth().testTag("tv-profile-avatar"))
             }
             item { Text("Accent", style = VortXTheme.type.cardTitle) }
             items(VortXAccents.curated, key = { it.id }) { option ->
                 TvProfileButton(option.label, if (accent == option.id) "Selected" else null,
-                    selectedTint = option.base.takeIf { accent == option.id }, onClick = { accent = option.id })
+                    selectedTint = option.base.takeIf { accent == option.id }, dialog = true, onClick = { accent = option.id })
             }
-            item { TvProfileButton("Background", if (oled) "OLED Black" else "Warm", onClick = { oled = !oled }) }
+            item { TvProfileButton("Background", if (oled) "OLED Black" else "Warm", dialog = true, onClick = { oled = !oled }) }
             if (!original.isOwner) item {
-                TvProfileButton("Kids profile", if (kids) "On · hides adult and CAM/fake sources" else "Off", onClick = { kids = !kids })
+                TvProfileButton("Kids profile", if (kids) "On · hides adult and CAM/fake sources" else "Off", dialog = true, onClick = { kids = !kids })
             }
             item {
-                TvProfileButton("Profile PIN", when { removePin -> "Removed on Save"; pin.isNotEmpty() -> "New PIN: ${"•".repeat(pin.length)}"; original.hasPin -> "Set · select digits below to replace"; else -> "No PIN · select four digits below" }, onClick = { pin = ""; removePin = false })
+                TvProfileButton("Profile PIN", when { removePin -> "Removed on Save"; pin.isNotEmpty() -> "New PIN: ${"•".repeat(pin.length)}"; original.hasPin -> "Set · select digits below to replace"; else -> "No PIN · select four digits below" }, dialog = true, onClick = { pin = ""; removePin = false })
             }
             // Numeric TV buttons keep PIN entry independent of soft-keyboard availability.
             items(listOf("123", "456", "789", "0")) { digits ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    digits.forEach { digit -> TvProfileButton(digit.toString(), modifier = Modifier.weight(1f), onClick = { if (pin.length < 4) { pin += digit; removePin = false } }) }
+                    digits.forEach { digit -> TvProfileButton(digit.toString(), modifier = Modifier.weight(1f), dialog = true, onClick = { if (pin.length < 4) { pin += digit; removePin = false } }) }
                 }
             }
-            item { TvProfileButton("Delete PIN digit", onClick = { pin = pin.dropLast(1) }) }
-            if (original.hasPin) item { TvProfileButton("Remove PIN", onClick = { removePin = true; pin = "" }) }
+            item { TvProfileButton("Delete PIN digit", dialog = true, onClick = { pin = pin.dropLast(1) }) }
+            if (original.hasPin) item { TvProfileButton("Remove PIN", dialog = true, onClick = { removePin = true; pin = "" }) }
             item { Text("A new profile shares this account and keeps its own history. This editor keeps existing account bindings.", style = VortXTheme.type.label) }
             error?.let { item { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) } }
-            item { TvProfileButton("Save", enabled = name.trim().isNotEmpty() && (pin.isEmpty() || pin.length == 4), modifier = Modifier.testTag("tv-profile-save"), onClick = ::save) }
+            item { TvProfileButton("Save", enabled = name.trim().isNotEmpty() && (pin.isEmpty() || pin.length == 4), modifier = Modifier.testTag("tv-profile-save"), dialog = true, onClick = ::save) }
             if (canDelete) item {
-                TvProfileButton("Delete profile", modifier = Modifier.focusRequester(deleteFocus).testTag("tv-profile-delete"), onClick = { confirming = true })
+                TvProfileButton("Delete profile", modifier = Modifier.focusRequester(deleteFocus).testTag("tv-profile-delete"), dialog = true, onClick = { confirming = true })
             } else if (!adding) item { Text("The main or last profile cannot be deleted.", style = VortXTheme.type.label) }
             item { TvProfileButton("Cancel", onClick = onBack) }
         }
         if (confirming) {
             Box(Modifier.fillMaxSize().background(VortXTheme.colors.canvas), contentAlignment = Alignment.Center) {
-                Column(Modifier.widthIn(max = 560.dp).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.widthIn(max = 560.dp).verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Text("Delete ${original.name}?", style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text("This removes this profile and its saved profile data. Your other profiles stay available.", style = VortXTheme.type.body)
-                    TvProfileButton("Keep profile", modifier = Modifier.focusRequester(cancelFocus), onClick = { confirming = false; restoreDeleteFocus = true })
-                    TvProfileButton("Confirm delete", modifier = Modifier.testTag("tv-profile-confirm-delete"), onClick = {
+                    TvProfileButton("Keep profile", modifier = Modifier.focusRequester(cancelFocus), dialog = true, onClick = { confirming = false; restoreDeleteFocus = true })
+                    TvProfileButton("Confirm delete", modifier = Modifier.testTag("tv-profile-confirm-delete"), dialog = true, onClick = {
                         if (gateway.remove(original, admission)) onDone()
                         else { confirming = false; error = "Deletion could not be confirmed. Reopen this profile before trying again."; restoreDeleteFocus = true }
                     })
@@ -376,21 +384,23 @@ internal fun TvProfileButton(
     modifier: Modifier = Modifier,
     idleAlpha: Float = VortXGlass.pillFillAlpha,
     selectedTint: Color? = null,
+    dialog: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
-    val selection = if (enabled && selectedTint != null) colors.glassAction(VortXGlass.chipSelectedAlpha, selectedTint) else null
-    val fill = selection?.fill ?: colors.glassFill(idleAlpha)
-    val ink = selection?.ink ?: colors.textPrimary
+    val selection = if (enabled && selectedTint != null) colors.glassAction(VortXGlass.chipSelectedAlpha, selectedTint, backdrop = if (dialog) colors.canvas else null) else null
+    val action = selection ?: if (dialog) colors.dialogControl() else null
+    val fill = action?.fill ?: colors.glassFill(idleAlpha)
+    val ink = action?.ink ?: colors.textPrimary
     Surface(onClick = onClick, enabled = enabled, modifier = modifier.fillMaxWidth().vortxControlLift(VortXShapes.control),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(containerColor = fill, contentColor = ink,
-            focusedContainerColor = fill, focusedContentColor = ink, disabledContainerColor = colors.control),
+            focusedContainerColor = fill, focusedContentColor = ink, disabledContainerColor = if (dialog) fill else colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
-        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, selection?.ink ?: colors.accentBright), shape = VortXShapes.control))) {
+        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(if (dialog) 3.dp else 2.dp, action?.ink ?: colors.accentBright), shape = VortXShapes.control))) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
-            Text(label, style = VortXTheme.type.body.copy(color = ink), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = selection?.ink ?: colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            Text(label, style = VortXTheme.type.body.copy(color = ink), maxLines = if (dialog) 2 else 1, overflow = TextOverflow.Ellipsis)
+            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = action?.ink ?: colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
     }
 }

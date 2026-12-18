@@ -112,6 +112,7 @@ object VortXGlass {
     const val seekRemainingAlpha = 0.52f
     const val seekSegmentAlpha = 0.90f
     const val pillFillAlpha = 0.10f
+    const val dialogItemAlpha = 0.50f
     const val cardFillAlpha = 0.10f
     const val rowFocusFillAlpha = 0.10f
     const val panelFillAlpha = 0.10f
@@ -238,6 +239,17 @@ internal fun VortXColors.resolveGlassAction(
 ) = if (opaque || backdrop != null) VortXGlass.action(opaque, tint, alpha, backdrop ?: surface1)
     else VortXGlass.mediaAction(tint, alpha)
 
+// A dialog has a known canvas. Flatten its tint once so nested controls cannot
+// accumulate opacity or inherit artwork colours from outside the dialog.
+internal fun VortXColors.resolveDialogControl(opaque: Boolean): VortXGlass.Action {
+    if (opaque) return VortXGlass.action(true, surface1, 1f, canvas)
+    val face = VortXGlass.action(false, accent, VortXGlass.dialogItemAlpha, canvas)
+    return face.copy(fill = face.fill.compositeOver(canvas))
+}
+
+@Composable
+internal fun VortXColors.dialogControl(): VortXGlass.Action = resolveDialogControl(rememberGlassOpaque())
+
 @Composable
 internal fun VortXColors.glassFill(alpha: Float): Color =
     VortXGlass.control(rememberGlassOpaque(), surface1, accent, alpha)
@@ -362,10 +374,11 @@ fun Modifier.vortxGlassChip(
     tint: Color = VortXTheme.colors.accent,
     edge: Color = tint,
     idleAlpha: Float = VortXGlass.pillFillAlpha,
+    idleFill: Color? = null,
 ): Modifier = vortxGlass(
     shape = VortXShapes.chip,
     fill = if (selected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, tint).fill
-        else VortXTheme.colors.artworkFill(idleAlpha),
+        else idleFill ?: VortXTheme.colors.artworkFill(idleAlpha),
     shadow = VortXGlass.Shadow.disc,
     activeFill = if (selected) edge else null,
 )

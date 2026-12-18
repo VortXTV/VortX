@@ -248,28 +248,34 @@ function row(label: string, control: string, sub?: string, note?: string, public
 function profilesSection(canManageAccount: boolean): string {
   const list = profiles();
   const activeId = activeProfileId();
-  const chips = list
-    .map(
-      (p) =>
-        `<button class="profile-chip${p.id === activeId ? " selected" : ""}" data-action="switch-profile" data-id="${escapeHtml(p.id)}"${p.restricted ? ' disabled aria-disabled="true"' : ""}>
-          <span class="profile-avatar" aria-hidden="true">${escapeHtml(p.avatar)}</span>
-          <span class="profile-name">${escapeHtml(p.name)}</span>
-        </button>`,
-    )
-    .join("");
+  const native = hasNativeProfiles();
+  // The roster may be retained while the account is blocked. Its first id is a
+  // storage fallback. Keep cached names and avatars hidden until a viewer is available.
+  const blocked = native && !list.some(p => p.nativeBinding && !p.restricted);
+  const chips = list.map((p, index) => {
+    const unavailable = p.restricted || (native && !p.nativeBinding);
+    const selected = !unavailable && p.id === activeId;
+    const name = blocked || (native && !p.nativeBinding) ? `Profile ${index + 1}` : p.name;
+    return `<button class="profile-chip${selected ? " selected" : ""}" data-action="switch-profile" data-id="${escapeHtml(p.id)}"
+        aria-pressed="${selected}"${unavailable ? ' disabled aria-disabled="true"' : ""}>
+      <span class="profile-avatar" aria-hidden="true">${unavailable ? "🔒" : escapeHtml(p.avatar)}</span>
+      <span class="profile-name">${escapeHtml(name)}${unavailable ? '<small class="profile-state">Unavailable</small>' : ""}</span>
+      ${selected ? '<span aria-hidden="true">✓</span>' : ""}
+    </button>`;
+  }).join("");
   const add = hasNativeProfiles() ? "" : `<button class="profile-chip profile-add" data-action="add-profile" aria-label="Add a profile"><span class="profile-avatar" aria-hidden="true">+</span><span class="profile-name">Add</span></button>`;
 
   const active = activeProfile();
   const avatars = PROFILE_AVATARS.map(
     (a) =>
-      `<button class="avatar-swatch${a === active.avatar ? " selected" : ""}" data-action="set-avatar" data-avatar="${a}" aria-label="Avatar ${a}">${a}</button>`,
+      `<button class="avatar-swatch${a === active.avatar ? " selected" : ""}" data-action="set-avatar" data-avatar="${a}" aria-pressed="${a === active.avatar}" aria-label="Avatar ${a}">${a}</button>`,
   ).join("");
   const editor = `
     <div class="profile-editor">
       ${row("Name", `<input class="field" id="profile-name" data-text-input="profile-name" value="${escapeHtml(active.name)}" maxlength="24" autocomplete="off" aria-label="Profile name" />`)}
       <div class="settings-row avatar-row">
         <div class="settings-row-label" data-setting-label="Avatar"><span>Avatar</span></div>
-        <div class="avatar-swatches">${avatars}</div>
+        <div class="avatar-swatches" role="group" aria-label="Avatar">${avatars}</div>
       </div>
       ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`, undefined, undefined, "Delete this profile")}
     </div>`;
@@ -279,7 +285,7 @@ function profilesSection(canManageAccount: boolean): string {
     "If prompted, sign in to the same account and scroll to Profiles on the dashboard.") : "";
   return group(
     "Profiles",
-    `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}${manage}`,
+    `<div class="profile-row" role="group" aria-label="Switch profile">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}${manage}`,
     hasNativeProfiles() ? "Open Profiles in the VortX app to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
       : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
   );
@@ -586,7 +592,7 @@ function usenetReleasesSection(): string {
 function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance): string {
   const swatches = ACCENTS.map(
     (a) =>
-      `<button class="swatch${a.id === accentID ? " selected" : ""}" style="--sw:${a.base}" data-action="set-accent" data-accent="${a.id}" title="${a.label}" aria-label="${a.label}"></button>`,
+      `<button class="swatch${a.id === accentID ? " selected" : ""}" style="--sw:${a.base}" data-action="set-accent" aria-pressed="${a.id === accentID}" data-accent="${a.id}" title="${a.label}" aria-label="${a.label}"></button>`,
   ).join("");
   const bg = segmented([
     { value: "warm", label: "Warm", on: background === "warm" },
@@ -664,7 +670,7 @@ function subtitleStyleSection(
   const colorSwatches = (Object.keys(SUB_COLORS) as SubtitleColor[])
     .map(
       (c) =>
-        `<button class="swatch${c === color ? " selected" : ""}" style="--sw:${SUB_COLORS[c]}" data-action="set-sub-color" data-color="${c}" title="${c}" aria-label="${c}"></button>`,
+        `<button class="swatch${c === color ? " selected" : ""}" style="--sw:${SUB_COLORS[c]}" data-action="set-sub-color" aria-pressed="${c === color}" data-color="${c}" title="${c}" aria-label="${c}"></button>`,
     )
     .join("");
   const edgeSeg = segmented(
@@ -975,6 +981,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return true;
     }
     case "switch-profile":
+      if (!host?.contains(hit.node) || hit.node.hasAttribute("disabled")) return true;
+      if (hasNativeProfiles() && !profiles().some(p => p.id === d.id && p.nativeBinding && !p.restricted)) return true;
       setActiveProfile(d.id ?? ""); // applies the profile's look via updateSettings
       rerender();
       return true;

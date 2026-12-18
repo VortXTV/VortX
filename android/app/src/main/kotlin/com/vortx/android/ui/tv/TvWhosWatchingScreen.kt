@@ -13,10 +13,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,6 +35,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,6 +57,9 @@ import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.dialogControl
+import com.vortx.android.ui.theme.glassAction
+import com.vortx.android.ui.theme.vortxControlLift
 import com.vortx.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.CancellationException
 
@@ -91,7 +96,7 @@ internal fun TvWhosWatching(
     if (gateway == null || !matching) {
         val backFocus = remember { FocusRequester() }
         BackHandler(enabled = !admittedRoster.needsSelection, onBack = onDone)
-        Column(modifier.fillMaxSize().padding(TvDimens.edge),
+        Column(modifier.fillMaxSize().background(VortXTheme.colors.canvas).verticalScroll(rememberScrollState()).padding(TvDimens.edge),
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Text(if (loading) "Opening profiles…" else "Couldn't open profiles.", style = VortXTheme.type.body)
@@ -269,7 +274,7 @@ internal fun TvProfilePicker(
         }
     }
     if (shortcut != null) {
-        Box(modifier.fillMaxSize().background(Color.Black))
+        Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas))
         TvWhosWatchingPinGate(profile = shortcut.profile, privatePrompt = true,
             onUnlock = { chooseAnother = true; commit(shortcut.profile, shortcut.admission) },
             onCancel = { chooseAnother = true })
@@ -280,14 +285,33 @@ internal fun TvProfilePicker(
     val artworkVisible = lifecycleActive && pinTarget == null
     val movie = if (privatePicker) null else rememberProfilePickerMovie(visible = artworkVisible, reducedMotion = reducedMotion)
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    val rosterScroll = rememberScrollState()
+    BoxWithConstraints(modifier = modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
+        pinTarget?.let { pending ->
+            val target = when (pending) {
+                is TvPendingPinAction.Select -> pending.profile
+                is TvPendingPinAction.Edit -> pending.profile
+            }
+            TvWhosWatchingPinGate(
+                profile = target,
+                onUnlock = {
+                    pinTarget = null
+                    when (pending) {
+                        is TvPendingPinAction.Select -> commit(pending.profile, pending.admission)
+                        is TvPendingPinAction.Edit -> openEditAfterUnlock(pending.profile, pending.admission)
+                    }
+                },
+                onCancel = { pinTarget = null; refresh++ },
+            )
+            return@BoxWithConstraints
+        }
         val largeText = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.25f
         val layout = remember(maxWidth, largeText) {
             ProfilePickerLayoutPolicy(widthDp = maxWidth.value, largeText = largeText, isTv = true)
         }
         ProfilePickerCinematicBackdrop(movie = movie, reducedMotion = reducedMotion, modifier = Modifier.fillMaxSize())
         Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = TvDimens.edge).verticalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxSize().padding(horizontal = TvDimens.edge).verticalScroll(rosterScroll),
             verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -342,24 +366,6 @@ internal fun TvProfilePicker(
             accountControl?.let { control ->
                 TvProfileButton(control.label, modifier = Modifier.width(300.dp).testTag("profile-picker-account"), onClick = { if (pinTarget == null && managementRequest == null) control.onClick() })
             }
-        }
-
-        pinTarget?.let { pending ->
-            val target = when (pending) {
-                is TvPendingPinAction.Select -> pending.profile
-                is TvPendingPinAction.Edit -> pending.profile
-            }
-            TvWhosWatchingPinGate(
-                profile = target,
-                onUnlock = {
-                    pinTarget = null
-                    when (pending) {
-                        is TvPendingPinAction.Select -> commit(pending.profile, pending.admission)
-                        is TvPendingPinAction.Edit -> openEditAfterUnlock(pending.profile, pending.admission)
-                    }
-                },
-                onCancel = { pinTarget = null; refresh++ },
-            )
         }
     }
 
@@ -569,8 +575,7 @@ private fun TvPickerActionTile(
     }
 }
 
-/// A 10-foot PIN gate for the launch picker: a dimmed scrim over a panel with the entered digits and a
-/// D-pad-focusable numeric keypad. A TV has no reliable soft keyboard, so entry is a grid of digit keys.
+/// A private full-screen PIN prompt with a D-pad keypad for TVs without a soft keyboard.
 /// [UserProfile.pinMatches] does the check, so the salted hash never leaves the store. Unlock enables at four
 /// digits. Back dismisses the gate and returns focus to its invoking profile. Shared by TV Settings and
 /// the launch picker, so both profile paths use the same remote gate.
@@ -579,20 +584,20 @@ private fun TvPickerActionTile(
 internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> Unit,
                                   privatePrompt: Boolean = false) {
     val colors = VortXTheme.colors
-    var input by remember { mutableStateOf("") }
-    var wrong by remember { mutableStateOf(false) }
+    var input by remember(profile) { mutableStateOf("") }
+    var wrong by remember(profile) { mutableStateOf(false) }
     val firstKeyFocus = remember { FocusRequester() }
     BackHandler { onCancel() }
-    Dialog(onDismissRequest = onCancel) { Box(
-        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.78f)),
+    Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) { Box(
+        modifier = Modifier.fillMaxSize().background(colors.canvas),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier
-                .clip(RoundedCornerShape(24.dp))
-                .background(colors.control)
-                .padding(VortXTheme.spacing.lg)
-                .verticalScroll(rememberScrollState()),
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(VortXTheme.spacing.lg),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
@@ -605,18 +610,19 @@ internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, o
             if (wrong) Text("Wrong PIN", style = VortXTheme.type.label.copy(color = colors.danger))
             val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"))
             rows.forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     row.forEach { digit ->
-                        TvPinKey(label = digit, modifier = if (digit == "1") Modifier.focusRequester(firstKeyFocus) else Modifier, onClick = {
+                        TvPinKey(label = digit, modifier = Modifier.weight(1f)
+                            .then(if (digit == "1") Modifier.focusRequester(firstKeyFocus) else Modifier), onClick = {
                             if (input.length < 4) { input += digit; wrong = false }
                         })
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                TvPinKey(label = "Del", onClick = { input = input.dropLast(1); wrong = false })
-                TvPinKey(label = "0", onClick = { if (input.length < 4) { input += "0"; wrong = false } })
-                TvPinKey(label = "Cancel", onClick = onCancel)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                TvPinKey(modifier = Modifier.weight(1f), label = "Del", onClick = { input = input.dropLast(1); wrong = false })
+                TvPinKey(modifier = Modifier.weight(1f), label = "0", onClick = { if (input.length < 4) { input += "0"; wrong = false } })
+                TvPinKey(modifier = Modifier.weight(1f), label = "Cancel", onClick = onCancel)
             }
             TvPinKey(
                 label = "Unlock",
@@ -629,37 +635,38 @@ internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, o
     LaunchedEffect(Unit) { withFrameNanos { }; runCatching { firstKeyFocus.requestFocus() } }
 }
 
-/// One focusable keypad key for [TvWhosWatchingPinGate]. A disabled key (Unlock before four digits) is a dim,
-/// inert surface so the D-pad skips it until it becomes usable.
+/// The D-pad skips Unlock until four digits have been entered.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TvPinKey(label: String, onClick: () -> Unit, enabled: Boolean = true, wide: Boolean = false, modifier: Modifier = Modifier) {
     val colors = VortXTheme.colors
+    val action = if (wide && enabled) colors.glassAction(backdrop = colors.canvas) else colors.dialogControl()
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.then(if (wide) Modifier.fillMaxWidth() else Modifier.size(width = 76.dp, height = 56.dp)),
+        modifier = modifier.then(if (wide) Modifier.fillMaxWidth() else Modifier)
+            .heightIn(min = 56.dp).vortxControlLift(VortXShapes.control),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.control,
-            contentColor = if (enabled) colors.textPrimary else colors.textTertiary,
-            focusedContainerColor = colors.control,
-            focusedContentColor = colors.textPrimary,
-            disabledContainerColor = colors.control,
+            containerColor = action.fill,
+            contentColor = action.ink,
+            focusedContainerColor = action.fill,
+            focusedContentColor = action.ink,
+            disabledContainerColor = action.fill,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(2.dp, colors.accentBright),
+                border = BorderStroke(3.dp, action.ink),
                 shape = VortXShapes.control,
             ),
         ),
     ) {
         Box(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, style = VortXTheme.type.body)
+            Text(label, style = VortXTheme.type.body.copy(color = action.ink), textAlign = TextAlign.Center)
         }
     }
 }

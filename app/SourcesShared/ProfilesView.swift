@@ -1229,7 +1229,7 @@ struct PinGateOverlay: View {
 
     var body: some View {
         ZStack {
-            VortXModalShield().ignoresSafeArea()
+            Theme.Palette.canvas.ignoresSafeArea()
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: Theme.Space.lg) {
@@ -1237,9 +1237,10 @@ struct PinGateOverlay: View {
                             .font(Theme.Typography.sectionTitle)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(Theme.Palette.textPrimary)
-                        SecureField("PIN", text: $input)
+                        VortXDialogField(title: "PIN", text: $input, secure: true)
                             .font(Theme.Typography.body)
                             .numberPadKeyboard()
+                            .profileEditorField()
                             .frame(maxWidth: 360)
                             .accessibilityLabel("Enter your four-digit PIN")
                             .accessibilityFocused($pinAccessibilityFocused)
@@ -1257,13 +1258,13 @@ struct PinGateOverlay: View {
                     }
                     .padding(24)
                     .frame(maxWidth: 560)
-                    .vortxGlassPanel(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: geometry.size.height)
                 }
             }
         }
+        .environment(\.onDialogSurface, true)
         .accessibilityElement(children: .contain)
         .onAppear { pinAccessibilityFocused = true }
     }
@@ -1329,35 +1330,76 @@ struct ProfileEditorView: View {
         _pinText = State(initialValue: "")   // stored PINs are hashes; the field only ever takes a NEW pin
     }
 
+    private var formSpacing: CGFloat {
+        #if os(tvOS)
+        Theme.Space.xl
+        #else
+        Theme.Space.md
+        #endif
+    }
+
     var body: some View {
         ZStack {
-            VortXPageCanvas()
+            Theme.Palette.canvas.ignoresSafeArea()
+            editorSurface
+        }
+        .confirmationDialog("Delete \(original.name)? Its settings and sign-in are removed.",
+                            isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                let admission = core.captureNativeProfileActionAdmission()
+                profileAction.start(operation: { await store.removeNative(original, admission: admission) },
+                                    failureMessage: { store.nativeProfileError ?? "Profile could not be removed. Please retry." },
+                                    onSuccess: { dismiss() })
+            }
+        }
+        .profileCover(isPresented: $accountHelpNeeded) {
+            ProfileAccountRecoveryView().environmentObject(VortXSyncManager.shared)
+        }
+        .profileCover(isPresented: $signInNeeded) {
+            // An own-account profile with no stored token: sign in here rather than dismissing into a
+            // signed-out profile. LoginView is the tvOS panel; the touch UI ships iOSSignInView.
+            #if os(tvOS)
+            LoginView(account: account)
+            #else
+            iOSSignInView()
+            #endif
+        }
+        .interactiveDismissDisabled(profileAction.isRunning)
+        .onDisappear { profileAction.cancel() }
+    }
+
+    // Do not mount another profile's fields underneath a translucent presentation.
+    @ViewBuilder private var editorSurface: some View {
+        if isLocked {
+            lockedPanel
+        } else {
             ScrollView {
                 // LazyVStack, not VStack: a plain VStack inside a vertical ScrollView sizes to its
                 // widest child, so the fixed-width fields + chip rows below pushed the whole editor
                 // wider than the phone and it clipped on BOTH edges ("ile", "ED Black"). LazyVStack is
                 // greedy on width and pins the column to the viewport. (Systemic fix S1.)
-                LazyVStack(alignment: .leading, spacing: usesWideEditorLayout ? Theme.Space.xl : Theme.Space.md) {
+                LazyVStack(alignment: .leading, spacing: formSpacing) {
                     Text(isNew ? String(localized: "New Profile") : String(localized: "Edit \(original.name)"))
                         .font(Theme.Typography.screenTitle)
                         .foregroundStyle(Theme.Palette.textPrimary)
 
-                    row("Name") {
-                        TextField("Name", text: $draft.name)
+                    row("Name", layout: .field) {
+                        VortXDialogField(title: "Name", text: $draft.name)
                             .font(Theme.Typography.body)
-                            .frame(maxWidth: 600)
+                            .profileEditorField()
                     }
 
-                    row("Avatar") {
+                    row("Avatar", layout: .avatars) {
                         ForEach(Self.avatars, id: \.self) { emoji in
                             Button(emoji) { draft.avatar = emoji; customAvatar = "" }
                                 .buttonStyle(ChipButtonStyle(selected: draft.avatar == emoji))
+                                .accessibilityAddTraits(draft.avatar == emoji ? .isSelected : [])
                         }
                     }
                     HStack(spacing: Theme.Space.md) {
-                        TextField("Or type your own: any emoji or a letter", text: $customAvatar)
+                        VortXDialogField(title: "Or type your own: any emoji or a letter", text: $customAvatar)
                             .font(Theme.Typography.body)
-                            .frame(maxWidth: 600)
+                            .profileEditorField()
                             .onValueChange(of: customAvatar) { _ in
                                 // One grapheme (emoji-safe); single letters display uppercased.
                                 guard let first = customAvatar.first else { return }
@@ -1390,7 +1432,7 @@ struct ProfileEditorView: View {
                         // pointed sign-in at an empty token slot and signed out every device.
                         Text("Your main profile. Other profiles keep their own watch history.")
                             .font(Theme.Typography.label)
-                            .foregroundStyle(Theme.Palette.textTertiary)
+                            .foregroundStyle(Theme.Palette.textSecondary)
                     } else {
                         row("Account") {
                             Button("Shared account") { draft.usesOwnAccount = false }
@@ -1429,16 +1471,16 @@ struct ProfileEditorView: View {
                         } else {
                             Text("Uses the same add-ons, but keeps its own watch history.")
                                 .font(Theme.Typography.label)
-                                .foregroundStyle(Theme.Palette.textTertiary)
+                                .foregroundStyle(Theme.Palette.textSecondary)
                         }
                     }
 
-                    row("PIN") {
-                        SecureField(draft.hasPin ? "PIN set. Enter a new one to change it" : "4 digits, empty for none",
-                                    text: $pinText)
+                    row("PIN", layout: .field) {
+                        let hint: LocalizedStringKey = draft.hasPin ? "PIN set. Enter a new one to change it" : "4 digits, empty for none"
+                        VortXDialogField(title: hint, text: $pinText, secure: true)
                             .font(Theme.Typography.body)
                             .numberPadKeyboard()
-                            .frame(maxWidth: 600)
+                            .profileEditorField()
                             .onValueChange(of: pinText) { _ in
                                 pinText = String(pinText.filter(\.isNumber).prefix(4))
                             }
@@ -1458,20 +1500,14 @@ struct ProfileEditorView: View {
                         if draft.isKids {
                             Text("Hides adult and CAM/fake sources from this profile. For a full lock, set a PIN on your own profile so it can't be opened from here, and hide adult add-ons under Add-ons.")
                                 .font(Theme.Typography.label)
-                                .foregroundStyle(Theme.Palette.textTertiary)
+                                .foregroundStyle(Theme.Palette.textSecondary)
                         }
                     }
 
-                    HStack(spacing: Theme.Space.md) {
-                        Button(profileAction.isRunning ? "Saving…" : "Save") { save() }
-                            .buttonStyle(PrimaryActionStyle())
-                            .disabled(!canSave)
-                        Button("Cancel") { dismiss() }
-                            .buttonStyle(ChipButtonStyle(selected: false))
-                        if canDeleteProfile {
-                            Button("Delete Profile", role: .destructive) { confirmDelete = true }
-                                .buttonStyle(ChipButtonStyle(selected: false))
-                        }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: Theme.Space.md) { editorActions }
+                            .fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) { editorActions }
                     }
                     .padding(.top, Theme.Space.md)
                     .profileFocusSection()
@@ -1486,38 +1522,27 @@ struct ProfileEditorView: View {
                     }
                 }
                 .frame(maxWidth: usesWideEditorLayout ? 900 : .infinity, alignment: .leading)
+                #if os(macOS)
+                .padding(Theme.Space.md)
+                #else
                 .padding(usesWideEditorLayout ? Theme.Space.screenInset : Theme.Space.sm)
+                #endif
             }
-            // Unfocusable while the lock is up, so the remote lands in the lock panel (tvOS focus
-            // won't enter an overlay while anything beneath stays focusable).
             .disabled(isLocked || profileAction.isRunning)
             .accessibilityHidden(isLocked)
+        }
+    }
 
-            if isLocked { lockedPanel }
+    @ViewBuilder private var editorActions: some View {
+        Button(profileAction.isRunning ? "Saving…" : "Save") { save() }
+            .buttonStyle(PrimaryActionStyle())
+            .disabled(!canSave)
+        Button("Cancel") { dismiss() }
+            .buttonStyle(ChipButtonStyle(selected: false))
+        if canDeleteProfile {
+            Button("Delete Profile", role: .destructive) { confirmDelete = true }
+                .buttonStyle(ChipButtonStyle(selected: false))
         }
-        .confirmationDialog("Delete \(original.name)? Its settings and sign-in are removed.",
-                            isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) {
-                let admission = core.captureNativeProfileActionAdmission()
-                profileAction.start(operation: { await store.removeNative(original, admission: admission) },
-                                    failureMessage: { store.nativeProfileError ?? "Profile could not be removed. Please retry." },
-                                    onSuccess: { dismiss() })
-            }
-        }
-        .profileCover(isPresented: $accountHelpNeeded) {
-            ProfileAccountRecoveryView().environmentObject(VortXSyncManager.shared)
-        }
-        .profileCover(isPresented: $signInNeeded) {
-            // An own-account profile with no stored token: sign in here rather than dismissing into a
-            // signed-out profile. LoginView is the tvOS panel; the touch UI ships iOSSignInView.
-            #if os(tvOS)
-            LoginView(account: account)
-            #else
-            iOSSignInView()
-            #endif
-        }
-        .interactiveDismissDisabled(profileAction.isRunning)
-        .onDisappear { profileAction.cancel() }
     }
 
     /// The store is the authorization source, not the editable draft or the caller's original copy. Hide the
@@ -1532,7 +1557,7 @@ struct ProfileEditorView: View {
     /// profile. The door to editing stays closed (no PIN bypass), but the user can SWITCH to it here.
     private var lockedPanel: some View {
         ZStack {
-            VortXModalShield().ignoresSafeArea()
+            Theme.Palette.canvas.ignoresSafeArea()
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: Theme.Space.lg) {
@@ -1552,7 +1577,6 @@ struct ProfileEditorView: View {
                     }
                     .padding(24)
                     .frame(maxWidth: 560)
-                    .vortxGlassPanel(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: geometry.size.height)
@@ -1610,29 +1634,65 @@ struct ProfileEditorView: View {
                             onSuccess: { dismiss() })
     }
 
-    @ViewBuilder private func row<Content: View>(_ label: String, @ViewBuilder _ content: () -> Content) -> some View {
+    private enum RowLayout { case field, avatars, actions }
+
+    @ViewBuilder private func row<Content: View>(_ label: String, layout: RowLayout = .actions,
+                                                  @ViewBuilder _ content: () -> Content) -> some View {
         let rowBody = VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text(label.uppercased())
                 .font(Theme.Typography.eyebrow)
-                .foregroundStyle(Theme.Palette.textTertiary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Theme.Space.sm) { content() }
-                    .padding(.vertical, Theme.Space.xs / 2)
+                .foregroundStyle(Theme.Palette.textPrimary)
+            #if os(tvOS)
+            if layout == .field {
+                // A horizontal scroller proposes an unbounded width to a text field.
+                VStack(alignment: .leading, spacing: Theme.Space.xs) { content() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Space.sm) { content() }
+                        .padding(.vertical, Theme.Space.xs / 2)
+                }
             }
+            #else
+            switch layout {
+            case .field:
+                VStack(alignment: .leading, spacing: Theme.Space.xs) { content() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            case .avatars:
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: Theme.Space.xs)],
+                          spacing: Theme.Space.sm) { content() }
+            case .actions:
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.sm) { content() }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) { content() }
+                }
+            }
+            #endif
         }
+        #if os(tvOS)
         // Treat each row as a focus section so Down always drops to the next row, even when
         // the focused chip sits far to the right of the item below it. Without this, tvOS does
         // a strict geometric down-search and refuses to move unless you first level horizontally.
-        if usesWideEditorLayout {
-            rowBody
-                .padding(Theme.Space.md)
-                .vortxCinemaCard()
-                .profileFocusSection()
-        } else {
-            rowBody
-                .padding(.vertical, Theme.Space.xs)
-                .profileFocusSection()
-        }
+        rowBody
+            .padding(Theme.Space.md)
+            .vortxCinemaCard()
+            .profileFocusSection()
+        #else
+        rowBody
+        #endif
+    }
+}
+
+private extension View {
+    @ViewBuilder func profileEditorField() -> some View {
+        #if os(tvOS)
+        self.frame(maxWidth: 600)
+            .vortxGlassField(in: Capsule(style: .continuous))
+        #else
+        self.padding(.horizontal, Theme.Space.sm)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .vortxGlassField(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        #endif
     }
 }
 
@@ -1648,24 +1708,23 @@ private struct ProfileAccentPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Accent").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Theme.Space.md) {
-                    ForEach(ThemeManager.accents) { opt in
-                        Button { selection = opt.id } label: {
-                            Circle()
-                                .fill(opt.base)
-                                .frame(width: 44, height: 44)
-                                .overlay(Circle().strokeBorder(
-                                    selection == opt.id ? Theme.Palette.textPrimary : .clear,
-                                    lineWidth: 3))
-                        }
-                        // Selection is carried by the direct circle stroke; the touch/Mac picker should
-                        // not add a second rectangular focus platter around the color control.
-                        .buttonStyle(.plain)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: Theme.Space.xs)],
+                      spacing: Theme.Space.sm) {
+                ForEach(ThemeManager.accents) { opt in
+                    Button { selection = opt.id } label: {
+                        Circle()
+                            .fill(opt.base)
+                            .frame(width: 44, height: 44)
+                            .overlay(Circle().strokeBorder(
+                                selection == opt.id ? Theme.Palette.textPrimary : .clear,
+                                lineWidth: 3))
                     }
+                    // Selection is carried by the direct circle stroke; the touch/Mac picker should
+                    // not add a second rectangular focus platter around the color control.
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(opt.label))
+                    .accessibilityAddTraits(selection == opt.id ? .isSelected : [])
                 }
-                .padding(.horizontal, Theme.Space.sm)
-                .padding(.vertical, Theme.Space.sm)
             }
         }
     }
@@ -1680,8 +1739,10 @@ private struct ProfileBackgroundPicker: View {
             HStack(spacing: Theme.Space.sm) {
                 Button("Warm") { oled = false }
                     .buttonStyle(ChipButtonStyle(selected: !oled))
+                    .accessibilityAddTraits(!oled ? .isSelected : [])
                 Button("OLED Black") { oled = true }
                     .buttonStyle(ChipButtonStyle(selected: oled))
+                    .accessibilityAddTraits(oled ? .isSelected : [])
             }
         }
     }

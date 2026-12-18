@@ -26,9 +26,13 @@ struct ForYouInterestsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
+            VStack(alignment: .leading, spacing: sectionSpacing) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    #if os(macOS)
+                    Text("What do you like to watch?").sectionTitleStyle()
+                    #else
                     Text("What do you like to watch?").screenTitleStyle()
+                    #endif
                     Text("Pick a few. For You also learns from what you watch.")
                         .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                 }
@@ -48,25 +52,45 @@ struct ForYouInterestsView: View {
                     }
                 }
                 peopleSection
-                if let errorMessage {
-                    Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
-                }
-                HStack(spacing: Theme.Space.sm) {
-                    Button(firstRun ? LocalizedStringKey("Done") : LocalizedStringKey("Save")) { save(decided: draft) }
-                        .buttonStyle(ChipButtonStyle(selected: true))
-                    Button(firstRun ? LocalizedStringKey("Skip for now") : LocalizedStringKey("Cancel")) {
-                        if firstRun { save(decided: ForYouInterests(decided: true)) } else { onFinish() }
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: false))
-                    if saving { ProgressView() }
-                }
-                .disabled(saving)
             }
             .padding(.horizontal, Theme.Space.screenInset)
+            #if os(macOS)
+            .padding(.vertical, Theme.Space.md)
+            #else
             .padding(.vertical, Theme.Space.xl)
+            #endif
             .frame(maxWidth: Theme.Space.readableColumn + 200, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.circle.fill")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, Theme.Space.md)
+                        .padding(.top, Theme.Space.xs)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.sm) { actionButtons }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(spacing: Theme.Space.xs) { actionButtons }
+                }
+                .disabled(saving)
+                .padding(.vertical, Theme.Space.xs)
+                .padding(.horizontal, Theme.Space.md)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .background(Theme.Palette.canvas)
+            #if os(tvOS)
+            .focusSection()
+            #endif
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, idealWidth: 540, minHeight: 360, idealHeight: 570)
+        #endif
         .vortxDialogSurface()
         // A profile, sign-in or credential change retires the session: close rather than keep another
         // profile's draft on screen.
@@ -74,17 +98,35 @@ struct ForYouInterestsView: View {
         .onDisappear { ForYouStore.shared.retireInterestsEdit(session) }
     }
 
+    private var sectionSpacing: CGFloat {
+        #if os(tvOS)
+        Theme.Space.lg
+        #else
+        Theme.Space.md
+        #endif
+    }
+
+    @ViewBuilder private var actionButtons: some View {
+        Button(firstRun ? LocalizedStringKey("Done") : LocalizedStringKey("Save")) { save(decided: draft) }
+            .buttonStyle(ChipButtonStyle(selected: true))
+        Button(firstRun ? LocalizedStringKey("Skip for now") : LocalizedStringKey("Cancel")) {
+            if firstRun { save(decided: ForYouInterests(decided: true)) } else { onFinish() }
+        }
+        .buttonStyle(ChipButtonStyle(selected: false))
+        if saving { ProgressView() }
+    }
+
     private var peopleSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("People you follow").eyebrowStyle()
+            Text("People you follow").eyebrowStyle(Theme.Palette.textSecondary)
             ForYouPeoplePicker(people: $draft.people)
         }
     }
 
     private func section<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(title).eyebrowStyle()
-            FlowLayout(spacing: Theme.Space.sm) { content() }
+            Text(title).eyebrowStyle(Theme.Palette.textSecondary)
+            FlowLayout(spacing: Theme.Space.xs, constrainOversizedItems: true) { content() }
         }
     }
 
@@ -130,7 +172,7 @@ struct ForYouPeoplePicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             if !people.isEmpty {
-                FlowLayout(spacing: Theme.Space.sm) {
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
                     ForEach(people) { person in
                         Button { people.removeAll { $0.id == person.id } } label: {
                             Label(person.name, systemImage: "xmark")
@@ -141,8 +183,7 @@ struct ForYouPeoplePicker: View {
                 }
             }
             if people.count < maxPeople {
-                TextField("Add a person", text: $query)
-                    .textFieldStyle(.plain)
+                VortXDialogField(title: "Add a person", text: $query)
                     .font(Theme.Typography.body)
                     .padding(Theme.Space.sm)
                     .vortxSettingsCard()
@@ -150,7 +191,7 @@ struct ForYouPeoplePicker: View {
                     .onValueChange(of: query) { value in search(value) }
             }
             if !results.isEmpty {
-                FlowLayout(spacing: Theme.Space.sm) {
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
                     ForEach(results) { person in
                         Button { follow(person) } label: { Label(person.name, systemImage: "plus") }
                             .buttonStyle(ChipButtonStyle(selected: false))

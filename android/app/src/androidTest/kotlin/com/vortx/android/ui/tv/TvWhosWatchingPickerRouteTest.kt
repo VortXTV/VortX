@@ -99,6 +99,8 @@ class TvWhosWatchingPickerRouteTest {
 
         enter("tv-picker-edit")
         compose.onNodeWithText("Enter PIN for Main").assertIsDisplayed()
+        compose.onNodeWithTag("tv-picker-edit").assertDoesNotExist()
+        compose.onNodeWithTag("tv-picker-add").assertDoesNotExist()
         compose.onNodeWithTag("tv-profile-name").assertDoesNotExist()
         assertEquals(0, gateway.editorCaptureCalls)
         assertEquals(1, gateway.selectionAdmissionCaptureCalls)

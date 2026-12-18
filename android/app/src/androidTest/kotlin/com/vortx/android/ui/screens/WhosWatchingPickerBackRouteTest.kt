@@ -3,6 +3,8 @@ package com.vortx.android.ui.screens
 import android.view.KeyEvent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -14,6 +16,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.dp
+import com.vortx.android.profile.UserProfile
+import org.junit.Assert.assertEquals
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vortx.android.ui.theme.VortXTheme
@@ -33,6 +45,30 @@ class WhosWatchingPickerBackRouteTest {
             }
         }
         compose.waitForIdle()
+    }
+
+    @Test
+    fun compactGateScrollsToActionsWithoutBypassingThePin() {
+        val profile = UserProfile(
+            id = UserProfile.OWNER_ID, name = "Main", avatar = "M", isOwner = true,
+            pin = UserProfile.pinHash("1234", UserProfile.OWNER_ID),
+        )
+        var unlocks = 0
+        compose.setContent {
+            VortXTheme {
+                Box(Modifier.size(280.dp, 180.dp)) {
+                    PinGate(profile, onUnlock = { unlocks++ }, onCancel = {})
+                }
+            }
+        }
+        compose.onNodeWithText("Unlock").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextReplacement("0000")
+        compose.onNodeWithText("Unlock").performScrollTo().performClick()
+        compose.onNodeWithText("Wrong PIN", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { assertEquals(0, unlocks) }
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextReplacement("1234")
+        compose.onNodeWithText("Unlock").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(1, unlocks) }
     }
 
     private fun back() {

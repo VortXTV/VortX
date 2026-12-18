@@ -393,6 +393,20 @@ test("local profile changes name the affected viewer scope, including the second
   }
 });
 
+test("local profile and avatar choices expose selection and retain keyboard focus", () => {
+  const selected = () => host.querySelectorAll('[data-action="set-avatar"]').filter(a => a.getAttribute("aria-pressed") === "true");
+  const initial = profiles.activeProfile().avatar;
+  const choice = host.querySelectorAll('[data-action="set-avatar"]').find(a => a.dataset.avatar !== initial);
+  assert.equal(action("switch-profile").getAttribute("aria-pressed"), "true");
+  assert.equal(selected().length, 1);
+  choice.focus();
+  choice.click();
+  assert.equal(selected().length, 1);
+  assert.equal(selected()[0].dataset.avatar, choice.dataset.avatar);
+  assert.equal(document.activeElement, selected()[0]);
+  profiles.updateProfileMeta(profiles.activeProfileId(), { avatar: initial });
+});
+
 test("synced profiles explain management without enabling protected or unavailable actions", () => {
   globalThis.session = account;
   profiles.setNativeProfiles("fixture", [
@@ -405,6 +419,9 @@ test("synced profiles explain management without enabling protected or unavailab
   assert.match(section.textContent, /add.*rename.*remove/i);
   assert.match(section.textContent, /PIN.*Kids.*pending/i);
   assert.ok(get('[data-id="locked"]').disabled);
+  assert.equal(get('[data-id="locked"]').getAttribute("aria-pressed"), "false");
+  assert.match(get('[data-id="locked"]').textContent, /Unavailable/);
+  assert.equal(get('[data-id="open"]').getAttribute("aria-pressed"), "true");
   assert.equal(action("add-profile"), null);
   assert.equal(action("delete-profile"), null);
   assert.equal(get("#profile-name"), null);
@@ -432,7 +449,21 @@ test("the locked roster never claims a selected viewer or keeps a prior search",
   assert.match(get(".settings-identity").textContent, /profile unavailable/i);
   assert.equal(search().value, "");
   assert.ok(get('[data-id="open"]').disabled);
+  assert.equal(get('[data-id="open"]').getAttribute("aria-pressed"), "false");
+  assert.equal(get(".profile-chip.selected"), null);
+  assert.doesNotMatch(get(".profile-row").textContent, /Viewer/);
+  assert.match(get(".profile-row").textContent, /Unavailable/);
   assert.equal(action("add-profile"), null);
+});
+
+test("blocked native arrival cannot present a local fallback as a selectable profile", () => {
+  globalThis.session = account;
+  profiles.blockNativeProfiles("pending-account");
+  renderSettings(host);
+  assert.equal(get(".profile-chip.selected"), null);
+  assert.equal(action("switch-profile").disabled, true);
+  assert.equal(get(".profile-editor"), null);
+  assert.doesNotMatch(get(".profile-row").textContent, /PrivateViewer/);
 });
 
 test("the nested badge colour controls identify their owner and can be found by the reset label", () => {

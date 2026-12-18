@@ -642,13 +642,13 @@ struct iOSSettingsView: View {
                                 .font(.system(size: 14, weight: macSettingsCategory == category ? .semibold : .medium))
                             Spacer(minLength: 0)
                         }
-                        .foregroundStyle(macSettingsCategory == category ? Theme.Palette.accent : Theme.Palette.textSecondary)
+                        .foregroundStyle(macSettingsCategory == category ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
                         .padding(.horizontal, Theme.Space.sm)
                         .frame(minHeight: 36)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background {
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                                .fill(macSettingsCategory == category ? VortXGlass.activeFill : .clear)
+                                .fill(macSettingsCategory == category ? VortXGlass.selectedFace(Theme.Palette.accent) : .clear)
                         }
                     }
                     .buttonStyle(.plain)

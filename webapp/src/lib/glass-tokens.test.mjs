@@ -82,6 +82,25 @@ test('the web tab bar glass matches the shared tokens', () => {
   assert.doesNotMatch(phone[1], /background/, 'Phone inherits the shared tint');
 });
 
+test('settings choices sit on the current canvas, with independent focus and selection', () => {
+  const shell = readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
+  assert.match(shell, /classList\.toggle\("settings-open", route\.name === "settings"\)/);
+  assert.match(rule('#app.settings-open'), /background: var\(--bg\);/);
+  assert.match(rule('.settings-card'), /background: var\(--bg\);/);
+  assert.equal(rootValue('--accent-choice'), 'rgba(217, 119, 6, 0.5)');
+  assert.equal(rootValue('--glass-choice'), 'var(--accent-choice)');
+  assert.match(css, /\.settings-page \.profile-chip:not\(\.selected\):enabled[^{]+\.settings-page \.profile-editor \.field[^{]+\{[^}]*background: var\(--glass-choice\);[^}]*color: var\(--glass-choice-ink\);/);
+  assert.match(rule('.avatar-swatch.selected'), /background: var\(--glass-selected\);/);
+  assert.doesNotMatch(rule('.profile-chip'), /transition:[^;]*background/, 'fill must keep up with the ink');
+  assert.match(rule('.profile-chip:disabled'), /cursor: default;/);
+  assert.match(rule('.profile-name'), /overflow-wrap: anywhere;/);
+  assert.match(rule('.settings-row-control'), /max-width: 100%;/);
+  assert.match(rule('.board-unhide[aria-pressed="false"]:enabled'), /background: var\(--glass-choice\);/);
+  assert.match(rule('.board-unhide[aria-pressed="true"]'), /color: var\(--glass-selected-ink\);/);
+  assert.match(css, /\.settings-page button:focus[^{]+\{[^}]*outline: 3px solid var\(--text\);/);
+  assert.match(css, /@media \(prefers-reduced-transparency: reduce\)[^{]+\{\s*:root\s*\{[^}]*--glass-choice: var\(--bg\);[^}]*--glass-choice-ink: var\(--text\);/);
+});
+
 test('the ink floors protect text on a neutral black surround', () => {
   const floors = tokens.legibility.floor;
   const cases = [

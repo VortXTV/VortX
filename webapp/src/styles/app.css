@@ -34,6 +34,10 @@
   --accent-glass: rgba(217, 119, 6, 0.1);
   --accent-navigation: rgba(217, 119, 6, 0.24);
   --accent-source: rgba(217, 119, 6, 0.24);
+  --accent-choice: rgba(217, 119, 6, 0.5);
+  --on-choice: #ffffff;
+  --glass-choice: var(--accent-choice);
+  --glass-choice-ink: var(--on-choice);
   --accent-selected: rgba(217, 119, 6, 0.84);
   --on-selected: #000000;
   --accent-primary: rgba(217, 119, 6, 0.94);
@@ -107,6 +111,8 @@
     --glass-scrim: var(--bg);
     --glass-navigation: var(--bg);
     --glass-source: var(--bg);
+    --glass-choice: var(--bg);
+    --glass-choice-ink: var(--text);
     --glass-player: var(--bg);
     --glass-episode-shade: var(--bg);
     --seek-remaining: var(--muted-2);
@@ -127,6 +133,7 @@
 
 @media (forced-colors: active) {
   .tab.active, .chip.selected, .btn-chip.selected, .seg.selected, .profile-chip.selected,
+  .avatar-swatch.selected, .board-unhide[aria-pressed="true"],
   .btn-primary, .pl-still-go, .pl-skipseg, .pl-menu-item.is-active, .chip[aria-expanded="true"],
   .pl-earbar-btn[aria-pressed="true"] { text-decoration: underline; }
   :root .pl-seek-track { outline: 1px solid CanvasText; }
@@ -1884,10 +1891,11 @@ input:focus-visible {
 }
 
 /* ---- Settings page (the web twin of the Apple Settings Form) ---- */
+#app.settings-open { background: var(--bg); }
 .settings-page {
   max-width: 760px;
   margin: 0 auto;
-  padding: var(--space-md) var(--space-edge) calc(var(--tabbar-h) + var(--space-lg));
+  padding: var(--space-md) 0 var(--space-lg);
   display: flex;
   flex-direction: column;
   gap: var(--space-lg);
@@ -1944,7 +1952,30 @@ input:focus-visible {
 }
 .settings-card {
   padding: 0 var(--space-md);
+  background: var(--bg);
 }
+.settings-page .profile-chip:not(.selected):enabled,
+.settings-page .avatar-swatch:not(.selected),
+.settings-page .profile-editor .field,
+.settings-page .seg:not(.selected):enabled,
+.settings-page .stepper-btn:enabled,
+.settings-page .switch:not(.on):enabled,
+.settings-page .settings-select:enabled {
+  background: var(--glass-choice);
+  color: var(--glass-choice-ink);
+  text-shadow: none;
+}
+.settings-page .seg {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-page .settings-select, .settings-page .settings-theme {
+  max-width: 100%;
+}
+.settings-page .segmented { gap: 6px; }
+.settings-page .settings-row-label { overflow-wrap: anywhere; }
 .settings-row {
   display: flex;
   align-items: center;
@@ -1974,6 +2005,9 @@ input:focus-visible {
   flex: none;
   display: flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 .settings-theme {
   display: grid;
@@ -2002,7 +2036,7 @@ input:focus-visible {
 .swatches {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.6rem;
+  gap: max(12px, 0.6rem);
 }
 .swatch {
   width: 28px;
@@ -2599,6 +2633,8 @@ video::cue {
 }
 .profile-chip {
   display: inline-flex;
+  min-height: 44px;
+  max-width: 100%;
   align-items: center;
   gap: 0.5rem;
   padding: 0.45rem 0.85rem 0.45rem 0.45rem;
@@ -2606,9 +2642,21 @@ video::cue {
   background: var(--glass-fill);
   box-shadow: var(--glass-rim), var(--glass-lift);
   color: var(--text);
-  transition: background var(--dur-state) var(--ease), box-shadow var(--dur-state) var(--ease);
+  /* Change the fill and ink together when the active profile changes. */
+  transition: box-shadow var(--dur-state) var(--ease);
 }
-.profile-chip:hover {
+.profile-chip:disabled {
+  cursor: default;
+  color: var(--muted);
+  background: transparent;
+  box-shadow: var(--glass-rim);
+}
+.profile-state {
+  display: block;
+  font-size: 0.8em;
+  font-weight: 500;
+}
+.profile-chip:enabled:hover {
   box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .profile-chip.selected {
@@ -2619,6 +2667,8 @@ video::cue {
 }
 .profile-avatar {
   display: inline-flex;
+  flex: none;
+  overflow: hidden;
   align-items: center;
   justify-content: center;
   width: 1.9rem;
@@ -2632,6 +2682,9 @@ video::cue {
   box-shadow: var(--glass-active);
 }
 .profile-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
   font-weight: 600;
 }
 .profile-add .profile-avatar {
@@ -2640,15 +2693,20 @@ video::cue {
 .profile-editor {
   border-top: 1px solid var(--hairline);
 }
+.profile-editor .field {
+  width: 32ch;
+  max-width: 100%;
+  min-width: 0;
+}
 .avatar-swatches {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem;
-  justify-content: flex-end;
+  gap: 12px;
+  max-width: 100%;
 }
 .avatar-swatch {
-  width: 2.1rem;
-  height: 2.1rem;
+  width: max(44px, 2.1rem);
+  height: max(44px, 2.1rem);
   border-radius: 50%;
   background: var(--glass-fill);
   box-shadow: var(--glass-rim), var(--glass-lift);
@@ -2660,33 +2718,30 @@ video::cue {
   transform: scale(1.08);
 }
 .avatar-swatch.selected {
-  box-shadow: 0 0 0 2px var(--accent-bright), var(--glass-lift);
+  background: var(--glass-selected);
+  color: var(--glass-selected-ink);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text), var(--glass-lift);
 }
 .chip-danger {
   color: var(--danger);
 }
 
-/* Avatar row: stack the swatch grid full-width below the label so the 16 swatches wrap inside the card
-   instead of overflowing it (overrides the earlier flex-end on .avatar-swatches; later rule wins). */
+/* Stack the avatar grid below the label and keep every choice inside the card. */
 .avatar-row {
   flex-direction: column;
   align-items: flex-start;
   gap: var(--space-sm);
 }
-.avatar-swatches {
-  justify-content: flex-start;
-  max-width: 100%;
-}
 
-/* Keyboard focus on profile chips + round avatar swatches (tighter than the generic button rule). */
-.profile-chip:focus-visible {
-  outline: 2px solid var(--accent-bright);
+/* A separate indicator keeps remote and keyboard focus distinct from selection. */
+.settings-page button:focus, .settings-page input:focus, .settings-page select:focus {
+  outline: 3px solid var(--text);
   outline-offset: 2px;
 }
-.avatar-swatch:focus-visible {
-  outline: 2px solid var(--accent-bright);
-  outline-offset: 3px;
+.settings-page .avatar-swatch:focus, .settings-page .swatch:focus {
   border-radius: 50%;
+  outline: 3px solid var(--accent-bright);
+  outline-offset: 5px;
 }
 
 /* ---- Player chrome (custom control bar; replaces native <video controls>) ---- */
@@ -3530,6 +3585,18 @@ video::cue {
 #home-status, .pick-reason {
   color: var(--muted);
   font-size: 0.82rem;
+}
+/* Home spotlight and the explicit Top Picks opt-in share the profile tint.
+   These controls sit outside Settings, so protect the label over artwork. */
+.board-unhide[aria-pressed] {
+  min-height: 44px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.board-unhide[aria-pressed="false"]:enabled {
+  background: var(--glass-choice);
+  color: #fff;
+  text-shadow: var(--glass-ink);
 }
 .board-unhide[aria-pressed="true"] {
   box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);

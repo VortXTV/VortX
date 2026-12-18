@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
@@ -30,7 +32,9 @@ import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
 /** The phone/tablet chip for the For You pickers: the app's one secondary control. */
-val phoneForYouChip: ForYouChip = { label, selected, onClick, icon -> Chip(label = label, selected = selected, onClick = onClick, leadingIcon = icon) }
+val phoneForYouChip: ForYouChip = { label, selected, onClick, icon ->
+    Chip(label = label, selected = selected, onClick = onClick, leadingIcon = icon, dialog = true)
+}
 
 /** "For you" heading with Tune, above the interest rows on phone and tablet Home. */
 @Composable
@@ -69,7 +73,10 @@ fun ForYouInvitePhone(onTune: () -> Unit) {
 @Composable
 fun ForYouPickerDialog(opening: ForYouEditSession, firstRun: Boolean, chip: ForYouChip, edge: Dp, onDismiss: () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Box(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas).statusBarsPadding()) {
+        Box(
+            modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)
+                .statusBarsPadding().navigationBarsPadding().imePadding(),
+        ) {
             ForYouInterestsPicker(opening, firstRun, chip, edge, onDismiss)
         }
     }

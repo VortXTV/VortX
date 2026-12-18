@@ -12,6 +12,20 @@ class GlassControlWiringTest {
         return listOf(File(relative), File("app/$relative"), File("android/app/$relative")).first(File::isFile).readText()
     }
 
+    @Test fun interestsUseDialogControlsAndKeepActionsOutsideTheScroll() {
+        for (file in listOf("ui/foryou/ForYouHomeRows", "ui/tv/TvForYou")) {
+            val chip = source(file).substringAfter(": ForYouChip = ").substringBefore("\n}")
+            assertTrue("$file uses dialog controls", "dialog = true" in chip)
+        }
+        val picker = source("ui/foryou/ForYouPickers").substringAfter("fun ForYouInterestsPicker(").substringBefore("fun ForYouPeoplePicker(")
+        assertTrue("The content scrolls within a bounded column", ".weight(1f" in picker && ".verticalScroll(" in picker)
+        assertTrue("A save failure stays above the actions when scrolled", "\n        }\n        error?.let" in picker)
+        assertTrue("Long translations can wrap", "FlowRow(" in picker.substringAfter("error?.let"))
+        val dialog = source("ui/foryou/ForYouHomeRows").substringAfter("fun ForYouPickerDialog(")
+        assertTrue("System navigation and keyboard must not cover actions",
+            "navigationBarsPadding()" in dialog && "imePadding()" in dialog)
+    }
+
     @Test fun navigationAndSelectedActionsUseProfileGlass() {
         val shell = source("ui/VortXApp")
         assertTrue(shell.contains("vortxGlassStrip(VortXGlass.navigationFillAlpha)"))

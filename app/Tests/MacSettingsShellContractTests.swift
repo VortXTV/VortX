@@ -119,6 +119,17 @@ require(settings.contains("private var macSettingsCategoryRail: some View"), "Se
 require(settings.contains("@State private var macSettingsCategory: MacSettingsCategory = .profile"),
         "Settings keeps explicit category selection")
 require(settings.contains("ForEach(MacSettingsCategory.allCases)"), "all desktop categories are navigable")
+require(settings.contains("macSettingsCategory == category ? Theme.Palette.onAccent : Theme.Palette.textSecondary") &&
+        settings.contains("macSettingsCategory == category ? VortXGlass.selectedFace(Theme.Palette.accent) : .clear"),
+        "selected Settings labels and icons use contrasting ink on the selected profile colour")
+let interests = source("app/SourcesShared/ForYouInterestsView.swift", root: root) ?? ""
+require(interests.contains(".vortxDialogSurface()") &&
+        interests.contains(".safeAreaInset(edge: .bottom, spacing: 0)") &&
+        interests.contains("Divider()\n                if let errorMessage") &&
+        interests.contains("ViewThatFits(in: .horizontal)") &&
+        interests.contains("VStack(spacing: Theme.Space.xs) { actionButtons }") &&
+        !interests.contains("#if !os(macOS)\n                actionButtons"),
+        "the shared interests footer stays visible and can stack long actions")
 require(settings.contains("private func settingsSection(_ section: SettingsSearchSection) -> AnyView") &&
         settings.components(separatedBy: "settingsSection(section)").count == 3 &&
         settings.contains("ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \\.self)") &&
