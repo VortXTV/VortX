@@ -1,6 +1,7 @@
 """Publish a verified VortX release, once per destination, using channel-only webhooks."""
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPSConnection
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+import ssl
 import json
 import os
 from pathlib import Path
@@ -26,22 +27,26 @@ def require(ok, reason):
         raise SystemExit(reason)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        return None
+
+
 def request(host, path, message=None):
     # No redirects, no retries after a possible send, no untrusted response or URL in logs.
-    conn = HTTPSConnection(host, timeout=15)
+    require(host in {"discord.com", "api.github.com", "vortx.tv"} and path.startswith("/"), "Invalid destination.")
+    client = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
     try:
         headers = {"User-Agent": "VortX-Release-Notices", "Content-Type": "application/json"}
         if host == "api.github.com":
             headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
         body = None if message is None else json.dumps(message).encode()
-        conn.request("GET" if body is None else "POST", path, body, headers)
-        response = conn.getresponse()
-        require(response.status == 200, f"{host} returned HTTP {response.status}. Check delivery before retrying.")
-        return json.loads(response.read(4_000_000))
+        req = Request("https://" + host + path, data=body, headers=headers)
+        with client.open(req, timeout=15) as response:
+            require(response.status == 200, "Unexpected HTTP status. Check delivery before retrying.")
+            return json.loads(response.read(4_000_000))
     except Exception:
         raise SystemExit("Could not verify the response. Check delivery before retrying.") from None
-    finally:
-        conn.close()
 
 
 def github(path):

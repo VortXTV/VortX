@@ -108,6 +108,22 @@ class ReleaseNoticeTests(unittest.TestCase):
                 self.assertRaises(SystemExit, notice.send, key, TAG, 307)
                 self.assertEqual(req.call_count, 2)
 
+    def test_redirects_and_unapproved_hosts_are_refused(self):
+        handler = notice.NoRedirect()
+        for code in (301, 302, 303, 307, 308):
+            self.assertIsNone(handler.redirect_request(None, None, code, "", {}, "https://example.org/"))
+        with patch.object(notice, "build_opener") as client:
+            self.assertRaises(SystemExit, notice.request, "example.org", "/")
+            client.assert_not_called()
+            client.return_value.open.side_effect = ValueError("private path")
+            with self.assertRaises(SystemExit) as error:
+                notice.request("discord.com", "/private", {"content": ""})
+            self.assertNotIn("private", str(error.exception))
+            self.assertEqual(client.return_value.open.call_count, 1)
+            args = client.call_args.args
+            self.assertTrue(any(isinstance(a, notice.NoRedirect) for a in args))
+            self.assertTrue(any(isinstance(a, notice.HTTPSHandler) for a in args))
+
     def test_previous_attempts_include_ambiguous_sends_and_skip_other_releases(self):
         history = {"total_count": 2, "workflow_runs": [{"id": 412}, {"id": 411, "conclusion": "failure"}]}
         jobs = {"total_count": 2, "jobs": [
