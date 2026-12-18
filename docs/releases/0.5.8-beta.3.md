@@ -52,7 +52,6 @@ Here’s what changed since Build 306. Start with [the new features](#new) or ju
 
 ## Fixed
 
-- **Apple TV playback** could crash as soon as you pressed Play. Playback now starts on the TV that hit this crash.
 - **Play Next at the end of the countdown** could discard a prepared episode and start a second search. A tap and autoplay now share one switch when the episode and source match.
 - **Next** could stall after a slow add-on reply. A partial refresh could also make it forget which release you were watching.
 - **Skip Intro** could be visible and ignore a press. It now uses the current episode’s timing, including when a recap changes where the intro ends.

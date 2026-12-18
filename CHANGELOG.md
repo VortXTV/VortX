@@ -10,7 +10,7 @@ What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or rep
 
 - **New** — Eligible episodes can preload with six minutes left. Watch Party adds phone chat recovery and TV track selection from an approved phone.
 - **Changed** — Play Next and the countdown share a prepared video. Player controls have more room and stronger contrast.
-- **Fixed** — Starting playback could crash on Apple TV. A visible Skip Intro button could miss a press.
+- **Fixed** — A visible Skip Intro button could miss a press. Choosing Play Next as the countdown ended could discard the prepared video.
 
 ## 0.5.8 Beta 2 (Build 306)
 
