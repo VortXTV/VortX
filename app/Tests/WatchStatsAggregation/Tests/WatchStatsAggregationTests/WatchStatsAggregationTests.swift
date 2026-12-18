@@ -306,3 +306,57 @@ func swift6ConcurrentDateAcceptanceMatchesLegacy() async {
     }
     #expect(failures.isEmpty)
 }
+
+@Test("A series contributes its actual episode runtimes and one ranked row, even with 227 episodes")
+func manyEpisodesAreOneTitle() {
+    let episodes = (1...227).map { episode in
+        rec("serial", "series", seconds: episode == 1 ? 1800 : 1200, plays: 1)
+    }
+    let records = episodes + [rec("other", "series", seconds: 600, plays: 1), rec("film", "movie", seconds: 5400, plays: 1)]
+    let stats = WatchStats.compute(records: records, genresByID: ["serial": ["Comedy", "Drama"]],
+                                   scopeLabel: "All time", topTitles: 8, topGenres: 6)
+    #expect(stats.seriesCount == 2)
+    #expect(stats.titlesCount == 3)
+    #expect(stats.episodesCount == 228)
+    #expect(stats.totalWatchSeconds == 279_000)
+    #expect(stats.longestBinge?.episodes == 227)
+    #expect(stats.longestBinge?.seconds == 273_000)
+    #expect(stats.genreCoverage == 1)
+    #expect(stats.topGenres.map(\.seconds) == [136_500, 136_500])
+    #expect(stats.topTitles.map(\.id) == ["serial", "film", "other"])
+    #expect(stats.topTitles.first?.plays == 227)
+}
+
+@Test("Native marks count once per episode, before yearly grouping, without multiplying a series total")
+func scopedHistoryUnits() {
+    func unit(_ video: String?, _ seconds: UInt64, _ year: Int, type: String = "series",
+              id: String = "shared", plays: UInt64 = 1) -> WatchStats.HistoryUnit {
+        let date = WatchStats.calendar.date(from: DateComponents(year: year, month: 2, day: 1))!
+        return .init(id: id, type: type, videoID: video, name: id, poster: nil,
+                     durationMs: seconds * 1000, offsetMs: 0, timesWatched: plays,
+                     updatedAt: UInt64(date.timeIntervalSince1970))
+    }
+    let units = [unit("e1", 1200, 2025), unit("e2", 900, 2026), unit("e2", 900, 2026),
+                 unit("e2", 800, 2024), unit("e3", 1800, 2026, plays: 7),
+                 unit(nil, 3600, 2026, type: "movie", plays: 2),
+                 unit(nil, 450, 2025, type: "channel"), unit("x", 900, 2025, id: "vortx:profile")]
+    let rows = WatchStats.historyRecords(units)
+    #expect(rows.count == 4)
+    func summary(_ rows: [WatchRecord]) -> WatchStats {
+        WatchStats.compute(records: rows, genresByID: [:], scopeLabel: "test", topTitles: 8, topGenres: 6)
+    }
+    let all = summary(rows)
+    #expect(all.episodesCount == 3)
+    #expect(all.seriesCount == 1)
+    #expect(all.moviesCount == 1)
+    #expect(all.totalWatchSeconds == 11_100)
+    #expect(all.topTitles.map(\.rowID) == ["movie:shared", "series:shared"])
+    #expect(all.longestBinge?.seconds == 3900)
+    let thisYear = summary(rows.filter { $0.lastWatched.map { WatchStats.calendar.component(.year, from: $0) } == 2026 })
+    #expect(thisYear.episodesCount == 2)
+    #expect(thisYear.totalWatchSeconds == 9900)
+    #expect(summary(WatchStats.historyRecords(units.reversed())).totalWatchSeconds == all.totalWatchSeconds)
+    let titleMark = summary(WatchStats.historyRecords([unit(nil, 1500, 2026)]))
+    #expect(titleMark.episodesCount == 0)
+    #expect(titleMark.totalWatchSeconds == 0)
+}

@@ -84,7 +84,7 @@ struct WatchStatsView: View {
                     .font(Theme.Typography.sectionTitle)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
-            Text("watched across \(stats.titlesCount) \(stats.titlesCount == 1 ? "title" : "titles")")
+            Text("estimated across \(stats.titlesCount) \(stats.titlesCount == 1 ? "title" : "titles")")
                 .font(Theme.Typography.body)
                 .foregroundStyle(Theme.Palette.textSecondary)
         }
@@ -186,7 +186,7 @@ struct WatchStatsView: View {
     private func mostWatchedCard(_ stats: WatchStats) -> some View {
         card(title: "Most Watched", icon: "chart.bar.fill") {
             VStack(spacing: 0) {
-                ForEach(Array(stats.topTitles.enumerated()), id: \.element.id) { index, title in
+                ForEach(Array(stats.topTitles.enumerated()), id: \.element.rowID) { index, title in
                     if index > 0 { Divider().overlay(Theme.Palette.hairline) }
                     mostWatchedRow(rank: index + 1, title: title)
                 }
