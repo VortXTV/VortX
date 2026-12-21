@@ -124,6 +124,7 @@ import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.downloads.downloadedEpisode
+import com.vortx.android.downloads.captureDownloadedSelection
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
@@ -412,8 +413,6 @@ fun DetailScreen(
     // title Cinemeta has no description for) through VortX's keyless signed edge, keyed off the meta's imdb
     // id. Fail-soft -- an empty result leaves the plain-name cast fallback + no fallback synopsis. Held here
     // (not in DetailViewModel) so the media-servers wave's ViewModel is untouched, as on iOS/tvOS.
-    var castMembers by remember { mutableStateOf<List<CastMember>>(emptyList()) }
-    var fallbackOverview by remember { mutableStateOf<String?>(null) }
     val loadedMeta = metaState as? UiState.Success
     val trailerYouTubeId = loadedMeta?.data?.trailerYouTubeId
     var trailerLanguageChips by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
@@ -434,6 +433,8 @@ fun DetailScreen(
     }
     val castImdbId = loadedMeta?.data?.id
     val castType = loadedMeta?.data?.type
+    var castMembers by remember(castImdbId, castType) { mutableStateOf<List<CastMember>>(emptyList()) }
+    var fallbackOverview by remember(castImdbId, castType) { mutableStateOf<String?>(null) }
     // Title language chips ("Also available in"): the languages this title's sources, the files played on this
     // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
     val titleLanguageChips = rememberTitleLanguageChips(
@@ -594,7 +595,8 @@ fun DetailScreen(
     }
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
-        if (onReady != null && beginDetailInteraction()) {
+        val selection = captureDownloadedSelection()
+        if (onReady != null && selection != null && beginDetailInteraction()) {
             partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
@@ -602,7 +604,7 @@ fun DetailScreen(
                 it.id == record.videoId && it.season == record.season && it.episode == record.episode
             }?.title
             downloadLaunch = scope.launch {
-                val local = openDownloadedPlayback(context, record, episodeTitle)
+                val local = openDownloadedPlayback(context, record, selection, episodeTitle)
                 if (local != null && viewModel.isRouteAdmissionCurrent()) onReady(local, preference)
             }
         }
@@ -780,7 +782,7 @@ fun DetailScreen(
                         watchlisted = watchlisted,
                         onToggleWatchlist = viewModel::toggleWatchlist,
                         onToggleWatched = { viewModel.setWatched(!(m.data.libraryItem?.isWatched ?: false)) },
-                        hasTrailer = m.data.trailerYouTubeId != null,
+                        hasTrailer = m.data.hasManualTrailer,
                         onTrailer = { beginUnqueuedPlayback { viewModel.playTrailer() } },
                         trailerLanguageChips = trailerLanguageChips,
                         onTrailerLanguage = { language ->
@@ -1600,8 +1602,7 @@ private fun ActionsCluster(
                     onClick = onPlayFromStart,
                 )
             }
-            // Trailer: free 1080p from the user's own IP via the client resolver (worker fallback on a miss).
-            // Shown only when the meta carries a YouTube trailer id. Plays through the shared player pipeline.
+            // Manual YouTube and direct trailers share the same player handoff.
             if (hasTrailer && !trailerBesidePlay) {
                 Chip(
                     label = "Trailer",
@@ -1773,17 +1774,7 @@ private fun CreditsSection(
             )
         }
         if (expanded) {
-            // DET-9 cast rail: TMDB credits (tappable headshots) when they resolved, else the meta's plain
-            // cast names mapped to NON-tappable [CastMember]s (synthetic NEGATIVE ids -> not tappable, no
-            // headshot -> initials-disc tiles) through the SAME [CastRail], so the section keeps its rail
-            // shape instead of collapsing to a flat credit line (Apple's `railCastMembers` fallback).
-            val railMembers = if (castMembers.isNotEmpty()) {
-                castMembers
-            } else {
-                m.cast.mapIndexed { index, name ->
-                    CastMember(id = -(index + 1), name = name, character = null, profileUrl = null)
-                }
-            }
+            val railMembers = m.displayCast(castMembers)
             if (railMembers.isNotEmpty()) {
                 CastRail(members = railMembers, onPersonTap = onPersonTap)
             }

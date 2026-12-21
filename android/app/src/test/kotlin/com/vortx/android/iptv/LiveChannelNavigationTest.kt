@@ -153,8 +153,41 @@ class LiveChannelNavigationTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aNewViewerCannotNumberThePreviousBoardEvenWhenTheRowsAreIdentical() = runTest {
+        val first = ContinueWatchingOwner("viewer", "slot", "person", true, 1)
+        var current = first
+        val update = HomeUpdate(listOf(row(a, b)), profileId = first.profileId, owner = first)
+        val updates = MutableStateFlow(update)
+        val repo = object : CatalogRepository by PreviewCatalogRepository(0) {
+            override fun homeUpdates() = updates
+            override fun continueWatchingOwner() = current
+        }
+        val vm = LiveViewModel(repo, backgroundScope)
+        runCurrent()
+        val original = vm.state.value
+        val publisher = vm.boardOwner.value
+        assertTrue(vm.isCurrentBoard(original, publisher, "viewer"))
+        assertFalse("preferences switched ahead of the repository", vm.isCurrentBoard(original, publisher, "other"))
+        current = first.copy(principal = "replacement", revision = 2)
+        assertFalse("the owner profile ID can be reused", vm.isCurrentBoard(original, publisher, "viewer"))
+        current = current.copy(profileId = "other")
+        assertFalse(vm.isCurrentBoard(original, publisher, "other"))
+        updates.value = update.copy(generation = 2, owner = current, profileId = current.profileId)
+        runCurrent()
+        val replacement = vm.boardOwner.value
+        assertFalse("an old callback stays retired", vm.isCurrentBoard(original, publisher, "viewer"))
+        assertTrue("equal channel lists must still hand over to the new owner",
+            vm.isCurrentBoard(vm.state.value, replacement, "other"))
+        val prior = vm.state.value
+        updates.value = updates.value.copy(rows = listOf(row(c)), sequence = 1)
+        runCurrent()
+        assertFalse("an old lineup cannot number a replacement", vm.isCurrentBoard(prior, replacement, "other"))
+        assertTrue(vm.isCurrentBoard(vm.state.value, replacement, "other"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun recentsRequireCurrentOutputForTheExactStationAndViewer() = runTest {
-        val owner = ContinueWatchingOwner("viewer", "slot", "person", true, 1)
+        val owner = ContinueWatchingOwner("viewer", "slot", "account.alpha", true, 1)
         val update = HomeUpdate(listOf(row(b)), profileId = owner.profileId, owner = owner)
         val updates = MutableStateFlow(update)
         var viewer = owner
@@ -174,7 +207,7 @@ class LiveChannelNavigationTest {
             }
             override fun clear() = fields.clear()
         }
-        fun memory() = LiveTVPreferences(storage, owner.profileId, 100, owner = { "account" })
+        fun memory() = LiveTVPreferences(storage, owner.profileId, 100, owner = { "alpha" })
         val prefs = memory()
         val vm = LiveViewModel(repo, backgroundScope)
         runCurrent()
@@ -183,6 +216,12 @@ class LiveChannelNavigationTest {
         ) { mounted }
         val output = PlayerState(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
         val first = route()
+        val wrong = LiveTVPreferences(storage, owner.profileId, 100, owner = { "beta" })
+        val mismatched = LivePlayerChannels(requireNotNull(vm.channelVisit(b, 4)), emptyList(), wrong, wrong.state.value) { true }
+        mismatched.confirmPlayback(playing, output)
+        assertTrue("native station output cannot be assigned to a different account", wrong.state.value.recents.isEmpty())
+        // Reopen with the original account before continuing the playback checks.
+        memory()
         for (state in listOf(
             PlayerState(positionMs = 5000), output.copy(startupEvidence = PlaybackStartupEvidence.AWAITING),
             output.copy(isBuffering = true), output.copy(hasError = true), output.copy(hasEnded = true)
@@ -257,6 +296,9 @@ class LiveChannelNavigationTest {
             assertTrue(shell, "vm.channelVisit(item, detailGeneration, stationKey)" in code &&
                 "liveVisit = selected.forRoute(detailGeneration)" in code &&
                 code.split("liveVisit?.selectionFor(detailGeneration,").size == 3)
+        }
+        for (screen in listOf("ui/screens/LiveScreen", "ui/tv/TvLiveScreen")) {
+            assertTrue(screen, "viewModel.isCurrentBoard(s, publisher, openedFor.profileId)" in source(screen))
         }
         val detail = source("ui/viewmodel/DetailViewModel")
         assertTrue("liveMeta(type, metaId, station)" in detail && "liveStationStreams(type, metaId, liveStation)" in detail)

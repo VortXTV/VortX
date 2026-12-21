@@ -1,5 +1,6 @@
 package com.vortx.android.player.subtitles
 
+import com.vortx.android.player.SubtitleTimingVerdict
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +25,7 @@ class SubtitleReferenceQueryTest {
 
     private fun reply(cues: JSONArray = JSONArray().put(cue())): JSONObject = JSONObject().put("kind", "subtitle_reference")
         .put("result", JSONObject().put("version", 1).put("status", "aligned").put("originalJob", job)
+            .put("coveragePolicy", "verified_windows_v1").put("correctedCueCount", cues.length())
             .put("correction", JSONObject().put("offsetMs", 250).put("driftPpm", 200).put("confidence", 800).put("matched", 8).put("total", 10))
             .put("medianResidualMs", 150).put("workUsed", 40_000_000).put("cues", cues))
 
@@ -54,6 +56,7 @@ class SubtitleReferenceQueryTest {
             assertTrue(outer.get("payload") is String)
             val body = JSONObject(outer.getString("payload"))
             assertEquals(1, body.getInt("version"))
+            assertEquals("verified_windows_v1", body.getString("coveragePolicy"))
             assertEquals(job, body.getString("originalJob"))
             assertEquals("srt", body.getJSONObject("external").getString("kind"))
             assertEquals(String(complete, Charsets.UTF_8), body.getJSONObject("external").getString("text"))
@@ -81,6 +84,44 @@ class SubtitleReferenceQueryTest {
         assertEquals(SubtitleReferenceFacts(40, "jpn", false), (outcome as ReferenceOutcome.Aligned).facts)
         assertEquals(250L, outcome.aligned.offsetMs)
         assertEquals(SubtitleReferenceFacts(8, null, null), (align() as ReferenceOutcome.Aligned).facts)
+    }
+
+    @Test fun aLegacyOrDifferentProjectionCannotReplaceTheOriginalFile() {
+        assertEquals(engineUnavailable, align(reply().also { result(it).remove("coveragePolicy") }))
+        assertEquals(engineUnavailable, align(reply().also { result(it).put("coveragePolicy", "whole_file") }))
+        assertEquals(engineUnavailable, align(reply().also { result(it).remove("correctedCueCount") }))
+        for (count in listOf(0, -1, 2, 1.5, "1")) {
+            assertEquals(engineUnavailable, align(reply().also { result(it).put("correctedCueCount", count) }))
+        }
+    }
+
+    @Test fun theUntouchedTailCannotDiluteAnOpeningShiftOrCreateDrift() {
+        val starts = List(24) { 10_000L + it * 4_000L } + List(30) { 3_600_000L + it * 4_000L }
+        val sent = starts.map { TimedCue(it, it + 1_200, "Cue") }
+        val srt = checkNotNull(SubtitleTimingMath.srt(sent))
+        for (shift in listOf(8_000L, -8_000L, 5_000L, 25L, 0L)) {
+            val rows = JSONArray()
+            starts.forEachIndexed { index, start ->
+                val moved = start + if (index < 24) shift else 0L
+                rows.put(cue(moved, moved + 1_200, "Cue"))
+            }
+            // Leave the engine's offset and drift unrelated to the measured shift.
+            val raw = reply(rows).also { result(it).put("correctedCueCount", 24) }.toString()
+            val outcome = SubtitleReferenceQuery.align(srt, timings(24), job) { raw }
+            val verdict = SubtitleTimingVerdict.of(outcome, sent) as SubtitleTimingVerdict.Corrected
+            assertEquals(shift, verdict.summary.shiftMs)
+            assertEquals(0, verdict.summary.ratePpm)
+            assertFalse(verdict.summary.foldable)
+            val machine = SubtitleTimingMachine(context = SubtitleTimingContext(true, true, true, true))
+            machine.apply(SubtitleTimingEvent.Mount("addon:A", SubtitleKind.ADDON, eligible = true, record = null))
+            val effects = machine.apply(SubtitleTimingEvent.Verdict(checkNotNull(machine.liveAttempt), verdict.result))
+            if (kotlin.math.abs(shift) > 5_000) {
+                assertEquals(SubtitleTimingState.Original(SubtitleTimingOriginalReason.NO_REFERENCE), machine.state)
+                assertEquals(listOf(SubtitleTimingEffect.Reselect("addon:A", SubtitleMountBase.Original)), effects)
+            } else {
+                assertEquals(SubtitleTimingState.Corrected(SubtitleTimingSource.REFERENCE, shift, false), machine.state)
+            }
+        }
     }
 
     @Test fun anEngineThatNeverAnsweredIsUnavailableNeverARejection() {

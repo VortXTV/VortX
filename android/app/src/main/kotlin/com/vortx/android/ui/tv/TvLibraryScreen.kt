@@ -263,7 +263,17 @@ private fun TvLibraryContent(
                 }
             }
             if (heroItem != null) item(key = "library-hero", span = { GridItemSpan(maxLineSpan) }) {
-                TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight))
+                val visible by remember(gridState) {
+                    androidx.compose.runtime.derivedStateOf {
+                        val layout = gridState.layoutInfo
+                        val hero = layout.visibleItemsInfo.firstOrNull { it.key == "library-hero" }
+                        !gridState.isScrollInProgress && hero != null && com.vortx.android.ui.home.PhoneHeroPolicy.trailerVisible(
+                            hero.offset.y, hero.size.height, layout.viewportStartOffset, layout.viewportEndOffset,
+                        )
+                    }
+                }
+                TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
+                    trailerVisible = active && visible)
             }
             item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) {
                 TvLibraryControls(

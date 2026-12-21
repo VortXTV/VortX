@@ -259,6 +259,7 @@ internal class TvAmbientBlocks {
 
 internal val LocalTvAmbientBlocks = staticCompositionLocalOf<TvAmbientBlocks?> { null }
 internal val LocalTvAmbientShowing = compositionLocalOf { false }
+internal val LocalTvHeroCovered = compositionLocalOf { false }
 
 /** Holds the ambient screen back for as long as the calling screen is shown. */
 @Composable
@@ -413,7 +414,11 @@ internal fun TvAmbientHost(
                 true
             },
     ) {
-        CompositionLocalProvider(LocalTvAmbientBlocks provides blocks, LocalTvAmbientShowing provides showing) {
+        CompositionLocalProvider(
+            LocalTvAmbientBlocks provides blocks,
+            LocalTvAmbientShowing provides showing,
+            LocalTvHeroCovered provides isBlocked,
+        ) {
             content()
         }
         if (showing) {

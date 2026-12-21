@@ -101,7 +101,8 @@ sealed interface SubtitleTimingVerdict {
         internal fun of(outcome: ReferenceOutcome, sent: List<TimedCue>): SubtitleTimingVerdict = when (outcome) {
             is ReferenceOutcome.Aligned -> {
                 val file = outcome.aligned
-                Corrected(SubtitleTimingMath.observedCorrection(sent, file.cues, file.confidence), file.srt, outcome.facts)
+                val summary = SubtitleTimingMath.observedCorrection(sent, file.cues, file.confidence, file.correctedCueCount)
+                Corrected(summary, file.srt, outcome.facts)
             }
             is ReferenceOutcome.Rejected -> Rejected(outcome.facts)
             ReferenceOutcome.InvalidInput -> NotEligible

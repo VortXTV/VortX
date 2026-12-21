@@ -39,7 +39,7 @@ internal class MediaServerHttp(
 
     suspend fun request(method: String, urlString: String, headers: Map<String, String>,
                         body: String? = null, libraryCurrent: (() -> Boolean)? = null,
-                        replay: Boolean = false): IntegrationsHttp.Response = withContext(Dispatchers.IO) {
+                        replay: Boolean = false, plexDiscoveryLimit: Long? = null): IntegrationsHttp.Response = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder().url(urlString).apply {
                 headers.forEach { (name, value) -> header(name, value) }
@@ -66,6 +66,10 @@ internal class MediaServerHttp(
                 // Report at headers. Cancellation can discard the return from withContext.
                 if (it.code == 401 || it.code == 403) homeRefused?.invoke(it.code)
                 if (!it.isSuccessful) return@use IntegrationsHttp.Response(it.code, "")
+                if (plexDiscoveryLimit != null &&
+                    (it.request.url != request.url || it.body.source().request(plexDiscoveryLimit + 1))) {
+                    return@use IntegrationsHttp.Response(0, "")
+                }
                 if (discovery != null) {
                     caller.ensureActive()
                     // OkHttp exposes the decoded source. Never trust Content-Length for this bound.
@@ -85,6 +89,9 @@ internal class MediaServerHttp(
                 discovery.checkOwner()
                 val existing = call.timeout().timeoutNanos().takeIf { it > 0 } ?: Long.MAX_VALUE
                 call.timeout().timeout(minOf(existing, discovery.remainingNanos()), TimeUnit.NANOSECONDS)
+                replayRead(call::cancel, ::execute)
+            } else if (plexDiscoveryLimit != null) {
+                call.timeout().timeout(4, TimeUnit.SECONDS)
                 replayRead(call::cancel, ::execute)
             } else if (replay) {
                 call.timeout().timeout(8, TimeUnit.SECONDS)

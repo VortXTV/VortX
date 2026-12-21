@@ -1,0 +1,92 @@
+package com.vortx.android.trailer
+
+import com.vortx.android.engine.nativeDirectPlayable
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import java.net.URI
+import org.json.JSONObject
+
+/** Only the selected detail may offer these files, and only on an explicit Trailer tap. */
+class DirectTrailer private constructor(
+    private val owner: PlaybackOwnerToken,
+    private val id: String,
+    private val type: MediaType,
+    @Transient private val files: List<File>,
+) {
+    private class File(val url: String, val key: String, val language: String?)
+
+    override fun toString() = "DirectTrailer"
+
+    internal fun accepts(detail: MetaDetail) = detail.id == id && detail.type == type &&
+        detail.directTrailer === this && detail.trailerYouTubeId == null && PlaybackOwnerEpoch.isCurrent(owner)
+
+    internal fun playable(detail: MetaDetail, languages: List<String>): Playable? {
+        if (!accepts(detail)) return null
+        val selected = languages.firstNotNullOfOrNull { code ->
+            files.firstOrNull { it.language == code.substringBefore('-').lowercase() }
+        } ?: files.first()
+        val title = detail.name.takeUnless { it.isBlank() || "://" in it } ?: "Trailer"
+        val source = StreamSource(id = "trailer", addon = "", title = title, url = selected.url)
+        return nativeDirectPlayable(source)?.copy(isTrailer = true)
+    }
+
+    internal companion object {
+        private val restricted = setOf("ytId", "infoHash", "fileIdx", "nzbUrl", "nzbUrls", "servers",
+            "externalUrl", "vortxProvider", "headers", "requestHeaders", "proxyHeaders",
+            "drm", "drmInfo", "license", "licenseUrl")
+        private val label = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+        private val nonPublic = setOf("local", "localdomain", "lan", "localhost", "internal", "home", "arpa", "onion", "corp")
+        private val formats = setOf("mp4", "m4v", "mov", "webm")
+
+        // The same narrow progressive-file syntax as Apple's manual Trailer action.
+        private fun fileKey(raw: String): String? {
+            if (raw.length > 2048 || !raw.startsWith("https://") || raw.any { it.code !in 33..126 } ||
+                '@' in raw || '\\' in raw || '%' in raw.replace("%20", "") ||
+                raw.contains(".m3u8", true) || raw.contains(".mpd", true)) return null
+            val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+            val host = uri.host?.lowercase() ?: return null
+            if (host.length > 253 || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+                uri.rawAuthority.lowercase() !in listOf(host, "$host:443") ||
+                uri.path.substringAfterLast('.', "").lowercase() !in formats ||
+                uri.path.split('/').any { it == "." || it == ".." }) return null
+            val labels = host.split('.')
+            val suffix = labels.last()
+            if (labels.size < 2 || labels.any { !label.matches(it) } || suffix.length < 2 ||
+                suffix.any { it !in 'a'..'z' } || suffix in nonPublic) return null
+            return host + uri.path
+        }
+
+        fun from(meta: JSONObject, type: MediaType, archives: Set<String>): DirectTrailer? {
+            val owner = PlaybackOwnerEpoch.capture() ?: return null
+            val id = (meta.opt("id") as? String)?.takeIf { it.isNotBlank() } ?: return null
+            if (meta.opt("type") != type.id || (type != MediaType.MOVIE && type != MediaType.SERIES)) return null
+            val blocked = mutableSetOf<String>()
+            val candidates = mutableListOf<File>()
+            for (field in listOf("trailerStreams", "links")) {
+                val rows = meta.optJSONArray(field) ?: continue
+                for (i in 0 until rows.length()) {
+                    val row = rows.optJSONObject(i) ?: continue
+                    if (field == "links" && !"Trailer".equals(row.opt("category") as? String, true)) continue
+                    val url = row.opt("url") as? String ?: continue
+                    val key = fileKey(url) ?: continue
+                    val hints = row.optJSONObject("behaviorHints")
+                    // A second copy cannot strip a provider requirement from the same file.
+                    if (row.has("behaviorHints") && hints == null || archives.any(row::has) ||
+                        restricted.any { row.has(it) || hints?.has(it) == true }) {
+                        blocked.add(key)
+                        continue
+                    }
+                    val language = (row.opt("language") as? String ?: row.opt("lang") as? String)
+                        ?.substringBefore('-')?.substringBefore('_')?.lowercase()
+                    candidates.add(File(url, key, language))
+                }
+            }
+            val files = candidates.filterNot { it.key in blocked }
+            return if (files.isEmpty()) null else DirectTrailer(owner, id, type, files)
+        }
+    }
+}

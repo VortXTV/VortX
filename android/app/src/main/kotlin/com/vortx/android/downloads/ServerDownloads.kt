@@ -115,7 +115,14 @@ internal object ServerDownloads {
             digestPattern.matches(row.serverOriginal.owner) && digestPattern.matches(row.serverOriginal.edition)) {
             return row.copy(representationETag = row.representationETag?.takeIf(digestPattern::matches), poster = null)
         }
-        if (!declared && row.serverOriginal == null && !reserved(row.remoteURL, row.headers)) return row
+        // Classify protected originals before dropping request evidence. A plain completed row
+        // needs a nonblank marker for the canonical index, never a usable transport or validator.
+        if (!declared && row.serverOriginal == null && !reserved(row.remoteURL, row.headers)) {
+            if (row.state != DownloadState.COMPLETED) return row
+            val marker = if (row.remoteURL == PeerDownload.MARKER) PeerDownload.MARKER else "vortx-local:completed"
+            if (row.remoteURL == marker && row.headers == null && row.representationETag == null) return row
+            return row.copy(remoteURL = marker, headers = null, representationETag = null)
+        }
         return row.copy(remoteURL = UNBOUND, headers = null, poster = null, sourceName = null, qualityText = null,
             serverOriginal = null, debridOwnerIdentity = null, debridOwnerGeneration = null,
             transferGeneration = null, representationETag = null, taskIdentifier = null, retryNote = null,

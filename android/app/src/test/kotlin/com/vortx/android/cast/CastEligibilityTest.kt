@@ -15,6 +15,15 @@ import org.junit.Test
 /// direct / HLS / debrid HTTP(S) stream a remote receiver can reach is castable; torrents (loopback
 /// streaming-server URLs), trailers (UA-locked googlevideo), and non-HTTP URLs never are.
 class CastEligibilityTest {
+
+    @Test fun usableFrameworkCanSearchForVideoReceiversBeforePassiveDiscoveryFindsOne() {
+        assertFalse(CastAvailability.UNAVAILABLE.offersVideoChooser)
+        assertTrue(CastAvailability.NO_DEVICES.offersVideoChooser)
+        assertTrue(CastAvailability.AVAILABLE.offersVideoChooser)
+        assertTrue(CastAvailability.CONNECTING.offersVideoChooser)
+        assertTrue(CastAvailability.CONNECTED.offersVideoChooser)
+    }
+
     @Test fun castLabelsOnlyTheSelectedSeriesAndKeepsExplicitEpisodeNumbers() {
         val media = playable("https://example.org/movie-S5E8.mp4")
         fun episode(series: Boolean, season: Int?, number: Int?) = media.copy(

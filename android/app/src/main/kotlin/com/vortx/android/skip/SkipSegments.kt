@@ -10,11 +10,19 @@ import kotlin.math.roundToLong
 /// One entry from mpv's `chapter-list` (a title and its start time, in seconds). Mirrors Apple `MPVChapter`.
 data class MpvChapter(val title: String, val start: Double)
 
+/** A profile can keep an intro or recap manual without changing the shared delay. */
+internal data class AutoSkipKinds(val intro: Boolean = true, val recap: Boolean = true)
+
 /// A skippable span the player offers to jump past. Mirrors Apple `SkipSegment`.
 data class SkipSegment(val kind: Kind, val start: Double, val end: Double, val serverPrompt: Boolean = false,
                        val manualOnly: Boolean = false) {
     // Checking the selected server for cues never consents to an automatic seek.
-    internal fun automaticDelaySeconds(configured: Int): Double = if (serverPrompt || manualOnly) 0.0 else configured.toDouble()
+    internal fun automaticDelaySeconds(configured: Int, kinds: AutoSkipKinds = AutoSkipKinds()): Double = when {
+        serverPrompt || manualOnly -> 0.0
+        kind == Kind.INTRO && !kinds.intro -> 0.0
+        kind == Kind.RECAP && !kinds.recap -> 0.0
+        else -> configured.toDouble()
+    }
 
     enum class Kind(val raw: String) {
         INTRO("intro"), RECAP("recap"), CREDITS("credits"), PREVIEW("preview");

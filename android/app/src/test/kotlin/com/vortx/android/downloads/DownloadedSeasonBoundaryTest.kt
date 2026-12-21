@@ -219,7 +219,7 @@ class DownloadedSeasonBoundaryTest {
         val afterRemoval = inserted.filterNot { it.id == later.id }
         val reopened = DownloadStore.decodeIndexRecords(JSONArray(afterRemoval.map(DownloadStore::recordToJson)).toString())
         assertNull(reopened.single { it.id == origin.id }.seasonBoundary)
-        assertEquals(next, reopened.single { it.id == next.id })
+        assertEquals(next.copy(remoteURL = "vortx-local:completed"), reopened.single { it.id == next.id })
     }
 
     @Test fun sameTitleRouteABAAndPhysicalRecordABARevokeOldWrites() {

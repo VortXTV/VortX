@@ -46,7 +46,96 @@ import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private fun AddonViewer?.canManagePlaylists(): Boolean =
+    this != null && mainOwnerDigest != null && canEdit && isCurrent()
+
+// Local records span accounts. Show only links this Main can independently match for removal.
+internal suspend fun AddonViewer?.readMainPlaylists(read: () -> List<IPTVPlaylist>): List<IPTVPlaylist> {
+    if (this == null || !canManagePlaylists()) return emptyList()
+    val installed = try {
+        repo.installedAddons().getOrThrow()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        return emptyList()
+    }
+    if (!canManagePlaylists() || installed.isEmpty()) return emptyList()
+    val byLink = installed.groupBy { it.transportUrl }
+    return read().filter { playlist ->
+        IPTVConverterClient.matchesRegistration(playlist.id, playlist.transportUrl) &&
+            byLink[playlist.transportUrl]?.singleOrNull()?.isProtected == false
+    }.takeIf { canManagePlaylists() }.orEmpty()
+}
+
+// Capture only the selected source at the tap. Registration and storage must agree even after a suspension.
+internal class IPTVSubmission(
+    private val kind: IPTVKind,
+    name: String,
+    m3uUrl: String,
+    xtreamHost: String,
+    xtreamUser: String,
+    xtreamPass: String,
+    xmltvUrl: String,
+) {
+    private val label = name.trim().ifEmpty { null }
+    private val credentials: IPTVCredentials
+
+    init {
+        val guide = xmltvUrl.trim().ifEmpty { null }
+        credentials = when (kind) {
+            IPTVKind.M3U -> IPTVCredentials(m3uUrl = m3uUrl.trim(), xmltvUrl = guide)
+            IPTVKind.XTREAM -> IPTVCredentials(
+                xtreamHost = xtreamHost.trim(), xtreamUser = xtreamUser.trim(), xtreamPass = xtreamPass, xmltvUrl = guide,
+            )
+        }
+    }
+
+    suspend fun add(
+        coordinator: IPTVAddCoordinator,
+        register: suspend (IPTVCredentials, String?) -> Result<IPTVRegistration> = ::registerPlaylist,
+    ): IPTVAddOutcome {
+        // A blocking POST can succeed after Back. Keep its reply across the IO dispatcher hop.
+        // This outer context stays on the caller's dispatcher, so complete() can synchronously
+        // journal the reply before checking cancellation. Installation stays in the caller's job.
+        val caller = currentCoroutineContext()
+        val registration = withContext(NonCancellable) {
+            caller.ensureActive()
+            if (!coordinator.canRegister()) throw CancellationException("Playlist viewer changed")
+            register(credentials, label)
+        }.getOrElse {
+            caller.ensureActive()
+            return IPTVAddOutcome.Failed(
+                (it as? IPTVConverterClient.ClientError)?.message ?: "Could not add this playlist.",
+                IPTVCleanupFailureState.NONE,
+            )
+        }
+        return coordinator.complete(
+            registration = registration,
+            playlist = IPTVPlaylist(
+                id = registration.slug,
+                name = label ?: defaultName(kind),
+                kind = kind,
+                transportUrl = registration.manifestUrl,
+                createdAtMillis = System.currentTimeMillis(),
+            ),
+            credentials = credentials,
+        )
+    }
+}
+
+private suspend fun registerPlaylist(source: IPTVCredentials, name: String?): Result<IPTVRegistration> {
+    source.m3uUrl?.let { return IPTVConverterClient.registerM3U(it, source.xmltvUrl, name) }
+    return IPTVConverterClient.registerXtream(
+        requireNotNull(source.xtreamHost), requireNotNull(source.xtreamUser), requireNotNull(source.xtreamPass),
+        source.xmltvUrl, name,
+    )
+}
 
 /// Settings > Live TV (IPTV): add an M3U playlist or an Xtream Codes login (with an optional XMLTV EPG URL),
 /// list the installed playlists, and remove them. Kotlin/Compose port of the Apple `IPTVSettingsView`.
@@ -55,8 +144,7 @@ import kotlinx.coroutines.launch
 /// installs `https://iptv.vortx.tv/c/<slug>/manifest.json` through the EXISTING add-on pipeline
 /// ([CatalogRepository.installAddon]), so the channels appear as normal add-on catalogs with NO bespoke Live
 /// playback code, exactly as on Apple (the converter output is a normal add-on). Removing uninstalls the
-/// add-on ([CatalogRepository.removeAddon]) and revokes the slug server-side. Credentials stay in the
-/// encrypted store (via [IPTVPlaylists] / [IPTVPlaylistStore]); only the non-secret metadata is kept locally.
+/// add-on ([CatalogRepository.removeAddon]) and asks the converter to revoke the link.
 ///
 /// It takes [repo] directly (like `LibraryTransferScreen`) because installing / uninstalling is an engine
 /// action; the playlist record itself is driven through the [IPTVPlaylists] singleton, the same self-contained
@@ -71,22 +159,23 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier: Modifier) {
-    val canEdit = viewer?.mainOwnerDigest != null && viewer.canEdit && viewer.isCurrent()
+    val canEdit = viewer.canManagePlaylists()
     val appContext = LocalContext.current.applicationContext
 
     val scope = rememberCoroutineScope()
-    var playlists by remember { mutableStateOf(runCatching { IPTVPlaylists.playlists() }.getOrDefault(emptyList())) }
-    var pendingCleanups by remember {
-        mutableStateOf(
-            runCatching { IPTVPlaylists.pendingCleanupState().cleanupRows() }.getOrDefault(emptyList()),
-        )
-    }
+    var playlists by remember { mutableStateOf(emptyList<IPTVPlaylist>()) }
+    var pendingCleanups by remember { mutableStateOf(emptyList<IPTVPendingCleanup>()) }
     var cleanupJournalUnavailable by remember { mutableStateOf(false) }
-    fun refresh() {
-        playlists = IPTVPlaylists.playlists()
+    var refreshRevision by remember { mutableStateOf(0) }
+    suspend fun refresh() {
+        val revision = ++refreshRevision
+        playlists = emptyList()
+        if (!viewer.canManagePlaylists()) return
         val cleanupState = IPTVPlaylists.pendingCleanupState()
         pendingCleanups = cleanupState.cleanupRows()
         cleanupJournalUnavailable = cleanupState == IPTVPendingCleanupRead.UnavailableOrCorrupt
+        val rows = viewer.readMainPlaylists(IPTVPlaylists::playlists)
+        if (revision == refreshRevision) playlists = rows
     }
 
     var kind by remember { mutableStateOf(IPTVKind.M3U) }
@@ -105,7 +194,8 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
 
     fun cleanupCoordinator() = IPTVCleanupCoordinator(IPTVPlaylists.cleanupStore(), cleanupActions())
 
-    LaunchedEffect(viewer) {
+    LaunchedEffect(viewer, canEdit) {
+        if (!viewer.canManagePlaylists()) return@LaunchedEffect
         IPTVPlaylists.init(appContext)
         // A retained route can be rebound to a different viewer. Opening it is never a retry.
         refresh()
@@ -126,63 +216,19 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
     }
 
     fun submit() {
-        if (!canEdit || viewer == null || !viewer.isCurrent()) return
+        if (isWorking || !canSubmit || !canEdit || viewer == null || !viewer.isCurrent()) return
+        val submission = IPTVSubmission(kind, name, m3uUrl, xtreamHost, xtreamUser, xtreamPass, xmltvUrl)
         errorMessage = null
         isWorking = true
-        val chosen = kind
-        val trimmedName = name.trim()
-        val trimmedEpg = xmltvUrl.trim().ifEmpty { null }
         scope.launch {
             try {
                 if (!viewer.isCurrent()) return@launch
-                val result: Result<IPTVRegistration>
-                val credentials: IPTVCredentials
-                when (chosen) {
-                    IPTVKind.M3U -> {
-                        val url = m3uUrl.trim()
-                        result = IPTVConverterClient.registerM3U(url, trimmedEpg, trimmedName.ifEmpty { null })
-                        credentials = IPTVCredentials(m3uUrl = url, xmltvUrl = trimmedEpg)
-                    }
-                    IPTVKind.XTREAM -> {
-                        val host = xtreamHost.trim()
-                        val user = xtreamUser.trim()
-                        result = IPTVConverterClient.registerXtream(
-                            host,
-                            user,
-                            xtreamPass,
-                            trimmedEpg,
-                            trimmedName.ifEmpty { null },
-                        )
-                        credentials = IPTVCredentials(
-                            xtreamHost = host,
-                            xtreamUser = user,
-                            xtreamPass = xtreamPass,
-                            xmltvUrl = trimmedEpg,
-                        )
-                    }
-                }
-                val registration = result.getOrElse {
-                    errorMessage = it.message ?: "Could not add this playlist."
-                    return@launch
-                }
-                val displayName = trimmedName.ifEmpty { defaultName(chosen) }
-                when (
-                    val outcome = IPTVAddCoordinator(
-                        store = IPTVPlaylists.cleanupStore(),
-                        installAddon = viewer.repo::installAddon,
-                        cleanupActions = cleanupActions(),
-                    ).complete(
-                        registration = registration,
-                        playlist = IPTVPlaylist(
-                            id = registration.slug,
-                            name = displayName,
-                            kind = chosen,
-                            transportUrl = registration.manifestUrl,
-                            createdAtMillis = System.currentTimeMillis(),
-                        ),
-                        credentials = credentials,
-                    )
-                ) {
+                val coordinator = IPTVAddCoordinator(
+                    store = IPTVPlaylists.cleanupStore(),
+                    installAddon = viewer.repo::installAddon,
+                    cleanupActions = cleanupActions(),
+                )
+                when (val outcome = submission.add(coordinator)) {
                     is IPTVAddOutcome.Added -> {
                         clearForm()
                         refresh()
@@ -285,15 +331,15 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            if (!canEdit) {
+            if (!canEdit || !viewer.canManagePlaylists()) {
                 Text(if (viewer == null) "Open Add-ons to check your account." else stringResource(R.string.iptv_main_profile))
-                if (viewer != null && playlists.isNotEmpty()) InstalledSection(playlists, null, false, null)
                 return@Column
             }
             Text(
-                "Add an M3U playlist or an Xtream Codes login and its channels appear in your catalogs. Your " +
-                    "details stay on this device and go only to VortX's converter over an encrypted connection. " +
-                    "An optional XMLTV URL adds the now / next guide.",
+                "VortX’s converter keeps your M3U link or Xtream login and optional XMLTV guide link to provide channels. " +
+                    "This device also saves a copy.\n\nProfiles and devices that share your add-ons can use the playlist link. " +
+                    "An encrypted account restore may include login details. Signing out does not revoke the link. " +
+                    "Remove the playlist here in Main to request revocation.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
 
@@ -356,7 +402,7 @@ private fun InstalledSection(
     playlists: List<IPTVPlaylist>,
     removingSlug: String?,
     isWorking: Boolean,
-    onRemove: ((IPTVPlaylist) -> Unit)?,
+    onRemove: (IPTVPlaylist) -> Unit,
 ) {
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -377,7 +423,7 @@ private fun InstalledSection(
                     }
                     if (removingSlug == playlist.id) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), color = colors.accent)
-                    } else if (onRemove != null) {
+                    } else {
                         IconButton(onClick = { onRemove(playlist) }, enabled = !isWorking) {
                             Icon(VortXIcons.delete, contentDescription = "Remove ${playlist.name}", tint = colors.accent)
                         }
@@ -456,20 +502,20 @@ private fun AddSection(
 
             // Type toggle: two chips, the same shape MediaServersScreen uses to pick a server kind.
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                Chip(label = "M3U URL", selected = kind == IPTVKind.M3U, onClick = { onKindChange(IPTVKind.M3U) })
-                Chip(label = "Xtream login", selected = kind == IPTVKind.XTREAM, onClick = { onKindChange(IPTVKind.XTREAM) })
+                Chip(label = "M3U URL", selected = kind == IPTVKind.M3U, enabled = !isWorking, onClick = { onKindChange(IPTVKind.M3U) })
+                Chip(label = "Xtream login", selected = kind == IPTVKind.XTREAM, enabled = !isWorking, onClick = { onKindChange(IPTVKind.XTREAM) })
             }
 
-            IPTVField("Name (optional)", name, onNameChange, placeholder = "My IPTV", isUrl = false)
+            IPTVField("Name (optional)", name, onNameChange, enabled = !isWorking, placeholder = "My IPTV", isUrl = false)
 
             if (kind == IPTVKind.M3U) {
-                IPTVField("M3U URL", m3uUrl, onM3uUrlChange, placeholder = "https://provider.example/playlist.m3u", isUrl = true)
+                IPTVField("M3U URL", m3uUrl, onM3uUrlChange, enabled = !isWorking, placeholder = "https://provider.example/playlist.m3u", isUrl = true)
             } else {
-                IPTVField("Server URL", xtreamHost, onXtreamHostChange, placeholder = "http://panel.example.com:8080", isUrl = true)
-                IPTVField("Username", xtreamUser, onXtreamUserChange, placeholder = "username", isUrl = false)
-                IPTVField("Password", xtreamPass, onXtreamPassChange, placeholder = "password", isUrl = false, secure = true)
+                IPTVField("Server URL", xtreamHost, onXtreamHostChange, enabled = !isWorking, placeholder = "http://panel.example.com:8080", isUrl = true)
+                IPTVField("Username", xtreamUser, onXtreamUserChange, enabled = !isWorking, placeholder = "username", isUrl = false)
+                IPTVField("Password", xtreamPass, onXtreamPassChange, enabled = !isWorking, placeholder = "password", isUrl = false, secure = true)
             }
-            IPTVField("XMLTV EPG URL (optional)", xmltvUrl, onXmltvUrlChange, placeholder = "https://provider.example/xmltv.php", isUrl = true)
+            IPTVField("XMLTV EPG URL (optional)", xmltvUrl, onXmltvUrlChange, enabled = !isWorking, placeholder = "https://provider.example/xmltv.php", isUrl = true)
 
             if (errorMessage != null) {
                 Text(errorMessage, style = VortXTheme.type.label.copy(color = colors.danger))
@@ -495,6 +541,7 @@ private fun IPTVField(
     label: String,
     value: String,
     onValueChange: (String) -> Unit,
+    enabled: Boolean,
     placeholder: String,
     isUrl: Boolean,
     secure: Boolean = false,
@@ -505,6 +552,7 @@ private fun IPTVField(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
+            enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             placeholder = { Text(placeholder, style = VortXTheme.type.label.copy(color = colors.textTertiary)) },

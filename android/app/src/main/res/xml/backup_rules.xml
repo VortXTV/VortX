@@ -41,6 +41,7 @@
     <!-- A LAN server is an explicit choice on this device, not transferable network authority. -->
     <exclude domain="sharedpref" path="vortx_streaming_server_device.xml" />
     <exclude domain="sharedpref" path="vortx_watch_party_device.xml" />
+    <exclude domain="sharedpref" path="vortx_preview_consent.xml" />
     <!-- This device's usenet release memory: marks found on this device's providers for the owner signed in
          here, and the engine forget this device's engine still owes. A copy elsewhere is not its own. -->
     <exclude domain="sharedpref" path="vortx_usenet_release_memory.xml" />
@@ -55,6 +56,8 @@
     <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
     <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
     <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+    <exclude domain="sharedpref" path="vortx_auto_skip_kinds.xml" />
+    <exclude domain="sharedpref" path="vortx_trailer_autoplay.xml" />
     <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
     <exclude domain="sharedpref" path="vortx_network_shares.xml" />
     <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />

@@ -32,6 +32,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+internal fun CastDevice.canSendVideo() = CastEligibility.canSendVideo(
+    audioOut = hasCapability(CastDevice.CAPABILITY_AUDIO_OUT),
+    videoOut = hasCapability(CastDevice.CAPABILITY_VIDEO_OUT),
+)
+
 /** Main-thread SDK adapter. Session ordering and all media/history proof live in the tested coordinator. */
 class CastManager(appContext: Context) {
     private val castContext: CastContext? =
@@ -53,9 +58,11 @@ class CastManager(appContext: Context) {
     private var receiverURL: String? = null
     private var positionProvider: () -> Long = { 0L }
     private var localIntentProvider: () -> Any? = { null }
+    private var localSeekProvider: () -> CastSeekStamp? = { null }
     private var autoplayProvider: () -> Boolean = { false }
     private var selectionIsCurrent: () -> Boolean = { false }
     private var transferReady: () -> Boolean = { false }
+    private var observedVideo: () -> Boolean = { false }
     private var observed: CastSessionCoordinator.Binding? = null
     private var callback: RemoteMediaClient.Callback? = null
     private var attached = false
@@ -73,9 +80,13 @@ class CastManager(appContext: Context) {
         if (!attached || preservingExit || selectionOwner != owner || !selectionIsCurrent()) return
         val message = when (failure) {
             CastFailure.CONNECTION -> R.string.cast_connection_failed
+            CastFailure.PERMISSION -> R.string.cast_permission_denied
+            CastFailure.LOCAL_SEEK -> R.string.cast_wait_for_seek
+            CastFailure.PAUSED_START -> R.string.cast_paused_start_failed
             CastFailure.MEDIA -> R.string.cast_media_failed
             CastFailure.AUDIO_ONLY -> R.string.cast_audio_only_receiver
             CastFailure.TIMEOUT -> R.string.cast_receiver_timeout
+            CastFailure.SOURCE_TIMEOUT -> R.string.cast_source_timeout
             CastFailure.DISCONNECTED -> R.string.cast_session_lost
             CastFailure.CAPTION -> R.string.cast_caption_changed
         }
@@ -180,8 +191,9 @@ class CastManager(appContext: Context) {
         publish()
     }
     internal fun setNowPlaying(owner: String, playable: Playable?, positionProvider: () -> Long,
-        autoplayProvider: () -> Boolean, localIntentProvider: () -> Any,
-        isCurrent: () -> Boolean, transferReady: () -> Boolean, timeline: (CastConfirmedProgress?, Boolean, Long?) -> Unit) {
+        autoplayProvider: () -> Boolean, localIntentProvider: () -> Any, localSeekProvider: () -> CastSeekStamp?,
+        isCurrent: () -> Boolean, transferReady: () -> Boolean, observedVideo: () -> Boolean,
+        timeline: (CastConfirmedProgress?, Boolean, Long?) -> Unit) {
         val next = owner.takeIf { playable != null }
         handle(coordinator.select(next))
         if (selectionOwner != next) preservingExit = false
@@ -190,16 +202,13 @@ class CastManager(appContext: Context) {
         this.positionProvider = positionProvider
         this.autoplayProvider = autoplayProvider
         this.localIntentProvider = localIntentProvider
+        this.localSeekProvider = localSeekProvider
         selectionIsCurrent = isCurrent
         this.transferReady = transferReady
+        this.observedVideo = observedVideo
         timelineListener = { timeline(it.point, it.remoteActive, it.resumePositionMs) }
         syncCallback(); publish()
     }
-    private fun CastDevice.canSendVideo() = CastEligibility.canSendVideo(
-        audioOut = hasCapability(CastDevice.CAPABILITY_AUDIO_OUT),
-        videoOut = hasCapability(CastDevice.CAPABILITY_VIDEO_OUT),
-    )
-
     /** The device comes from the selected route's extras, not from ambient connectivity. */
     internal fun requestCast(owner: String, device: CastDevice?, alreadySelected: Boolean,
         caption: CastCaptionApproval?, selectRoute: () -> Unit) {
@@ -230,7 +239,7 @@ class CastManager(appContext: Context) {
                 if (ticket != null) load(ticket)
             }
         } else {
-            runCatching(selectRoute).onFailure { coordinator.routeFailed(owner, deviceId) }
+            runCatching(selectRoute).onFailure { coordinator.routeFailed(owner, deviceId, it) }
         }
         publish()
     }
@@ -245,16 +254,22 @@ class CastManager(appContext: Context) {
     }
     internal fun takeHandback(owner: String): CastHandback? = coordinator.takeResume(owner)
     fun confirmedProgress(owner: String): CastConfirmedProgress? = coordinator.confirmed(owner)
-    fun play() { if (ownsCurrentMedia()) client()?.play() }
-    fun pause() { if (ownsCurrentMedia()) client()?.pause() }
+    // A receiver may revoke a command after the last published UI snapshot.
+    private fun playbackClient(): RemoteMediaClient? {
+        if (!coordinator.canTogglePlayback || !ownsCurrentMedia()) return null
+        return client()?.takeIf { it.mediaStatus?.isMediaCommandSupported(MediaStatus.COMMAND_PAUSE) == true }
+    }
+    fun play() { playbackClient()?.play() }
+    fun pause() { playbackClient()?.pause() }
     fun togglePause() {
-        if (!ownsCurrentMedia()) return
-        client()?.let { if (coordinator.isPaused) it.play() else it.pause() }
+        playbackClient()?.let { if (coordinator.isPaused) it.play() else it.pause() }
     }
     fun seekTo(positionMs: Long) {
         if (!ownsCurrentMedia()) return
+        val remote = client() ?: return
+        if (remote.mediaStatus?.isMediaCommandSupported(MediaStatus.COMMAND_SEEK) != true) return
         val target = coordinator.seek(positionMs, now()) ?: return
-        client()?.seek(MediaSeekOptions.Builder().setPosition(target).build())
+        remote.seek(MediaSeekOptions.Builder().setPosition(target).build())
         publish(); requestStatus()
     }
     fun seekBy(deltaMs: Long) {
@@ -323,7 +338,9 @@ class CastManager(appContext: Context) {
         val job = preparationScope.launch(start = CoroutineStart.LAZY) {
             val id = UUID.randomUUID().toString()
             try {
-                val destination = CastMediaProbe.resolve(playable, ::admitted)
+                val destination = CastMediaProbe.resolve(playable, ::admitted,
+                    observedVideo = admitted() && observedVideo(),
+                    onTimeout = { coordinator.reject(ticket, CastFailure.SOURCE_TIMEOUT) })
                 val captionKey = ticket.caption?.currentKey()
                 if (!admitted() || destination == null) {
                     coordinator.reject(ticket, if (now() >= ticket.deadline) CastFailure.TIMEOUT else CastFailure.MEDIA)
@@ -334,14 +351,25 @@ class CastManager(appContext: Context) {
                     return@launch
                 }
                 // Capture position and intent together after all asynchronous preparation.
-                val localIntent = if (playable.isLive) null else localIntentProvider()
+                val localIntent = localIntentProvider()
+                val localSeek = localSeekProvider()
+                if (localSeek == null) {
+                    coordinator.reject(ticket, CastFailure.LOCAL_SEEK)
+                    return@launch
+                }
+                // Compare command identity and explicit seeks, never a normally advancing playhead.
+                val sameEngine = transferReady
+                val localStart = CastLocalStart(autoplayProvider()) {
+                    sameEngine() && localIntentProvider() === localIntent && localSeekProvider() == localSeek
+                }
                 val start = positionProvider().coerceIn(0L, CastSessionCoordinator.MAX_POSITION_MS)
-                val request = CastMediaRequest.build(playable, start, id, captionKey, autoplayProvider(), destination)
+                val request = CastMediaRequest.build(playable, start, id, captionKey, localStart.autoplay, destination)
                 if (ticket.caption?.currentKey() != captionKey) {
                     coordinator.reject(ticket, CastFailure.CAPTION)
                     return@launch
                 }
-                if (!admitted() || !coordinator.begin(ticket, id, now(), destination.url, localIntent, isLive = playable.isLive)) {
+                if (!admitted() || !coordinator.begin(ticket, id, now(), destination.url,
+                        if (playable.isLive) null else localIntent, isLive = playable.isLive, localStart = localStart)) {
                     coordinator.reject(ticket, CastFailure.CONNECTION)
                     return@launch
                 }
@@ -416,12 +444,16 @@ class CastManager(appContext: Context) {
                 handle(coordinator.freshStatus(binding, CastSessionCoordinator.Status(
                     receipt = receipt,
                     positionMs = status.streamPosition,
+                    supportsPause = status.isMediaCommandSupported(MediaStatus.COMMAND_PAUSE),
+                    supportsSeek = status.isMediaCommandSupported(MediaStatus.COMMAND_SEEK),
                     durationMs = status.mediaInfo?.streamDuration ?: 0L,
                     playing = status.playerState == MediaStatus.PLAYER_STATE_PLAYING,
                     paused = status.playerState == MediaStatus.PLAYER_STATE_PAUSED,
                     buffering = status.playerState == MediaStatus.PLAYER_STATE_BUFFERING,
                     failed = status.playerState == MediaStatus.PLAYER_STATE_IDLE &&
                         status.idleReason == MediaStatus.IDLE_REASON_ERROR,
+                    output = CastVideoOutput.read(session.castDevice?.canSendVideo() == true, info?.contentType,
+                        status.videoInfo?.width ?: 0, status.videoInfo?.height ?: 0),
                     activeCaptionKey = if (coordinator.awaitingCaption) status.activeCaptionKey() else null,
                 ), receivedAt))
                 receiver.status(receiverFrame(status), receivedAt)
@@ -467,9 +499,11 @@ class CastManager(appContext: Context) {
         if (coordinator.loadId == null) receiverURL = null
         val point = coordinator.point
         receiver.expire(now())
-        if (receiver.panel != null && (!attached || !ownsCurrentMedia())) receiver.clear()
+        val controls = attached && coordinator.canControl && ownsCurrentMedia()
+        if (receiver.panel != null && !controls) receiver.clear()
         _state.value = _state.value.copy(owner = coordinator.currentOwner, isConnected = coordinator.isOwned,
-            receiver = receiver.panel,
+            receiver = receiver.panel, videoReported = coordinator.videoReported,
+            canTogglePlayback = controls && coordinator.canTogglePlayback, canSeek = controls && coordinator.canSeek,
             deviceName = (coordinator.binding?.session as? CastSession)?.castDevice?.friendlyName,
             isPlaying = coordinator.isPlaying, isPaused = coordinator.isPaused, isBuffering = coordinator.isBuffering,
             positionMs = point?.positionMs ?: 0L, durationMs = point?.durationMs ?: 0L)

@@ -38,6 +38,84 @@ class AddonTombstonesTest {
     }
 
     @Test
+    fun saturatedHistoryNeverTurnsInstallOnlyPrefixesIntoRemovalEvidence() {
+        val p = FakeTombstonePersistence()
+        val t = store(p) { 500.0 }
+        val oldInstall = "https://only-added.invalid/manifest.json"
+        val oldRemoval = "https://overflow-removed.invalid/manifest.json"
+        val receipts = linkedMapOf(oldInstall to mapOf("addedAt" to 100.0), oldRemoval to mapOf("removedAt" to 100.0))
+        val local = "https://mixed.invalid/manifest.json"
+        receipts[local] = mapOf("addedAt" to 250.0)
+        // Seed another, distinct synthetic fingerprint in the same 12-bit owner bucket as local.
+        val boundaryKey = "vortx.sync.addonImportBoundary.v1.account.v2.test-account"
+        p.store[boundaryKey] = JSONObject().put("ag" + "A".repeat(41) + "=", 100.0).toString()
+        for (n in 0 until 14_096) receipts["https://bulk.invalid/$n"] = mapOf("addedAt" to 300.0)
+        t.merge(emptyList(), receipts)
+        val importGate = t.defersImport()
+        assertFalse(importGate(oldInstall))
+        assertTrue(importGate(oldRemoval))
+        assertFalse(t.defersImport(includeAmbiguous = false)(oldRemoval))
+        val flat = listOf(oldInstall, oldRemoval)
+        t.merge(flat, emptyMap(), flat)
+        assertTrue(t.all().isEmpty())
+        t.merge(emptyList(), mapOf(oldRemoval to mapOf("addedAt" to 110.0)))
+        assertFalse(store(p) { 500.0 }.defersImport()(oldRemoval))
+        assertEquals(250.0, JSONObject(p.store.getValue(boundaryKey)).getDouble("ag"), 0.0)
+        // A partial restore can leave room in the full map for a stale receipt.
+        p.store.remove("stremiox.addons.addedAt.account.v2.test-account")
+        t.merge(emptyList(), mapOf(local to mapOf("removedAt" to 150.0)))
+        assertFalse(local in t.all())
+        t.merge(emptyList(), mapOf(local to mapOf("addedAt" to 250.0)))
+        assertTrue(t.defersImport()(local)) // A prefix-only tie cannot authorize import.
+        t.merge(emptyList(), mapOf(local to mapOf("addedAt" to 251.0)))
+        assertFalse(t.defersImport()(local))
+    }
+
+    @Test
+    fun compactHistoryDefersOnlyStaleRemoteDescriptorsAcrossReloadAndOwnerSwitch() {
+        val p = FakeTombstonePersistence()
+        var now = 500.0
+        val z = "https://z.example.com/manifest.json"
+        val tied = "https://zz.example.com/manifest.json"
+        val receipts = linkedMapOf(z to mapOf("removedAt" to 100.0), tied to mapOf("removedAt" to 200.0))
+        for (n in 0 until 10_000) receipts["https://a.example.com/$n"] = mapOf("addedAt" to 200.0)
+        store(p) { now }.merge(emptyList(), receipts)
+        val t = store(p) { now }
+        val retained = t.timestampsForSync()
+        assertEquals(10_000, retained.size)
+        assertFalse(z in retained || tied in retained)
+        val deferred = t.defersImport()
+        assertTrue(deferred(" https://Z.EXAMPLE.COM/manifest.json ") && deferred(tied))
+        assertFalse(deferred(url) || deferred("https://z.example.com/Manifest.json"))
+        assertFalse(z in t.all())
+        AddonTombstones.activateAccount("another-owner")
+        assertFalse(t.defersImport()(z))
+        AddonTombstones.activateAccount("test-account")
+        t.merge(emptyList(), mapOf(z to mapOf("addedAt" to 90.0)))
+        assertTrue(t.defersImport()(z))
+        t.baselineInstalled(listOf(z))
+        assertTrue(t.defersImport()(z))
+        t.merge(emptyList(), mapOf(z to mapOf("addedAt" to 100.0)))
+        assertFalse(z in t.timestampsForSync())
+        assertFalse(t.defersImport()(z))
+        t.merge(emptyList(), mapOf(z to mapOf("removedAt" to 100.0)))
+        assertFalse(t.defersImport()(z))
+        // This genuine reinstallation is still older than the retained URLs.
+        t.merge(emptyList(), mapOf(z to mapOf("addedAt" to 110.0)))
+        assertFalse(t.defersImport()(z))
+        t.merge(listOf(z), emptyMap(), listOf(z))
+        assertFalse(z in t.all() || t.defersImport()(z))
+        t.merge(emptyList(), mapOf(z to mapOf("removedAt" to 120.0)))
+        assertTrue(t.defersImport()(z))
+        now = 120.0
+        t.forget(z)
+        assertFalse(t.defersImport()(z))
+        now = 600.0
+        t.forget(z)
+        assertFalse(t.defersImport()(z))
+    }
+
+    @Test
     fun `tombstone marks a url effectively removed`() {
         val p = FakeTombstonePersistence()
         var now = 1_000.0

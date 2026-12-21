@@ -390,6 +390,50 @@ class NativeProviderBatchTest {
     private fun episodes(vararg videos: JSONObject) = detail().put("description", "Other").put("poster", "other-poster")
         .put("videos", JSONArray(videos.toList()))
 
+    @Test fun selectedProviderAloneSuppliesTheCastRolesAndWriter() = runBlocking {
+        val cast = JSONArray().put(JSONObject().put("name", " Ada ").put("character", "Captain")
+            .put("url", "https://hidden.invalid").put("id", 42)).put("Ben").put(JSONObject.NULL).put(7)
+            .put(JSONObject("""{"name":"Cy","roles":[{"character":"Pilot"}]}"""))
+            .put("https://hidden.invalid").put("x".repeat(161))
+        val primary = detail().put("cast", cast).put("writer", JSONArray().put(JSONObject().put("name", "Author")))
+            .put("director", "Director")
+            .put("links", JSONArray("""[{"category":"Actor","name":"Dana","role":"Doctor"},{"category":"Writer","name":"Author"}]"""))
+        val donor = episodes(row()).put("cast", JSONArray().put("Replacement")).put("writers", JSONArray().put("Other"))
+        for (peer in listOf(donor, null)) {
+            Details(primary, peer).use { fixture ->
+                val pending = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val shown = withTimeout(2_000) { pending.await() }.getOrThrow()
+                assertEquals(listOf("Ada", "Ben", "Cy", "Dana"), shown.cast)
+                assertEquals(listOf("Author"), shown.writers)
+                assertEquals(listOf("Director"), shown.directors)
+                assertEquals(listOf("Captain", "Pilot", "Doctor"), shown.castCredits.mapNotNull { it.character })
+                assertTrue(shown.castCredits.all { !it.isTappable && it.profileUrl == null })
+                val foreign = com.vortx.android.person.CastMember(1, "Replacement", "Wrong", null)
+                assertEquals(shown.castCredits, shown.displayCast(listOf(foreign)))
+                assertTrue(shown.videos.isEmpty())
+                assertEquals(if (peer == null) 0 else 1, shown.supplementalEpisodes.size)
+                assertEquals(shown.castCredits, fixture.cached()!!.castCredits)
+            }
+        }
+    }
+
+    @Test fun settledCreditRowsUseAppliedOrderAndBoundOldFlatNames() {
+        fun entry(index: Int, item: JSONObject) = JSONObject().put("request", JSONObject().put("base", addon(index).transportUrl))
+            .put("content", JSONObject().put("type", "Ready").put("content", item))
+        val first = entry(0, detail().put("cast", JSONArray(List(200) { "Actor $it" })).put("writer", "Author"))
+        val second = entry(1, episodes(row()).put("writer", "Other"))
+        for (pages in listOf(listOf(first, second), listOf(second, first))) {
+            val shown = requireNotNull(EngineState.parseMetaDetail(JSONObject().put("metaItems", JSONArray(pages)).toString(),
+                listOf(addon(0).transportUrl, addon(1).transportUrl)))
+            assertEquals(64, shown.cast.size)
+            assertEquals("Actor 0", shown.cast.first())
+            assertEquals(listOf("Author"), shown.writers)
+            assertTrue(shown.videos.isEmpty())
+        }
+    }
+
     @Test fun delayedApprovedPeerSuppliesOnlyEpisodesToFirstDescription() = runBlocking {
         val streams = JSONArray().put(JSONObject().put("url", "https://other.invalid/not-authority"))
         val donor = episodes(row().put("streams", streams).put("thumbnail", "https://other.invalid/untrusted"),

@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -70,7 +71,12 @@ import com.vortx.android.player.rememberCaptionSettings
 import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.skip.SkipConfig
+import com.vortx.android.sources.TrackViewer
+import com.vortx.android.trailer.TrailerAutoplay
+import com.vortx.android.trailer.TrailerAutoplayOrder
 import com.vortx.android.trickplay.CommunityTrickplay
+import com.vortx.android.trickplay.PreviewSharing
+import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.prefs.AppLanguage
 import com.vortx.android.ui.theme.NavigationBackIcon
@@ -137,9 +143,16 @@ fun PlaybackSettingsScreen(
     var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
     var matchAudioSub by remember { mutableStateOf(trackStore.matchAudioSub) }
     var videoUpscaling by remember { mutableStateOf(trackStore.videoUpscaling) }
+    val tv = LocalActivity.current is TvActivity
     var autoplayTrailers by remember { mutableStateOf(trackStore.autoplayTrailers) }
+    var autoplay by remember(trackStore) { mutableStateOf(trackStore.trailerAutoplay) }
+    fun updateAutoplay(next: TrailerAutoplay) {
+        trackStore.trailerAutoplay = next
+        autoplay = trackStore.trailerAutoplay
+    }
     var trailerLanguage by remember { mutableStateOf(trackStore.trailerLanguage) }
     var trailerLanguageDialog by remember { mutableStateOf(false) }
+    var autoSkipKinds by remember(trackStore) { mutableStateOf(trackStore.autoSkipKinds) }
     var autoSkipDelaySeconds by remember {
         mutableStateOf(PlaybackBehaviorSettings.autoSkipDelaySeconds(appContext))
     }
@@ -161,6 +174,10 @@ fun PlaybackSettingsScreen(
     var holdSpeed by remember { mutableStateOf(PlayerTimeLabelSettings.holdSpeed(appContext)) }
     var stillWatchingAfter by remember { mutableStateOf(StillWatchingSettings.afterEpisodes(appContext)) }
     var communityScrub by remember { mutableStateOf(CommunityTrickplay.isEnabled(appContext)) }
+    val previewSharing = remember(viewer, roster) {
+        TrackViewer.current(appContext as? VortXApplication)?.let { PreviewSharing(appContext, it) }
+    }
+    var sharePreviews by remember(previewSharing) { mutableStateOf(previewSharing?.enabled() == true) }
     var communityPool by remember { mutableStateOf(MoatConsent.contributeAndConsume(appContext)) }
 
     var skipProvider by remember {
@@ -444,6 +461,19 @@ fun PlaybackSettingsScreen(
                         CommunityTrickplay.setEnabled(appContext, it)
                     },
                 )
+                if (previewSharing != null) {
+                    ToggleRow(
+                        label = "Contribute scrub previews",
+                        detail = stringResource(R.string.community_scrub_preview_contribution),
+                        checked = sharePreviews,
+                        onCheckedChange = {
+                            previewSharing.setEnabled(it)
+                            sharePreviews = previewSharing.enabled()
+                        },
+                    )
+                } else {
+                    Text(stringResource(R.string.community_scrub_preview_unavailable), style = VortXTheme.type.label)
+                }
             }
 
             SettingsSection(
@@ -608,8 +638,28 @@ fun PlaybackSettingsScreen(
                         PlaybackBehaviorSettings.setAutoSkipDelaySeconds(appContext, seconds)
                     },
                 )
+                if (autoSkipDelaySeconds > 0 && trackStore.canEditPriorities) {
+                    ToggleRow(
+                        label = "Auto-skip intros",
+                        detail = "For this profile on this device",
+                        checked = autoSkipKinds.intro,
+                        onCheckedChange = {
+                            trackStore.autoSkipKinds = autoSkipKinds.copy(intro = it)
+                            autoSkipKinds = trackStore.autoSkipKinds
+                        },
+                    )
+                    ToggleRow(
+                        label = "Auto-skip recaps",
+                        detail = "For this profile on this device",
+                        checked = autoSkipKinds.recap,
+                        onCheckedChange = {
+                            trackStore.autoSkipKinds = autoSkipKinds.copy(recap = it)
+                            autoSkipKinds = trackStore.autoSkipKinds
+                        },
+                    )
+                }
                 Text(
-                    "Waits for active playback before skipping each detected segment. Pause and buffering do not spend the countdown; Off keeps the manual Skip button.",
+                    "The countdown runs only during playback. Turning off automatic skipping keeps the manual Skip button.",
                     style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                 )
             }
@@ -630,23 +680,44 @@ fun PlaybackSettingsScreen(
                 )
             }
 
-            // Trailers (Apple iOSSettingsView.swift:719, :724). "Autoplay trailers" gates the ambient hero
-            // trailer (a separate Android surface); "Trailer language" picks which language the trailer
-            // resolver prefers and is read TODAY through TrackPreferencesStore.trailerAudioLanguages.
             SettingsSection(
                 title = "Trailers",
-                footer = "Trailer language sets which language the trailer picker prefers. Autoplay controls " +
-                    "the muted trailer that plays over a title's hero art.",
+                footer = "Sound and trailer choices apply to automatic previews for this profile on this device. " +
+                    "Opening a trailer yourself still plays the usual trailer.",
             ) {
-                ToggleRow(
-                    label = "Autoplay trailers",
-                    detail = null,
-                    checked = autoplayTrailers,
-                    onCheckedChange = {
-                        autoplayTrailers = it
-                        trackStore.autoplayTrailers = it
-                    },
-                )
+                if (tv || trackStore.canEditPriorities) {
+                    ToggleRow(
+                        label = "Autoplay trailers",
+                        detail = null,
+                        checked = if (tv) autoplayTrailers else autoplay.phoneEnabled,
+                        onCheckedChange = {
+                            if (tv) {
+                                autoplayTrailers = it
+                                trackStore.autoplayTrailers = it
+                            } else updateAutoplay(autoplay.copy(phoneEnabled = it))
+                        },
+                    )
+                }
+                if (trackStore.canEditPriorities) {
+                    ToggleRow(
+                        label = "Autoplay with sound",
+                        detail = "Start trailer previews with sound when media volume is on.",
+                        checked = autoplay.sound,
+                        onCheckedChange = { updateAutoplay(autoplay.copy(sound = it)) },
+                    )
+                    PickerRow(
+                        label = "Which trailer to autoplay",
+                        options = TrailerAutoplayOrder.entries.map { it.storageValue to it.label },
+                        selectedId = autoplay.order.storageValue,
+                        onSelect = { updateAutoplay(autoplay.copy(order = TrailerAutoplayOrder.fromStorage(it))) },
+                    )
+                    ToggleRow(
+                        label = "Teasers only",
+                        detail = "Keep the artwork on screen if there is no matching teaser.",
+                        checked = autoplay.teasersOnly,
+                        onCheckedChange = { updateAutoplay(autoplay.copy(teasersOnly = it)) },
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

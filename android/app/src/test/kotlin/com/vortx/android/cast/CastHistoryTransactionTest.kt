@@ -548,7 +548,7 @@ class CastHistoryTransactionTest {
         fun status(position: Long, duration: Long = DURATION, paused: Boolean = false) {
             val binding = coordinator.binding ?: return
             coordinator.freshStatus(binding, CastSessionCoordinator.Status("load", position, duration,
-                playing = !paused, paused = paused, buffering = false), 50L)
+                playing = !paused, paused = paused, buffering = false, supportsPause = true, supportsSeek = true), 50L)
         }
     }
     companion object { private const val OWNER = "mounted-title"; private const val DURATION = 7_200_000L }

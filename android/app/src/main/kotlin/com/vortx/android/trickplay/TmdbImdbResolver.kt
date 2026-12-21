@@ -137,9 +137,11 @@ object TmdbImdbResolver {
             when (val result = fetchExternalImdbId(media = media, tmdbId = numeric, requestControl = requestControl)) {
                 is TmdbImdbResolution.Resolved -> {
                     val snapshot = synchronized(lock) {
+                        if (!requestControl.isActive()) return TmdbImdbResolution.TransportFailure
                         cache[cacheKey] = result.imdbId
                         HashMap(cache)
                     }
+                    if (!requestControl.isActive()) return TmdbImdbResolution.TransportFailure
                     persist(context, snapshot)
                     return result
                 }
@@ -175,9 +177,12 @@ object TmdbImdbResolver {
             requestControl.register(connection)
             if (!requestControl.isActive()) return@withContext TmdbImdbResolution.TransportFailure
             VortXEdgeAuth.sign(connection)
+            if (!requestControl.isActive()) return@withContext TmdbImdbResolution.TransportFailure
             val status = connection.responseCode
+            if (!requestControl.isActive()) return@withContext TmdbImdbResolution.TransportFailure
             if (status != 200) return@withContext TmdbImdbResolution.HttpFailure(status)
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (!requestControl.isActive()) return@withContext TmdbImdbResolution.TransportFailure
             val obj = runCatching { JSONObject(text) }.getOrNull()
                 ?: return@withContext TmdbImdbResolution.ParseFailure
             ttPrefix(obj.optStringOrNull("imdb_id"))

@@ -1414,6 +1414,7 @@ internal class TvPlaybackHistorySession(
 /// download (a `file://` URL) and a loopback with no extractable hash share nothing. Mirrors Apple's in-player
 /// `shareLink`, which is what the TV player's QR row encodes.
 private fun tvStreamShareLink(playable: Playable): String? {
+    if (playable.isTrailer) return null
     val url = playable.url
     if (playable.isTorrent) {
         val hash = TV_INFO_HASH_REGEX.find(url)?.value ?: return null

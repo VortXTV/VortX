@@ -17,12 +17,11 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
-/// Trakt.tv OAuth device-code flow plus encrypted token storage. Kotlin port of the Apple
-/// `app/SourcesShared/TraktAuth.swift`, matching its verified-live flow byte for byte:
+/// Trakt.tv device-code flow and encrypted token storage on Android.
 ///
 ///   1. [requestDeviceCode] -> `POST /oauth/device/code` with `{ client_id }` returns the user code,
 ///      verification URL, and polling schedule. Show the user code + URL, then step 2.
-///   2. [pollForToken] loops `POST /oauth/device/token` with `{ code, client_id, client_secret }` at the
+///   2. [requestLogin] binds the code to the original account and loops `POST /oauth/device/token` with `{ code, client_id, client_secret }` at the
 ///      server `interval` for the whole `expires_in` window: 200 = authorized (tokens returned + stored),
 ///      400 = authorization_pending (keep polling), 429 = slow_down (back off +1s), 410 = expired (stop),
 ///      418 = denied (stop). Headers on every call: `trakt-api-version: 2`, `trakt-api-key: <client_id>`.
@@ -39,7 +38,7 @@ import java.util.concurrent.atomic.AtomicLong
 /// DORMANT: [isConfigured] stays false and nothing here makes a network call.
 object TraktAuth {
 
-    // MARK: - Configuration (build-time credentials; empty ships a dormant, invisible feature)
+    // MARK: - Configuration (empty credentials disable connection requests)
 
     private val clientId: String get() = BuildConfig.TRAKT_CLIENT_ID.trim()
     private val clientSecret: String get() = BuildConfig.TRAKT_CLIENT_SECRET.trim()
@@ -66,6 +65,7 @@ object TraktAuth {
     private const val TAG = "TraktAuth"
 
     @Volatile private var tokenStore: TokenPersistence? = null
+    private var removeLegacyRatings: (() -> Unit)? = null
     private val tokenMutations = CredentialMutationCoordinator(NativeProviderCredentials.GROUPS[0])
     private val sessionEpoch = AtomicLong(0L)
     private val _sessionBoundary = MutableStateFlow(0L)
@@ -85,6 +85,11 @@ object TraktAuth {
         if (tokenStore == null) {
             synchronized(this) {
                 if (tokenStore == null) {
+                    val app = context.applicationContext
+                    removeLegacyRatings = {
+                        app.getSharedPreferences("vortx_trakt_ratings", Context.MODE_PRIVATE)
+                            .edit().remove("ratings").apply()
+                    }
                     tokenStore = TokenPersistence(NativeProviderAccess.oauthStore("trakt"), ::nowSeconds)
                 }
             }
@@ -201,9 +206,11 @@ object TraktAuth {
         if (!isConfigured) return null
         val persistence = tokenStore ?: return null
         val snapshot = tokenMutations.snapshotForOwner(account) {
-            if (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) persistence.loadStored() else null
+            val epoch = currentSessionEpoch()
+            if (epoch <= 0 || (checkInEpoch != null && epoch != checkInEpoch)) null
+            else persistence.loadStored()?.let { epoch to it }
         } ?: return null
-        val original = snapshot.value ?: return null
+        val (epoch, original) = snapshot.value ?: return null
         return post@ { action, body, current ->
             val manual = action == TrackerCall.CHECK_IN || action == TrackerCall.DELETE
             if (action == TrackerCall.HISTORY || manual != (checkInEpoch != null) || !current()) return@post null
@@ -216,12 +223,16 @@ object TraktAuth {
                 return@post null
             }
             val response = ProviderMirrorTransport.postPlayback(snapshot.operation, {
-                current() && (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) &&
+                current() && currentSessionEpoch() == epoch &&
                     !original.token.isExpired && currentStoredToken()?.lineage == original.lineage
             }, API_BASE + action.path, TraktSyncSupport.headers(original.token.accessToken),
                 if (action == TrackerCall.DELETE) null else body,
                 ready = if (manual) null else ({ !original.token.isExpired && current.approve() }),
             ) ?: return@post null
+            if (response.status == 401) {
+                currentCoroutineContext().ensureActive()
+                reconcileRejectedAccess(response.status, snapshot.operation, epoch, original.lineage, current)
+            }
             if (action == TrackerCall.CHECK_IN && response.status == 409) {
                 onConflict?.invoke(TraktCheckIn.Conflict.from(response.body))
             }
@@ -252,7 +263,13 @@ object TraktAuth {
         }
         com.vortx.android.security.AccountFileProviderWriters.withEffectfulWriter<TraktPersonal.Result>(TraktPersonal.Unavailable) {
             val result = ProviderMirrorTransport.personalTrakt(request, credential, current)
-            if (current() && snapshot.operation.isCurrent() && credential.matches()) result else TraktPersonal.Unavailable
+            currentCoroutineContext().ensureActive()
+            if (result === TraktPersonal.Rejected) {
+                reconcileRejectedAccess(401, snapshot.operation, epoch, stored.lineage, current)
+                // Drop this viewer's presentation even if secure storage could not confirm a clear.
+                result
+            } else if (current() && snapshot.operation.isCurrent() && credential.matches()) result
+            else TraktPersonal.Unavailable
         }
     }
 
@@ -268,20 +285,31 @@ object TraktAuth {
             urlString = "$API_BASE/oauth/device/code",
             headers = baseHeaders(),
             body = body,
+            followRedirects = false,
         )
         Log.d(TAG, "device/code -> HTTP ${response.status}")
         if (response.status != 200) {
             if (response.status == 401) throw TraktAuthException.InvalidClient
             throw TraktAuthException.Server(response.status)
         }
-        val json = runCatching { JSONObject(response.body) }.getOrNull() ?: throw TraktAuthException.Decoding
-        return TraktDeviceCode(
-            deviceCode = json.optString("device_code"),
-            userCode = json.optString("user_code"),
-            verificationUrl = json.optString("verification_url").ifEmpty { "https://trakt.tv/activate" },
-            expiresIn = json.optInt("expires_in", 600),
-            interval = json.optInt("interval", 5),
-        )
+        return parseDeviceCode(response.body)
+    }
+
+    internal fun parseDeviceCode(body: String): TraktDeviceCode {
+        val json = runCatching { JSONObject(body) }.getOrNull() ?: throw TraktAuthException.Decoding
+        fun text(key: String) = (json.opt(key) as? String)?.takeIf { it.isNotBlank() }
+            ?: throw TraktAuthException.Decoding
+        val url = if (json.has("verification_url")) text("verification_url") else "https://trakt.tv/activate"
+        val page = runCatching { java.net.URI(url) }.getOrNull() ?: throw TraktAuthException.Decoding
+        if (!page.scheme.equals("https", ignoreCase = true) ||
+            page.host?.lowercase() !in setOf("trakt.tv", "www.trakt.tv") ||
+            page.userInfo != null || page.port != -1 || page.query != null || page.fragment != null ||
+            page.path.isNullOrBlank()
+        ) throw TraktAuthException.Decoding
+        val expiry = json.optInt("expires_in", 0)
+        val interval = if (json.has("interval")) json.optInt("interval", 0) else 5
+        if (interval <= 0 || interval >= expiry) throw TraktAuthException.Decoding
+        return TraktDeviceCode(text("device_code"), text("user_code"), url, expiry, interval)
     }
 
     // MARK: - Step 2: poll for the token
@@ -311,6 +339,7 @@ object TraktAuth {
                     urlString = "$API_BASE/oauth/device/token",
                     headers = baseHeaders(),
                     body = body,
+                    followRedirects = false,
                 )
             },
             publish = { response ->
@@ -349,27 +378,55 @@ object TraktAuth {
         }
     }
 
-    /// Run the full polling loop until the user authorizes, denies, or the codes expire. Honors the server
-    /// [interval], backs off an extra second on a 429 (escalating on repeated 429s, capped), and stops once
-    /// [expiresIn] elapses. On success the token is already stored; the return value is the same token.
-    suspend fun pollForToken(deviceCode: String, interval: Int, expiresIn: Int): TraktToken {
+    internal class DeviceLogin(val code: TraktDeviceCode, val awaitAuthorized: suspend () -> TraktToken)
+
+    /** Capture the owner before the first request so a replacement account cannot inherit a code. */
+    internal suspend fun requestLogin(): DeviceLogin {
         val operation = tokenMutations.operation()
-        val deadline = nowSeconds() + expiresIn
-        val baseInterval = maxOf(interval, 1)
-        var waitSeconds = baseInterval
-        Log.d(TAG, "poll start interval=${baseInterval}s expiresIn=${expiresIn}s")
-        while (nowSeconds() < deadline) {
-            delay(waitSeconds * 1000L)
-            when (val result = poll(deviceCode, operation)) {
+        if (!operation.isCurrent()) throw TraktAuthException.SecureStorage
+        val code = requestDeviceCode()
+        if (!operation.isCurrent()) throw TraktAuthException.SessionChanged
+        val deviceCode = code.deviceCode
+        return DeviceLogin(code) {
+            pollUntilAuthorized(code.interval, code.expiresIn,
+                now = { android.os.SystemClock.elapsedRealtime() / 1000L },
+                wait = { delay(it * 1000L) },
+            ) { poll(deviceCode, operation) }
+        }
+    }
+
+    /** Retry only transport and temporary service failures while the original code is live. */
+    internal suspend fun pollUntilAuthorized(
+        interval: Int,
+        expiresIn: Int,
+        now: () -> Long,
+        wait: suspend (Long) -> Unit,
+        request: suspend () -> PollResult,
+    ): TraktToken {
+        val deadline = now() + expiresIn
+        val base = interval.coerceAtLeast(1).toLong()
+        var seconds = base
+        var lastFailure: TraktAuthException.Server? = null
+        while (now() + seconds < deadline) {
+            wait(seconds)
+            currentCoroutineContext().ensureActive()
+            if (now() >= deadline) break
+            val result = try {
+                request()
+            } catch (failure: TraktAuthException.Server) {
+                if (failure.status != 0 && failure.status !in 500..599) throw failure
+                lastFailure = failure
+                seconds = minOf(seconds + 1, base + 10)
+                continue
+            }
+            lastFailure = null
+            when (result) {
                 is PollResult.Authorized -> return result.token
-                PollResult.Pending -> waitSeconds = baseInterval
-                // Escalate on REPEATED 429s (Trakt raises the required interval each time), capped so a
-                // persistent 429 cannot stretch a poll unbounded; a successful pending resets to the base.
-                PollResult.SlowDown -> waitSeconds = minOf(waitSeconds + 1, baseInterval + 10)
+                PollResult.Pending -> seconds = base
+                PollResult.SlowDown -> seconds = minOf(seconds + 1, base + 10)
             }
         }
-        Log.d(TAG, "poll deadline reached without authorization (expired)")
-        throw TraktAuthException.Expired
+        throw lastFailure ?: TraktAuthException.Expired
     }
 
     // MARK: - Token access + refresh
@@ -379,6 +436,7 @@ object TraktAuth {
     suspend fun validToken(): String = validToken(tokenMutations.snapshot(::currentStoredToken))
 
     private suspend fun validToken(snapshot: CredentialOperationSnapshot<TokenPersistence.StoredToken?>): String {
+        ensureConfigured()
         val storedToken = snapshot.value ?: throw TraktAuthException.NotSignedIn
         val token = storedToken.token
         if (token.isExpired) return refresh(snapshot.operation).accessToken
@@ -463,6 +521,7 @@ object TraktAuth {
                         urlString = "$API_BASE/oauth/token",
                         headers = baseHeaders(),
                         body = body,
+                        followRedirects = false,
                     )
                 } else {
                     when (val sent = ProviderMirrorTransport.post(mirror.origin, operation,
@@ -560,6 +619,39 @@ object TraktAuth {
         return null
     }
 
+    /** A late rejection belongs only to the original owner, generation, session and full token tuple.
+     * Keep the checks and disconnect inside the same credential and native owner locks. */
+    internal fun reconcileRejectedAccess(
+        status: Int,
+        operation: CredentialMutationCoordinator.Operation,
+        expectedEpoch: Long,
+        rejected: TokenPersistence.PersistedLineage,
+        current: () -> Boolean,
+        persistence: TokenPersistence? = tokenStore,
+        epoch: () -> Long = ::currentSessionEpoch,
+        onExpired: () -> Unit = NativeProviderAccess::accountChanged,
+        clearCurrent: () -> Unit = ::signOut,
+    ): Boolean {
+        if (status != 401 || expectedEpoch <= 0 || persistence == null) return false
+        return try {
+            val result = operation.mutate {
+                if (!current() || epoch() != expectedEpoch || persistence.loadStored()?.lineage != rejected) {
+                    return@mutate false
+                }
+                if (persistence.hasExpired(rejected)) {
+                    // Drop old Home data. The next admitted read can refresh without a new sign-in.
+                    onExpired()
+                    return@mutate false
+                }
+                clearCurrent()
+                true
+            }
+            (result as? CredentialMutationResult.Applied)?.value == true
+        } catch (_: TraktAuthException.SecureStorage) {
+            false
+        }
+    }
+
     // MARK: - Persistence
 
     /// The stored token set, reconstructed from the store, or null if not signed in. Rebuilds with the
@@ -586,16 +678,30 @@ object TraktAuth {
         expectedEpoch: Long,
         body: String? = null,
     ): IntegrationsHttp.Response? {
-        if (!isSessionCurrent(expectedEpoch)) return null
-        val token = runCatching { validToken() }.getOrNull() ?: return null
-        if (!isSessionCurrent(expectedEpoch)) return null
+        if (!isConfigured || expectedEpoch <= 0) return null
+        val snapshot = tokenMutations.snapshot {
+            if (currentSessionEpoch() == expectedEpoch) currentStoredToken() else null
+        }
+        val original = snapshot.value ?: return null
+        val token = try {
+            validToken(snapshot)
+        } catch (_: TraktAuthException) {
+            return null
+        }
+        if (token != original.token.accessToken || !snapshot.operation.isCurrent() || !isSessionCurrent(expectedEpoch)) return null
         val response = IntegrationsHttp.request(
             method = method,
             urlString = "$API_BASE$path",
             headers = baseHeaders() + mapOf("Authorization" to "Bearer $token"),
             body = body,
+            followRedirects = false,
         )
-        return response.takeIf { isSessionCurrent(expectedEpoch) }
+        currentCoroutineContext().ensureActive()
+        if (response.status == 401) {
+            reconcileRejectedAccess(response.status, snapshot.operation, expectedEpoch, original.lineage, { true })
+            return null
+        }
+        return response.takeIf { snapshot.operation.isCurrent() && isSessionCurrent(expectedEpoch) }
     }
 
     private fun isSessionCurrent(expectedEpoch: Long): Boolean = tokenMutations.snapshot {
@@ -604,6 +710,9 @@ object TraktAuth {
     }.value
 
     private fun publishSessionBoundary() {
+        // No background ratings store remains. Retire just its unowned cache after a confirmed
+        // local connection or disconnect, never on startup or an unrelated provider revision.
+        runCatching { removeLegacyRatings?.invoke() }
         val next = sessionEpoch.incrementAndGet()
         _sessionBoundary.value = next
     }
@@ -650,6 +759,9 @@ object TraktAuth {
         )
 
         fun load(): TraktToken? = loadStored()?.token
+
+        /** A rejected request may have crossed hard expiry, independently of refresh leeway. */
+        fun hasExpired(lineage: PersistedLineage): Boolean = lineage.expiresAtSeconds <= nowSeconds()
 
         fun loadStored(): StoredToken? {
             val snapshot = store.confirmedSnapshot(ACCESS_KEY, REFRESH_KEY, EXPIRY_KEY, CREATED_KEY)
@@ -807,5 +919,12 @@ sealed class TraktAuthException(message: String) : Exception(message) {
     data object SecureStorage : TraktAuthException(
         "Secure storage is unavailable. Your Trakt connection was not changed. Please try again.",
     )
-    data class Server(val status: Int) : TraktAuthException("Trakt returned an error (HTTP $status).")
+    data class Server(val status: Int) : TraktAuthException(
+        when (status) {
+            0 -> "Could not reach Trakt. Check your connection and try again."
+            403 -> "Trakt refused this connection (HTTP 403). Check for a VortX update or contact support."
+            429 -> "Trakt is receiving too many requests. Please wait and try again."
+            else -> "Trakt returned an error (HTTP $status)."
+        },
+    )
 }

@@ -1692,6 +1692,23 @@ internal class VortxNativeSession private constructor(
             prospectiveGlobalChanges = prospectiveGlobalChanges)
     }
 
+    /** History must fit the prospective complete account, including its retained opaque siblings. */
+    @Synchronized internal fun dispatchBudgetedHistory(
+        change: NativeHistoryTransfer.Write, checkpoint: NativeCheckpointRead?, globals: JSONObject,
+        genericAdmission: (ByteArray, ByteArray, () -> Unit) -> Unit,
+        typedAdmission: (ByteArray, ByteArray, () -> Unit) -> Unit,
+    ) {
+        check(change.session === this && change.action.getString("type") == "merge_watch_document" &&
+            change.action.getString("profileId") == change.owner.profileID)
+        dispatchInternal(listOf(change.action), change.owner, null, true, null, null, null, null, null,
+            change.verifyCandidate, change.beforeCommit, null, emptyMap(), false,
+            requireCompleteAccountExportBudget = true, genericCheckpoint = checkpoint,
+            prospectiveGlobalChanges = globals, typedAdmission = typedAdmission,
+            genericAdmission = { native, host, commit ->
+                NativeXperienceWrite.admitOnce({ once -> genericAdmission(native, host, once) }, commit)
+            })
+    }
+
     private fun dispatchInternal(
         actions: List<JSONObject>,
         owner: VortxNativeOwner,
@@ -1744,9 +1761,11 @@ internal class VortxNativeSession private constructor(
             check(requireCompleteAccountExportBudget && xperienceReplacement != null && typedAdmission != null &&
                 xperienceAdmission != null && profileFieldChanges == null && actions.isEmpty())
         }
+        val preparedCheckpoint = if (typedAdmission != null && originalRuntime.isTyped)
+            xperienceOperation?.typedCheckpoint ?: checkNotNull(ownerHistory?.checkpoint()) else null
         val candidate = originalRuntime.fork()
         var installed = false
-        var xperienceCheckpointStarted = false
+        var genericWriteStarted = false
         try {
             var heldAction: JSONObject? = null
             var heldReason: String? = null
@@ -1801,7 +1820,7 @@ internal class VortxNativeSession private constructor(
             val state = validatePresentation(updated)
             val prior = JSONObject(before)
             val playbackState = PlaybackCheckpointState(originalRuntime, originalRevision, candidate, updated, prior, state)
-            val needsPreview = (originalCheckpoint != null && requireCompleteAccountExportBudget) || xperienceOperation != null
+            val needsPreview = (originalCheckpoint != null && requireCompleteAccountExportBudget) || preparedCheckpoint != null
             val prospectiveRawHost = if (needsPreview) NativeRawHostPreferences.reconcile(scope, rawHostState,
                 prospectiveGlobalChanges?.let { NativeHostPreferences.recordGlobals(scope, hostState, it) } ?: hostState) else null
             val prospectiveHost = prospectiveRawHost?.let(NativeRawHostPreferences::document)
@@ -1814,18 +1833,18 @@ internal class VortxNativeSession private constructor(
                     (originalCheckpoint == null || acknowledgedCheckpoint === originalCheckpoint)) {
                     "Original native checkpoint authority changed"
                 }
-                if (xperienceOperation != null && !candidate.isTyped) xperienceCheckpointStarted = true
+                if (typedAdmission != null && !candidate.isTyped) genericWriteStarted = true
                 commitCheckpoint(updated, candidate, hostArchive, playbackState,
                     requireCompleteAccountExportBudget = requireCompleteAccountExportBudget,
                     genericOriginalCheckpoint = originalCheckpoint,
-                    preparedOriginalCheckpoint = xperienceOperation?.typedCheckpoint,
-                    preparedAccountAdmission = if (xperienceOperation != null && candidate.isTyped)
+                    preparedOriginalCheckpoint = preparedCheckpoint,
+                    preparedAccountAdmission = if (typedAdmission != null && candidate.isTyped)
                         NativePreparedAccountAdmission { account, persist ->
                             NativeXperienceWrite.admitOnce({ once ->
-                                checkNotNull(typedAdmission).invoke(account, checkNotNull(prospectiveHost), once)
+                                typedAdmission(account, checkNotNull(prospectiveHost), once)
                             }) {
                                 beforeCommit()
-                                requireXperienceOperation(xperienceOperation)
+                                xperienceOperation?.let(::requireXperienceOperation)
                                 persist()
                             }
                         } else null)
@@ -1878,9 +1897,9 @@ internal class VortxNativeSession private constructor(
             // A producer failure after a durable callback cannot leave an old view writable.
             // Typed outcome comes from the actual coordinator/file/authority, never callback
             // invocation. Generic started writes retain their existing uncertainty semantics.
-            if (xperienceOperation != null && !installed &&
-                (if (xperienceOperation.typedCheckpoint != null) !typedCheckpointStillCurrent(xperienceOperation.typedCheckpoint)
-                 else xperienceCheckpointStarted)) enterCheckpointUncertainty()
+            if (typedAdmission != null && !installed &&
+                (if (preparedCheckpoint != null) !typedCheckpointStillCurrent(preparedCheckpoint)
+                 else genericWriteStarted)) enterCheckpointUncertainty()
             throw failure
         } finally { if (!installed) candidate.close() }
     }

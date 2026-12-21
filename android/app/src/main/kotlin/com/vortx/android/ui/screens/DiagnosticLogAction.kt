@@ -12,7 +12,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,11 +34,10 @@ internal fun DiagnosticLogAction(
     modifier: Modifier = Modifier,
     isTv: Boolean = false,
     recoveryOnly: Boolean = false,
-    mayShare: () -> Boolean = { true },
+    mayShare: () -> Boolean = { recoveryOnly },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val currentMayShare by rememberUpdatedState(mayShare)
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     Column(modifier) {
@@ -49,7 +47,8 @@ internal fun DiagnosticLogAction(
             else -> "Save or share diagnostic log"
         }
         val share: () -> Unit = {
-            val admission = currentMayShare
+            // Keep this button's admission paired with its export kind through asynchronous staging.
+            val admission = mayShare
             busy = true
             status = null
             scope.launch {

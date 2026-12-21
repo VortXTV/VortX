@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.downloads.DownloadQueuePolicy
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
@@ -67,14 +68,16 @@ fun DownloadQueueScreen(
     modifier: Modifier = Modifier,
     onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
-    val records = com.vortx.android.downloads.visibleDownloads()
+    val library = com.vortx.android.downloads.visibleDownloads()
+    val records = library.orEmpty()
     val maxConcurrent by DownloadManager.maxConcurrentDownloads.collectAsStateWithLifecycle()
     // The reorder order is its own StateFlow: recompute the queued list whenever EITHER the records or the
-    // explicit order changes, and not on every recomposition. orderedQueuedRecords() reads both internally.
+    // explicit order changes. Only order the same rows already admitted for display.
     val queueOrder by DownloadManager.queueOrder.collectAsStateWithLifecycle()
 
     val downloading = remember(records) { records.filter { it.state == DownloadState.DOWNLOADING } }
-    val queued = remember(records, queueOrder) { DownloadManager.orderedQueuedRecords() }
+    val queued = remember(records, queueOrder) { DownloadQueuePolicy.orderedQueued(records, queueOrder) }
+    val used = remember(records) { DownloadStore.formattedTotalSize(records) }
     val paused = remember(records) { records.filter { it.state == DownloadState.PAUSED } }
     val failed = remember(records) { records.filter { it.state == DownloadState.FAILED } }
     val isEmpty = downloading.isEmpty() && queued.isEmpty() && paused.isEmpty() && failed.isEmpty()
@@ -97,6 +100,11 @@ fun DownloadQueueScreen(
             )
         },
     ) { padding ->
+        if (library == null) {
+            Text(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE,
+                modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge), color = VortXTheme.colors.textSecondary)
+            return@Scaffold
+        }
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = VortXTheme.spacing.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
@@ -110,9 +118,10 @@ fun DownloadQueueScreen(
                     max = maxConcurrent,
                     activeCount = downloading.size,
                     queuedCount = queued.size,
+                    used = used,
                 )
             }
-            item { StorageCard() }
+            item { StorageCard(used) }
 
             if (isEmpty) {
                 item { EmptyQueue(Modifier.fillMaxWidth()) }
@@ -157,7 +166,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.queueSection(
 /// through [DownloadManager.setMaxConcurrentDownloads], which clamps + persists and fills freed slots on a
 /// raise. Persisted on Apple's exact `vortx.downloads.maxConcurrent` key (device-local, not synced).
 @Composable
-private fun ConcurrencyCard(max: Int, activeCount: Int, queuedCount: Int) {
+private fun ConcurrencyCard(max: Int, activeCount: Int, queuedCount: Int, used: String) {
     val range = DownloadManager.CONCURRENCY_RANGE
     SettingsSection(
         title = "Downloads at once",
@@ -172,7 +181,7 @@ private fun ConcurrencyCard(max: Int, activeCount: Int, queuedCount: Int) {
             onIncrease = { DownloadManager.setMaxConcurrentDownloads(max + 1) },
         )
         Text(
-            activitySummary(activeCount, queuedCount),
+            activitySummary(activeCount, queuedCount, used),
             style = VortXTheme.type.label,
             color = VortXTheme.colors.textTertiary,
             modifier = Modifier.padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
@@ -182,11 +191,11 @@ private fun ConcurrencyCard(max: Int, activeCount: Int, queuedCount: Int) {
 
 /// "N downloading  ·  M waiting  ·  X on disk" (Apple's `activitySummary`). The "waiting" clause is
 /// dropped when the queue is empty so the line never reads "0 waiting".
-private fun activitySummary(active: Int, queued: Int): String {
+private fun activitySummary(active: Int, queued: Int, used: String): String {
     val parts = mutableListOf<String>()
     parts += if (active == 1) "1 downloading" else "$active downloading"
     if (queued > 0) parts += "$queued waiting"
-    parts += "${DownloadStore.formattedTotalSize()} on disk"
+    parts += "$used on disk"
     return parts.joinToString("  ·  ")
 }
 
@@ -195,9 +204,8 @@ private fun activitySummary(active: Int, queued: Int): String {
 /// device" rather than a chooser; the actual directory path is shown for transparency. Apple's Downloads
 /// screens show only the used size because iOS has no equivalent user-visible path.
 @Composable
-private fun StorageCard() {
+private fun StorageCard(used: String) {
     val location = remember { runCatching { DownloadStore.downloadsDirectory().absolutePath }.getOrNull() }
-    val used = DownloadStore.formattedTotalSize()
     SettingsSection(
         title = "Storage",
         footer = "Downloads are kept in VortX's private storage on this device. Android can reclaim this " +

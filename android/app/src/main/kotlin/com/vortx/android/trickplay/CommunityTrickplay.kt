@@ -27,17 +27,17 @@ import kotlin.math.floor
 import kotlin.math.sqrt
 
 /** Cancels active trickplay network I/O by disconnecting every request registered to this work item. */
-internal class CommunityTrickplayRequestControl {
+internal class CommunityTrickplayRequestControl(private val allowed: () -> Boolean = { true }) {
     private val connections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
 
     @Volatile
     private var active = true
 
-    fun isActive(): Boolean = active
+    fun isActive(): Boolean = active && allowed()
 
     fun register(connection: HttpURLConnection) {
         connections += connection
-        if (!active) connection.disconnect()
+        if (!isActive()) connection.disconnect()
     }
 
     fun unregister(connection: HttpURLConnection) {
@@ -116,19 +116,13 @@ object CommunityTrickplay {
     /** The prefs file every VortX setting lives in (the direct analogue of Apple `UserDefaults`). */
     private const val SETTINGS_FILE = "vortx_settings"
 
-    /**
-     * Feature gate. Now reads the SAME user setting Apple's `isEnabled` reads, with the SAME
-     * default-on-when-unset semantics (Apple: `if UserDefaults.standard.object(forKey:) == nil { return
-     * true }`), so a fresh install contributes and a viewer who opts out is honored on both platforms.
-     *
-     * Now ALSO ANDs the RemoteConfig fleet kill-switch (`features.communityTrickplay`), exactly as Apple's
-     * `isEnabled` does: a remote `false` disables contribution across the fleet with no app update, while the
-     * baked-true default keeps an unreachable RemoteConfig byte-identical to shipping. The phone and TV use
-     * one Playback settings control that writes [SETTING_KEY], so the effective gate is the fleet flag AND
-     * the persisted viewer choice.
-     */
+    /** The fleet switch stops both directions without altering either saved choice. */
+    internal fun available(): Boolean =
+        RemoteConfig.isFeatureOn(FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_TRICKPLAY)
+
+    /** The existing backed-up choice now authorizes downloads only, including on older restores. */
     fun isEnabled(context: Context): Boolean {
-        if (!RemoteConfig.isFeatureOn(FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_TRICKPLAY)) return false
+        if (!available()) return false
         val prefs = context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
         if (!prefs.contains(SETTING_KEY)) return true
         return prefs.getBoolean(SETTING_KEY, true)
@@ -152,11 +146,11 @@ object CommunityTrickplay {
             .apply()
     }
 
-    /** Observe persisted consent so an active player can revoke queued and in-flight contribution work. */
+    /** Observe persisted consent so an active player can stop open downloads. */
     internal fun observeEnabled(context: Context, onChanged: (Boolean) -> Unit): AutoCloseable {
         val prefs = context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == SETTING_KEY) onChanged(isEnabled(context))
+            if (key == null || key == SETTING_KEY) onChanged(isEnabled(context))
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         return AutoCloseable { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -314,7 +308,7 @@ object CommunityTrickplay {
      */
     internal suspend fun fetch(
         key: String,
-        requestControl: CommunityTrickplayRequestControl = CommunityTrickplayRequestControl(),
+        requestControl: CommunityTrickplayRequestControl,
     ): Sheet? = withContext(Dispatchers.IO) {
         if (!requestControl.isActive()) return@withContext null
         var metaConn: HttpURLConnection? = null
@@ -332,7 +326,9 @@ object CommunityTrickplay {
             requestControl.register(metaConn)
             if (!requestControl.isActive()) return@withContext null
             VortXEdgeAuth.sign(metaConn)
-            if (metaConn.responseCode != 200) return@withContext null
+            if (!requestControl.isActive() || metaConn.responseCode != 200 || !requestControl.isActive()) {
+                return@withContext null
+            }
             val metadataLength = metaConn.contentLengthLong
             val text = metaConn.inputStream.use {
                 TrickplayDownloadInput.read(it, MAX_METADATA_BYTES, metadataLength, requestControl::isActive)
@@ -370,7 +366,7 @@ object CommunityTrickplay {
                         vttConn?.let(requestControl::register)
                         if (!requestControl.isActive()) return@runCatching null
                         val connection = vttConn
-                        if (connection != null && connection.responseCode == 200) {
+                        if (connection != null && connection.responseCode == 200 && requestControl.isActive()) {
                             connection.inputStream.use {
                                 TrickplayDownloadInput.read(it, MAX_VTT_BYTES, connection.contentLengthLong, requestControl::isActive)
                             }?.toString(Charsets.UTF_8)
@@ -399,7 +395,7 @@ object CommunityTrickplay {
             }
             requestControl.register(spriteConn)
             if (!requestControl.isActive()) return@withContext null
-            if (spriteConn.responseCode != 200) return@withContext null
+            if (spriteConn.responseCode != 200 || !requestControl.isActive()) return@withContext null
             val spriteLength = spriteConn.contentLengthLong
             val bytes = spriteConn.inputStream.use {
                 TrickplayDownloadInput.read(it, MAX_BYTES, spriteLength, requestControl::isActive)
@@ -479,7 +475,6 @@ object CommunityTrickplay {
      * `CommunityTrickplay.buildAndUpload`.
      */
     internal suspend fun buildAndUpload(
-        context: Context,
         key: String,
         imdbId: String,
         season: Int?,
@@ -488,11 +483,9 @@ object CommunityTrickplay {
         srcHeight: Int,
         intervalS: Double,
         frames: List<CapturedFrame>,
-        canContribute: () -> Boolean = { isEnabled(context) },
-        requestControl: CommunityTrickplayRequestControl = CommunityTrickplayRequestControl(),
+        canContribute: () -> Boolean,
+        requestControl: CommunityTrickplayRequestControl,
     ): UploadOutcome = withContext(Dispatchers.Default) {
-        // [context] exists solely for this gate: the setting is now a real stored value, not a constant,
-        // so the last line of defence before a POST has to read it.
         if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
         val retainedIndices = TrickplayTimeline.retainedIndices(
             captureTimes = frames.map { it.time },
@@ -645,6 +638,8 @@ object CommunityTrickplay {
             try {
                 connection = (URL("$BASE_URL/tp/$key").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
+                    instanceFollowRedirects = false
+                    setFixedLengthStreamingMode(body.size)
                     connectTimeout = 20_000
                     readTimeout = 20_000
                     useCaches = false
@@ -652,16 +647,21 @@ object CommunityTrickplay {
                     setRequestProperty("content-type", "multipart/form-data; boundary=$boundary")
                 }
                 requestControl.register(connection)
+                if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
                 VortXEdgeAuth.sign(connection)
                 if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
                 connection.outputStream.use { output ->
-                    if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
-                    output.write(body)
+                    if (!writeTrickplayBody(output, body) { canContribute() && requestControl.isActive() }) {
+                        return@withContext UploadOutcome.Failed
+                    }
                 }
 
+                if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
                 val code = connection.responseCode
+                if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
                 val stream = if (code in 200..399) connection.inputStream else connection.errorStream
                 val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (!canContribute() || !requestControl.isActive()) return@withContext UploadOutcome.Failed
                 val obj = runCatching { JSONObject(text) }.getOrNull()
                 val ok = obj?.optBoolean("ok", false) == true
                 val stored = obj?.optBoolean("stored", false) == true

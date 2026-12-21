@@ -46,6 +46,7 @@ object SubtitleReferenceQuery {
     const val scoringWindowStartMs = 0L
     const val scoringWindowEndMs = 900_000L
     const val referenceWindowEndMs = 1_080_000L
+    private const val VERIFIED_COVERAGE = "verified_windows_v1"
 
     data class Timing(val startMs: Long, val endMs: Long)
     data class RetimedCue(val startMs: Long, val endMs: Long, val text: String)
@@ -56,6 +57,8 @@ object SubtitleReferenceQuery {
         srt: ByteArray,
         cues: List<RetimedCue>,
         val correction: Correction,
+        /** This query starts at zero. Later cues outside the prefix retain their original timing. */
+        val correctedCueCount: Int = cues.size,
     ) {
         private val ownedSrt = srt.copyOf()
         val srt: ByteArray get() = ownedSrt.copyOf()
@@ -79,6 +82,7 @@ object SubtitleReferenceQuery {
     /**
      * Send the COMPLETE external 0...900-second scoring window. The reference's 0...1080-second
      * envelope preserves the original prefix denominator and the native offset/drift search margin.
+     * Require the engine to confirm later cues before applying the opening correction to them.
      * Keep every equal-start occurrence and every complete returned cue; never reparse or crop them.
      * The reference language and forced flag ride along into the outcome for the app's own rules and are
      * never sent.
@@ -128,6 +132,7 @@ object SubtitleReferenceQuery {
         }
         val payload = JSONObject().put("version", 1).put("originalJob", originalJob)
             .put("external", JSONObject().put("kind", "srt").put("text", text)).put("referenceCues", referenceRows)
+            .put("coveragePolicy", VERIFIED_COVERAGE)
             .put("windowStartMs", scoringWindowStartMs).put("windowEndMs", scoringWindowEndMs).put("allowDrift", true).toString()
         if (utf8Size(payload, 8 * MIB) == null) return null
         val query = JSONObject().put("kind", "subtitle_reference").put("payload", payload).toString()
@@ -150,7 +155,7 @@ object SubtitleReferenceQuery {
         val echo = result.opt("originalJob")
         if (echo != null && echo != originalJob) return unavailable
         when (result.opt("status")) {
-            "aligned" -> if (echo != originalJob) return unavailable
+            "aligned" -> if (echo != originalJob || result.opt("coveragePolicy") != VERIFIED_COVERAGE) return unavailable
             "rejected" -> {
                 val reason = result.opt("reason") as? String
                 return when (reason) {
@@ -173,6 +178,8 @@ object SubtitleReferenceQuery {
         if (offset !in -120_000L..120_000L || drift !in -50_000L..50_000L || confidence !in 700L..1000L ||
             matched < 8 || total !in 8L..1024L || total < matched || confidence != matched * 1000 / total ||
             residual !in 0L..150L || work !in 1L..40_000_000L || rows.length() !in 1..12_000) return ReferenceOutcome.Rejected(facts)
+        val correctedCount = integer(result, "correctedCueCount") ?: return unavailable
+        if (correctedCount !in 1L..rows.length().toLong()) return unavailable
         val cues = ArrayList<RetimedCue>(rows.length())
         val srt = ByteArrayOutputStream()
         var previousStart = -1L
@@ -190,7 +197,8 @@ object SubtitleReferenceQuery {
             previousStart = start
         }
         return ReferenceOutcome.Aligned(Aligned(originalJob, srt.toByteArray(), cues,
-            Correction(offset, drift.toInt(), confidence.toInt(), matched.toInt(), total.toInt())), facts)
+            Correction(offset, drift.toInt(), confidence.toInt(), matched.toInt(), total.toInt()),
+            correctedCount.toInt()), facts)
     }
 
     /** Renderer input is the exact owned native result, not an ordinary permissive SRT parse. */

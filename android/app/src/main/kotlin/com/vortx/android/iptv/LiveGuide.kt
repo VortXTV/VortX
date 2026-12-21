@@ -28,7 +28,10 @@ import org.json.JSONObject
 data class LiveGuideChannel(
     val id: String, val type: String, val name: String, val logo: String?, val addonBase: String,
     internal val legacyAllowed: Boolean = true,
+    val providerNumbers: Set<Int> = emptySet(),
 ) {
+    override fun toString(): String = "LiveGuideChannel"
+
     // The manifest can include an account credential. Never put it, or an add-on's video ID, in a reminder.
     val stationKey: String by lazy { guideDigest("${addonBase.length}:$addonBase${type.length}:$type$id") }
 }
@@ -227,14 +230,21 @@ object LiveGuidePolicy {
 
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
     fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
-        val seen = HashSet<Triple<String, String, String>>()
-        val distinct = catalogs.flatMap { catalog ->
+        val listed = linkedMapOf<Triple<String, String, String>, LiveGuideChannel>()
+        for (catalog in catalogs) {
             val base = listingBase(catalog).orEmpty()
-            catalog.items.mapNotNull { item ->
-                if (!seen.add(Triple(base, item.type.id, item.id))) return@mapNotNull null
-                LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base)
+            for (item in catalog.items) {
+                val key = Triple(base, item.type.id, item.id)
+                val prior = listed[key]
+                if (prior == null) {
+                    listed[key] = LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base,
+                        providerNumbers = item.providerNumbers)
+                } else if (item.providerNumbers.isNotEmpty()) {
+                    listed[key] = prior.copy(providerNumbers = prior.providerNumbers + item.providerNumbers)
+                }
             }
         }
+        val distinct = listed.values
         val counts = distinct.groupingBy { it.type to it.id }.eachCount()
         return distinct.map { if (counts[it.type to it.id] == 1) it else it.copy(legacyAllowed = false) }
     }

@@ -1,6 +1,7 @@
 package com.vortx.android.skip
 
 import com.vortx.android.downloads.DownloadedPlaybackAdmission
+import com.vortx.android.downloads.DownloadedSelection
 import com.vortx.android.integrations.buildMediaRef
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
@@ -105,9 +106,11 @@ class SkipDBSubmissionTest {
         }
         val owner = PlaybackContext.Owner("local", true)
         val token = PlaybackOwnerToken()
+        val access = Any()
+        val selection = DownloadedSelection(token, owner, access) { access }
         fun admitted(row: DownloadRecord) = row.localPlayable("file:///saved.mp4", owner).copy(
             watchPartyVideoId = row.videoId,
-            downloadedPlaybackAdmission = DownloadedPlaybackAdmission(row.id, token, row.playbackContext(owner), null))
+            downloadedPlaybackAdmission = DownloadedPlaybackAdmission(row.id, selection, row.playbackContext(owner), null))
         val exact = admitted(record)
         assertEquals(record.videoId, skipSubmissionVideoId(exact))
         assertNull(skipSubmissionVideoId(admitted(record.copy(videoId = "opaque"))))

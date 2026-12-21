@@ -402,6 +402,35 @@ internal fun matchingRememberedEpisodeSource(groups: List<StreamGroup>, saved: S
     }
 }
 
+/** The stored row has no authority. Resolve only one current, unambiguous match. */
+internal fun currentRememberedSource(groups: List<StreamGroup>, saved: LastStreamStore.Record): StreamSource? {
+    val addon = saved.source.addon.takeIf { it.isNotBlank() } ?: return null
+    val group = groups.singleOrNull { it.addon == addon || it.streams.any { row -> row.addon == addon } }
+        ?: return null
+    if (group.base.isBlank() || groups.count { it.sourceInstanceId == group.sourceInstanceId } != 1) return null
+    return group.streams.singleOrNull { it.addon == addon && saved.matches(it) }
+}
+
+/** First paint and Smart Source readiness can precede a slow matching or duplicate add-on.
+ * Bind once, including a press before metadata loads, and share one deadline with list assembly. */
+internal suspend fun <T : Any> awaitRememberedPublication(
+    requestAtPress: SourceRequestFence.Token?,
+    requests: StateFlow<EpisodeSourceSettlement>,
+    completed: StateFlow<SourceRequestFence.Token?>,
+    owns: (SourceRequestFence.Token) -> Boolean,
+    assemble: suspend (SourceRequestFence.Token) -> T?,
+): Pair<SourceRequestFence.Token, T>? = withTimeoutOrNull(EpisodeResolutionBudget.SOURCE_MS) {
+    val request = requestAtPress ?: requests.first { it.request != null }.request ?: return@withTimeoutOrNull null
+    if (!owns(request)) return@withTimeoutOrNull null
+    kotlinx.coroutines.flow.combine(requests, completed) { active, finished ->
+        active.request !== request || finished === request
+    }.first { it }
+    fun ready() = requests.value.request === request && completed.value === request && owns(request)
+    if (!ready()) return@withTimeoutOrNull null
+    val publication = assemble(request) ?: return@withTimeoutOrNull null
+    if (ready()) request to publication else null
+}
+
 internal fun bestSourceForCurrentRequest(
     state: com.vortx.android.engine.SourceListState,
     request: SourceRequestFence.Token?,
@@ -3497,26 +3526,30 @@ class DetailViewModel(
         _downloadNotice.value = null
     }
 
-    /// Play the meta's YouTube trailer (the detail/hero Trailer affordance). Resolves the trailer id through
-    /// [TrailerCoordinator] -- the on-device client resolver (free 1080p from the user's IP, flag-gated) FIRST,
-    /// with the worker fallback on a miss, the whole resolve internally bounded so a slow InnerTube ladder never
-    /// hangs the tap -- then posts the resulting [Playable] through the SAME [_playback] -> onPlay pipeline every
-    /// source uses. The trailer [Playable] carries no [MediaRef] (a trailer never scrobbles) and `isTrailer =
-    /// true` (the shell skips library/progress side effects). No-op when the meta carries no trailer id or a
-    /// resolve/play is already running.
+    /// Keep the YouTube resolver and explicit dubs when available. A direct-only trailer
+    /// enters the same guarded player handoff without a resolver or feature history.
     fun playTrailer() {
         clearRandomEpisodePick()
         if (_playback.value is Playback.Resolving) return
         val request = sourceRequestFence.currentToken() ?: return
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         val detail = (_meta.value as? UiState.Success)?.data ?: return
-        val ytId = detail.trailerYouTubeId ?: return
+        if (!detail.hasManualTrailer || !isRouteAdmissionCurrent()) return
+        val ytId = detail.trailerYouTubeId
         resetPlaybackAudioIntent()
         _playback.value = Playback.Resolving
         playbackResolveJob?.cancel()
-        val resolveLease = playbackResolveFence.begin(request)
+        val resolveLease = playbackResolveFence.begin(request) {
+            // A pending tap must still match the selected provider's detail and original viewer.
+            ytId != null || (detail.id == metaId && detail.type == type &&
+                (_meta.value as? UiState.Success)?.data?.let {
+                    it.directTrailer === detail.directTrailer && it.hasManualTrailer
+                } == true)
+        }
         playbackResolveJob = viewModelScope.launch {
-            val playable = TrailerCoordinator.trailerPlayable(
+            val playable = if (ytId == null) {
+                detail.manualDirectTrailer(trackPrefs.trailerAudioLanguages)
+            } else TrailerCoordinator.trailerPlayable(
                 context = app,
                 youTubeId = ytId,
                 title = detail.name,
@@ -4008,54 +4041,46 @@ class DetailViewModel(
             com.vortx.android.deeplink.VortXLinkStart.progressOf(detail.libraryItem))
     }
 
-    /** WHY audit R01: Home's first CW hero restores the persisted exact source through CWResume. */
+    /** A remembered source identifies one fresh row. No saved request can start a player. */
     fun playLastStream(expectedEpisode: PreferredEpisode? = null): Boolean {
-        if (!isRouteAdmissionCurrent()) return false
+        if (!isRouteAdmissionCurrent() || _playback.value is Playback.Resolving || _playback.value is Playback.Ready)
+            return false
         val saved = lastStreamStore.load()?.takeIf {
-            it.mediaId == id && it.mediaType == type && !it.url.startsWith("file:", ignoreCase = true)
+            it.mediaId == id && it.mediaType == type && it.releaseKey != null
         } ?: return false
         if (expectedEpisode != null && (expectedEpisode.upNext || expectedEpisode.videoIdentity.isNullOrBlank() ||
                 saved.mediaRef?.let { it.isSeries && it.season == expectedEpisode.season && it.episode == expectedEpisode.episode } != true))
             return false
+        val attempt = playbackResolveFence.attemptGeneration
+        val revision = debridKeys.currentCredentialRevision()
+        val requestAtPress = sourceRequestFence.currentToken()
+        val profile = sourceSticky.currentProfileId()
+        fun owns(request: SourceRequestFence.Token) = isRouteAdmissionCurrent() && request.profileId == profile &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) && request.targetId == _selectedEpisodeId.value &&
+            playbackResolveFence.attemptGeneration == attempt && revision == debridKeys.currentCredentialRevision() &&
+            _playback.value !is Playback.Resolving && _playback.value !is Playback.Ready
         viewModelScope.launch {
-            val streamState = com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission) {
-                Result.success(streams.first { it !is UiState.Loading })
+            val (request, assembled) = com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission) {
+                Result.success(awaitRememberedPublication(requestAtPress, sourceSettlement, partySettlement, ::owns) { token ->
+                    sourceModel.awaitSettledTarget(token.generation, token.targetId, EPISODE_SWITCH_ASSEMBLY_DEADLINE_MS)
+                })
             }.getOrNull() ?: return@launch
-            if (streamState !is UiState.Success || (_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return@launch
-            if (expectedEpisode != null) {
-                if (_selectedEpisodeId.value != expectedEpisode.videoIdentity ||
-                    currentModelEpisode()?.let { it.season == expectedEpisode.season && it.episode == expectedEpisode.episode } != true)
-                    return@launch
-                val source = matchingRememberedEpisodeSource(streamState.data, saved.source) ?: return@launch
-                if (!isRouteAdmissionCurrent() || _selectedEpisodeId.value != expectedEpisode.videoIdentity ||
-                    streams.value !== streamState) return@launch
-                play(source, manualPick = false, startPositionOverrideMs = saved.positionMs)
-                return@launch
+            // awaitSettledTarget may return a partial snapshot at its deadline. Never auto-start from it.
+            val streamState = streams.value
+            if (!sourcesReady || streamState !is UiState.Success || !sourceModel.observationSettled(assembled) ||
+                (_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return@launch
+            if (expectedEpisode != null && _selectedEpisodeId.value != expectedEpisode.videoIdentity) return@launch
+            if (type == MediaType.SERIES || saved.mediaRef?.isSeries == true) {
+                val episode = currentModelEpisode() ?: return@launch
+                val ref = saved.mediaRef ?: return@launch
+                if (!ref.isSeries || ref.season == null || ref.episode == null ||
+                    episode.season != ref.season || episode.episode != ref.episode) return@launch
             }
-            val owner = debridKeys.ownerToken()
-            val service = saved.debridService
-            if (owner != null && service != null) {
-                val ref = DebridCoordinator.DebridPlaybackRef(
-                    url = saved.url,
-                    service = service,
-                    owner = owner,
-                    infoHash = saved.infoHash.orEmpty(),
-                    torrentId = saved.torrentId,
-                    fileId = saved.fileId,
-                    fileIdx = saved.fileIdx,
-                    episode = currentModelEpisode()?.debridEpisodeForResolve(),
-                )
-                resumeRef = NativeDebridResumeRef(
-                    targetId = _selectedEpisodeId.value ?: id,
-                    ref = ref,
-                    source = saved.source,
-                    url = saved.url,
-                    savedAtMs = saved.linkSavedAtMs ?: saved.timestampMs,
-                )
-                playBest(fromStart = false, startPositionOverrideMs = saved.positionMs)
-            } else {
-                play(saved.source, manualPick = false, startPositionOverrideMs = saved.positionMs)
-            }
+            val groups = sourcePublicationBridge.visibleGroups(request, assembled.groups)
+            val source = currentRememberedSource(groups, saved) ?: return@launch
+            if (!owns(request) || partySettlement.value !== request || streams.value !== streamState ||
+                sourceModel.state.value !== assembled || lastStreamStore.load() != saved) return@launch
+            play(source, manualPick = false, startPositionOverrideMs = saved.positionMs)
         }
         return true
     }
@@ -4789,7 +4814,7 @@ class DetailViewModel(
         /// A cache-busting suffix appended to a decorated source's id (the score/quality caches key on the id).
         /// It carries no '#', so `id.substringBefore('#')` -- the handle the resolve + dedup paths read -- is
         /// unchanged.
-        const val CACHED_ID_SUFFIX = "\u0000cached"
+        const val CACHED_ID_SUFFIX = LastStreamStore.CACHED_ID_SUFFIX
     }
 }
 

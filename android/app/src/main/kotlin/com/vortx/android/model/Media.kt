@@ -1,5 +1,6 @@
 package com.vortx.android.model
 
+import com.vortx.android.person.CastMember
 import java.time.Instant
 import java.time.OffsetDateTime
 
@@ -213,6 +214,7 @@ data class MetaItem(
     @Transient internal val inferredEditorialType: Boolean = false,
     /** Home server titles must not trigger automatic artwork, rating or hero lookups. */
     @Transient internal val serverTitleOnly: Boolean = false,
+    @Transient internal val providerNumbers: Set<Int> = emptySet(),
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -319,7 +321,20 @@ data class MetaDetail(
     /// Mirrors Apple `CoreMetaItem.trailerYouTubeID`.
     val trailerYouTubeId: String? = null,
     val relations: List<MediaRelation> = emptyList(),
+    @Transient internal val directTrailer: com.vortx.android.trailer.DirectTrailer? = null,
+    val castCredits: List<CastMember> = emptyList(),
 ) {
+    // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
+    internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {
+        enriched.isNotEmpty() && castCredits.none { it.character != null } -> enriched
+        castCredits.isNotEmpty() -> castCredits
+        else -> cast.mapIndexed { index, name -> CastMember(-(index + 1), name, null, null) }
+    }
+
+    internal val hasManualTrailer: Boolean get() = trailerYouTubeId != null || directTrailer?.accepts(this) == true
+
+    internal fun manualDirectTrailer(languages: List<String>): Playable? = directTrailer?.playable(this, languages)
+
     // A peer's episode list belongs only to this detail request. Copying or serialising the
     // model must not turn its manual choices into history, completion or autoplay evidence.
     @Transient private var episodeChoices: (() -> List<Episode>)? = null

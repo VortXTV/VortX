@@ -186,11 +186,15 @@ internal object ViewerSubtitleFile {
     private fun parse(text: String, fileName: String): Parsed? {
         val head = text.removePrefix("﻿").replace("\r\n", "\n").replace('\r', '\n').trimStart()
         if (head.isEmpty() || head.startsWith("<")) return null
+        // A script heading quoted inside an earlier timed cue is part of that cue.
+        val script = ASS_SECTION.find(head)?.range?.first ?: Int.MAX_VALUE
+        val timing = SRT_TIMING.find(head)?.range?.first ?: Int.MAX_VALUE
         val format = when {
             VTT_HEADER.containsMatchIn(head) -> Format.VTT
-            ASS_SECTION.containsMatchIn(head) -> Format.ASS
-            SRT_TIMING.containsMatchIn(head) -> Format.SRT
-            fileName.trim().lowercase(Locale.ROOT).endsWith(".vtt") && VTT_TIMING.containsMatchIn(head) -> Format.VTT
+            timing < script -> Format.SRT
+            fileName.trim().lowercase(Locale.ROOT).endsWith(".vtt") &&
+                (VTT_TIMING.find(head)?.range?.first ?: Int.MAX_VALUE) < script -> Format.VTT
+            script != Int.MAX_VALUE -> Format.ASS
             else -> return null
         }
         val cues = if (format == Format.ASS) assCues(head) else blockCues(head)

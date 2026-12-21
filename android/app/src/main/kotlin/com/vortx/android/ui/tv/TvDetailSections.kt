@@ -478,15 +478,16 @@ private fun episodeCode(episode: Episode): String =
 /// `CastRail` and the mirror of Apple `app/SourcesTV/DetailView`'s cast row. [castMembers] is the SAME
 /// keyless, signed TMDB credits path the phone detail screen fetches view-locally
 /// ([com.vortx.android.person.TMDBPersonClient.credits]); a tappable tile (a real TMDB person id) hands a
-/// [PersonSeed] up through [onPersonTap] so the caller can push the Person page. When TMDB has not resolved
-/// (no `tt` id / edge miss) it falls back to the meta's plain-name cast/crew lines, exactly as the phone does.
+/// [PersonSeed] up through [onPersonTap] so the caller can push the Person page. Add-on roles remain
+/// display-only, and the director and writer lines are independent of the cast lookup.
 @Composable
 fun TvCastCreditsSection(
     detail: MetaDetail,
     castMembers: List<CastMember>,
     onPersonTap: (PersonSeed) -> Unit,
 ) {
-    val hasAny = castMembers.isNotEmpty() || detail.cast.isNotEmpty() ||
+    val members = detail.displayCast(castMembers)
+    val hasAny = members.isNotEmpty() ||
         detail.directors.isNotEmpty() || detail.writers.isNotEmpty()
     if (!hasAny) return
 
@@ -501,12 +502,12 @@ fun TvCastCreditsSection(
             style = VortXTheme.type.sectionTitle,
             modifier = Modifier.padding(horizontal = TvDimens.edge),
         )
-        if (castMembers.isNotEmpty()) {
+        if (members.isNotEmpty()) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = TvDimens.edge),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {
-                items(castMembers) { member ->
+                items(members) { member ->
                     TvCastTile(
                         member = member,
                         onTap = if (member.isTappable) {
@@ -517,12 +518,12 @@ fun TvCastCreditsSection(
                     )
                 }
             }
-        } else {
+        }
+        if (detail.directors.isNotEmpty() || detail.writers.isNotEmpty()) {
             Column(
                 modifier = Modifier.padding(horizontal = TvDimens.edge),
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
             ) {
-                detail.cast.takeIf { it.isNotEmpty() }?.let { TvCreditLine("Cast", it) }
                 detail.directors.takeIf { it.isNotEmpty() }?.let { TvCreditLine("Director", it) }
                 detail.writers.takeIf { it.isNotEmpty() }?.let { TvCreditLine("Writer", it) }
             }

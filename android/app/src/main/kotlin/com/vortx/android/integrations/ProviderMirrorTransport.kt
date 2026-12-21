@@ -298,11 +298,12 @@ internal object ProviderMirrorTransport {
             call = client.newCall(wire)
             if (!operation.attachOutbound(ticket)) return TraktPersonal.Unavailable
             return awaitDrained<TraktPersonal.Result>(call, TraktPersonal.Unavailable) { response ->
-                if (!current() || !response.isSuccessful || response.priorResponse != null ||
+                if (!current() || !ticket.isClaimedAndCurrent() || response.priorResponse != null ||
                     response.cacheResponse != null || response.networkResponse == null ||
                     response.request.url != wire.url || response.request.method != wire.method ||
                     response.request.body !== wire.body || (wire.body as? JsonBody)?.wasSubmitted() == false
                 ) return@awaitDrained TraktPersonal.Unavailable
+                if (!response.isSuccessful) return@awaitDrained TraktPersonal.failure(response.code)
                 val data = response.peekBody(TraktPersonal.MAX_BYTES + 1L).bytes()
                 if (data.size > TraktPersonal.MAX_BYTES) return@awaitDrained TraktPersonal.Unavailable
                 request.read(response.code, com.vortx.android.engine.OHJson.utf8(data))

@@ -69,12 +69,13 @@ object TrailerCoordinator {
         year: String? = null,
         mediaType: String = "movie",
         forcedAudioLanguage: String? = null,
+        autoplay: Boolean = false,
     ): Playable? {
         val id = youTubeId.trim()
         if (id.isEmpty()) return null
         val storedLanguages = TrackPreferencesStore(context.applicationContext).trailerAudioLanguages
         val requestedLanguage = forcedAudioLanguage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            ?: consumeForcedAudioLanguage(id)
+            ?: if (autoplay) null else consumeForcedAudioLanguage(id)
         // WHY audit 04.2: a tapped dub wins this resolve only; it never mutates the viewer's stored order.
         val prefLangs = buildList {
             requestedLanguage?.let(::add)

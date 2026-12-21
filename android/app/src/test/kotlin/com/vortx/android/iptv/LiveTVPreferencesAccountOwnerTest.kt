@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.UserProfile
 import java.io.File
@@ -49,7 +50,96 @@ class LiveTVPreferencesAccountOwnerTest {
 
     // A new process: nobody is confirmed as the owner yet.
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
+
+    @Test fun stationNumbersFollowTheOwnerAndSurviveIncompleteRefreshes() {
+        LastStreamStore.activateAccount("account-a")
+        val live = memory()
+        val before = live.state.value
+        val a = LiveGuideChannel("private-station", "tv", "Viewer Name", null, "https://a.example/private-feed/manifest.json")
+        val b = a.copy(id = "other")
+        val c = a.copy(addonBase = "https://b.example/manifest.json", providerNumbers = setOf(701))
+        val first = live.numbering(before, listOf(a, b, c))
+        assertEquals(1, first.byKey[a.key])
+        assertEquals(2, first.byKey[b.key])
+        assertEquals(c, first.byNumber[701])
+        assertTrue(LiveChannelNumberEntry().type(7, now, 3, first.prefixes).second is LiveChannelNumberEntry.Step.Waiting)
+        assertFalse(storage.values.values.any { "private-" in it || "Viewer Name" in it || "example" in it })
+        live.toggleFavourite(b.key)
+        assertNull(live.numbering(before, listOf(a, a.copy(id = "new"))).byNumber[2])
+        val reopened = memory()
+        assertEquals(first.byKey, reopened.numbering(reopened.state.value, listOf(c, b, a)).byKey)
+        val d = c.copy(addonBase = "https://other.example/manifest.json")
+        val clash = live.numbering(before, listOf(c, d, c))
+        assertTrue(clash.conflict)
+        assertNull(clash.byNumber[701])
+        assertEquals(2, clash.byNumber.size)
+        LastStreamStore.activateAccount("account-b")
+        assertTrue(live.numbering(before, listOf(a, b)).byNumber.isEmpty())
+        live.refresh(now)
+        assertEquals(b, live.numbering(live.state.value, listOf(b, a)).byNumber[1])
+        val otherOwner = live.state.value
+        live.forgetProfile(owner)
+        assertTrue(live.numbering(otherOwner, listOf(b, a)).byNumber.isEmpty())
+        assertEquals(a, live.numbering(live.state.value, listOf(a, b)).byNumber[1])
+    }
     @After fun quit() = LastStreamStore.resetOwnerForTest()
+
+    @Test fun aReusedProfileDoesNotAdmitAnotherNativePublisherOrLateFavourite() {
+        val first = ContinueWatchingOwner(owner, "slot-a", "account.alpha", true, 1)
+        val second = first.copy(accountSlot = "slot-b", principal = "account.beta", revision = 2)
+        LastStreamStore.activateAccount("ALPHA")
+        val live = memory()
+        use(live)
+        val original = live.state.value
+        assertTrue(live.isCurrent(original, first))
+        assertFalse("the board may switch before confirmation", live.isCurrent(original, second))
+        assertFalse(live.isCurrent(original, first.copy(profileId = "other")))
+        assertFalse(live.isCurrent(original, first.copy(principal = "native-unavailable")))
+        val before = storage.values.toMap()
+        LastStreamStore.activateAccount("beta")
+        assertFalse(live.isCurrent(original, first))
+        assertFalse("the new board cannot adopt the old memory", live.isCurrent(original, second))
+        live.toggleFavourite("tv|stale", expected = original)
+        assertEquals("an old callback cannot bind or write the new account", before, storage.values.toMap())
+        live.refresh(now)
+        val replacement = live.state.value
+        assertTrue(isEmpty(replacement))
+        assertTrue(live.isCurrent(replacement, second))
+        assertFalse("the memory may switch before the board", live.isCurrent(replacement, first))
+        live.toggleFavourite("tv|fresh", expected = replacement)
+        live.toggleFavourite("tv|stale", expected = original)
+        assertEquals(listOf("tv|fresh"), memory().state.value.favourites)
+        LastStreamStore.ownerUnknown()
+        assertFalse(live.isCurrent(replacement, second))
+    }
+
+    @Test fun localGuestsAndOverlaysRetainTheirConfirmedDeviceMemory() {
+        val local = ContinueWatchingOwner(owner, "local", "local", false, 0)
+        LastStreamStore.activateAccount(null)
+        val live = memory()
+        assertTrue(live.isCurrent(live.state.value, local))
+        assertFalse(live.isCurrent(live.state.value, local.copy(principal = "account.signed-out", usesEngineHistory = true)))
+        LastStreamStore.activateAccount("alpha")
+        live.bind("secondary", now)
+        val overlay = local.copy(profileId = "secondary")
+        assertTrue(live.isCurrent(live.state.value, overlay))
+        assertTrue(live.isCurrent(live.state.value, overlay.copy(principal = "account.alpha", usesEngineHistory = true)))
+        assertFalse(live.isCurrent(live.state.value, overlay.copy(principal = "account.beta", usesEngineHistory = true)))
+        assertFalse(live.isCurrent(live.state.value, null))
+    }
+
+    @Test fun bothScreensRefreshAndCheckAccountOwnershipBeforeShowingLiveMemory() {
+        val controls = read("src/main/kotlin/com/vortx/android/ui/components/LiveTVControls.kt")
+        assertTrue("sessionOwnerPresentation" in controls)
+        assertTrue("LaunchedEffect(live, publisher, session)" in controls)
+        assertTrue("live.toggleFavourite(channel.key, channel.legacyKey, state)" in controls)
+        for (screen in listOf("screens/LiveScreen", "tv/TvLiveScreen")) {
+            val code = read("src/main/kotlin/com/vortx/android/ui/$screen.kt")
+            assertTrue(screen, "rememberLiveTVPreferences(publisher)" in code)
+            val guard = code.indexOf("live.isCurrent(openedFor, publisher)")
+            assertTrue(screen, guard >= 0 && guard < code.indexOf("if (!current()) return"))
+        }
+    }
 
     @Test fun `a second account's owner profile does not see the first account's favourites, recents or reminders`() {
         LastStreamStore.activateAccount("account-a")

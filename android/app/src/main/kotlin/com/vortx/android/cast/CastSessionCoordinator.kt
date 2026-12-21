@@ -1,5 +1,6 @@
 package com.vortx.android.cast
 
+import com.vortx.android.player.PlayerState
 import com.vortx.android.player.boundedSeekBy
 import java.security.MessageDigest
 
@@ -12,7 +13,32 @@ data class CastConfirmedProgress(val owner: String, val positionMs: Long, val du
 internal class CastHandback(val owner: String, val positionMs: Long, val wantsPlay: Boolean, val localIntentAtLoad: Any?)
 internal data class CastTimelineUpdate(val point: CastConfirmedProgress?, val remoteActive: Boolean, val resumePositionMs: Long?)
 
-internal enum class CastFailure { CONNECTION, MEDIA, TIMEOUT, DISCONNECTED, CAPTION, AUDIO_ONLY }
+internal enum class CastFailure { CONNECTION, MEDIA, TIMEOUT, DISCONNECTED, CAPTION, AUDIO_ONLY, PERMISSION, LOCAL_SEEK, PAUSED_START, SOURCE_TIMEOUT }
+
+/** Dimensions are optional. Legacy playlist MIME types do not establish an audio-only stream. */
+internal enum class CastVideoOutput {
+    AUDIO_ONLY, UNREPORTED, VIDEO;
+
+    companion object {
+        fun read(canSendVideo: Boolean, contentType: String?, width: Int, height: Int): CastVideoOutput {
+            if (!canSendVideo) return AUDIO_ONLY
+            val mime = contentType?.substringBefore(';')?.trim()?.lowercase()
+            if (mime?.startsWith("audio/") == true && mime != "audio/x-mpegurl" && mime != "audio/mpegurl") {
+                return AUDIO_ONLY
+            }
+            return if (width > 0 && height > 0) VIDEO else UNREPORTED
+        }
+    }
+}
+
+/** PiP can issue and finish an engine seek between two Cast callbacks without touching the screen. */
+internal data class CastSeekStamp(val screenRevision: Long, val engineRevision: Long)
+
+internal fun PlayerState.castSeekStamp(screenRevision: Long): CastSeekStamp? =
+    if (seekPending) null else CastSeekStamp(screenRevision, seekRevision)
+
+/** Local authority captured at LOAD, held only until the receiver accepts or rejects the transfer. */
+internal class CastLocalStart(val autoplay: Boolean, val unchanged: () -> Boolean)
 
 /** Short-lived consent for one selected track. The key is opaque and never sent to the receiver. */
 internal class CastCaptionApproval(private val key: String, private val stillSelected: () -> Boolean) {
@@ -47,7 +73,8 @@ internal class CastSessionCoordinator(
     class LoadTicket internal constructor(val owner: String, val binding: Binding, val caption: CastCaptionApproval?, val deadline: Long)
     data class Status(val receipt: String?, val positionMs: Long, val durationMs: Long,
         val playing: Boolean, val paused: Boolean, val buffering: Boolean, val failed: Boolean = false,
-        val activeCaptionKey: String? = null)
+        val activeCaptionKey: String? = null, val output: CastVideoOutput = CastVideoOutput.UNREPORTED,
+        val supportsPause: Boolean = false, val supportsSeek: Boolean = false)
     private data class Grant(val owner: String, val route: String, val deadline: Long,
         val caption: CastCaptionApproval?, var session: Any? = null)
     private data class Resume(val deadline: Long, var ready: Boolean = false, var proof: Status? = null)
@@ -56,7 +83,8 @@ internal class CastSessionCoordinator(
         var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
         var playing: Boolean = false, var paused: Boolean = false, var buffering: Boolean = true,
         var resume: Resume? = null, var seekTarget: Long? = null, var seekDeadline: Long? = null,
-        var pendingCaption: CastCaptionApproval? = null)
+        var pendingCaption: CastCaptionApproval? = null, var videoReported: Boolean = false,
+        var localStart: CastLocalStart? = null, var supportsPause: Boolean = false, var supportsSeek: Boolean = false)
     private var owner: String? = null
     private var grant: Grant? = null
     private var ticket: LoadTicket? = null
@@ -78,6 +106,9 @@ internal class CastSessionCoordinator(
     val awaitingCaption: Boolean get() = load?.pendingCaption != null
     val isOwned: Boolean get() = load?.confirmed == true
     val canControl: Boolean get() = !leaving && isOwned && load?.resume == null
+    val canTogglePlayback: Boolean get() = canControl && load?.supportsPause == true
+    val canSeek: Boolean get() = canControl && load?.supportsSeek == true && point != null
+    val videoReported: Boolean get() = canControl && load?.videoReported == true
     val isPlaying: Boolean get() = canControl && load?.playing == true && load?.seekTarget == null
     val isPaused: Boolean get() = load?.paused == true
     val isBuffering: Boolean get() = load?.let { it.buffering || it.resume != null || it.seekTarget != null } == true
@@ -115,10 +146,10 @@ internal class CastSessionCoordinator(
         ticket = null
         report(failure)
     }
-    fun routeFailed(requestOwner: String, route: String) {
+    fun routeFailed(requestOwner: String, route: String, cause: Throwable? = null) {
         if (owner != requestOwner || grant?.route != route) return
         grant = null
-        report(CastFailure.CONNECTION)
+        report(if (cause is SecurityException) CastFailure.PERMISSION else CastFailure.CONNECTION)
     }
     fun starting(session: Any, route: String, now: Long) {
         val pending = grant ?: return
@@ -153,12 +184,12 @@ internal class CastSessionCoordinator(
     }
 
     fun begin(request: LoadTicket, id: String, now: Long, content: String,
-        localIntentAtLoad: Any? = null, isLive: Boolean = false): Boolean {
-        if (content.isBlank()) return false
+        localIntentAtLoad: Any? = null, isLive: Boolean = false, localStart: CastLocalStart? = null): Boolean {
+        if (content.isBlank() || localStart?.unchanged?.invoke() == false) return false
         if (!preparing(request) || now >= request.deadline || id.isBlank()) return false
         ticket = null
         load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content),
-            localIntentAtLoad = localIntentAtLoad, isLive = isLive, pendingCaption = request.caption)
+            localIntentAtLoad = localIntentAtLoad, isLive = isLive, pendingCaption = request.caption, localStart = localStart)
         return true
     }
     fun failLoad(source: Binding, id: String, reason: CastFailure = CastFailure.MEDIA): Stop? {
@@ -250,6 +281,8 @@ internal class CastSessionCoordinator(
         }
         val active = load ?: return null
         if (!source.same(active.binding)) return null
+        // Until first acceptance the phone owns playback. A newer command wins without a handback.
+        if (active.localStart?.unchanged?.invoke() == false) return retire(stopReceiver = true)
         if (active.resume?.let { now >= it.deadline } == true) { report(CastFailure.DISCONNECTED); retire(false); return null }
         if (status.receipt == active.id && status.failed) {
             report(CastFailure.MEDIA)
@@ -262,8 +295,17 @@ internal class CastSessionCoordinator(
             if (active.confirmed) retire(stopReceiver = false)
             return null
         }
+        // Only the current binding and matching media can reject this load. Never
+        // advance history or accept a handback position from the audio-only status.
+        if (status.output == CastVideoOutput.AUDIO_ONLY) {
+            report(CastFailure.AUDIO_ONLY)
+            return retire(stopReceiver = true)
+        }
         // A buffering receiver can still reject LOAD. Local playback owns the timeline until acceptance.
         if (!active.confirmed && (status.buffering || active.deadline?.let { now >= it } == true)) return null
+        if (active.localStart?.autoplay == false && status.playing) {
+            return failLoad(source, active.id, CastFailure.PAUSED_START)
+        }
         // Receiver LOAD success alone cannot confirm text playback. Retain the approval only
         // through first acceptance so subsequent receiver-side track changes remain possible.
         active.pendingCaption?.let { approval ->
@@ -283,6 +325,10 @@ internal class CastSessionCoordinator(
         active.resume = null
         if (!active.confirmed) pendingHandback = null
         active.confirmed = true
+        active.localStart = null
+        active.supportsPause = status.supportsPause
+        active.supportsSeek = status.supportsSeek
+        active.videoReported = status.output == CastVideoOutput.VIDEO
         active.playing = status.playing
         active.paused = status.paused
         active.buffering = status.buffering
@@ -303,12 +349,12 @@ internal class CastSessionCoordinator(
     fun relativeTarget(deltaMs: Long): Long? {
         val active = load ?: return null
         val point = active.point ?: return null
-        if (!canControl) return null
+        if (!canSeek) return null
         return boundedSeekBy(active.seekTarget ?: point.positionMs, deltaMs, point.durationMs)
     }
     fun seek(target: Long, now: Long): Long? {
         val active = load ?: return null
-        if (!canControl || target !in 0L..MAX_POSITION_MS) return null
+        if (!canSeek || target !in 0L..MAX_POSITION_MS) return null
         val duration = active.point?.durationMs ?: 0L
         val accepted = if (duration > 0L) target.coerceAtMost(duration) else target
         active.seekTarget = accepted
@@ -328,6 +374,7 @@ internal class CastSessionCoordinator(
             report(CastFailure.TIMEOUT)
         }
         val active = load ?: return null
+        if (active.localStart?.unchanged?.invoke() == false) return retire(stopReceiver = true)
         if (active.pendingCaption?.let { it.currentKey() == null } == true) {
             return failLoad(active.binding, active.id, CastFailure.CAPTION)
         }

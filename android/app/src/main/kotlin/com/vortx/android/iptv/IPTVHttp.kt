@@ -28,6 +28,7 @@ internal object IPTVHttp {
     /// Status 0 is reserved for a transport failure (no HTTP response reached). A real HTTP status passes
     /// through untouched so the caller can branch on 2xx vs the worker's error codes exactly as Apple does.
     data class Response(val status: Int, val body: String) {
+        override fun toString(): String = "Response(status=$status)"
         val isSuccess: Boolean get() = status in 200..299
         val confirmedRevocation: Boolean get() = status == 200 || status == 204
     }

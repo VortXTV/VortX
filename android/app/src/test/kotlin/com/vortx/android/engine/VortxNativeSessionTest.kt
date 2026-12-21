@@ -489,7 +489,9 @@ class VortxNativeSessionTest {
         assertEquals("https://addon.example/config%2Fsecret%3Fvalue/manifest.json", repo.normalizedAddonUrl("https://ADDON.example/config%2Fsecret%3Fvalue/"))
         assertNull(repo.normalizedAddonUrl("https://addon.example/manifest.json?token=never-forward"))
     }
-    private fun catalogFixture(transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null): VortxNativeSession {
+    private fun catalogFixture(
+        transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null, catalogs: JSONArray? = null,
+    ): VortxNativeSession {
         val runtime = Runtime(); val store = Store(); open(runtime, store).close()
         val state = JSONObject(store.value!!)
         val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
@@ -497,6 +499,7 @@ class VortxNativeSessionTest {
                 .put("extra", JSONArray().put(JSONObject().put("name", "search")).put(JSONObject().put("name", "skip"))))).put("resources", JSONArray(listOf("catalog", "meta", "stream", "subtitles"))))
         addon.getJSONObject("manifest").getJSONArray("catalogs").put(JSONObject().put("type", "series").put("id", "broken")
             .put("extra", JSONArray().put(JSONObject().put("name", "search"))))
+        if (catalogs != null) addon.getJSONObject("manifest").put("catalogs", catalogs)
         state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject().put("records", JSONObject().put(addon.getString("transportUrl"), JSONObject()
             .put("addedAt", 1).put("removedAt", 0).put("valueAt", 1).put("value", addon))).put("order", JSONObject().put("ids", JSONArray())))
         if (secondProvider != null) {
@@ -626,6 +629,59 @@ class VortxNativeSessionTest {
             }
             assertEquals("Search viewer changed", result.exceptionOrNull()?.message)
             assertTrue(transport.catalogVisits.isEmpty())
+        }
+    }
+
+    @Test fun `restored Discover genre must still be declared by the refreshed provider`() = runBlocking {
+        fun genres(value: String) = JSONArray().put(JSONObject().put("type", "movie").put("id", "browse")
+            .put("extra", JSONArray().put(JSONObject().put("name", "genre").put("options", JSONArray(listOf(value))))))
+        val saved = catalogFixture(Transport(), catalogs = genres("Drama")).use { session ->
+            NativeCatalogRepository { session }.discover().getOrThrow().filters.genres.single().requestJson
+        }
+        val transport = Transport()
+        catalogFixture(transport, catalogs = genres("Comedy")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.discover(saved).isFailure)
+            assertTrue(transport.catalogVisits.isEmpty())
+            val current = repo.discover().getOrThrow().filters.genres.single()
+            assertEquals("Comedy", current.label)
+            assertTrue(repo.discover(current.requestJson).getOrThrow().filters.genres.single().selected)
+        }
+    }
+
+    @Test fun `required only Search reaches eligible providers without inventing filters or paging`() = runBlocking {
+        val file = listOf(".", "..", "../..").map { File(it, "tests/fixtures/catalog-required-search.json") }.first { it.isFile }
+        val cases = JSONObject(file.readText())
+        val expected = cases.getJSONArray("search").let { ids -> (0 until ids.length()).map(ids::getString) }
+        val transport = Transport().apply {
+            catalogPage = { skip -> if (skip == null) catalogTitles("movie:bird", "movie:owl") else catalogTitles("movie:hawk") }
+        }
+        catalogFixture(transport, catalogs = cases.getJSONArray("catalogs")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.searchUpdates("  ").toList().single().first.isEmpty())
+            assertTrue(transport.catalogVisits.isEmpty())
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val observing = launch { repo.searchPagesForDisplay(" bird ", requests.receiveAsFlow()).collect { updates.send(it) } }
+            suspend fun settled() = withTimeout(3000) {
+                var value = updates.receive()
+                while (value.loading) value = updates.receive()
+                value
+            }
+            try {
+                val result = settled()
+                assertEquals(expected.sorted(), transport.catalogVisits.map { it.first }.sorted())
+                assertTrue(transport.catalogVisits.all { it.second == null })
+                assertEquals(List(expected.size) { "bird" }, transport.catalogQueries)
+                assertEquals(cases.getJSONArray("pageable").length(), result.actions.size)
+                assertTrue(result.actions.none { it.retry })
+                val bounded = result.actions.single { it.title.contains("Bounded") }
+                requests.send(bounded)
+                assertEquals(result.actions - bounded, settled().actions)
+                assertEquals("bounded" to "2", transport.catalogVisits.last())
+                assertEquals(expected.size + 1, transport.catalogVisits.size)
+                assertEquals("bird", transport.catalogQueries.last())
+            } finally { observing.cancel() }
         }
     }
 

@@ -220,6 +220,7 @@ import com.vortx.android.ui.screens.SourcesSettingsScreen
 import com.vortx.android.ui.screens.ConfiguredUsenetServersSettingsScreen
 import com.vortx.android.ui.screens.ConfiguredNzbIndexerSettingsScreen
 import com.vortx.android.ui.screens.UnifiedSignInScreen
+import com.vortx.android.ui.screens.signInDiagnosticAccess
 import com.vortx.android.ui.screens.WhatsNewScreen
 import com.vortx.android.ui.screens.WhosWatchingScreen
 import com.vortx.android.ui.screens.WatchlistScreen
@@ -1700,8 +1701,11 @@ fun VortXApp(
             BackHandler { showVortxAccount = false }
             val vortxAccountVm: VortXAccountViewModel =
                 viewModel(factory = StremioXViewModelFactory(repo = repo, syncManager = syncManager))
+            val diagnostics = signInDiagnosticAccess(syncManager)
             UnifiedSignInScreen(
                 vortxViewModel = vortxAccountVm,
+                diagnosticRecoveryOnly = diagnostics.recoveryOnly,
+                diagnosticAdmission = diagnostics::mayShare,
                 stremioViewModel = accountVm,
                 onBack = { showVortxAccount = false },
             )

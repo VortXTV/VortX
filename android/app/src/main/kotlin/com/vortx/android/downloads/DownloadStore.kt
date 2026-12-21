@@ -147,10 +147,15 @@ object DownloadStore {
         if (!ServerDownloads.visible(record)) return null
         return hydrationGate.withLock {
             if (record.state != DownloadState.COMPLETED || this.record(record.id) != record) return@withLock null
-            managedFilesFor(record)?.media?.takeIf {
-                it.isFile && it.length() > 0L && (record.serverOriginal == null || it.length() == record.bytesTotal)
-            }
+            managedFilesFor(record)?.media?.takeIf { matchesCompletedMedia(record, it) }
         }
+    }
+
+    /** Ordinary legacy rows may lack a final length. A server original always needs an exact size. */
+    internal fun matchesCompletedMedia(record: DownloadRecord, media: File): Boolean {
+        if (!media.isFile) return false
+        val length = media.length()
+        return length > 0 && (length == record.bytesTotal || record.serverOriginal == null && record.bytesTotal <= 0)
     }
 
     internal fun serverPartialSize(row: DownloadRecord): Long? = hydrationGate.withLock {
@@ -186,10 +191,11 @@ object DownloadStore {
 
     private fun loadLocked(): DownloadIndexHydration.Receipt<List<DownloadRecord>> {
         val file = indexFile()
+        var cleanedRequests = false
         return DownloadIndexHydration.readAtomically(
             indexFile = file,
             openRead = { AtomicFile(file).openRead() },
-            decode = ::decodeIndexRecords,
+            decode = { decodeIndexForLoad(it) { cleanedRequests = true } },
         ).also { receipt ->
             if (receipt is DownloadIndexHydration.Receipt.Loaded) {
                 val sorted = receipt.value.sortedByDescending { it.addedAt }
@@ -199,7 +205,7 @@ object DownloadStore {
                     else it
                 }
                 // Old playback locators must also disappear from the durable index. No file is removed.
-                if (_records.value != sorted || sorted.any { ServerDownloads.scoped(it) && it.serverOriginal == null })
+                if (cleanedRequests || _records.value != sorted || sorted.any { ServerDownloads.scoped(it) && it.serverOriginal == null })
                     persistLocked()
             }
         }
@@ -254,9 +260,12 @@ object DownloadStore {
     fun hasDownload(videoId: String): Boolean =
         _records.value.any { it.videoId == videoId && it.state != DownloadState.FAILED && ServerDownloads.visible(it) }
 
+    private fun DownloadRecord.forPublication(): DownloadRecord =
+        if (state == DownloadState.COMPLETED && !ServerDownloads.scoped(this)) ServerDownloads.sanitize(this) else this
+
     fun upsert(record: DownloadRecord) {
         hydrationGate.withLock {
-            _records.value = downloadIndexAfterUpsert(_records.value, record)
+            _records.value = downloadIndexAfterUpsert(_records.value, record.forPublication())
             persistLocked()
         }
     }
@@ -431,7 +440,7 @@ object DownloadStore {
         val current = _records.value
         val index = current.indexOfFirst { it.id == id }
         if (index < 0 || !predicate(current[index])) return@withLock null
-        val updated = mutate(current[index])
+        val updated = mutate(current[index]).forPublication()
         val updatedRecords = current.toMutableList().also { it[index] = updated }
         if (verifyResponse) {
             if (!persistLocked(updatedRecords) { _records.value === current }) {
@@ -596,7 +605,7 @@ object DownloadStore {
      * that ignored them would under-report exactly while a multi-GB download is filling the disk. (On Apple the
      * in-flight bytes live in a system temp outside the Downloads dir, so its equivalent sum sees 0 for them.)
      */
-    fun totalBytesOnDisk(): Long = ServerDownloads.visibleRows(_records.value).sumOf { record ->
+    private fun totalBytesOnDisk(rows: List<DownloadRecord>): Long = ServerDownloads.visibleRows(rows).sumOf { record ->
         runCatching {
             val done = fileFor(record).takeIf { it.isFile }?.length() ?: 0L
             val partial = partFileFor(record).takeIf { it.isFile }?.length() ?: 0L
@@ -605,7 +614,7 @@ object DownloadStore {
     }
 
     /** Human-readable total storage used, e.g. "3.4 GB". Apple: `ByteCountFormatter` with `.file` count style. */
-    fun formattedTotalSize(): String = formatBytes(totalBytesOnDisk())
+    fun formattedTotalSize(rows: List<DownloadRecord>): String = formatBytes(totalBytesOnDisk(rows))
 
     /**
      * Recorded byte total for a subset of records (the larger of done/total per record). Reads the INDEX, not the
@@ -633,7 +642,7 @@ object DownloadStore {
      * sinking to the end (tie-broken oldest-first) so the folder always reads S1E1, S1E2, S2E1... A movie (or a
      * series record carrying no season/episode) forms its own single-item group and renders as a plain row.
      */
-    fun groupedDownloads(snapshot: List<DownloadRecord> = _records.value): List<DownloadGroup> {
+    fun groupedDownloads(snapshot: List<DownloadRecord>): List<DownloadGroup> {
         val order = mutableListOf<String>()
         val byKey = LinkedHashMap<String, MutableList<DownloadRecord>>()
         for (record in snapshot) {
@@ -784,10 +793,13 @@ object DownloadStore {
      * dropping a bad member would make a corrupt index look like a successful removal and authorize tombstone cleanup.
      * [recordFromJson] retains its legacy defaults, so older valid rows remain accepted without weakening completeness.
      */
-    internal fun decodeIndexRecords(index: String): List<DownloadRecord> {
+    internal fun decodeIndexRecords(index: String): List<DownloadRecord> = decodeIndexForLoad(index) {}
+
+    internal fun decodeIndexForLoad(index: String, onCleanup: () -> Unit): List<DownloadRecord> {
         val array = JSONArray(index)
         val seenIds = HashSet<String>(array.length())
-        return List(array.length()) { position ->
+        var cleaned = false
+        val records = List(array.length()) { position ->
             val row = array.optJSONObject(position)
                 ?: throw IllegalArgumentException("Download index row $position is not an object")
             requireCanonicalHydrationFields(row, position)
@@ -799,8 +811,14 @@ object DownloadStore {
             if (!seenIds.add(record.id)) {
                 throw IllegalArgumentException("Download index contains duplicate id ${record.id}")
             }
+            if (record.state == DownloadState.COMPLETED &&
+                (row.optString("remoteURL") != record.remoteURL || row.has("headers") ||
+                    row.has("representationETag") && record.representationETag == null)) cleaned = true
             record
         }
+        // Nothing authorizes a rewrite until even the last row passed the identity checks.
+        if (cleaned) onCleanup()
+        return records
     }
 
     /**

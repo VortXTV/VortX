@@ -239,8 +239,13 @@ internal class NativeCatalogRepository(
         val title: String get() = catalog.optString("name", id)
         val key: String get() = com.vortx.android.home.CatalogLayoutKey.of(addon.transportUrl, type, id)
         val extras: List<JSONObject> get() = catalog.optJSONArray("extra").objects()
-        fun accepts(name: String) = extras.any { it.getString("name") == name } ||
-            catalog.optJSONArray("extraSupported")?.strings()?.contains(name) == true
+        fun accepts(name: String, value: String): Boolean {
+            val declared = extras.firstOrNull { it.getString("name") == name }
+                ?: return catalog.optJSONArray("extraSupported")?.strings()?.contains(name) == true ||
+                    (name == "search" && catalog.optJSONArray("extraRequired")?.strings()?.contains(name) == true)
+            val options = declared.optJSONArray("options") ?: return true
+            return (0 until options.length()).any { options.opt(it) == value }
+        }
         fun request(extra: List<Pair<String, String>> = emptyList()) = VortxResourceRequest(VortxResourceRequest.Resource.CATALOG, type, id, extra)
         fun wire(extra: List<Pair<String, String>> = emptyList()) = JSONObject().put("addon", addon.id).put("request", request(extra).json()).toString()
     }
@@ -266,7 +271,7 @@ internal class NativeCatalogRepository(
                 items.forEach { ids.add(it.getString("type") to it.getString("id")) }
             }
             offset = count
-            more = spec.accepts("skip") && ids.size > before
+            more = ids.size > before && spec.accepts("skip", offset.toString())
             seen = if (more) ids else emptySet()
         }
     }
@@ -1234,7 +1239,7 @@ internal class NativeCatalogRepository(
         val extras = wire?.getJSONObject("request")?.getJSONArray("extra")?.let { array -> (0 until array.length()).map {
             array.getJSONArray(it).let { pair -> pair.getString(0) to pair.getString(1) }
         } } ?: emptyList()
-        require(extras.all { spec.accepts(it.first) && it.first != "skip" && it.first != "search" } && extras.map { it.first }.distinct().size == extras.size)
+        require(extras.all { spec.accepts(it.first, it.second) && it.first != "skip" && it.first != "search" } && extras.map { it.first }.distinct().size == extras.size)
         check(canLoad(spec, extras.map { it.first }.toSet())) { "Catalog requires a selection" }
         val page = session.load("discover", read.owner, listOf(spec.request(extras) to listOf(spec.addon))).single()
         requireSettled(page)
@@ -1352,7 +1357,7 @@ internal class NativeCatalogRepository(
         fun viewerCurrent() = admits?.invoke(session, read.owner.profileID) != false
         check(viewerCurrent()) { "Search viewer changed" }
         val addons = if (text.length >= 2) registry(session, read) else emptyList()
-        val specs = catalogs(addons).filter { it.accepts("search") && canLoad(it, setOf("search")) }
+        val specs = catalogs(addons).filter { it.accepts("search", text) && canLoad(it, setOf("search")) }
         val queryExtra = listOf("search" to text)
         val sources = linkedMapOf<Int, SearchSource>()
         var batch: java.util.UUID? = null
@@ -1390,9 +1395,14 @@ internal class NativeCatalogRepository(
         requests.collect { requested ->
             val (index, source) = sources.entries.singleOrNull { it.value.action == requested } ?: return@collect
             check(current()) { "Search changed" }
-            emit(snapshot(true))
             val extras = source.cursor?.let { queryExtra + ("skip" to it.offset.toString()) } ?: queryExtra
             val spec = source.spec
+            if (!extras.all { (name, value) -> spec.accepts(name, value) }) {
+                sources.remove(index)
+                emit(snapshot(false))
+                return@collect
+            }
+            emit(snapshot(true))
             val slot = "search-page"
             check(current()) { "Search changed" }
             try {
@@ -2646,11 +2656,43 @@ internal class NativeCatalogRepository(
     override suspend fun applyAddonOrder(transportUrls: List<String>) = applyAddonOrder(transportUrls, null)
     private suspend fun applyAddonOrder(transportUrls: List<String>, token: Any?) = attempt {
         val session = session(); val read = session.addonRead(token)
+        dispatchAddonOrder(session, read, transportUrls)
+    }
+    internal suspend fun reorderInstalledAddons(snapshot: AddonManagementSnapshot, transportUrls: List<String>) =
+        attempt(addonVisibilityDispatcher) {
+            val authority = snapshot.visibilityOwner as? AddonManagementOwner
+            check(authority != null && authority.issuer === this) { "Add-on management owner expired" }
+            val session = authority.session
+            check(sessionProvider() === session) { "Native account changed" }
+            session.withCurrentRead { read ->
+                check(read.owner == authority.owner && session.updates.value == authority.update) { "Installed add-ons changed" }
+                check(snapshot.publishIfCurrent {
+                    checkAddonViewer(read)
+                    val installed = inHomeAddonOrder(read, installedAddonRows(read)) { it.transportUrl }
+                    val requested = transportUrls.toSet()
+                    check(installed.map { it.transportUrl } == snapshot.addons.map { it.transportUrl } &&
+                        installed.size == transportUrls.size && requested.size == installed.size &&
+                        installed.all { it.transportUrl in requested }) {
+                        "Reload installed add-ons before reordering"
+                    }
+                    dispatchAddonOrder(session, read, transportUrls)
+                }) { "Add-on management owner expired" }
+            }
+        }
+    private fun dispatchAddonOrder(session: VortxNativeSession, read: VortxNativeRead, transportUrls: List<String>) {
         val shared = read.owner.profileID != addonOwner(read)
         val actions = if (shared) emptyList() else listOf(action("reorder_addons").put("profileId", addonOwner(read)).put("transportUrls", JSONArray(transportUrls)))
-        session.dispatch(actions, read.owner, NativeAddonPreferences.reorderedHost(read, transportUrls, shared)); Unit
+        session.dispatch(actions, read.owner, NativeAddonPreferences.reorderedHost(read, transportUrls, shared))
     }
     suspend fun profiles(): Result<String> = attempt { session().read().state.getJSONObject("roster").toString() }
+    internal fun watchHistoryTransfer(writer: (NativeHistoryTransfer.Write) -> Unit): NativeHistoryTransfer {
+        val captured = session()
+        return captured.withCurrentRead { read ->
+            check(!parental(read))
+            NativeHistoryTransfer(captured, read.owner, writer) { session() === captured }
+        }
+    }
+
     fun watchStatsSnapshot(): NativeWatchStatsSnapshot {
         val session = session(); val read = session.read()
         return session.owned(read.owner) {

@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Explicit personal actions only. No app-wide ratings cache, discovery import, retry queue or logs. */
+/** Account-bound personal actions and opted-in Home reads. No shared cache, retry queue or logs. */
 internal object TraktPersonal {
     private const val PAGE_SIZE = 50
     private const val MAX_PAGES = 200
@@ -20,6 +20,11 @@ internal object TraktPersonal {
     object Saved : Result
     object Removed : Result
     object Unavailable : Result
+    object Rejected : Result
+
+    /** Only the transport can attest that this status came from the exact submitted request. */
+    fun failure(status: Int): Result = if (status == 401) Rejected else Unavailable
+
     class Rating(val score: Int) : Result
     class Lists(val entries: List<PersonalList>) : Result
     class Titles(val entries: List<Entry>, val more: Boolean) : Result
@@ -178,7 +183,7 @@ internal object TraktPersonal {
         init {
             if (body != null) require(path == "/sync/ratings" || path == "/sync/ratings/remove")
             else require(path == MOVIE_PLAYBACK || path == EPISODE_PLAYBACK || path == "/users/me/lists" ||
-                path == "/sync/ratings" ||
+                path == "/sync/ratings" || TraktHistoryImport.accepts(path) ||
                 path.matches(Regex("/users/me/lists/[1-9][0-9]*/items/movie,show[?]page=[1-9][0-9]*&limit=$PAGE_SIZE")))
         }
 

@@ -52,7 +52,7 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import com.vortx.android.R
-import com.vortx.android.iptv.LiveChannelNumbers
+import com.vortx.android.ui.components.rememberLiveNumbers
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveGuidePolicy
@@ -87,14 +87,12 @@ private const val PAGE_HALF_HOURS = 3
  * Live > TV guide on Android TV (Apple `TVLiveGuideView`): every live channel down the side, a paged three-hour
  * window of programmes across, a line at the current time. Rows load their channel's schedule when they scroll
  * into view. Choosing any programme opens the channel; holding Select on one sets a reminder or changes the
- * favourite. Channels carry their number (list position for now) and the remote's number keys jump straight to
+ * favourite. Channels carry their stable number and the remote's number keys jump straight to
  * one; Back clears a number being typed. The Favourites chip narrows the guide, and the previous channel is one
  * press away.
  */
 @Composable
 internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel) -> Unit, onBack: () -> Unit) {
-    val numberInput = rememberLiveNumberInput(channels, onOpen)
-    BackHandler { if (numberInput.isShowing) numberInput.cancel() else onBack() }
     var window by remember { mutableStateOf(LiveGuidePolicy.window(System.currentTimeMillis(), HOURS)) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
@@ -106,7 +104,9 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
     val schedules = androidx.compose.runtime.key(loader) { loader.schedules.collectAsStateWithLifecycle().value }
     val due = rememberDueReminder(live)
     var favouritesOnly by remember { mutableStateOf(false) }
-    val numbers = remember(channels) { LiveChannelNumbers.numbers(channels) }
+    val numbers = rememberLiveNumbers(channels, live, state, current)
+    val numberInput = rememberLiveNumberInput(numbers) { if (current() && live.isCurrent(state)) onOpen(it) }
+    BackHandler { if (numberInput.isShowing) numberInput.cancel() else onBack() }
     val shown = if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
     val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
@@ -118,6 +118,10 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
             .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
     ) {
         TvLibraryRouteHeader("TV guide", onBack = onBack)
+        if (numbers.conflict) {
+            Text(stringResource(R.string.live_number_conflict), style = VortXTheme.type.label,
+                modifier = Modifier.padding(horizontal = TvDimens.edge))
+        }
         Row(
             modifier = Modifier.padding(horizontal = TvDimens.edge),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -182,7 +186,7 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                     ) {
                         items(shown, key = { it.key }) { channel ->
                             LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
-                            TvGuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
+                            TvGuideRow(channel, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }
                     }
@@ -228,7 +232,7 @@ private fun TvGuideRow(
         ) {
             if (number != null) {
                 Text(number.toString(), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary), maxLines = 1,
-                    modifier = Modifier.width(40.dp))
+                    modifier = Modifier.width(56.dp))
             }
             AsyncImage(model = channel.logo, contentDescription = null, modifier = Modifier.size(48.dp))
             Text(channel.name, style = VortXTheme.type.label, maxLines = 2, modifier = Modifier.weight(1f, fill = false))

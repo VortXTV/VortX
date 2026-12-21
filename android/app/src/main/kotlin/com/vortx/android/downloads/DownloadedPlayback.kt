@@ -24,12 +24,14 @@ import kotlinx.coroutines.withContext
 /** Exact local download and revocable playback owner admitted before the first file or resume lookup. */
 class DownloadedPlaybackAdmission internal constructor(
     internal val recordId: String,
-    internal val ownerToken: PlaybackOwnerToken,
+    internal val selection: DownloadedSelection,
     internal val target: PlaybackContext,
     internal val policyWitness: DownloadedPolicyWitness?,
     internal val rollover: DownloadedRollover? = null,
     internal val seasonBoundaryLaunchFile: DownloadedSeasonFile? = null,
-)
+) {
+    internal val ownerToken: PlaybackOwnerToken get() = selection.ownerToken
+}
 
 internal fun interface DownloadedPolicyWitness {
     fun isCurrent(): Boolean
@@ -69,13 +71,14 @@ internal fun DownloadedPlaybackPolicy.readyViewer(stillSelected: () -> Boolean):
 internal suspend fun readyDownloadsAccess(context: Context): DownloadedPolicyWitness? {
     val token = PlaybackOwnerEpoch.capture() ?: return null
     val profiles = ProfileStore.sharedOrNull() ?: return null
+    val selection = profiles.preparedPlaybackAccess ?: return null
     val profile = profiles.active ?: return null
     if (profile.isKids || profiles.needsPicker) return null
     val native = nativeDownloads(context) ?: return null
     val policy = native.downloadedPlaybackPolicy(emptyList(), token) ?: return null
     if (native.continueWatchingOwner().profileId != profile.id) return null
     return policy.readyViewer {
-        PlaybackOwnerEpoch.isCurrent(token) && !profiles.needsPicker &&
+        PlaybackOwnerEpoch.isCurrent(token) && profiles.preparedPlaybackAccess === selection &&
             profiles.active?.id == profile.id && profiles.active?.isKids == false
     }
 }
@@ -86,43 +89,73 @@ internal suspend fun downloadedTitleAvailability(
     token: PlaybackOwnerToken,
 ): DownloadedTitleAvailability {
     if (candidates.isEmpty()) return DownloadedTitleAvailability()
+    val profiles = ProfileStore.sharedOrNull() ?: return DownloadedTitleAvailability()
+    val selection = profiles.preparedPlaybackAccess ?: return DownloadedTitleAvailability()
     val owner = activeDownloadedPlaybackOwner()
     val local = withContext(Dispatchers.IO) {
         candidates.filter { DownloadStore.completedPlaybackFile(it) != null }
     }
     if (!PlaybackOwnerEpoch.isCurrent(token)) return DownloadedTitleAvailability()
-    val native = nativeDownloads(context)
-    val policy = if (native != null) {
-        native.downloadedPlaybackPolicy(local.map { it.playbackContext(owner) }, token)
-            ?: return DownloadedTitleAvailability()
-    } else null
-    if (!PlaybackOwnerEpoch.isCurrent(token) || policy?.witness?.isCurrent() == false) return DownloadedTitleAvailability()
-    val permitted = local.filter { policy == null || it.playbackContext(owner) in policy.permitted }
+    val policy = nativeDownloads(context)?.downloadedPlaybackPolicy(local.map { it.playbackContext(owner) }, token)
+        ?: return DownloadedTitleAvailability()
+    if (!PlaybackOwnerEpoch.isCurrent(token) || profiles.preparedPlaybackAccess !== selection ||
+        !policy.witness.isCurrent()) return DownloadedTitleAvailability()
+    val permitted = local.filter { ServerDownloads.visible(it) && it.playbackContext(owner) in policy.permitted }
     return DownloadedTitleAvailability(
         records = ServerDownloads.implicitCopies(permitted, sameTitle = true)
             .distinctBy { Triple(it.videoId, it.season, it.episode) }
             .sortedWith(compareBy({ it.season }, { it.episode }, { it.videoId })),
-        allowsMetadataFallback = policy?.let { !it.restricted } ?: (ProfileStore.sharedOrNull()?.activeIsKids != true),
+        allowsMetadataFallback = !policy.restricted,
     )
+}
+
+/** Native policy can be refreshed. The profile selection that initiated the launch cannot. */
+internal class DownloadedSelection(
+    val ownerToken: PlaybackOwnerToken,
+    val owner: PlaybackContext.Owner,
+    private val access: Any,
+    private val currentAccess: () -> Any?,
+) {
+    fun isCurrent(): Boolean = PlaybackOwnerEpoch.isCurrent(ownerToken) && currentAccess() === access
+
+    suspend fun admit(
+        target: PlaybackContext,
+        recordId: String,
+        seasonBoundaryLaunchFile: DownloadedSeasonFile? = null,
+        readPolicy: suspend () -> DownloadedPlaybackPolicy?,
+    ): DownloadedPlaybackAdmission? {
+        if (target.owner != owner || !isCurrent()) return null
+        val policy = readPolicy() ?: return null
+        if (target !in policy.permitted) return null
+        val witness = DownloadedPolicyWitness { isCurrent() && policy.witness.isCurrent() }
+        if (!witness.isCurrent()) return null
+        return DownloadedPlaybackAdmission(recordId, this, target, witness,
+            seasonBoundaryLaunchFile = seasonBoundaryLaunchFile)
+    }
+}
+
+internal fun captureDownloadedSelection(
+    token: PlaybackOwnerToken? = PlaybackOwnerEpoch.capture(),
+): DownloadedSelection? {
+    token ?: return null
+    val profiles = ProfileStore.sharedOrNull() ?: return null
+    val access = profiles.preparedPlaybackAccess ?: return null
+    val owner = activeDownloadedPlaybackOwner()
+    return DownloadedSelection(token, owner, access) {
+        profiles.preparedPlaybackAccess.takeIf {
+            ProfileStore.sharedOrNull() === profiles && profiles.active?.id == owner.profileId
+        }
+    }.takeIf { it.isCurrent() }
 }
 
 private suspend fun readDownloadedAdmission(
     context: Context,
     target: PlaybackContext,
     recordId: String,
-    token: PlaybackOwnerToken,
+    selection: DownloadedSelection,
     seasonBoundaryLaunchFile: DownloadedSeasonFile? = null,
-): DownloadedPlaybackAdmission? {
-    if (!PlaybackOwnerEpoch.isCurrent(token)) return null
-    val native = nativeDownloads(context)
-    val witness = if (native != null) {
-        val policy = native.downloadedPlaybackPolicy(listOf(target), token) ?: return null
-        if (target !in policy.permitted) return null
-        policy.witness
-    } else null
-    if (!PlaybackOwnerEpoch.isCurrent(token)) return null
-    return DownloadedPlaybackAdmission(recordId, token, target, witness,
-        seasonBoundaryLaunchFile = seasonBoundaryLaunchFile)
+): DownloadedPlaybackAdmission? = selection.admit(target, recordId, seasonBoundaryLaunchFile) {
+    nativeDownloads(context)?.downloadedPlaybackPolicy(listOf(target), selection.ownerToken)
 }
 
 internal fun downloadedEpisode(records: List<DownloadRecord>, episode: Episode): DownloadRecord? =
@@ -162,8 +195,7 @@ internal class DownloadedContinueWatchingRequest private constructor(
     val item: MetaItem,
     val detailGeneration: Long,
     private val target: ContinueWatchingDownloadTarget,
-    private val owner: PlaybackContext.Owner,
-    private val ownerToken: PlaybackOwnerToken,
+    private val selection: DownloadedSelection,
     private val copy: Copy,
 ) {
     private sealed interface Copy {
@@ -172,8 +204,8 @@ internal class DownloadedContinueWatchingRequest private constructor(
         data class Exact(val id: String) : Copy
     }
 
-    fun isCurrent(): Boolean = PlaybackOwnerEpoch.isCurrent(ownerToken) &&
-        activeDownloadedPlaybackOwner() == owner && item.continueWatchingAdmission?.isCurrent() == true
+    fun isCurrent(): Boolean = selection.isCurrent() &&
+        activeDownloadedPlaybackOwner() == selection.owner && item.continueWatchingAdmission?.isCurrent() == true
 
     suspend fun open(context: Context): DownloadedContinueWatchingResult {
         if (!isCurrent()) return DownloadedContinueWatchingResult.Unavailable
@@ -184,7 +216,7 @@ internal class DownloadedContinueWatchingRequest private constructor(
             is Copy.Exact -> DownloadStore.record(copy.id)?.takeIf(target::matches)
                 ?: return DownloadedContinueWatchingResult.Unavailable
         }
-        val local = openDownloadedPlaybackWithResume(context, record, owner, ownerToken, episodeTitle = null,
+        val local = openDownloadedPlaybackWithResume(context, record, selection, episodeTitle = null,
             refreshSeasonBoundaryOnMount = true)
         return if (local != null && isCurrent()) DownloadedContinueWatchingResult.Ready(local)
             else DownloadedContinueWatchingResult.Unavailable
@@ -196,7 +228,7 @@ internal class DownloadedContinueWatchingRequest private constructor(
             val token = admission.downloadedResumeOwner ?: return null
             if (!admission.isCurrent()) return null
             val target = continueWatchingDownloadTarget(item) ?: return null
-            val owner = activeDownloadedPlaybackOwner()
+            val selection = captureDownloadedSelection(token) ?: return null
             // Preserve the hero's rendered copy or the exact tap-time index state, before any suspend.
             val copy = admission.renderedDownloadId?.let { Copy.Exact(it) } ?: run {
                 val records = DownloadStore.records.value.filter(target::matches)
@@ -206,7 +238,7 @@ internal class DownloadedContinueWatchingRequest private constructor(
                     else -> Copy.Ambiguous
                 }
             }
-            return DownloadedContinueWatchingRequest(item, detailGeneration, target, owner, token, copy)
+            return DownloadedContinueWatchingRequest(item, detailGeneration, target, selection, copy)
                 .takeIf { it.isCurrent() }
         }
     }
@@ -249,7 +281,10 @@ internal fun isDownloadedPlaybackOwnerCurrent(playable: Playable): Boolean {
 /** Used only to accept a new mounted file. Running playback retains its existing owner gate. */
 internal fun isDownloadedPlaybackAdmissionCurrent(playable: Playable): Boolean {
     val admission = playable.downloadedPlaybackAdmission ?: return false
-    return playable.playbackContext == admission.target && isDownloadedPlaybackOwnerCurrent(playable) &&
+    val record = DownloadStore.record(admission.recordId) ?: return false
+    return record.state == DownloadState.COMPLETED && ServerDownloads.visible(record) &&
+        record.playbackContext(admission.target.owner) == admission.target &&
+        playable.playbackContext == admission.target && isDownloadedPlaybackOwnerCurrent(playable) &&
         admission.policyWitness?.isCurrent() != false &&
         admission.rollover?.isCurrent(ServerDownloads.visibleRows(DownloadStore.records.value)) != false
 }
@@ -257,30 +292,28 @@ internal fun isDownloadedPlaybackAdmissionCurrent(playable: Playable): Boolean {
 internal suspend fun openDownloadedPlayback(
     context: Context,
     record: DownloadRecord,
+    selection: DownloadedSelection,
     episodeTitle: String? = null,
 ): Playable? {
-    val ownerToken = PlaybackOwnerEpoch.capture() ?: return null
-    val owner = activeDownloadedPlaybackOwner()
-    return openDownloadedPlaybackWithResume(context, record, owner, ownerToken, episodeTitle,
+    return openDownloadedPlaybackWithResume(context, record, selection, episodeTitle,
         refreshSeasonBoundaryOnMount = true)
 }
 
 private suspend fun openDownloadedPlaybackWithResume(
     context: Context,
     record: DownloadRecord,
-    owner: PlaybackContext.Owner,
-    ownerToken: PlaybackOwnerToken,
+    selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean = false,
 ): Playable? {
-    val local = openDownloadedPlayback(context, record, owner, ownerToken, episodeTitle,
+    val local = openDownloadedPlayback(context, record, selection, episodeTitle,
         refreshSeasonBoundaryOnMount) ?: return null
     val bound = local.playbackContext ?: return null
     val native = nativeDownloads(context)
     // Shared title history has no proof of the saved cut.
     val resume = if (record.serverOriginal != null) 0L else if (native != null) {
-        native.downloadedResumePositionMs(bound, ownerToken)
-    } else if (!owner.usesEngineHistory) {
+        native.downloadedResumePositionMs(bound, selection.ownerToken)
+    } else if (!selection.owner.usesEngineHistory) {
         val entry = ProfileStore.sharedOrNull()?.watch?.get(bound.contentId)
         if (entry != null && entry.videoId == bound.videoId && entry.type == bound.type) {
             playableDownloadResumeMs(entry.timeOffsetMs.toLong(), entry.durationMs.toLong())
@@ -335,7 +368,7 @@ internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): 
     val current = ended.playbackContext ?: return null
     val admission = ended.downloadedPlaybackAdmission ?: return null
     if (!isDownloadedPlaybackOwnerCurrent(ended) || !ended.url.startsWith("file:")) return null
-    if (readDownloadedAdmission(context, current, admission.recordId, admission.ownerToken) == null) return null
+    if (readDownloadedAdmission(context, current, admission.recordId, admission.selection) == null) return null
     val (next, rollover) = withContext<Pair<DownloadRecord, DownloadedRollover?>?>(Dispatchers.IO) {
         val records = ServerDownloads.visibleRows(DownloadStore.records.value)
         val origin = records.firstOrNull { it.id == admission.recordId } ?: return@withContext null
@@ -351,12 +384,12 @@ internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): 
         } ?: return@withContext null
         successor to DownloadedRollover(DownloadedSeasonFile(origin), DownloadedSeasonFile(successor), boundary)
     } ?: return null
-    val playable = openDownloadedPlaybackWithResume(context, next, current.owner, admission.ownerToken, episodeTitle = null)
+    val playable = openDownloadedPlaybackWithResume(context, next, admission.selection, episodeTitle = null)
         ?: return null
     if (rollover == null) return playable
     val opened = playable.downloadedPlaybackAdmission ?: return null
     return playable.copy(downloadedPlaybackAdmission = DownloadedPlaybackAdmission(
-        opened.recordId, opened.ownerToken, opened.target, opened.policyWitness, rollover,
+        opened.recordId, opened.selection, opened.target, opened.policyWitness, rollover,
     )).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }
 
@@ -364,7 +397,7 @@ internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): 
 internal suspend fun refreshDownloadedPlaybackAdmission(context: Context, playable: Playable): Playable? {
     val admission = playable.downloadedPlaybackAdmission ?: return null
     val target = playable.playbackContext ?: return null
-    if (target != admission.target || !isDownloadedPlaybackOwnerCurrent(playable)) return null
+    if (target != admission.target || !admission.selection.isCurrent() || !isDownloadedPlaybackOwnerCurrent(playable)) return null
     val exists = withContext(Dispatchers.IO) {
         val record = DownloadStore.record(admission.recordId) ?: return@withContext false
         record.playbackContext(target.owner) == target && DownloadStore.completedPlaybackFile(record) != null &&
@@ -372,9 +405,9 @@ internal suspend fun refreshDownloadedPlaybackAdmission(context: Context, playab
             admission.rollover?.isCurrent(ServerDownloads.visibleRows(DownloadStore.records.value)) != false
     }
     if (!exists) return null
-    val current = readDownloadedAdmission(context, target, admission.recordId, admission.ownerToken) ?: return null
+    val current = readDownloadedAdmission(context, target, admission.recordId, admission.selection) ?: return null
     return playable.copy(downloadedPlaybackAdmission = DownloadedPlaybackAdmission(
-        current.recordId, current.ownerToken, current.target, current.policyWitness, admission.rollover,
+        current.recordId, current.selection, current.target, current.policyWitness, admission.rollover,
         admission.seasonBoundaryLaunchFile,
     )).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }
@@ -382,29 +415,28 @@ internal suspend fun refreshDownloadedPlaybackAdmission(context: Context, playab
 private suspend fun openDownloadedPlayback(
     context: Context,
     record: DownloadRecord,
-    owner: PlaybackContext.Owner,
-    ownerToken: PlaybackOwnerToken,
+    selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean,
 ): Playable? {
-    val target = record.playbackContext(owner)
-    if (readDownloadedAdmission(context, target, record.id, ownerToken) == null) return null
+    val target = record.playbackContext(selection.owner)
+    val initial = readDownloadedAdmission(context, target, record.id, selection) ?: return null
     val prepared = withContext(Dispatchers.IO) {
-        if (!ownerToken.isActive) return@withContext null
+        if (!initial.selection.isCurrent()) return@withContext null
         val file = DownloadStore.completedPlaybackFile(record) ?: return@withContext null
         val resolution = DownloadedMediaCapabilityResolver.resolve(record, file, AndroidDownloadedMediaCapabilityProbe)
         coroutineContext.ensureActive()
-        if (!ownerToken.isActive) return@withContext null
+        if (!initial.selection.isCurrent()) return@withContext null
         val accepted = if (resolution.shouldPersist) {
             DownloadStore.updateIf(record.id, predicate = { it == record }) { resolution.record }
         } else {
             record
         } ?: return@withContext null
         if (DownloadStore.completedPlaybackFile(accepted) != file) return@withContext null
-        accepted.localPlayable(file.toURI().toString(), owner).copy(episodeTitle = episodeTitle)
+        accepted.localPlayable(file.toURI().toString(), selection.owner).copy(episodeTitle = episodeTitle)
     } ?: return null
     val launchFile = if (refreshSeasonBoundaryOnMount && target.type == "series") DownloadedSeasonFile(record) else null
-    val admission = readDownloadedAdmission(context, target, record.id, ownerToken, launchFile) ?: return null
+    val admission = readDownloadedAdmission(context, target, record.id, initial.selection, launchFile) ?: return null
     return prepared.copy(downloadedPlaybackAdmission = admission).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }
 

@@ -163,12 +163,10 @@
     <string name="player_chapters">Chapters</string>
     <string name="player_chapters_action_description">Open chapters</string>
 
-    <!-- Google Cast lane (com.vortx.android.cast). The Cast button in the player chrome, the device chooser,
-         and the "Casting to X" overlay. Shown only for castable direct/HLS/debrid streams (torrents never
-         cast). Android's equivalent of the Apple AirPlay route. -->
-    <string name="cast_action">Cast</string>
-    <string name="cast_choose_device">Cast to a device</string>
-    <string name="cast_searching">Searching for devices…</string>
+    <!-- Google Cast device discovery and playback. -->
+    <string name="cast_action">Cast video</string>
+    <string name="cast_choose_device">Cast video to a device</string>
+    <string name="cast_searching">Searching for receivers… Check that your TV is on and connected to the same Wi-Fi.</string>
     <string name="cast_casting_to">Casting to %1$s</string>
     <string name="cast_device_generic">your device</string>
     <string name="cast_buffering">Buffering…</string>
@@ -610,4 +608,5 @@
     <string name="download_peer_restart">Start over</string>
     <string name="download_peer_resume">Check and resume</string>
     <string name="download_peer_no_match">Couldn’t match saved progress to this profile and file. Select the original file or choose Start over.</string>
+    <string name="addon_order_failed">Couldn’t save the add-on order. Try again.</string>
 </resources>

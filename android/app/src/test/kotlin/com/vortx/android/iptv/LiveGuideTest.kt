@@ -190,6 +190,8 @@ class LiveGuideTest {
 
     @Test fun `meta URLs sit beside the manifest and channels are unique`() {
         val channel = LiveGuideChannel("vortx-iptv:ab/c d", "tv", "One", null, "https://iptv.vortx.tv/c/slug/manifest.json")
+        assertFalse(channel.toString().contains("/c/slug"))
+        assertFalse(channel.stationKey.contains("slug"))
         assertEquals("https://iptv.vortx.tv/c/slug/meta/tv/vortx-iptv:ab%2Fc%20d.json", LiveGuidePolicy.metaUrl(channel))
         assertNull(LiveGuidePolicy.metaUrl(channel.copy(addonBase = "https://a.example/")))
         val channels = LiveGuidePolicy.channels(listOf(

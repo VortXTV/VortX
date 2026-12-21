@@ -559,6 +559,31 @@ internal class NativeAccountCoordinator(
         }
     }
 
+    /** A small history file can still overflow a nearly full account. Reuse the current mounted
+     * account, provider and pending-settings observations. This does not fetch or upload anything. */
+    internal fun saveWatchHistory(change: NativeHistoryTransfer.Write) {
+        captureBudgetedProfile { captured, read ->
+            check(captured.session === change.session && read.owner == change.owner)
+            fun recheck() {
+                check(mounted.get() === captured.installation && playlistAccountProducer === captured.producer)
+                change.beforeCommit()
+            }
+            recheck()
+            val checkpoint = change.session.captureGenericPlaylistCheckpoint(change.owner)
+            checkNotNull(captured.producer?.capture(captured.account)).use { write ->
+                change.session.dispatchBudgetedHistory(change, checkpoint, write.pendingGlobalValues(),
+                    genericAdmission = { native, host, commit ->
+                        captured.installation.withRead(checkNotNull(captured.originalRead)) { raw, projection ->
+                            write.commitCandidate(raw, projection, native, host) { recheck(); commit() }
+                        }
+                    },
+                    typedAdmission = { account, host, commit ->
+                        write.commitPreparedCandidate(account, host) { recheck(); commit() }
+                    })
+            }
+        }
+    }
+
     // A missing register and a deletion have different edit authority, even with the same empty list.
     internal data class PatternRevision(val actor: String?, val clock: Long?, val list: SourcePatternList) {
         override fun toString() = "PatternRevision(redacted)"

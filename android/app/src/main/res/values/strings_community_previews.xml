@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="community_scrub_preview_sharing">Share and reuse preview thumbnails from videos you watch.</string>
-    <string name="community_sharing_settings">These controls work independently. Turn both off to stop sharing metadata and preview thumbnails.</string>
+    <string name="community_scrub_preview_sharing">Download community preview thumbnails when seeking. This does not share your frames.</string>
+    <string name="community_scrub_preview_contribution">Share generated thumbnails, title ID and episode details with the community from this profile on this device. Starts with your next video.</string>
+    <string name="community_scrub_preview_unavailable">Sharing previews requires a signed-in adult profile.</string>
+    <string name="community_sharing_settings">These controls work independently. Turn off contributions to stop sharing preview thumbnails.</string>
 </resources>

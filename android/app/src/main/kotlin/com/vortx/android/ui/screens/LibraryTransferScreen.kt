@@ -2,6 +2,7 @@ package com.vortx.android.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,7 +26,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -82,6 +86,7 @@ fun LibraryTransferScreen(
     // Guards both actions while an export read or an import merge is in flight, so a double tap cannot start
     // a second engine read or run the same import twice.
     var busy by remember { mutableStateOf(false) }
+    var historyBusy by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -152,16 +157,18 @@ fun LibraryTransferScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            WatchHistoryTransfer(repo, blocked = busy, onBusy = { historyBusy = it })
+
             SettingsSection(
                 title = "Transfer",
                 footer = "Export carries this profile's saved titles and watch progress to a file, no " +
                     "account needed. Import merges a file like that back in. Your account library is not " +
                     "changed by exporting.",
             ) {
-                ActionRow(
+                LibraryActionRow(
                     label = "Export library",
                     detail = "Save this profile's titles and progress to a file.",
-                    enabled = !busy,
+                    enabled = !busy && !historyBusy,
                     onClick = {
                         busy = true
                         scope.launch {
@@ -195,10 +202,10 @@ fun LibraryTransferScreen(
                         }
                     },
                 )
-                ActionRow(
+                LibraryActionRow(
                     label = "Import library",
                     detail = "Merge a library file from another device or profile.",
-                    enabled = !busy,
+                    enabled = !busy && !historyBusy,
                     onClick = {
                         status = null
                         // Not filtered to application/json alone. An export that has been round-tripped
@@ -225,21 +232,21 @@ fun LibraryTransferScreen(
     }
 }
 
-/// One tappable settings action (a button, not a choice). [SettingsControls] deliberately carries no such
-/// row: its rows are radio / toggle / picker / stepper, all of which state a VALUE, and none of those is
-/// honest for "do this now". Kept private here rather than added to the shared file because these two
-/// buttons are its only caller today.
 @Composable
-private fun ActionRow(
+internal fun LibraryActionRow(
     label: String,
     detail: String?,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
+    var focused by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .border(2.dp, if (enabled && focused) colors.accent else Color.Transparent,
+                androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
             // The whole row is one button (role + enabled on the row itself), so a screen reader announces
             // one target and the disabled state is real rather than a colour that still accepts taps.
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)

@@ -76,7 +76,7 @@ data class DownloadRecord(
     /** `behaviorHints.proxyHeaders.request` the source declared, applied to the download request (some CDNs 403 without them). */
     val headers: Map<String, String>? = null,
 
-    /** The resolved remote URL the download fetched. Kept for diagnostics; playback never uses it once completed. */
+    /** An unfinished request or a non-network source marker. Playback uses the local file. */
     val remoteURL: String,
 
     /**

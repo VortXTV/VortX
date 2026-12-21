@@ -50,7 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.vortx.android.R
-import com.vortx.android.iptv.LiveChannelNumbers
+import com.vortx.android.ui.components.rememberLiveNumbers
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveGuidePolicy
@@ -84,7 +84,7 @@ private const val PAGE_HALF_HOURS = 2
  * Live > TV guide on phone and tablet (Apple `iOSLiveGuideView`): every live channel down the side, a paged
  * two-hour window of programmes across, a line at the current time. Rows load their channel's schedule when
  * they scroll into view. Tapping any programme opens the channel; touching and holding one sets a reminder or
- * adds the channel to favourites. Channels carry their number (list position for now), the Favourites chip
+ * adds the channel to favourites. Channels carry their stable number, the Favourites chip
  * narrows the guide to them, and the previous channel is one tap away.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -102,7 +102,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
     val schedules = androidx.compose.runtime.key(loader) { loader.schedules.collectAsStateWithLifecycle().value }
     val due = rememberDueReminder(live)
     var favouritesOnly by remember { mutableStateOf(false) }
-    val numbers = remember(channels) { LiveChannelNumbers.numbers(channels) }
+    val numbers = rememberLiveNumbers(channels, live, state, current)
     val shown = if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
     val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
@@ -111,6 +111,10 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
             title = { Text("TV guide", style = VortXTheme.type.screenTitle) },
             navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
+        if (numbers.conflict) {
+            Text(stringResource(R.string.live_number_conflict), style = VortXTheme.type.label,
+                modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
+        }
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = VortXTheme.spacing.edge),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -167,7 +171,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
                     LazyColumn(contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         items(shown, key = { it.key }) { channel ->
                             LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
-                            GuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
+                            GuideRow(channel, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }
                     }

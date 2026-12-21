@@ -280,7 +280,7 @@ object DownloadManager {
                     return@synchronized DownloadRecord(
                         contentId = contentId, videoId = videoId, type = type, name = name,
                         remoteURL = "", localFilename = "", state = DownloadState.FAILED,
-                        errorText = "A different download already exists for this video. Check Downloads to manage it.",
+                        errorText = "A download already exists for this video. Check Downloads to manage it.",
                     )
                 }
                 if (existing.state == DownloadState.COMPLETED) return@synchronized existing

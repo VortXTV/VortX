@@ -48,6 +48,7 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.downloads.downloadedEpisode
+import com.vortx.android.downloads.captureDownloadedSelection
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
@@ -220,7 +221,8 @@ fun TvDetailScreen(
     }
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
-        if (onReady != null && beginDetailInteraction()) {
+        val selection = captureDownloadedSelection()
+        if (onReady != null && selection != null && beginDetailInteraction()) {
             partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
@@ -228,7 +230,7 @@ fun TvDetailScreen(
                 it.id == record.videoId && it.season == record.season && it.episode == record.episode
             }?.title
             downloadLaunch = detailScope.launch {
-                val local = openDownloadedPlayback(downloadContext, record, episodeTitle)
+                val local = openDownloadedPlayback(downloadContext, record, selection, episodeTitle)
                 if (local != null && viewModel.isRouteAdmissionCurrent()) onReady(local, preference)
             }
         }
@@ -396,7 +398,7 @@ private fun TvDetailContent(
     val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
     val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
-    val hasTrailer = detail.trailerYouTubeId != null
+    val hasTrailer = detail.hasManualTrailer
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
     val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)
     val scope = rememberCoroutineScope()
@@ -478,7 +480,7 @@ private fun TvDetailContent(
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
     // keyless, signed catalog edge, keyed off the meta's imdb id and reset per title.
     var personTarget by remember(detail.id) { mutableStateOf<PersonSeed?>(null) }
-    var castMembers by remember(detail.id) { mutableStateOf<List<CastMember>>(emptyList()) }
+    var castMembers by remember(detail.id, detail.type) { mutableStateOf<List<CastMember>>(emptyList()) }
     LaunchedEffect(detail.id, detail.type) {
         castMembers = emptyList()
         if (detail.id.startsWith("tt")) {
@@ -633,9 +635,7 @@ private fun TvDetailContent(
                         TvPlayButton(label = "Play Downloaded", enabled = true, onClick = { playDownloaded(record) })
                     }
                     Spacer(Modifier.width(VortXTheme.spacing.sm))
-                    // Trailer sits beside Watch with its clapperboard, as on Apple TV: free 1080p from the user's
-                    // own IP via the client resolver (worker fallback on a miss), through the shared player latch.
-                    // Still the first focus fallback while Watch waits for sources.
+                    // Either manual trailer is the first focus fallback while Watch waits for sources.
                     if (hasTrailer) {
                         TvFilterChip(
                             label = "Trailer",
