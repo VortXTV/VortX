@@ -37,7 +37,7 @@ mediarouter = "1.9.0"
 junit = "4.13.2"
 androidxTestRunner = "1.7.0"
 androidxTestExtJunit = "1.3.0"
-jsonJvm = "20260814"
+jsonJvm = "20261213"
 zxing = "3.5.4"
 
 [libraries]
