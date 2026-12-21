@@ -1131,7 +1131,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual(len(counts), len(classes))
         self.assertEqual({name: int(count) for name, count in counts}, classes)
         kotlin = source("android/app/src/test/kotlin/com/vortx/android/engine/NativeRepositoryMutationJniTest.kt")
-        methods = re.findall(r'@Test\s+fun\s+`([^`]+)`\(', kotlin)
+        methods = [quoted or plain for quoted, plain in re.findall(
+            r"@Test\s+fun\s+(?:`([^`]+)`|([A-Za-z_][A-Za-z_0-9]*))\s*\(", kotlin)]
+        self.assertEqual(len(methods), len(re.findall(r"@Test\b", kotlin)))
         self.assertCountEqual(methods, scope["expected"][MODULE.MUTATION_JNI_CLASS])
         self.assertCountEqual(methods, scope["jni_required"][MODULE.MUTATION_JNI_CLASS])
         additions = MODULE.BETA058_2_MUTATION_CASES
@@ -1518,17 +1520,28 @@ printf 'invalid marker' > "$2"
     preflight_mode = "beta058-2-candidate-preflight"
     rejected_candidates = ("1", "2", "3", "4", "5", "7", "9")
 
-    def test_current_hosted_jni_roster_extends_build_306_by_one_real_mutation(self):
+    def test_current_hosted_jni_roster_extends_build_306_with_order_and_history(self):
         classes, subset, executed, real = MODULE.jni_tables(self.tag)
         self.assertEqual((executed, real), (119, 64))
         previous = self.assert_hosted_jni_roster(self.frozen_android_source, classes, subset)
         mutation = MODULE.MUTATION_JNI_CLASS
         current = self.assert_hosted_jni_roster(lambda path: (ROOT / path).read_text(),
-                                                {**classes, mutation: 22}, {**subset, mutation: 22})
-        self.assertEqual(tuple(sum(map(len, roster.values())) for roster in current), (120, 65))
-        method = "direct removal honours the exact reviewed installation and keeps configured peers"
+                                                {**classes, mutation: 31}, {**subset, mutation: 31})
+        self.assertEqual(tuple(sum(map(len, roster.values())) for roster in current), (129, 74))
+        additions = {
+            "direct removal honours the exact reviewed installation and keeps configured peers",
+            "reorder needs the displayed revision and a complete permutation of installed rows",
+            "portableHistoryCannotMakeAValidGenericAccountTooLargeToSync",
+            "portableHistoryUsesOneVerifiedCheckpointAndRejectsStalePreviews",
+            "portableHistoryRejectsCrossKeyTypeConflictsBeforeWritingAnyRows",
+            "portableHistoryChecksUnsavedContextsEvenAfterDismissal",
+            "portableHistoryPreservesLocalArtworkAndKnownDurationWithoutExportingThePoster",
+            "portableHistorySharedExamplesSurviveNativeCommitAndReopen",
+            "portableHistoryRoundTripsOlderPartialEpisodesOutsideTheContinueWatchingRail",
+            "portableHistoryRechecksTheMountAndLocalPlaybackImmediatelyBeforeWrite",
+        }
         for original, updated in zip(previous, current):
-            self.assertEqual(updated, {**original, mutation: original[mutation] | {method}})
+            self.assertEqual(updated, {**original, mutation: original[mutation] | additions})
 
     def test_protected_regressions_require_both_engine_capabilities_after_digest_from_candidate_3(self):
         workflow = (ROOT / ".github/workflows/android-release.yml").read_text()

@@ -16,7 +16,7 @@ allprojects {
                 "com.vortx.android.sync.VortXSyncManagerBackupRevisionTest": 14L,
                 "com.vortx.android.sync.NativeAccountSyncTest": 19L,
                 "com.vortx.android.integrations.NativeProspectiveProviderTest": 2L,
-                "com.vortx.android.engine.NativeRepositoryMutationJniTest": 22L,
+                "com.vortx.android.engine.NativeRepositoryMutationJniTest": 31L,
                 "com.vortx.android.engine.NativeOwnerHistoryJniTest": 5L,
                 "com.vortx.android.engine.NativeOwnerHistoryCompatibilityTest": 25L,
                 "com.vortx.android.engine.NativeRawHostPreferencesTest": 22L,
@@ -56,7 +56,7 @@ allprojects {
             def requireExactLibrary = {
                 def receipt = new groovy.json.JsonSlurper().parse(new File(receiptPath))
                 if (receipt.schema != 1 ||
-                    receipt.engineSource != "be9f3f71acb7c402bfa2e9832367a4221d0a1fb5" ||
+                    receipt.engineSource != "48320d3fad89c5e320054ee5c1edcecea1407c9d" ||
                     receipt.engineSource != System.getenv("VORTX_ENGINE_SOURCE_SHA") ||
                     receipt.appSource != System.getenv("SOURCE_COMMIT") ||
                     receipt.features != "jni,server,resource-host" ||
