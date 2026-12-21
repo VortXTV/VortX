@@ -135,7 +135,7 @@ if config.get("include-system-site-packages") != "false":
     raise SystemExit("System site packages are not permitted")
 packages = {}
 for distribution, module_name, expected_version in [
-        ("meson", "mesonbuild", "1.12.1"), ("Jinja2", "jinja2", "3.1.6"),
+        ("meson", "mesonbuild", "1.13.0"), ("Jinja2", "jinja2", "3.1.6"),
         ("MarkupSafe", "markupsafe", "3.0.4"), ("jsonschema", "jsonschema", "4.26.0"),
         ("attrs", "attrs", "26.1.0"),
         ("jsonschema-specifications", "jsonschema_specifications", "2025.9.1"),
@@ -210,7 +210,7 @@ PYTHON_TOOLCHAIN
     sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
     [[ -x $sdkmanager ]] || exit 1
     printf 'y\n' | "$sdkmanager" --sdk_root="$ANDROID_HOME" \
-        'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.4.5'
+        'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.4.5'
     gas="$upstream/buildscripts/sdk/bin/gas-preprocessor.pl"
     curl --fail --location --proto '=https' --proto-redir '=https' --max-time 120 \
         'https://raw.githubusercontent.com/FFmpeg/gas-preprocessor/ac1836309c2e77023c228b7184485597286289d3/gas-preprocessor.pl' -o "$gas"

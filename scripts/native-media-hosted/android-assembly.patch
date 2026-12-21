@@ -24,12 +24,13 @@ diff --git a/gradle/wrapper/gradle-wrapper.properties b/gradle/wrapper/gradle-wr
 diff --git a/libmpv/build.gradle.kts b/libmpv/build.gradle.kts
 --- a/libmpv/build.gradle.kts
 +++ b/libmpv/build.gradle.kts
-@@ -9,13 +9,22 @@ plugins {
+@@ -9,13 +9,23 @@ plugins {
  
  android {
      namespace = "dev.jdtech.mpv"
 -    compileSdk = 36
 +    compileSdk = 37
++    compileSdkMinor = 2
      buildToolsVersion = "37.0.0"
 -    ndkVersion = "29.0.14206865"
 +    ndkVersion = "30.0.16248370"
@@ -49,7 +50,7 @@ diff --git a/libmpv/build.gradle.kts b/libmpv/build.gradle.kts
          externalNativeBuild {
              cmake {
                  arguments += listOf(
-@@ -30,6 +39,6 @@
+@@ -30,6 +40,6 @@
      externalNativeBuild {
          cmake {
              path = file("src/main/cpp/CMakeLists.txt")

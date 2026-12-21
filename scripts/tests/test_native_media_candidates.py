@@ -3795,6 +3795,19 @@ objcpp_link_args = [{ldflags}]
         entry = (ROOT / "scripts/build-mpvkit-dvfel.sh").read_text()
         self.assertEqual(entry.count("swift run --jobs 1 --build-path"), 1)
 
+    def test_android_builder_uses_the_same_sdk_as_the_app_and_bridge(self):
+        hosted = ROOT / "scripts/native-media-hosted"
+        build = (hosted / "build.sh").read_text()
+        versions = (hosted / "android/buildscripts/include/depinfo.sh").read_text()
+        patch = (hosted / "android-assembly.patch").read_text()
+        self.assertIn("'platforms;android-37.2'", build)
+        self.assertIn("v_platform=android-37.2\n", versions)
+        self.assertIn("+    compileSdk = 37\n+    compileSdkMinor = 2\n", patch)
+        self.assertIn("         minSdk = 26\n", patch)
+        for module in ("app", "mpv-seam"):
+            source = (ROOT / "android" / module / "build.gradle.kts").read_text()
+            self.assertIn("compileSdk = 37\n    compileSdkMinor = 2\n", source)
+
     def test_android_python_closure_is_pinned_and_isolated(self):
         workflow = (ROOT / ".github/workflows/native-media-candidates.yml").read_text()
         android = workflow.split("\n  android:\n", 1)[1]
@@ -3807,7 +3820,7 @@ objcpp_link_args = [{ldflags}]
         pins = re.findall(r"https://files\.pythonhosted\.org/packages/[^'\s]+", tools)
         self.assertEqual(len(pins), 9)
         expected = {
-            "meson-1.12.1-py3-none-any.whl": "930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02",
+            "meson-1.13.0-py3-none-any.whl": "7a0a42fbad2c72b18cfb78c6149e2005a8c425081380f7c6efdfd724afa389e2",
             "jinja2-3.1.6-py3-none-any.whl": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
             "markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": "8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581",
             "jsonschema-4.26.0-py3-none-any.whl": "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
@@ -3834,7 +3847,7 @@ objcpp_link_args = [{ldflags}]
                       'metadata.version != expected_version', 'not origin.is_relative_to(tools)',
                       'not Path(metadata.locate_file("")).resolve().is_relative_to(tools)']:
             self.assertIn(fence, preflight)
-        for version in ["1.12.1", "3.1.6", "3.0.4", "4.26.0", "26.1.0",
+        for version in ["1.13.0", "3.1.6", "3.0.4", "4.26.0", "26.1.0",
                         "2025.9.1", "0.37.0", "2026.9.1", "4.16.0"]:
             self.assertIn('"' + version + '"', preflight)
         self.assertIn('jinja_module.Environment().from_string', preflight)
