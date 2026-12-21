@@ -9,7 +9,7 @@ export function historyPanel() {
         <button class="chip" data-history-json>Export JSON</button>
         <button class="chip" data-history-csv>Export CSV</button>
         <button class="chip" data-history-choose>Import history</button>
-        <input type="file" accept=".csv,.json,application/json,text/csv" data-history-input hidden />
+        <input type="file" accept=".csv,.json,application/json,text/csv,text/comma-separated-values,application/csv" data-history-input hidden />
         <button class="chip" data-history-view aria-expanded="false">View history</button>
       </div>
       <div class="settings-actions">

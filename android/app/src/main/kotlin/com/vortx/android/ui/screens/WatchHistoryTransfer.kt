@@ -211,6 +211,12 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
     }
 }
 
+// Android's Downloads provider can label a .csv differently from the app that wrote it.
+internal fun watchHistoryImportTypes() = arrayOf(
+    Format.JSON.mime, Format.CSV.mime, "text/comma-separated-values", "application/csv",
+    "text/plain", "application/octet-stream", "application/vnd.ms-excel",
+)
+
 @Composable
 private fun HistoryFilePicker(request: HistoryPicker, onUnavailable: () -> Unit, onResult: (Uri?) -> Unit) {
     val format = request.format
@@ -221,8 +227,7 @@ private fun HistoryFilePicker(request: HistoryPicker, onUnavailable: () -> Unit,
     } else {
         val opener = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), onResult)
         val action: () -> Unit = {
-            opener.launch(arrayOf("application/json", "text/csv", "text/plain", "application/octet-stream",
-                "application/vnd.ms-excel"))
+            opener.launch(watchHistoryImportTypes())
         }
         action
     }

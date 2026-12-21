@@ -331,6 +331,10 @@ test("file chooser requires explicit confirmation and never renders a title as m
   const get = name => host.querySelector("[data-history-" + name + "]");
   const bytes = file();
   const input = get("input");
+  const accepted = input.getAttribute("accept").split(",");
+  for (const type of [".json", ".csv", "application/json", "text/csv", "text/comma-separated-values", "application/csv"]) {
+    assert.ok(accepted.includes(type), "History chooser should accept " + type);
+  }
   input.files = [new File([bytes], "watch.csv")];
   input.dispatchEvent(new FakeEvent("change"));
   await tick();
