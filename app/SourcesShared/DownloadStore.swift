@@ -167,20 +167,19 @@ final class DownloadStore: ObservableObject {
         try JSONEncoder.downloads.encode(snapshot).write(to: indexURL, options: .atomic)
     }
 
-    #if os(macOS)
-    /// The Mac external writer must have a durable attempt before it creates any file on the chosen volume.
-    func updateMacTransfer(id: UUID, _ change: (inout DownloadRecord) -> Void) throws {
+    /// Commit the full index before exposing an installed file or starting an external-volume attempt.
+    func commitTransfer(id: UUID, _ change: (inout DownloadRecord) -> Void) throws {
         guard let index = records.firstIndex(where: { $0.id == id }) else {
             throw CocoaError(.fileNoSuchFile)
         }
         var next = records
+        if let pending = pendingProgressRecords[id] { next[index] = pending }
         change(&next[index])
         next[index] = next[index].forLocalIndex
         try writeIndex(next)
         pendingProgressRecords.removeValue(forKey: id)
         records = next
     }
-    #endif
 
     // MARK: CRUD
 

@@ -733,6 +733,15 @@ enum BingeSourceMemoryRaceContractTests {
         expect(WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
                               release: "cut", language: "en", resolution: 720, measured: nil, instant: true) == nil,
                "the label cannot substitute for an unknown decoded picture")
+        let episodeRelease = Date(timeIntervalSince1970: 1_800_000_000)
+        for order in [[("a", 1, 1), ("b", 1, 2), ("c", 1, 3)], [("a", 1, 8), ("b", 2, 1), ("c", 2, 2)]] {
+            let rows = order.map { (id: $0.0, season: Optional($0.1), episode: Optional($0.2)) }
+            expect(!WatchedRelease.isSuccessor("b", after: "a", in: rows, releaseDate: episodeRelease,
+                                              now: episodeRelease.addingTimeInterval(-0.5))
+                   && WatchedRelease.isSuccessor("b", after: "a", in: rows, releaseDate: episodeRelease, now: episodeRelease)
+                   && !WatchedRelease.isSuccessor("c", after: "a", in: rows, releaseDate: nil, now: episodeRelease),
+                   "an unaired successor blocks preparation without skipping ahead, including season rollover")
+        }
         expect(WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 8), ("b", 2, 1)])
                && !WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 1), ("b", nil, 2)])
                && !WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 1), ("b", 1, 3)])

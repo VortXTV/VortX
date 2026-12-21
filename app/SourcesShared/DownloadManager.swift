@@ -580,7 +580,8 @@ final class DownloadManager: NSObject, ObservableObject {
                   nativeUsenetLease: UsenetNodeClient.OperationLease? = nil,
                   nativeOwner: NativeDownloadOwner,
                   requiresNativeOwner: Bool = false,
-                  replacingDownloadID: UUID? = nil) async -> DownloadRecord {
+                  replacingDownloadID: UUID? = nil,
+                  episodeReleaseDate: Date? = nil) async -> DownloadRecord {
         let seasonBoundaryOwner = meta.usesSeriesLifecycle ? PlaybackMutationTarget.capture(core: CoreBridge.shared) : nil
         var nativeAdmissionFailed = requiresNativeOwner && !nativeOwner.isCurrent
         if let nativeUsenetLease {
@@ -660,6 +661,19 @@ final class DownloadManager: NSObject, ObservableObject {
                     localFilename: "", state: .failed,
                     errorText: String(localized: "A download already exists for this video. Check Downloads to manage it."))
             }
+            if let episodeReleaseDate, episodeReleaseDate > (existing.episodeReleaseDate ?? .distantPast) {
+                // A restart must see the same eligibility as the transfer we are about to resume.
+                do {
+                    try store.commitTransfer(id: existing.id) { $0.episodeReleaseDate = episodeReleaseDate }
+                } catch {
+                    return DownloadRecord(
+                        contentId: meta.libraryId, videoId: meta.videoId, type: meta.type, name: meta.name,
+                        poster: meta.poster, season: meta.season, episode: meta.episode, sourceName: sourceName,
+                        qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
+                        localFilename: "", state: .failed,
+                        errorText: String(localized: "Could not save the download index. Free up space and try again."))
+                }
+            }
             if existing.state == .paused { resume(id: existing.id) }
             return DownloadSchedulerCoordinator.postMutationValue(existing) { self.store.record(id: existing.id) }
         }
@@ -670,10 +684,10 @@ final class DownloadManager: NSObject, ObservableObject {
         case .byte: localFilename = "\(id.uuidString).\(fileExtension(for: resolvedURL))"
         case .hls: localFilename = "\(id.uuidString).movpkg"
         }
-        #if os(macOS)
         let replaced = replacingDownloadID.flatMap { store.record(id: $0) }.flatMap { previous in
             previous.state == .failed && previous.matchesPlayback(meta) ? previous : nil
         }
+        #if os(macOS)
         let location = if let replaced { replaced.macDownloadLocationID } else { MacDownloadLocations.shared.selectedLocationID }
         #else
         let location: UUID? = nil
@@ -688,6 +702,7 @@ final class DownloadManager: NSObject, ObservableObject {
             state: nativeAdmissionFailed ? .failed : .queued,
             errorText: nativeAdmissionFailed ? Self.nativeSourceExpired : nil,
             macDownloadLocationID: location)
+        record.episodeReleaseDate = [episodeReleaseDate, replaced?.episodeReleaseDate].compactMap { $0 }.max()
         if let account = nativeOwner.accountID { record.ownerAccountID = account } else { record.queuedSignedOut = true }
         if localPeer, !nativeAdmissionFailed {
             record.peerProfileID = nativeOwner.peerProfileID
@@ -1538,7 +1553,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let attempt = UUID()
         guard let filename = record.macDownloadFilename(for: attempt) else { return .rejected }
         do {
-            try store.updateMacTransfer(id: id) {
+            try store.commitTransfer(id: id) {
                 $0.macDownloadAttemptID = attempt
                 $0.macDownloadStagedBytes = nil
                 $0.macDownloadStagedFileID = nil
@@ -1613,7 +1628,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 return false
             }
             do {
-                try self.store.updateMacTransfer(id: id) { $0.macDownloadStagedFileID = fileID }
+                try self.store.commitTransfer(id: id) { $0.macDownloadStagedFileID = fileID }
                 self.primePeer(id: id)
                 return true
             } catch {
@@ -1669,7 +1684,7 @@ final class DownloadManager: NSObject, ObservableObject {
             do {
                 try staged.verify(at: destination)
                 let bytes = staged.bytes
-                try store.updateMacTransfer(id: id) {
+                try store.commitTransfer(id: id) {
                     $0.macDownloadStagedBytes = bytes
                     $0.bytesDone = bytes
                     $0.bytesTotal = bytes
@@ -2322,31 +2337,39 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     finalFailureText = "\(String(localized: "Save failed:")) \(Self.nativeDownloadFailureDetail(error))"
                 }
             }
-            // Record the save OUTCOME in the exportable diagnostic log. Previously only the
-            // didCompleteWithError (-3000 daemon) path logged; an app-side MOVE failure here (dest nil, or a
-            // moveItem/copyItem error, e.g. a locked-device destination) surfaced only in the record's
-            // errorText and was invisible in the log users attach, undercutting the "the next build records
-            // the exact save error" promise. Now every save path lands in the log in one shot.
+            var installedBytes: Int64?
+            if !finalFailed {
+                do {
+                    try self.store.commitTransfer(id: id) {
+                        $0.state = .completed
+                        // The installed file is authoritative, even if its last progress tick was
+                        // coalesced or a background completion arrived before reconnection.
+                        if srcBytes > 0 {
+                            $0.bytesDone = Int64(srcBytes)
+                            $0.bytesTotal = Int64(srcBytes)
+                        } else {
+                            $0.bytesDone = max($0.bytesDone, $0.bytesTotal)
+                        }
+                        $0.errorText = nil
+                        $0.taskIdentifier = nil
+                    }
+                } catch {
+                    // A failed index write must not make an installed file eligible for a zero-byte mirror retry.
+                    if srcBytes > 0 { installedBytes = Int64(srcBytes) }
+                    finalFailed = true
+                    finalFailureText = String(localized: "Could not save the download index. Free up space and try again.")
+                }
+            }
+            if finalFailed {
+                self.store.update(id: id) {
+                    if let installedBytes { $0.bytesDone = installedBytes; $0.bytesTotal = installedBytes }
+                    $0.state = .failed
+                    $0.errorText = finalFailureText ?? String(localized: "Could not save downloaded file")
+                }
+            }
             self.logDownload(finalFailed
                 ? "save FAILED id=\(id.uuidString) \(finalFailureText ?? "no destination")"
                 : "save OK id=\(id.uuidString) bytes=\(srcBytes)")
-            self.store.update(id: id) {
-                if finalFailed {
-                    $0.state = .failed
-                    $0.errorText = finalFailureText ?? String(localized: "Could not save downloaded file")
-                } else {
-                    $0.state = .completed
-                    // The installed file is authoritative, even if its last progress tick was
-                    // coalesced or a background completion arrived before reconnection.
-                    if srcBytes > 0 {
-                        $0.bytesDone = Int64(srcBytes)
-                        $0.bytesTotal = Int64(srcBytes)
-                    } else {
-                        $0.bytesDone = max($0.bytesDone, $0.bytesTotal)
-                    }
-                    $0.errorText = nil
-                }
-            }
             self.unlockedSaveFailures[id] = nil   // terminal outcome: drop the -3000 retry tally
             self.releaseNativeSource(id: id)
             self.clearTask(id: id)
@@ -2504,14 +2527,24 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 }
                 return
             }
-            self.store.update(id: id) {
-                if error == nil, let rel = relativePath {
-                    $0.state = .completed
-                    $0.hlsRelativePath = rel   // persist here too so completion no longer races the finish Task
-                    $0.setHLSProgress(1)
-                    $0.errorText = nil
+            if error == nil, let rel = relativePath {
+                do {
+                    try self.store.commitTransfer(id: id) {
+                        $0.state = .completed
+                        $0.hlsRelativePath = rel
+                        $0.setHLSProgress(1)
+                        $0.errorText = nil
+                    }
                     canonicalLocation = finishedLocation
-                } else {
+                } catch {
+                    self.store.update(id: id) {
+                        $0.state = .failed
+                        $0.hlsRelativePath = nil
+                        $0.errorText = String(localized: "Could not save the download index. Free up space and try again.")
+                    }
+                }
+            } else {
+                self.store.update(id: id) {
                     $0.state = .failed
                     $0.errorText = failureText ?? String(localized: "The HLS download didn't complete.")
                 }

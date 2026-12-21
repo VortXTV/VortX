@@ -2544,7 +2544,8 @@ struct iOSDetailView: View {
             orderedIDs: sorted.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
             localWatched: localWatchedSet, watched: watchedSet,
-            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil),
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil,
+            mayAdvanceTo: { ReleaseAgenda.episodeHasAired(sorted[$0].released) }),
            let video = sorted.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
         }
@@ -2565,10 +2566,12 @@ struct iOSDetailView: View {
             return (video, true)
         }
         if let next = EpisodeDefaultSelectionPolicy.firstUnwatched(in: sorted, season: { $0.season },
-                                                                   isWatched: { watched.contains($0.id) }) {
-            return (next, false)
+                                                                   isWatched: { watched.contains($0.id) },
+                                                                   mayAdvancePast: { ReleaseAgenda.episodeHasAired($0.released) }) {
+            return ReleaseAgenda.episodeHasAired(next.released) ? (next, false) : nil
         }
-        return EpisodeDefaultSelectionPolicy.fallback(in: sorted, season: { $0.season }).map { ($0, false) }
+        return EpisodeDefaultSelectionPolicy.fallback(in: sorted, season: { $0.season })
+            .flatMap { ReleaseAgenda.episodeHasAired($0.released) ? ($0, false) : nil }
     }
 
     private func primaryEpisodeLabel(_ video: CoreVideo, isResume: Bool, resumeSeconds: Double? = nil) -> String {
@@ -3025,6 +3028,11 @@ struct iOSDetailView: View {
     /// "All sources" toggle, per-add-on filter chips, and the streams grouped under collapsible
     /// per-add-on headers (so a title returning thousands of sources doesn't bury one add-on). The
     /// component owns the filter / collapse state; it plays a chosen source through `playStream`.
+    private func detailHandoffIsCurrent(_ route: SourcePlayerChoicePolicy.HandoffRoute) -> Bool {
+        route.generation == quickWatchRouteGeneration && presentation == nil &&
+            initialContinueWatchingIntent?.isCurrent() != false
+    }
+
     @ViewBuilder private var sourceSection: some View {
         // While the player/trailer cover is up, skip the expensive rankedGroups(displayGroups(...)) pass and
         // pass an empty list + isSuspended, so the mounted-but-hidden detail stops rebuilding the source list
@@ -3037,6 +3045,8 @@ struct iOSDetailView: View {
             progressStreamID: nil,
             libraryModel: sourceList,
             playbackMeta: moviePlaybackMeta,
+            handoffRoute: .init(generation: quickWatchRouteGeneration),
+            handoffRouteIsCurrent: detailHandoffIsCurrent,
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
             sourcesSettled: sourceList.isSettled,
             continuity: rememberedQuality,
@@ -4377,7 +4387,7 @@ struct iOSDetailView: View {
             meta: pm, episode: ep, groups: groups,
             continuity: rememberedQuality, pin: sourcePin, providers: debridCache.providerSnapshot,
             subtitle: video.season.flatMap { s in video.episode.map { "S\(s)E\($0)" } },
-            owner: owner)
+            owner: owner, episodeReleaseDate: ReleaseAgenda.automaticEpisodeDate(video.released))
     }
     #endif
 
@@ -4498,6 +4508,14 @@ struct iOSDetailView: View {
             sourceRows: suspended ? [] : sourceList.quickFilterGroups.filter { requiredBase == nil || $0.group.id == requiredBase },
             progressStreamID: nil,
             playbackMeta: livePlaybackMeta,
+            handoffRoute: .init(generation: quickWatchRouteGeneration),
+            handoffRouteIsCurrent: detailHandoffIsCurrent,
+            liveHandoffIsCurrent: { stream, origin in
+                guard presentation == nil,
+                      SourceOrigin.current(for: stream, clicked: origin, groups: sourceList.groups) != nil else { return false }
+                return liveChannelPage?.admitsPlayback(type: type, id: livePlaybackMeta.libraryId, origin: origin.engineBase,
+                    selected: core.metaDetails?.selected?.liveProvider) != false
+            },
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
             sourcesSettled: sourceList.isSettled,
             pinContext: pinContext,
@@ -6223,7 +6241,7 @@ struct iOSEpisodeStreams: View {
                         PlayerEpisodeRef(id: $0.id,
                                          label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                                          season: $0.season,
-                                         episode: $0.episode)
+                                         episode: $0.episode, released: $0.released)
                     } : [],
                     // Detail metadata is a launch/current-season view, not proof of a settled full-title
                     // CoreMetaDetails aggregation. Terminal refresh may upgrade this only from its exact
@@ -6600,6 +6618,13 @@ struct iOSEpisodeStreams: View {
                 poster: shownVideo.thumbnail ?? meta.poster, season: shownVideo.season,
                 episode: shownVideo.episode
             ),
+            handoffRoute: .init(generation: quickWatchRouteGeneration, episodeGeneration: episodeTargetGeneration),
+            handoffRouteIsCurrent: { [shownVideo] route in
+                guard let generation = route.episodeGeneration else { return false }
+                return route.generation == quickWatchRouteGeneration && presentation == nil &&
+                    initialContinueWatchingIntent?.isCurrent() != false &&
+                    episodeTargetIsCurrent(shownVideo, generation: generation)
+            },
             states: !suspended && sourceList.isSettled ? core.streamAddonStates(forStreamId: shownVideo.id) : [],
             sourcesSettled: sourceList.isSettled,
             continuity: rememberedQuality,
@@ -7148,7 +7173,8 @@ struct iOSEpisodeStreams: View {
         let priorIDs = Set(DownloadStore.shared.records.map(\.id))
         let record = await DownloadManager.shared.download(stream: stream, meta: pm, resolvedURL: resolvedURL,
                                                     sourceName: stream.name, qualityText: StreamRanking.signature(stream),
-                                                    nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner)
+                                                    nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,
+                                                    episodeReleaseDate: ReleaseAgenda.automaticEpisodeDate(target.released))
         if let notice = record.admissionNotice, owner.ownsDevice, owner.isCurrent,
            episodeTargetIsCurrent(target, generation: targetGeneration), meta.id == pm.libraryId {
             episodePlaybackMessage = notice
@@ -8064,6 +8090,9 @@ struct iOSSourceList: View {
     var libraryModel: SourceListModel? = nil
     /// The resolved movie, episode, or live identity used for library scope and Infuse filename metadata.
     var playbackMeta: PlaybackMeta? = nil
+    let handoffRoute: SourcePlayerChoicePolicy.HandoffRoute
+    let handoffRouteIsCurrent: @MainActor (SourcePlayerChoicePolicy.HandoffRoute) -> Bool
+    var liveHandoffIsCurrent: (@MainActor (CoreStream, SourceOrigin) -> Bool)? = nil
     /// Per-add-on resolution state, used ONLY to explain an empty result: an add-on that errored
     /// (fetch/timeout/TLS) is surfaced distinctly from one that returned nothing. Empty by default.
     var states: [CoreBridge.StreamAddonState] = []
@@ -8216,6 +8245,7 @@ struct iOSSourceList: View {
     @State private var collapsed: Set<String> = []      // per-add-on sections the user folded away
     @State private var qualityTier: String? = nil       // second-level quality sheet (a resolution tier)
     @State private var sortMode: SourceSort = .best     // how the rows within each add-on are ordered
+    @State private var sourceHandoff = SourcePlayerChoicePolicy.Handoff()
     @State private var externalPlayerTargets: [ExternalPlayer.Target] = []
     @State private var externalPlayerErrorMessage = ""
     @State private var showExternalPlayerError = false
@@ -8501,7 +8531,9 @@ struct iOSSourceList: View {
                             }
                             .padding(.vertical, Theme.Space.xs)
                         }
-                        SourceQuickFilterHelp()
+                        SourceQuickFilterHelp(pinContext: pinContext, groups: visibleGroups, hasSourceMenu: { stream in
+                            stream.playableURL(isEpisode: isEpisode) != nil || canResolveWithoutURL(stream)
+                        })
                     }
                     sortBar
                     if preparingQuickFilters {
@@ -8540,7 +8572,9 @@ struct iOSSourceList: View {
         .onValueChange(of: playbackMeta?.videoId) { _ in resetSourceWindow() }
         .onValueChange(of: sourceFilter) { selectedSourceAddon = $0 }
         .onValueChange(of: quickFilters) { _ in resetSourceWindow() }
+        .onDisappear { sourceHandoff.disappear() }
         .onAppear {
+            sourceHandoff.appear()
             if externalPlayerTargets.isEmpty {
                 externalPlayerTargets = ExternalPlayer.installed
             }
@@ -8574,6 +8608,7 @@ struct iOSSourceList: View {
                     // gate. The Quality picker stays live so a manual pick is always available immediately.
                     if showsPrimaryPlayButton {
                     Button {
+                        sourceHandoff.retire()
                         if let playBest { playBest(groups.flatMap(\.streams), best) }
                         else if let url = best.playableURL(isEpisode: isEpisode) { (playAuto ?? play)(best, url) }
                         else if canResolveWithoutURL(best) { playUnresolvedSource?(best, nil, nil) }
@@ -8632,7 +8667,7 @@ struct iOSSourceList: View {
                             if let url = option.stream.playableURL(isEpisode: isEpisode) {
                                 Button(option.label) { playSourceRow(option.stream, url, origin: SourceOrigin(id: option.groupID, addon: option.addon)) }
                             } else if canResolveWithoutURL(option.stream) {
-                                Button(option.label) { playUnresolvedSource?(option.stream, SourceOrigin(id: option.groupID, addon: option.addon), nil) }
+                                Button(option.label) { playSourceRow(option.stream, nil, origin: SourceOrigin(id: option.groupID, addon: option.addon)) }
                             }
                         }
                     }
@@ -9049,7 +9084,7 @@ struct iOSSourceList: View {
             }
             }
         } else if canResolveWithoutURL(stream) {
-            Button { playUnresolvedSource?(stream, origin, nil) } label: {
+            Button { playSourceRow(stream, nil, origin: origin) } label: {
                 iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
                                debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
             }
@@ -9059,8 +9094,8 @@ struct iOSSourceList: View {
                 ? Text("Double-tap to check the movie files and choose what to play.")
                 : Text("Double-tap to resolve this source with your debrid account and play the selected title."))
             .contextMenu {
-                Button("VortX Player") { playUnresolvedSource?(stream, origin, .mpv) }
-                Button("AVPlayer when compatible") { playUnresolvedSource?(stream, origin, .avfoundation) }
+                Button("VortX Player") { playSourceRow(stream, nil, origin: origin, preference: .mpv) }
+                Button("AVPlayer when compatible") { playSourceRow(stream, nil, origin: origin, preference: .avfoundation) }
                 Divider()
                 pinMenu(origin, stream)
             }
@@ -9086,8 +9121,13 @@ struct iOSSourceList: View {
     /// debrid metadata, torrent preparation, resume position, and explicit-pick behavior through `play`.
     /// External players are offered only for self-contained remote URLs because they cannot inherit headers
     /// or reach the embedded torrent/usenet machinery.
-    private func playSourceRow(_ stream: CoreStream, _ url: URL, origin: SourceOrigin,
+    private func playSourceRow(_ stream: CoreStream, _ url: URL?, origin: SourceOrigin,
                                preference: PlayerEngineRouter.Override? = nil) {
+        sourceHandoff.retire()
+        guard let url else {
+            playUnresolvedSource?(stream, origin, preference)
+            return
+        }
         if let playWithAddon { playWithAddon(stream, url, origin, preference) }
         else if let preference, let playWithEngine { playWithEngine(stream, url, preference) }
         else { play(stream, url) }
@@ -9115,11 +9155,27 @@ struct iOSSourceList: View {
             requestHeaders: stream.requestHeaders,
             selectedServerURL: StremioServer.isCustom ? URL(string: StremioServer.base) : nil
         ), ExternalPlayer.canRouteExternally(url, isTorrent: stream.isTorrent) {
+            let viewer = InfuseReturnCoordinator.captureViewer()
+            let eligible = SourcePlayerChoicePolicy.captureHandoff(
+                url: url, isTorrent: stream.isTorrent,
+                selectedServer: {
+                    (StremioServer.movieSelectionID,
+                     StremioServer.isCustom && !PlaybackSettings.torrentsDisabled ? URL(string: StremioServer.base) : nil)
+                },
+                sourceIsCurrent: {
+                    guard viewer(), !ProfileStore.shared.needsPicker else { return false }
+                    if let liveHandoffIsCurrent { return liveHandoffIsCurrent(stream, origin) }
+                    guard let libraryModel else { return false }
+                    return SourceOrigin.current(for: stream, clicked: origin, groups: libraryModel.groups) != nil
+                })
             ForEach(externalPlayerTargets) { target in
                 Button("Play in \(target.name)") {
-                    guard allowsExternalHandoff else { return }
-                    ExternalPlayer.open(target, stream: url, metadata: playbackMeta) { launched in
-                        guard !launched else { return }
+                    let route = handoffRoute
+                    guard allowsExternalHandoff, let current = sourceHandoff.activate(eligible, route: {
+                        handoffRouteIsCurrent(route)
+                    }) else { return }
+                    ExternalPlayer.open(target, stream: url, metadata: playbackMeta, isCurrent: current) { launched in
+                        guard !launched, current() else { return }
                         externalPlayerErrorMessage = "Could not open \(target.name)."
                         showExternalPlayerError = true
                     }
@@ -9187,6 +9243,7 @@ extension iOSSourceList: @MainActor Equatable {
         lhs.isSuspended == rhs.isSuspended
             && lhs.isEpisode == rhs.isEpisode
             && lhs.playbackMeta?.videoId == rhs.playbackMeta?.videoId
+            && lhs.handoffRoute == rhs.handoffRoute
             && lhs.serverSource === rhs.serverSource && lhs.serverTarget == rhs.serverTarget
             && lhs.unresolvedEpisodeResolutionAvailable == rhs.unresolvedEpisodeResolutionAvailable
             && lhs.unresolvedTorrentResolutionAvailable == rhs.unresolvedTorrentResolutionAvailable

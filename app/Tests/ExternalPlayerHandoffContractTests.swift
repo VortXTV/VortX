@@ -46,13 +46,19 @@ final class UIApplication {
 // only needs the link it returns.
 @MainActor
 enum InfuseReturnCoordinator {
+    static var duringPreparation: (@MainActor () -> Void)?
+    static var abandoned = 0
     static func captureViewer() -> @MainActor @Sendable () -> Bool { { true } }
     static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?,
                           subtitle: ExternalSubtitle? = nil) async -> InfuseLaunch? {
-        InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
+        if let duringPreparation {
+            await Task.yield()
+            duringPreparation()
+        }
+        return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
             .map { InfuseLaunch(url: $0, registration: nil) }
     }
-    static func abandon(_ launch: InfuseLaunch) {}
+    static func abandon(_ launch: InfuseLaunch) { abandoned += 1 }
 }
 
 @MainActor private var failures = 0
@@ -415,6 +421,7 @@ private enum ExternalPlayerHandoffContractTests {
 
         infuseMetadataChecks()
         await nativePlayerChecks(root: root, tvPlayer: tvPlayerView, detail: tvDetail)
+        await delayedSourceHandoffChecks()
 
         hostileDelayedCompletionChecks()
 
@@ -509,6 +516,112 @@ private enum ExternalPlayerHandoffContractTests {
                         "https://viewer:pass@cdn.example.org/a", "magnet:?xt=urn"] {
             let result = await launch(URL(string: address)!)
             check("non-shareable media stays local", !result && count == app.opened.count)
+        }
+    }
+
+    @MainActor
+    private static func delayedSourceHandoffChecks() async {
+        @MainActor final class Selection {
+            var id = UUID()
+            var server = URL(string: "http://192.168.1.20:11470/media")
+            var current = true
+            var presented = false
+            var route = SourcePlayerChoicePolicy.HandoffRoute(generation: 1)
+        }
+        let selection = Selection()
+        let handoff = SourcePlayerChoicePolicy.Handoff()
+        handoff.appear()
+        let server = selection.server!
+        let torrent = server.appendingPathComponent(String(repeating: "a", count: 40) + "/3")
+        let direct = URL(string: "http://192.168.1.42:8096/movie.mp4")!
+        let app = UIApplication.shared
+        let previous = app.installed
+        app.installed = ["infuse"]
+        defer {
+            app.installed = previous
+            InfuseReturnCoordinator.duringPreparation = nil
+        }
+        guard let player = ExternalPlayers.detected().first(where: { $0.scheme == "infuse" }) else {
+            check("Infuse fixture is available", false)
+            return
+        }
+        let current = SourcePlayerChoicePolicy.captureHandoff(
+            url: torrent, isTorrent: true, selectedServer: { (selection.id, selection.server) },
+            sourceIsCurrent: { selection.current })
+        check("selected host and media path are eligible", current())
+        selection.server = URL(string: "http://192.168.1.20:11470/other")
+        check("a different media path is rejected before the tap", !current())
+        selection.server = nil
+        check("returning to embedded playback denies the pending tap",
+              !ExternalPlayers.open(torrent, in: player, isCurrent: current))
+        selection.server = server
+        selection.id = UUID()
+        check("a replacement at the original address cannot inherit a menu", !current())
+
+        func launch(_ name: String, torrentSource: Bool = true, expectOpen: Bool = false,
+                    prepare: @escaping @MainActor () -> Void) async {
+            selection.current = true
+            selection.server = server
+            let url = torrentSource ? torrent : direct
+            let eligible = SourcePlayerChoicePolicy.captureHandoff(
+                url: url, isTorrent: torrentSource, selectedServer: { (selection.id, selection.server) },
+                sourceIsCurrent: { selection.current })
+            let route = selection.route
+            guard let admitted = handoff.activate(eligible, route: {
+                route == selection.route && !selection.presented
+            }) else {
+                check(name + " accepts a current tap", false)
+                return
+            }
+            let opened = app.opened.count
+            let abandoned = InfuseReturnCoordinator.abandoned
+            InfuseReturnCoordinator.duringPreparation = prepare
+            guard ExternalPlayers.open(url, in: player, isCurrent: admitted) else {
+                check(name + " starts with a current choice", false)
+                return
+            }
+            for _ in 0..<1000 {
+                if app.opened.count != opened || InfuseReturnCoordinator.abandoned != abandoned { break }
+                await Task.yield()
+            }
+            check(name, app.opened.count == opened + (expectOpen ? 1 : 0) &&
+                  InfuseReturnCoordinator.abandoned == abandoned + (expectOpen ? 0 : 1))
+        }
+        await launch("a delayed launch cannot use a different host") {
+            selection.server = URL(string: "http://192.168.1.21:11470/media")
+        }
+        await launch("a delayed launch cannot inherit a reselected server") { selection.id = UUID() }
+        await launch("a retired source or viewer loses the pending launch") { selection.current = false }
+        await launch("a mounted movie row cannot open over local playback", torrentSource: false) {
+            selection.presented = true
+        }
+        selection.presented = false
+        await launch("returning to an identical movie row cannot revive the old visit", torrentSource: false) {
+            selection.route = .init(generation: 2)
+        }
+        selection.route = .init(generation: 2, episodeGeneration: 1)
+        await launch("episode A to B to A retires the original choice") {
+            selection.route = .init(generation: 2, episodeGeneration: 3)
+        }
+        await launch("a tvOS list that disappears and returns loses its pending tap") {
+            handoff.disappear()
+            check("hidden list rejects a tap", handoff.activate({ true }) == nil)
+            handoff.appear()
+        }
+        await launch("a local tap wins even while its resolver is still waiting") {
+            handoff.retire()
+        }
+        await launch("a second tap on the same row replaces the first") {
+            let replacement = handoff.activate({ true })
+            check("the replacement is current", replacement?() == true)
+        }
+        await launch("an ineligible tap cannot replace a real selection", expectOpen: true) {
+            check("stale menu choice is denied", handoff.activate({ false }) == nil)
+        }
+        await launch("the current torrent still opens", expectOpen: true) {}
+        await launch("a direct LAN file survives server changes", torrentSource: false, expectOpen: true) {
+            selection.server = nil
+            selection.id = UUID()
         }
     }
 

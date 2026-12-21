@@ -61,7 +61,8 @@ struct DownloadQualityPickerView: View {
             guard let chosen = selection else { return }
             let started = await DownloadPickCoordinator.startDownload(
                 chosen: chosen, providers: request.providers,
-                meta: request.meta, episode: request.episode, owner: request.owner)
+                meta: request.meta, episode: request.episode, owner: request.owner,
+                episodeReleaseDate: request.episodeReleaseDate)
             guard !Task.isCancelled else { return }
             selection = nil
             if started { dismiss() } else { startFailed = true }
@@ -201,6 +202,7 @@ struct DownloadPickerRequest: Identifiable {
     let meta: PlaybackMeta
     /// The season/episode for a series download (used to resolve a season-pack debrid link); nil for a movie.
     let episode: DebridEpisode?
+    let episodeReleaseDate: Date?
     /// The loaded, display-filtered source groups for this title (the same set the source list shows).
     let groups: [CoreStreamSourceGroup]
     /// Remembered-quality continuity hint, applied to ranking exactly as the play path does.
@@ -217,7 +219,8 @@ struct DownloadPickerRequest: Identifiable {
 
     init(meta: PlaybackMeta, episode: DebridEpisode?, groups: [CoreStreamSourceGroup],
          continuity: String?, pin: ResolvedPin?, providers: DebridProviderSnapshot, subtitle: String? = nil,
-         owner: NativeDownloadOwner) {
+         owner: NativeDownloadOwner, episodeReleaseDate: Date? = nil) {
+        self.episodeReleaseDate = episodeReleaseDate
         self.meta = meta
         self.episode = episode
         self.groups = groups
@@ -242,7 +245,8 @@ extension View {
 @MainActor
 enum DownloadPickCoordinator {
     static func startDownload(chosen: CoreStream, providers: DebridProviderSnapshot,
-                              meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner) async -> Bool {
+                              meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner,
+                              episodeReleaseDate: Date? = nil) async -> Bool {
         func current() -> Bool {
             !Task.isCancelled && owner.allows(chosen) && !DownloadStore.shared.hasDownload(videoId: meta.videoId)
         }
@@ -273,7 +277,7 @@ enum DownloadPickCoordinator {
         let record = await DownloadManager.shared.download(
             stream: chosen, meta: meta, resolvedURL: url, sourceName: chosen.name,
             qualityText: StreamRanking.signature(chosen), nativeUsenetLease: ref?.nativeUsenetLease,
-            nativeOwner: owner, requiresNativeOwner: ref?.nativeUsenetLease != nil)
+            nativeOwner: owner, requiresNativeOwner: ref?.nativeUsenetLease != nil, episodeReleaseDate: episodeReleaseDate)
         guard record.state != .failed, let saved = DownloadStore.shared.record(id: record.id) else { return false }
         return saved.state != .failed && saved.matchesPlayback(meta)
     }

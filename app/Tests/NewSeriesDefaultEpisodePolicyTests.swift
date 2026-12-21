@@ -44,6 +44,9 @@ private enum NewSeriesDefaultEpisodePolicyTests {
                "ordinary progress selects the next unwatched regular episode")
         expect(firstUnwatched(ordered, watched: [first.id, second.id]) == nextSeason,
                "ordinary progress crosses a season boundary without selecting specials")
+        let blocked = EpisodeDefaultSelectionPolicy.firstUnwatched(in: ordered, season: { $0.season },
+            isWatched: { $0.id != nextSeason.id }, mayAdvancePast: { $0.id != second.id })
+        expect(blocked == second, "an unaired episode must reach the date guard even if imported as watched")
         expect(firstUnwatched(ordered, watched: [first.id, second.id, nextSeason.id]) == nil,
                "unwatched specials cannot override a fully watched regular inventory")
         expect(fallback(ordered) == first,
@@ -89,6 +92,9 @@ private enum NewSeriesDefaultEpisodePolicyTests {
                 let source = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
                 expect(source.contains("EpisodeDefaultSelectionPolicy.firstUnwatched("),
                        "\(path) wires the production first-unwatched policy")
+                expect(source.contains("mayAdvancePast: { ReleaseAgenda.episodeHasAired($0.released) }") &&
+                       source.contains("ReleaseAgenda.episodeHasAired(next.released) ? (next, false) : nil"),
+                       "\(path) blocks the unaired target and everything beyond it")
                 expect(source.contains("EpisodeDefaultSelectionPolicy.fallback("),
                        "\(path) wires the production fallback policy")
                 expect(source.contains("DetailEpisodeTargetPolicy.preferred("),

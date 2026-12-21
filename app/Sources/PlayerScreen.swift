@@ -88,12 +88,14 @@ struct PlayerEpisodeRef: Identifiable, Equatable {
     let label: String
     let season: Int?
     let episode: Int?
+    let released: String?
 
-    init(id: String, label: String, season: Int? = nil, episode: Int? = nil) {
+    init(id: String, label: String, season: Int? = nil, episode: Int? = nil, released: String? = nil) {
         self.id = id
         self.label = label
         self.season = season
         self.episode = episode
+        self.released = released
     }
 }
 
@@ -5767,6 +5769,7 @@ struct PlayerScreen: View {
                 finishDownloadedEpisode(eligibleEOF: DownloadRecord.permitsDownloadedAdvance(
                     position: progress?.position, duration: progress?.duration ?? 0))
             } else if canNextEpisode, let i = episodeIndex, !skipEditActive {
+                guard episodeHasAired(allEpisodeRefs[i + 1].id) else { leavePlayback(); return }
                 // In-place advance to the next episode: KEEP the cache (the same player keeps playing).
                 // Suppressed while the skip editor is open so an end-of-credits edit isn't yanked away.
                 // "Still watching?" binge guard: after N back-to-back auto-advances with zero interaction,
@@ -10197,7 +10200,7 @@ struct PlayerScreen: View {
             PlayerEpisodeRef(id: $0.id,
                              label: "S\($0.season ?? 1)E\($0.episode ?? 0) · \($0.episodeTitle)",
                              season: $0.season,
-                             episode: $0.episode)
+                             episode: $0.episode, released: $0.released)
         }
         guard let launch = seriesInventory(from: episodes, authority: .launch) else {
             return episodes.isEmpty ? candidate : nil
@@ -10274,6 +10277,7 @@ struct PlayerScreen: View {
             case .advance(let id):
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
+                guard episodeHasAired(id) else { leavePlayback(); return }
                 guard goToEpisode(id, autoAdvance: true) else {
                     // A settled successor without an admitted resolver must never strand the player in the
                     // refresh task or consume the advance as a silent no-op. Series still exits fail-closed;
@@ -10305,12 +10309,27 @@ struct PlayerScreen: View {
     }
     private var canNextEpisode: Bool { episodeIndex.map { $0 + 1 < allEpisodeRefs.count } ?? false }
 
+    private func automaticReleaseDate(_ id: String) -> Date? {
+        if let refreshed = authoritativeSeriesEpisodes?.rows.first(where: { $0.id == id }) {
+            // A larger refresh also replaces the navigation list. Only a supplied
+            // date may supersede the restriction on the original launch episode.
+            return ReleaseAgenda.automaticEpisodeDate(refreshed.released)
+                ?? ReleaseAgenda.automaticEpisodeDate(episodes.first { $0.id == id }?.released)
+        }
+        return ReleaseAgenda.automaticEpisodeDate(allEpisodeRefs.first { $0.id == id }?.released)
+    }
+
+    private func episodeHasAired(_ id: String) -> Bool {
+        automaticReleaseDate(id).map { $0 <= Date() } ?? true
+    }
+
     /// Seconds left until auto-advance, when the Up Next band should be on screen: only with a next
     /// episode queued, a real runtime, the play head in the final stretch, and the user hasn't chosen to
     /// sit through the credits. nil hides the band. The EOF handler does the actual advance at 0.
     private var upNextRemaining: Int? {
         guard hasStartedPlaying, !loadFailed, !upNextSuppressed, !skipEditActive,
-              currentSkip?.manualOnly != true, let upNextRemainingSeconds, canNextEpisode else { return nil }
+              currentSkip?.manualOnly != true, let upNextRemainingSeconds, canNextEpisode,
+              let i = episodeIndex, episodeHasAired(allEpisodeRefs[i + 1].id) else { return nil }
         return upNextRemainingSeconds
     }
 
@@ -10537,7 +10556,8 @@ struct PlayerScreen: View {
                   playbackMutationTarget.stillOwnsCurrentContext(core: core), ownsWatchedRelease,
                   choice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }), canNextEpisode,
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
-                                             in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }),
+                                             in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+                                             releaseDate: automaticReleaseDate(key.episode)),
                   owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.engineAddonBase) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
@@ -10557,7 +10577,7 @@ struct PlayerScreen: View {
               canNextEpisode, let i = episodeIndex else { return }
         let nextID = allEpisodeRefs[i + 1].id
         let prepared = preparedEpisode?.meta.videoId == nextID ? preparedEpisode : nil
-        guard let held = prepared, held.debridRef == nil, preparedEpisodeSourceOwner?.isCurrent == true,
+        guard let held = prepared, episodeHasAired(nextID), held.debridRef == nil, preparedEpisodeSourceOwner?.isCurrent == true,
               preparedEpisodeChoice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }),
               let selection = EpisodePreparationSelection(held.stream),
               selection.speculativeURL == held.url else { return }
@@ -10650,7 +10670,8 @@ struct PlayerScreen: View {
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         guard ownsWatchedRelease, WatchedRelease.isSuccessor(
-            nextID, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }
+            nextID, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+            releaseDate: automaticReleaseDate(nextID)
         ) else { return }
         let sourceOwner: EpisodeSourceOwner
         if attempt?.refreshesReadyValue == true || replaceForAdvance {
@@ -10692,7 +10713,7 @@ struct PlayerScreen: View {
         preparingEpisodeID = nextID
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice) else {
+            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), episodeHasAired(nextID) else {
                 if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
                     invalidatePreparedEpisode(reason: "source owner retired before preparation")
                 }
@@ -10731,7 +10752,7 @@ struct PlayerScreen: View {
             }
             preparingEpisodeID = nil
             let accepted = result.map {
-                PreparedEpisodeRetentionPolicy.admitsPreparedValue(
+                episodeHasAired(nextID) && PreparedEpisodeRetentionPolicy.admitsPreparedValue(
                     requestedEpisodeID: nextID,
                     returnedEpisodeID: $0.meta.videoId
                 ) && sourceOwner.watchedRelease(choice)?.admitsPrepared(
@@ -11187,7 +11208,8 @@ struct PlayerScreen: View {
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let ownsRelease = ownsWatchedRelease
         guard ownsRelease, !autoAdvance || origin == .languageRecovery || WatchedRelease.isSuccessor(
-            videoId, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }
+            videoId, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+            releaseDate: automaticReleaseDate(videoId)
         ) else {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
             loadErrorMsg = "Go back and select a source for this episode."

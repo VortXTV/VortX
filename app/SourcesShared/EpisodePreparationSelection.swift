@@ -78,7 +78,9 @@ struct WatchedRelease: Sendable {
 
     /// Only metadata may name the successor. Never infer one from the last completed history row.
     static func isSuccessor(_ target: String, after current: String?,
-                            in ordered: [(id: String, season: Int?, episode: Int?)]) -> Bool {
+                            in ordered: [(id: String, season: Int?, episode: Int?)],
+                            releaseDate: Date? = nil, now: Date = Date()) -> Bool {
+        if let releaseDate, releaseDate > now { return false }
         guard let current, !current.isEmpty, !target.isEmpty, target != current,
               let index = ordered.firstIndex(where: { $0.id == current }), index + 1 < ordered.count,
               ordered[index + 1].id == target,

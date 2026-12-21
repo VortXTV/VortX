@@ -1311,6 +1311,9 @@ struct CoreContinueWatchingRow: View {
             activeIsKids: ProfileStore.activeIsKids()
         )
         guard decision == .startDirectly, let pick,
+              CoreBridge.shared.metaDetails?.appleCWLaunchEpisodes(for: item.id).contains(where: {
+                  $0.id == pick.videoID && !ReleaseAgenda.episodeHasAired($0.released)
+              }) != true,
               EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
             if case .fallback(let reason) = decision {
                 LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)

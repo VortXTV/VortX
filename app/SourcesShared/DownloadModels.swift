@@ -210,13 +210,32 @@ struct DecodedDownloadSeasonBoundary: Codable, Hashable, Sendable {
     var wrappedValue: DownloadSeasonBoundary?
 }
 
+/// The download index uses whole-second ISO dates. This separate numeric instant
+/// preserves fractional release times and a malformed value cannot erase the index.
+@propertyWrapper
+struct DownloadEpisodeRelease: Codable, Hashable, Sendable {
+    var wrappedValue: Date?
+}
+
 extension KeyedDecodingContainer {
+    func decode(_ type: DownloadEpisodeRelease.Type, forKey key: Key) throws -> DownloadEpisodeRelease {
+        guard contains(key) else { return .init(wrappedValue: nil) }
+        guard let seconds = try? decode(Double.self, forKey: key), seconds.isFinite else {
+            return .init(wrappedValue: .distantFuture)
+        }
+        return .init(wrappedValue: Date(timeIntervalSince1970: seconds))
+    }
+
     func decode(_ type: DecodedDownloadSeasonBoundary.Type, forKey key: Key) throws -> DecodedDownloadSeasonBoundary {
         .init(wrappedValue: try? decodeIfPresent(DownloadSeasonBoundary.self, forKey: key))
     }
 }
 
 extension KeyedEncodingContainer {
+    mutating func encode(_ value: DownloadEpisodeRelease, forKey key: Key) throws {
+        try encodeIfPresent(value.wrappedValue?.timeIntervalSince1970, forKey: key)
+    }
+
     mutating func encode(_ value: DecodedDownloadSeasonBoundary, forKey key: Key) throws {
         try encodeIfPresent(value.wrappedValue, forKey: key)
     }
@@ -428,6 +447,7 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
 
     /// Missing on older indexes. This carries no path, account identifier, provider URL or token.
     @DecodedDownloadSeasonBoundary var seasonBoundary: DownloadSeasonBoundary? = nil
+    @DownloadEpisodeRelease var episodeReleaseDate: Date? = nil
 
     /// A completed HLS offline download (its media is a `.movpkg`, playable only by AVPlayer).
     var isHLSOffline: Bool { hlsRelativePath != nil }
@@ -638,7 +658,7 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
 
     static func playableSuccessor(
         after current: PlaybackMeta, seasonBoundary: DownloadSeasonBoundary? = nil,
-        in records: [Self], fileExists: (Self) -> Bool
+        in records: [Self], now: Date = Date(), fileExists: (Self) -> Bool
     ) -> Self? {
         guard current.usesSeriesLifecycle, let season = current.season, season >= 0,
               let episode = current.episode, episode >= 0, episode < Int.max else { return nil }
@@ -649,16 +669,19 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         }
         if !candidates.isEmpty {
             // If two distinct video identities claim the coordinate, don't guess a provider alias.
-            guard Set(candidates.map(\.videoId)).count == 1 else { return nil }
+            guard Set(candidates.map(\.videoId)).count == 1,
+                  candidates.allSatisfy({ ($0.episodeReleaseDate ?? .distantPast) <= now }) else { return nil }
             return candidates.first
         }
         guard let seasonBoundary,
               let successorID = seasonRolloverSuccessorID(after: current, in: records),
               seasonBoundary.matches(current, successorVideoID: successorID) else { return nil }
-        return records.first {
+        let premieres = records.filter {
             $0.contentId == current.libraryId && $0.type == current.type && $0.videoId == successorID
                 && $0.season == season + 1 && $0.episode == 1 && $0.state == .completed && fileExists($0)
         }
+        guard premieres.allSatisfy({ ($0.episodeReleaseDate ?? .distantPast) <= now }) else { return nil }
+        return premieres.first
     }
 
     var isHLSPackage: Bool {

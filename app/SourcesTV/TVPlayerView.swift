@@ -12455,6 +12455,34 @@ struct TVPlayerView: View {
     }
     private var hasNextEpisode: Bool { episodeIndex.map { $0 + 1 < allEpisodes.count } ?? false }
 
+    private func automaticReleaseDate(_ id: String) -> Date? {
+        automaticReleaseDate(id, fallback: allEpisodes.first { $0.id == id }?.released)
+    }
+
+    private func automaticReleaseDate(_ id: String, fallback: @autoclosure () -> String?) -> Date? {
+        if let refreshed = authoritativeSeriesEpisodes?.rows.first(where: { $0.id == id }) {
+            // A larger refresh also replaces the navigation list. Only a supplied
+            // date may supersede the restriction on the original launch episode.
+            return ReleaseAgenda.automaticEpisodeDate(refreshed.released)
+                ?? ReleaseAgenda.automaticEpisodeDate(episodes.first { $0.id == id }?.released)
+        }
+        return ReleaseAgenda.automaticEpisodeDate(fallback())
+    }
+
+    /// The timed overlay has already checked the playback window. Resolve the current
+    /// index once and reuse the ordered snapshot for both adjacency and release time.
+    private var hasAiredNextEpisode: Bool {
+        guard let i = episodeIndex else { return false }
+        let snapshot = episodeSnapshot
+        guard i + 1 < snapshot.ordered.count else { return false }
+        let date = automaticReleaseDate(snapshot.ids[i + 1], fallback: snapshot.ordered[i + 1].released)
+        return date.map { $0 <= Date() } ?? true
+    }
+
+    private func episodeHasAired(_ id: String) -> Bool {
+        automaticReleaseDate(id).map { $0 <= Date() } ?? true
+    }
+
     /// The `CoreVideo` for the episode currently playing, resolved from the loaded episode list.
     /// Matches on the engine video id first (canonical), falling back to season+episode for direct
     /// resumes whose `curMeta.videoId` predates the freshly loaded list. Nil for movies / live.
@@ -12580,7 +12608,7 @@ struct TVPlayerView: View {
               duration > 60, currentTime > 0 else { return nil }
         let remaining = duration - currentTime
         guard remaining > 0, remaining <= 20 else { return nil }
-        guard hasNextEpisode else { return nil }
+        guard hasAiredNextEpisode else { return nil }
         return Int(remaining.rounded(.up))
     }
     /// Show the Up Next band IN PLACE of the credits Skip pill: the moment the play head enters a
@@ -12591,7 +12619,7 @@ struct TVPlayerView: View {
     private var isCreditsUpNext: Bool {
         hasStartedPlaying && !loadFailed && currentSkip?.kind == .credits && currentSkip?.manualOnly != true
             && !skipTimingPending && !skipTimeline.holdsAdvance(at: currentTime)
-            && !upNextSuppressed && duration > 60 && hasNextEpisode
+            && !upNextSuppressed && duration > 60 && hasAiredNextEpisode
     }
     /// Label of the episode that plays next, for the Up Next band.
     private var nextEpisodeLabel: String? {
@@ -12651,6 +12679,7 @@ struct TVPlayerView: View {
             return false
         }
         if hasNextEpisode {
+            guard let i = episodeIndex, episodeHasAired(allEpisodes[i + 1].id) else { leavePlayback(); return false }
             // "Still watching?" binge guard: after N back-to-back auto-advances with zero remote input,
             // pause at this boundary and ask instead of rolling straight on (Continue resumes the roll).
             consecutiveAutoAdvances += 1
@@ -12960,7 +12989,8 @@ struct TVPlayerView: View {
         failedEpisodeResolutionTarget = v
         let ownsRelease = ownsWatchedRelease
         guard ownsRelease, origin != .automatic || WatchedRelease.isSuccessor(
-            v.id, after: m.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) }
+            v.id, after: m.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+            releaseDate: automaticReleaseDate(v.id)
         ) else {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
             loadErrorMsg = "Go back and select a source for this episode."
@@ -13624,7 +13654,8 @@ struct TVPlayerView: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard sourceOwner.isCurrent else { return }
         guard ownsWatchedRelease, WatchedRelease.isSuccessor(
-            next.id, after: curMeta?.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) }
+            next.id, after: curMeta?.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+            releaseDate: automaticReleaseDate(next.id)
         ) else { return }
         preloadPolicy = evaluated
 
@@ -13679,7 +13710,7 @@ struct TVPlayerView: View {
         preloadTask = Task(priority: .utility) { @MainActor in
             @MainActor func admitsPreload() -> Bool {
                 guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice),
-                      preloadPolicy.accepts(attempt) else { return false }
+                      preloadPolicy.accepts(attempt), episodeHasAired(nextID) else { return false }
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now < attempt.deadline else {
                     _ = preloadPolicy.complete(attempt, success: false, now: now)
@@ -14441,7 +14472,8 @@ struct TVPlayerView: View {
                   playbackMutationTarget.stillOwnsCurrentContext(core: core), ownsWatchedRelease,
                   choice == continuityChoice, hasNextEpisode,
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
-                                             in: allEpisodes.map { ($0.id, $0.season, $0.episode) }),
+                                             in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+                                             releaseDate: automaticReleaseDate(key.episode)),
                   owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.addonBase) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
@@ -14458,7 +14490,7 @@ struct TVPlayerView: View {
         guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
               PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: position, duration: duration),
-              hasNextEpisode, let pre = preloaded, warmedID == pre.episodeID,
+              hasNextEpisode, let pre = preloaded, warmedID == pre.episodeID, episodeHasAired(pre.episodeID),
               pre.selection.speculativeURL == pre.url,
               preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
         let target = NextEpisodePreloadPolicy.Target(episodeID: pre.episodeID, generation: preloadGeneration)
@@ -14516,7 +14548,7 @@ struct TVPlayerView: View {
               PreparedTransportPolicy.refreshesNearCredits(
                 url: pre.url, requestHeaders: pre.stream.requestHeaders, rawTorrent: pre.isRawTorrent
               ) else { return }
-        guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
+        guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice, episodeHasAired(pre.episodeID) else { return }
         let target = NextEpisodePreloadPolicy.Target(
             episodeID: pre.episodeID, generation: preloadGeneration
         )

@@ -5638,6 +5638,9 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
         activeIsKids: ProfileStore.activeIsKids()
     )
     guard decision == .startDirectly, let pick,
+              CoreBridge.shared.metaDetails?.appleCWLaunchEpisodes(for: item.id).contains(where: {
+                  $0.id == pick.videoID && !ReleaseAgenda.episodeHasAired($0.released)
+              }) != true,
               EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
         if case .fallback(let reason) = decision {
             LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
@@ -5883,7 +5886,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                     id: $0.id,
                     label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                     season: $0.season,
-                    episode: $0.episode
+                    episode: $0.episode, released: $0.released
                 )
             }
             loadEpisode = { vid in

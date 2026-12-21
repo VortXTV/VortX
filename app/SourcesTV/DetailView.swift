@@ -2152,7 +2152,8 @@ struct DetailView: View {
             orderedIDs: ordered.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
             localWatched: localWatched, watched: watched,
-            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil),
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil,
+            mayAdvanceTo: { ReleaseAgenda.episodeHasAired(ordered[$0].released) }),
            let video = ordered.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
         }
@@ -2172,10 +2173,12 @@ struct DetailView: View {
             return (video, true)
         }
         if let next = EpisodeDefaultSelectionPolicy.firstUnwatched(in: ordered, season: { $0.season },
-                                                                   isWatched: { watched.contains($0.id) }) {
-            return (next, false)
+                                                                   isWatched: { watched.contains($0.id) },
+                                                                   mayAdvancePast: { ReleaseAgenda.episodeHasAired($0.released) }) {
+            return ReleaseAgenda.episodeHasAired(next.released) ? (next, false) : nil
         }
-        return EpisodeDefaultSelectionPolicy.fallback(in: ordered, season: { $0.season }).map { ($0, false) }
+        return EpisodeDefaultSelectionPolicy.fallback(in: ordered, season: { $0.season })
+            .flatMap { ReleaseAgenda.episodeHasAired($0.released) ? ($0, false) : nil }
     }
 
     private func primaryEpisodeLabel(_ video: CoreVideo, isResume: Bool, resumeSeconds: Double? = nil) -> String {
@@ -3493,6 +3496,7 @@ struct CoreStreamList: View {
     @State private var showAudioLanguagePicker = false   // session audio-language filter dialog
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
     @State private var showPlayerPicker = false
+    @State private var sourceHandoff = SourcePlayerChoicePolicy.Handoff()
     @State private var sourcePlaybackMessage: String?
     @StateObject private var movieFiles = MovieFileChooser()
     @State private var usenetResolutionInFlight = false
@@ -3870,6 +3874,7 @@ struct CoreStreamList: View {
                         let generation = episodeTargetGeneration
                         let videoID = episodeStreamId
                         downloadLaunchID = launchID
+                        sourceHandoff.retire()
                         randomPlayIntent?.revoke()
                         presenter.presentDownloaded(copy, core: core, stillCurrent: {
                             downloadLaunchID == launchID && targetIsCurrent(videoID: videoID, generation: generation)
@@ -4108,7 +4113,7 @@ struct CoreStreamList: View {
                             filterBar(groups, total: streamCount)
                                 .modifier(DetailMoveCommandHandler(action: sourceMoveHandler(from: .lower, state: actionState)))
                         }
-                        SourceQuickFilterHelp()
+                        SourceQuickFilterHelp(pinContext: pinContext, groups: visible, hasSourceMenu: hasSourceMenu)
                         if sourceList.quickFilters.search.isActive {
                             Text(verbatim: sourceList.quickFilters.search.explanation)
                                 .font(Theme.Typography.label).vortxSourceCaption()
@@ -4295,11 +4300,18 @@ struct CoreStreamList: View {
                 SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue
             }
         }
-        .onChange(of: meta?.libraryId, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
-        .onChange(of: episodeStreamId, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
+        .onChange(of: meta?.libraryId, initial: false) { _, _ in
+            sourceHandoff.retire()
+            sourceWindow = SourceResultWindow()
+        }
+        .onChange(of: episodeStreamId, initial: false) { _, _ in
+            sourceHandoff.retire()
+            sourceWindow = SourceResultWindow()
+        }
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
         // before loading a replacement, and SourceListModel checks the same token again before merging.
         .onAppear {
+            sourceHandoff.appear()
             sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
@@ -4325,6 +4337,7 @@ struct CoreStreamList: View {
         }
         .onChange(of: core.playerActive, initial: false) { _, active in
             if active {
+                sourceHandoff.retire()
                 trackerPlaybackTask?.cancel()
                 sourceRefreshPlaybackGate.playbackStarted()
                 sourceRefreshDebounce?.cancel()
@@ -4335,6 +4348,7 @@ struct CoreStreamList: View {
             }
         }
         .onDisappear {
+            sourceHandoff.disappear()
             sourceRefreshDebounce?.cancel()
             sourceRefreshDebounce = nil
             sourceRefreshPlaybackGate.reset()
@@ -4443,7 +4457,8 @@ struct CoreStreamList: View {
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
         let record = await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,
                                         sourceName: best.name, qualityText: StreamRanking.signature(best),
-                                        nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner)
+                                        nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,
+                                        episodeReleaseDate: ReleaseAgenda.automaticEpisodeDate(episodes.first { $0.id == pm.videoId }?.released))
         if let notice = record.admissionNotice, owner.ownsDevice, owner.isCurrent, meta?.libraryId == pm.libraryId,
            meta?.videoId == pm.videoId, targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) {
             sourcePlaybackMessage = notice
@@ -4511,6 +4526,10 @@ struct CoreStreamList: View {
 
     private func canResolveNatively(_ stream: CoreStream) -> Bool {
         !isEpisodePlayback || stream.url != nil || episodeHint != nil
+    }
+
+    private func hasSourceMenu(_ stream: CoreStream) -> Bool {
+        playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet))
     }
 
     private func liveChoiceIsCurrent(_ stream: CoreStream, origin: SourceOrigin?) -> Bool {
@@ -4820,6 +4839,7 @@ struct CoreStreamList: View {
     ) {
         guard liveChoiceIsCurrent(stream, origin: sourceOrigin),
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        sourceHandoff.retire()
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
@@ -4901,6 +4921,7 @@ struct CoreStreamList: View {
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
         guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
+        sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
         let proposedStart = proposedInitialStart(
             fromStart: fromStart,
@@ -5383,7 +5404,7 @@ struct CoreStreamList: View {
             .vortxSourceGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .accessibilityElement(children: .combine)
             .focusable()
-        } else if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
+        } else if hasSourceMenu(stream) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream), checkedSwarms: torboxSearch.currentSwarmCounts()) }
                     .buttonStyle(RowFocusStyle(source: true))
@@ -5449,18 +5470,29 @@ struct CoreStreamList: View {
                requestHeaders: stream.requestHeaders,
                selectedServerURL: StremioServer.isCustom ? URL(string: StremioServer.base) : nil
            ) {
+            let viewer = InfuseReturnCoordinator.captureViewer()
+            let eligible = SourcePlayerChoicePolicy.captureHandoff(
+                url: url, isTorrent: stream.isTorrent,
+                selectedServer: {
+                    (StremioServer.movieSelectionID,
+                     StremioServer.isCustom && !PlaybackSettings.torrentsDisabled ? URL(string: StremioServer.base) : nil)
+                },
+                sourceIsCurrent: {
+                    viewer() && !ProfileStore.shared.needsPicker && presenter.request == nil &&
+                    targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) &&
+                    admittedSourceOrigin(for: stream, clicked: origin) != nil &&
+                    liveChoiceIsCurrent(stream, origin: origin)
+                })
             let players = ExternalPlayers.detected().filter {
                 $0.scheme != "nativeplayer" || (!stream.isTorrent && !stream.isYouTubeTrailer &&
                     url.user == nil && url.password == nil)
             }
             ForEach(players) { player in
                 Button("Play in \(player.name)") {
-                    guard targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration),
-                          liveChoiceIsCurrent(stream, origin: origin) else { return }
+                    guard let current = sourceHandoff.activate(eligible) else { return }
                     ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds,
-                                         completion: { launched in
-                        guard !launched, presenter.request == nil,
-                              targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) else { return }
+                                         isCurrent: current, completion: { launched in
+                        guard !launched, current() else { return }
                         sourcePlaybackMessage = "Could not open \(player.name). Check that it is installed or choose VortX Player."
                     })
                 }
