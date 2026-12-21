@@ -240,8 +240,8 @@ internal object WatchHistoryFile {
                 number(6), number(7), Math.toIntExact(number(8))).checked(now))
         }
         if (cursor.take('{')) cursor.json(::add) else cursor.csv(::add)
-        require(cursor.end && rows > 0)
-        return table.finish()
+        require(cursor.end)
+        return table.finish().also { require(it.entries.isNotEmpty()) }
     }
 
     private class Cursor(input: InputStream) {

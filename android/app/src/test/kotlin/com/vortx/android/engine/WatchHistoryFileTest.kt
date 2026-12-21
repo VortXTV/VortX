@@ -114,6 +114,11 @@ class WatchHistoryFileTest {
         rejects { read(json.replace(episode.title, "prefix custom://private")) }
     }
 
+    @Test fun importRejectsAValidEnvelopeWithNoRows() {
+        rejects { read(csv.substringBefore("\r\n") + "\r\n") }
+        rejects { read(JSONObject(json).put("entries", JSONArray()).toString()) }
+    }
+
     @Test fun malformedOrAmbiguousDataRejectsTheWholeFile() {
         for (text in listOf(json + "extra", json.replace("version\":1", "version\":2"),
             json.replace("true", "\"true\""), json.replace("2600000", "2.5"), json.replace("2600000", "1e3"),

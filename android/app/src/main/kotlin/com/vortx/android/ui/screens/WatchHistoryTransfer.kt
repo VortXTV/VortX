@@ -49,7 +49,10 @@ internal fun WatchHistoryTransferScreen(repo: CatalogRepository, modifier: Modif
 // A picker and its payload belong to a single composition. Reopening Settings cannot consume an
 // old result or silently move somebody else's history across profiles. Never save file data in a Bundle.
 private sealed interface HistoryResult
-private class HistoryPicker(val format: Format? = null, val file: NativeHistoryTransfer.Export? = null) : HistoryResult
+private sealed interface HistoryPicker : HistoryResult {
+    class Import : HistoryPicker
+    class Export(val format: Format, val file: NativeHistoryTransfer.Export) : HistoryPicker
+}
 private class HistoryReview(val batch: NativeHistoryTransfer.Preview) : HistoryResult
 private class HistoryDone(val message: String) : HistoryResult
 
@@ -139,7 +142,7 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
             val file = target.prepareExport(format)
             if (file.count == 0) HistoryDone(if (file.skipped == 0) "This profile has no history to export."
                 else "No supported history to export. Skipped " + file.skipped + " entries.")
-            else HistoryPicker(format, file)
+            else HistoryPicker.Export(format, file)
         }
     }
 
@@ -152,7 +155,7 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
         LibraryActionRow("Export CSV", "Open in a spreadsheet.", enabled) { startExport(Format.CSV) }
         LibraryActionRow("Export JSON", "Save a VortX history file.", enabled) { startExport(Format.JSON) }
         LibraryActionRow("Import watch history", "Review a VortX CSV or JSON file before merging.", enabled) {
-            perform("Could not start import.") { HistoryPicker() }
+            perform("Could not start import.") { HistoryPicker.Import() }
         }
         if (busy && picker == null && preview == null) Text("Preparing history…", modifier = Modifier.padding(VortXTheme.spacing.sm))
         status?.let { Text(it, style = VortXTheme.type.body, modifier = Modifier.padding(VortXTheme.spacing.sm)) }
@@ -169,7 +172,7 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
                 picker = null
                 if (uri == null) settle(null)
                 else if (uri.scheme != ContentResolver.SCHEME_CONTENT) settle("Choose a file with the system document picker.")
-                else if (request.file != null) {
+                else if (request is HistoryPicker.Export) {
                     perform("Could not save the file. Check the destination and try again.") { target ->
                         val caller = currentCoroutineContext()
                         check(caller.isActive && target.current())
@@ -222,8 +225,8 @@ internal fun watchHistoryImportTypes() = arrayOf(
 
 @Composable
 private fun HistoryFilePicker(request: HistoryPicker, onUnavailable: () -> Unit, onResult: (Uri?) -> Unit) {
-    val format = request.format
-    val launch = if (format != null) {
+    val launch = if (request is HistoryPicker.Export) {
+        val format = request.format
         val saver = rememberLauncherForActivityResult(CheckedCreateDocument(format.mime), onResult)
         val action: () -> Unit = { saver.launch("VortX-history." + format.extension) }
         action
