@@ -25,7 +25,7 @@ import zipfile
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
 PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate"
-PROFILE_MANIFEST_SHA256 = "993cc70454f76ad74e145250a255e2f8211bbf9538ed1eec4750ad1f381d7af4"
+PROFILE_MANIFEST_SHA256 = "8e9d11364f13b6ebb47bf87d96cbc34e33bda89dba3ef9b8c0266e81d6a1f38d"
 NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
@@ -100,7 +100,7 @@ scripts/ffmpeg-sent-request-evidence.patch scripts/mpv-sent-request-evidence.pat
 scripts/mpv-bounded-prefix-request.patch
 scripts/ffmpeg-original-transport-evidence.patch scripts/mpv-original-transport-evidence.patch
 scripts/ffmpeg-finite-reference-reader.patch scripts/ffmpeg-http-completeness.patch scripts/mpv-finite-reference-reader.patch
-scripts/mpv-avfoundation-feed-backoff.patch
+scripts/mpv-android-build-rpath.patch scripts/mpv-avfoundation-feed-backoff.patch
 scripts/mpv-coreaudio-hotplug-lifecycle.patch scripts/mpv-http-seek-interrupt.patch
 scripts/mpv-moltenvk-resize.patch scripts/mpv-original-http-cancel-lifetime.patch
 scripts/mpv-original-http-reference-recipe.patch scripts/mpv-original-local-file-witness.patch
@@ -197,7 +197,7 @@ READER_MPV = {
 }
 READER_MPV_MESON = {
     "apple": "7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d",
-    "android": "42eb6748e8f8b1a23f28a8a228b56769ad627a8ad74372c8c5cc1a222b2f2aa1",
+    "android": "0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c",
 }
 MBEDTLS = {"apple": "98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f",
            "android": "8ba2b789fd04c7e2771a82908d310d0049426831197f43dc94af96db3b993fe3"}
@@ -558,6 +558,7 @@ PATCH_COPIES = [
     ("0017-bounded-prefix-request.patch", "0012-bounded-prefix-request.patch", "mpv-bounded-prefix-request.patch"),
     ("0018-original-transport-evidence.patch", "0013-original-transport-evidence.patch", "mpv-original-transport-evidence.patch"),
     ("0019-finite-reference-reader.patch", "0014-finite-reference-reader.patch", "mpv-finite-reference-reader.patch"),
+    (None, "0015-android-build-rpath.patch", "mpv-android-build-rpath.patch"),
     ("0020-avfoundation-feed-backoff.patch", None, "mpv-avfoundation-feed-backoff.patch")]
 
 
@@ -565,7 +566,7 @@ def untracked(lane, row, recipe):
     if row["commit"] == WRAPPER[lane]:
         prefix = "Sources/BuildScripts/patch/libmpv/" if lane == "apple" else "buildscripts/patches/mpv/"
         result = {prefix + (apple if lane == "apple" else android): recipe["scripts/" + source]
-                  for apple, android, source in PATCH_COPIES if lane == "apple" or android is not None}
+                  for apple, android, source in PATCH_COPIES if (apple if lane == "apple" else android) is not None}
         response_path = ("Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch" if lane == "apple"
                          else "buildscripts/patches/ffmpeg/0002-response-witness.patch")
         result[response_path] = recipe["scripts/ffmpeg-response-witness.patch"]

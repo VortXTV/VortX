@@ -115,7 +115,7 @@ for name in names:
             self.assertNotIn(name, names)
             names.add(name)
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(len(names), 36)
+        self.assertEqual(len(names), 37)
         self.assertEqual(names, {
             'scripts/assemble-mpvkit-dvfel.sh',
             'scripts/build-mpvkit-dvfel.sh',
@@ -130,6 +130,7 @@ for name in names:
             'scripts/ffmpeg-finite-reference-reader.patch',
             'scripts/ffmpeg-http-completeness.patch',
             'scripts/mpv-finite-reference-reader.patch',
+            'scripts/mpv-android-build-rpath.patch',
             'scripts/mpv-avfoundation-feed-backoff.patch',
             'scripts/mpv-coreaudio-hotplug-lifecycle.patch',
             'scripts/mpv-http-seek-interrupt.patch',
@@ -862,7 +863,7 @@ for name in names:
         self.assertEqual(MODULE.CURRENT_SOURCE_PROFILE, consumer.PROFILE)
         self.assertEqual(consumer.PROFILE, "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate")
         self.assertEqual(MODULE.CURRENT_RECIPE_PATHS, consumer.RECIPE_PATHS)
-        self.assertEqual(len(consumer.RECIPE_PATHS), 36)
+        self.assertEqual(len(consumer.RECIPE_PATHS), 37)
         manifest = ROOT / "scripts/native-media-hosted/inputs.sha256"
         self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(), consumer.PROFILE_MANIFEST_SHA256)
         recipe = dict((name, checksum) for checksum, name in
@@ -923,7 +924,7 @@ for name in names:
                          native_created)
         meson = {
             "apple": "7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d",
-            "android": "42eb6748e8f8b1a23f28a8a228b56769ad627a8ad74372c8c5cc1a222b2f2aa1"}
+            "android": "0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c"}
         self.assertEqual(MODULE.CURRENT_READER_MPV_MESON, meson)
         self.assertEqual(consumer.READER_MPV_MESON, meson)
         self.assertEqual(MODULE.CURRENT_MBEDTLS_FILES, consumer.MBEDTLS)
@@ -3885,6 +3886,8 @@ objcpp_link_args = [{ldflags}]
         if '--version' in args:
             return 'LLVM synthetic inspection fixture'
         data = Path(args[-1]).read_bytes()
+        if '--dynamic' in args:
+            return '  0x000000000000001e (FLAGS)  SYMBOLIC BIND_NOW\n'
         if '--dyn-syms' in args:
             return SentRequestABISynthetic.dynsym(
                 'defined-provider' if b'libavformat.so' in data else 'undefined-import',
@@ -3913,6 +3916,21 @@ objcpp_link_args = [{ldflags}]
     def test_three_abi_receipt_remains_unpromoted(self):
         with patch.object(MODULE, "run", side_effect=self.readelf):
             self.run_fixture()
+
+    def test_android_mpv_requires_symbolic_binding_and_no_installed_search_path(self):
+        valid = self.readelf
+        for each in ('0x1d (RUNPATH) Library runpath: [-Bsymbolic]\n',
+                     '0x1e (FLAGS) BIND_NOW\n', '0x1e (FLAGS) NOT_SYMBOLIC\n',
+                     '0x1e (FLAGS) SYMBOLIC\n0xf (RPATH) Library rpath: [$ORIGIN]\n',
+                     '0x1e (FLAGS) SYMBOLIC\n0x1d (RUNPATH) Library runpath: [/build]\n'):
+            with self.subTest(dynamic=each):
+                def invalid(*args):
+                    if '--dynamic' in args and b'armeabi-v7a' in Path(args[-1]).read_bytes():
+                        return each
+                    return valid(*args)
+                with patch.object(MODULE, 'run', side_effect=invalid):
+                    with self.assertRaisesRegex(ValueError, 'libmpv link flags'):
+                        self.run_fixture()
 
     def test_android_producer_rejects_missing_finite_reader_provider_or_import(self):
         # Retain the original finite negative as well as the sparse provider/import seam.
@@ -3965,7 +3983,7 @@ objcpp_link_args = [{ldflags}]
 
     def test_isolated_relro_layout_reaches_existing_full_artifact_gate(self):
         def isolated(*args):
-            if any(flag in args for flag in ('-h', '--version', '--dyn-syms', '--symbols')):
+            if any(flag in args for flag in ('-h', '--version', '--dynamic', '--dyn-syms', '--symbols')):
                 return self.readelf(*args)
             return '\n'.join(self.isolated_relro_headers()) + '\n'
         with patch.object(MODULE, 'run', side_effect=isolated):
@@ -3999,7 +4017,7 @@ objcpp_link_args = [{ldflags}]
 
     def test_isolated_relro_does_not_excuse_bad_load_alignment(self):
         def unaligned(*args):
-            if any(flag in args for flag in ('-h', '--version', '--dyn-syms', '--symbols')):
+            if any(flag in args for flag in ('-h', '--version', '--dynamic', '--dyn-syms', '--symbols')):
                 return self.readelf(*args)
             return '\n'.join(self.isolated_relro_headers()).replace('E 0x4000', 'E 0x1000')
         with patch.object(MODULE, 'run', side_effect=unaligned), self.assertRaises(ValueError):
@@ -4384,6 +4402,9 @@ class SentRequestABISynthetic(unittest.TestCase):
                 if '--version' in args:
                     return 'LLVM synthetic ABI fixture\n'
                 data = Path(args[-1]).read_bytes()
+                if '--dynamic' in args:
+                    self.assertIn(b'libmpv.so', data)
+                    return '  0x0000001e (FLAGS)  SYMBOLIC BIND_NOW\n'
                 if '--dyn-syms' in args:
                     self.assertIn('--wide', args)
                     return self.dynsym('defined-provider' if b'libavformat.so' in data else 'undefined-import',

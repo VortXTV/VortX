@@ -193,6 +193,7 @@ PYTHON_TOOLCHAIN
     cp "$root/scripts/mpv-original-transport-evidence.patch" "$upstream/buildscripts/patches/mpv/0013-original-transport-evidence.patch"
     # Coherent finite reader and native owned publication follow the route prerequisite.
     cp "$root/scripts/mpv-finite-reference-reader.patch" "$upstream/buildscripts/patches/mpv/0014-finite-reference-reader.patch"
+    cp "$root/scripts/mpv-android-build-rpath.patch" "$upstream/buildscripts/patches/mpv/0015-android-build-rpath.patch"
     # FFmpeg's sorted sequence keeps the existing TLS distrust patch first.
     # The same source bytes as Apple add optional paired response metadata only.
     cp "$root/scripts/ffmpeg-response-witness.patch" "$upstream/buildscripts/patches/ffmpeg/0002-response-witness.patch"
@@ -256,7 +257,7 @@ PYTHON_TOOLCHAIN
         becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1 deps/mpv/stream/stream_lavf.c \
         1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29 deps/mpv/stream/reference_source.h \
         adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87 deps/mpv/stream/vortx_reference_reader_stream.h \
-        42eb6748e8f8b1a23f28a8a228b56769ad627a8ad74372c8c5cc1a222b2f2aa1 deps/mpv/meson.build \
+        0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c deps/mpv/meson.build \
         014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29 deps/mpv/player/owned_subtitle.c \
         8d2f0ee5c972d1da69213cd80fbe249bcf3f19d9de8a2ef87e241d2f08f06284 deps/mpv/player/owned_subtitle.h \
         50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020 deps/mpv/player/command.c \

@@ -3788,6 +3788,11 @@ def android(out, upstream, sdk, *, readelf=None):
                                               'dynsymTextSHA256': hashlib.sha256(dynamic.encode('utf-8')).hexdigest(),
                                               'symbols': reference})
                     if library == 'libmpv.so':
+                        tags = run(str(readelf), '--dynamic', '--wide', str(target))
+                        flags = re.findall(r'(?m)^\s*0x[0-9a-fA-F]+[ \t]+\(FLAGS\)[ \t]+(.+)$', tags)
+                        if (len(flags) != 1 or 'SYMBOLIC' not in flags[0].split() or
+                                '(RPATH)' in tags or '(RUNPATH)' in tags):
+                            raise ValueError(f'invalid installed libmpv link flags: {name}')
                         full = run(str(readelf), '--symbols', '--wide', str(target))
                         private = required_private_elf_functions(full, PRIVATE_MPV_FUNCTIONS)
                         private_records.append({'abi': abi, 'library': library,
@@ -3826,6 +3831,7 @@ CURRENT_RECIPE_PATHS = {
     'scripts/mpv-bounded-prefix-request.patch',
     'scripts/ffmpeg-original-transport-evidence.patch', 'scripts/mpv-original-transport-evidence.patch',
     'scripts/ffmpeg-finite-reference-reader.patch', 'scripts/ffmpeg-http-completeness.patch', 'scripts/mpv-finite-reference-reader.patch',
+    'scripts/mpv-android-build-rpath.patch',
     'scripts/mpv-avfoundation-feed-backoff.patch',
     'scripts/mpv-coreaudio-hotplug-lifecycle.patch', 'scripts/mpv-http-seek-interrupt.patch',
     'scripts/mpv-moltenvk-resize.patch', 'scripts/mpv-original-http-reference-recipe.patch',
@@ -3901,7 +3907,7 @@ CURRENT_READER_MPV_FILES = {
 # roots; only the Apple source includes MPVKit's MoltenVK configuration block.
 CURRENT_READER_MPV_MESON = {
     'apple': '7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d',
-    'android': '42eb6748e8f8b1a23f28a8a228b56769ad627a8ad74372c8c5cc1a222b2f2aa1',
+    'android': '0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c',
 }
 CURRENT_MBEDTLS_FILES = {'apple': '98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f',
                          'android': '8ba2b789fd04c7e2771a82908d310d0049426831197f43dc94af96db3b993fe3'}
@@ -3927,6 +3933,7 @@ CURRENT_SOURCE_ROOTS = {'android': {'_native-publisher': 'fcf6745703dc1265bca88f
 CURRENT_UNTRACKED_FILES = {'android': {'_native-publisher': {'buildscripts/include/download-libunibreak.sh': '4d0813d8f57d47097bb33548eebd1e007b1ade0117397eb9a79109a524f3079b',
                                    'buildscripts/patches/ffmpeg/0006-finite-reference-reader.patch': '3aa3f61998bba077e956938e4a9443d3725a1e9ea73c95d7d87f7ebd2a6e95cc',
                                    'buildscripts/patches/ffmpeg/0007-http-completeness.patch': '96857ca067657e4619ad836ca41014e3b947ee82b13aee081fd823c9f5120dcc',
+                                   'buildscripts/patches/mpv/0015-android-build-rpath.patch': '1da7f472c5c303a14ae87c32ed0161af76663a25a9e75dc386e611b2015c497d',
                                    'buildscripts/patches/mpv/0014-finite-reference-reader.patch': '1c61080c31c219b261912930a18950fb231bf4ccbac0a712e594b8034dbd0da2',
                                    'buildscripts/patches/ffmpeg/0005-original-transport-evidence.patch': '15c5231c606ef4f7d4367e38db1e087cb364c3699b138af2c6cb5cb06eaa2e10',
                                    'buildscripts/patches/mpv/0013-original-transport-evidence.patch': 'dad7f2d20ea14eb4661ef853978be78806e1b01fce67653e3ffec9b57d4a0e82',
