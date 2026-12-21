@@ -569,7 +569,7 @@ fun VortXApp(
         var showAppearance by remember { mutableStateOf(false) }
         var showCustomizeHome by remember { mutableStateOf(false) }
         var showTabBar by remember { mutableStateOf(false) }
-        var showWatchStats by remember { mutableStateOf(false) }
+        var showWatchStats by remember(activeProfile?.id, debridOwnerEpoch, pickerRoster) { mutableStateOf(false) }
         var showWhatsNew by remember { mutableStateOf(false) }
         // SD-1: the "Play a link / magnet" sheet, reachable from the top of Search.
         var showPlayLink by remember { mutableStateOf(false) }
@@ -1035,7 +1035,10 @@ fun VortXApp(
 
         if (showWatchStats) {
             BackHandler { showWatchStats = false }
-            WatchStatsScreen(onBack = { showWatchStats = false })
+            // A same-profile policy change can retire an otherwise unchanged roster.
+            key(queuePolicyForComposition) {
+                WatchStatsScreen(onBack = { showWatchStats = false })
+            }
             return@VortXTheme
         }
 

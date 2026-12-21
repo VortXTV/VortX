@@ -65,14 +65,16 @@ internal class NativeHistoryTransfer(
         check(current())
         val file = WatchHistoryFile.read(input)
         val (library, playback, update) = snapshot()
-        val existing = WatchHistoryFile.project(playback, library = library).entries.associateBy { it.videoId }
+        val index = NativeResumeIndex(library)
+        val rows = WatchHistoryFile.linkedRows(file.entries, index)
+        val existing = WatchHistoryFile.project(playback, library = library).entries.associateBy { index.key(it.videoId) }
         val contexts = library.optJSONObject("watchContexts")
-        val log = library.optJSONObject("watchLog")
+        val latestContext = mutableMapOf<String, Long>()
         // A movie and an episode use different unit keys but must never share a title identity.
         // Check the whole title before filtering older rows, including unsaved and dismissed units.
-        val incomingTypes = file.entries.associate { it.metaId to it.type }
+        val incomingTypes = file.entries.associate { index.key(it.metaId) to it.type }
         fun checkType(id: String, type: String) {
-            incomingTypes[id]?.let { require(it == type) }
+            incomingTypes[index.key(id)]?.let { require(it == type) }
         }
         val savedNames = mutableMapOf<String, String>()
         val items = library.getJSONArray("items")
@@ -87,24 +89,23 @@ internal class NativeHistoryTransfer(
         existing.values.forEach { checkType(it.metaId, it.type) }
         if (contexts != null) for (unit in contexts.keys()) {
             val context = contexts.getJSONObject(unit)
+            val key = index.key(unit)
+            latestContext[key] = maxOf(latestContext[key] ?: 0L, context.optLong("updatedAt"))
             val id = context.getString("metaId")
             val type = context.opt("type") as? String ?: if (unit != id) "series" else continue
             checkType(id, type)
         }
         val posters = mutableMapOf<String, String>()
-        val incoming = file.entries.mapNotNull { entry ->
+        val incoming = rows.mapNotNull { entry ->
             val context = contexts?.optJSONObject(entry.videoId)
-            val prior = existing[entry.videoId]
+            val key = index.key(entry.videoId)
+            val prior = existing[key]
             require(context == null || (context.getString("metaId") == entry.metaId &&
                 (context.isNull("type") || context.getString("type") == entry.type)))
-            require(prior == null || (prior.metaId == entry.metaId && prior.type == entry.type))
-            val signal = log?.optJSONObject(entry.videoId)
+            require(prior == null || WatchHistoryFile.sameUnit(prior, entry, index))
             // Suppress old evidence even when a dismissal or reset hid the unit from the UI.
-            val local = maxOf(prior?.watchedAt ?: 0L, context?.optLong("updatedAt") ?: 0L,
-                log?.optJSONObject(entry.metaId)?.optLong("removed_at") ?: 0L,
-                log?.optJSONObject(entry.metaId)?.optLong("reset_at") ?: 0L,
-                signal?.optLong("resume_at") ?: 0L, signal?.optLong("watched_at") ?: 0L,
-                signal?.optLong("reset_at") ?: 0L, signal?.optLong("removed_at") ?: 0L)
+            val local = maxOf(prior?.watchedAt ?: 0L, latestContext[key] ?: 0L,
+                index.lastChange(entry.metaId, entry.videoId))
             if (entry.watchedAt <= local) return@mapNotNull null
             // The native merge replaces the entire context at a newer timestamp. Keep existing
             // artwork entirely local, and do not erase a known title or runtime on a sparse import.

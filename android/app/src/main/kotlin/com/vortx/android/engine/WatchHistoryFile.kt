@@ -62,26 +62,48 @@ internal object WatchHistoryFile {
         return copy(timesWatched = if (watched) maxOf(1, timesWatched) else 0)
     }
 
-    private class Table {
+    /** An explicit episode link need not link the parent series. A single raw identifier
+     * reused for two different titles can never justify the same exception. */
+    fun sameUnit(a: Entry, b: Entry, index: NativeResumeIndex?): Boolean {
+        if (a.type != b.type) return false
+        if (a.videoId == b.videoId) return a.metaId == b.metaId
+        if (index == null || index.key(a.videoId) != index.key(b.videoId)) return false
+        return index.key(a.metaId) == index.key(b.metaId) ||
+            (a.type == "series" && a.videoId != a.metaId && b.videoId != b.metaId)
+    }
+
+    private class Table(private val index: NativeResumeIndex? = null) {
+        private fun key(id: String) = index?.key(id) ?: id
         private val byVideo = mutableMapOf<String, Entry>()
         private val kinds = mutableMapOf<String, String>()
         var skipped = 0
         fun add(entry: Entry) {
-            val previous = byVideo[entry.videoId]
-            require(kinds.getOrPut(entry.metaId) { entry.type } == entry.type)
+            val unit = key(entry.videoId)
+            val previous = byVideo[unit]
+            require(kinds.getOrPut(key(entry.metaId)) { entry.type } == entry.type)
             if (previous != null) {
-                require(previous.type == entry.type && previous.metaId == entry.metaId)
-                skipped++
-                if (order.compare(entry, previous) <= 0) return
+                require(sameUnit(previous, entry, index))
+                if (previous.videoId == entry.videoId) skipped++
+                val comparison = order.compare(entry, previous)
+                if (comparison < 0 || (comparison == 0 && (previous.videoId == unit ||
+                    (entry.videoId != unit && previous.videoId <= entry.videoId)))) return
             }
-            byVideo[entry.videoId] = entry
+            byVideo[unit] = entry
         }
-        operator fun contains(unit: String) = unit in byVideo
+        fun keys(): Set<String> = byVideo.keys.toSet()
         fun finish() = Selection(byVideo.values.toList(), skipped)
     }
 
+    /** Apply only the destination profile's links. A file cannot declare its own aliases. */
+    fun linkedRows(entries: List<Entry>, index: NativeResumeIndex): List<Entry> {
+        val table = Table(index)
+        entries.forEach(table::add)
+        return table.finish().entries
+    }
+
     fun project(projection: JSONObject, now: Long = Instant.now().epochSecond, library: JSONObject? = null): Selection {
-        val table = Table()
+        val resume = NativeResumeIndex(library)
+        val table = Table(resume)
         val contexts = library?.optJSONObject("watchContexts")
         val log = library?.optJSONObject("watchLog")
         val saved = mutableMapOf<String, JSONObject>()
@@ -138,8 +160,9 @@ internal object WatchHistoryFile {
         // The visible rail contains a single resume per title. The active profile's per-unit
         // inventory retains older episodes, but can also retain pauses hidden by a dismissal.
         val points = projection.optJSONObject("resumeById") ?: return table.finish()
+        val represented = table.keys()
         for (unit in points.keys()) {
-            if (unit in table) continue
+            if (resume.key(unit) in represented) continue
             val point = points.optJSONObject(unit) ?: continue
             if (point.optLong("offsetMs") <= 0L) continue
             try {
@@ -147,15 +170,8 @@ internal object WatchHistoryFile {
                 // Never split an arbitrary addon id to infer the owning series or episode.
                 val id = context?.getString("metaId") ?: saved[unit]?.getString("id") ?: error("Missing resume identity")
                 require((context?.opt("videoId") as? String ?: id) == unit)
-                val signal = log?.optJSONObject(unit)
-                val title = log?.optJSONObject(id)
-                val at = point.optLong("updatedAt").takeIf { it > 0 } ?: signal?.optLong("resume_at") ?: 0L
+                val at = resume.retainedAt(point, id, unit) ?: continue
                 require(at > 0)
-                val reset = signal?.optLong("reset_at") ?: 0L
-                val finished = signal?.optLong("watched_at") ?: 0L
-                val fence = maxOf(reset, signal?.optLong("removed_at") ?: 0L,
-                    title?.optLong("reset_at") ?: 0L, title?.optLong("removed_at") ?: 0L)
-                if (at <= fence || (finished > 0 && finished >= reset)) continue
                 include(point, id, unit, at, false, 0)
             } catch (_: Exception) {
                 table.skipped++

@@ -226,6 +226,42 @@ class WatchHistoryFileTest {
         ), result.entries)
     }
 
+    @Test fun exportKeepsOneRawVideoPerLinkedResumeAndHonoursAliasDismissals() {
+        val contexts = JSONObject()
+        val points = JSONObject()
+        val aliases = JSONObject().put("tmdb:123", "tt123").put("tmdb:123:1:9", "tt123:2:4")
+        val library = JSONObject().put("watchContexts", contexts)
+            .put("resumeVault", JSONObject().put("aliases", aliases))
+        val index = NativeResumeIndex(library)
+        assertEquals("tt123:2:4", index.key("tmdb:123:1:9"))
+        assertEquals("tt123:1:1", index.key("tmdb:123:1:1"))
+        for (suffix in listOf(":1", ":special:1", ":1:", "::2", ":１:2", ":1:2:3")) {
+            val raw = "tmdb:123$suffix"
+            assertEquals(raw, index.key(raw))
+        }
+        for (id in listOf("tmdb:123", "tt123")) for (episode in 1..2) {
+            val unit = "$id:1:$episode"
+            contexts.put(unit, JSONObject().put("metaId", id).put("videoId", unit).put("name", "Series"))
+            points.put(unit, JSONObject().put("updatedAt", past).put("offsetMs", 2500))
+        }
+        val active = JSONObject("""{"metaId":"tmdb:123","videoId":"tmdb:123:1:1","type":"series","name":"Series",
+            "watched":false,"offsetMs":2500,"durationMs":0,"timesWatched":0}""").put("updatedAt", past)
+        val projection = JSONObject().put("history", JSONArray()).put("continueWatching", JSONArray().put(active))
+            .put("resumeById", points)
+        val result = WatchHistoryFile.project(projection, past, library)
+        assertEquals(2, result.entries.size)
+        assertEquals("tmdb:123:1:1", result.entries.first().videoId)
+        for (newest in listOf("tmdb:123:1:2", "tt123:1:2")) {
+            points.getJSONObject(newest).put("updatedAt", past + 1).put("offsetMs", 7500)
+            val exported = WatchHistoryFile.project(projection, past, library)
+            assertEquals(newest, exported.entries.last().videoId)
+            assertEquals(7500L, exported.entries.last().offsetMs)
+            points.getJSONObject(newest).put("updatedAt", past).put("offsetMs", 2500)
+        }
+        library.put("watchLog", JSONObject().put("tt123:1:2", JSONObject().put("removed_at", past + 1)))
+        assertEquals(result.entries.first(), WatchHistoryFile.project(projection, past, library).entries.single())
+    }
+
     @Test fun phoneAndTvExposeTheSameScopedPickerAndConfirmation() {
         fun source(path: String): String {
             val name = "src/main/kotlin/com/vortx/android/$path.kt"

@@ -1324,12 +1324,90 @@ class VortxNativeSessionTest {
         }
     }
 
-    @Test fun `native stats projects only supplied native profile history and resume`() {
-        val library = JSONObject("""{"items":[{"kind":"standard","id":"tt1","type":"series","name":"Fixture"}],"history":[{"id":"tt1","videoId":"tt1:1:1","watchedAt":100}],"resume":{"tt1:1:2":{"offsetSecs":15,"durationSecs":100,"updatedAt":200}},"watchContexts":{"tt1:1:1":{"metaId":"tt1","videoId":"tt1:1:1","name":"Fixture","durationMs":100000,"updatedAt":100},"tt1:1:2":{"metaId":"tt1","videoId":"tt1:1:2","name":"Fixture","durationMs":100000,"updatedAt":200}}}""")
-        val records = NativeWatchStatsProjection.records(library)
-        assertEquals(1, records.size); assertEquals(115.0, records.single().watchSeconds, 0.0)
-        assertEquals(1, records.single().plays); assertEquals(200L, records.single().lastWatched!!.epochSecond)
-        assertTrue(NativeWatchStatsProjection.records(Runtime().library()).isEmpty())
+    @Test fun `native stats keeps each unit date until the viewer selects a year`() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val model = WatchStatsModel(NativeCatalogRepository { session })
+            model.load()
+            assertNull(model.state.value.error)
+            assertTrue(model.state.value.stats!!.topTitles.isEmpty())
+            val start = 1_735_689_600L
+            fun unit(id: String, at: Long, watched: Boolean) = JSONObject().put("metaId", "tt1")
+                .put("videoId", id).put("name", "Fixture").put("type", "series").put("durationMs", 100_000)
+                .put("updatedAt", at).put("watched", watched).put("offsetMs", if (watched) 0 else 15_000)
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("history", JSONArray().put(unit("tt1:1:1", start - 1, true)))
+                .put("continueWatching", JSONArray().put(unit("tt1:1:2", start, false)))
+            model.load()
+            val reads = runtime.playbackReads
+            val stateReads = runtime.stateReads
+            assertNull(model.state.value.error)
+            assertEquals(listOf(2025, 2024), model.state.value.availableYears)
+            val all = model.state.value.stats!!
+            assertEquals(115.0, all.topTitles.single().seconds, 0.0)
+            assertEquals(1, all.episodesCount)
+            model.selectYear(2024)
+            assertEquals(100.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            model.selectYear(2025)
+            assertEquals(0, model.state.value.stats!!.episodesCount)
+            assertEquals(15.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            model.selectYear(null)
+            assertEquals(all, model.state.value.stats)
+            assertEquals(reads, runtime.playbackReads)
+            assertEquals(stateReads, runtime.stateReads)
+            session.close()
+            model.selectYear(2024)
+            assertNull(model.state.value.stats)
+            assertTrue(model.state.value.availableYears.isEmpty())
+        }
+    }
+
+    @Test fun `history preview cannot revive a linked position after a newer reset`() {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val handle = runtime.values.keys.single()
+            val state = JSONObject(runtime.values.getValue(handle))
+            val library = state.getJSONObject("libraries").getJSONObject("owner")
+            val before = 1_735_689_600L
+            library.put("resumeVault", JSONObject().put("aliases", JSONObject()
+                .put("tmdb:123", "tt123").put("kitsu:1:2", "tt123:1:1")))
+            library.put("watchLog", JSONObject().put("tt123:1:1", JSONObject().put("reset_at", before)))
+            runtime.values[handle] = state.toString()
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer { error("Preview must never commit") }
+            fun pause(id: String, at: Long) = WatchHistoryFile.Entry(
+                "series", id, "$id:1:1", "Fixture", at, false, 2500, 120_000, 0,
+            )
+            fun preview(vararg rows: WatchHistoryFile.Entry) = transfer.prepareImport(
+                WatchHistoryFile.encode(rows.toList(), WatchHistoryFile.Format.JSON).inputStream(),
+            )
+            assertEquals(0, preview(pause("tmdb:123", before - 1)).count)
+            val newest = pause("tt123", before + 2)
+            for (entries in listOf(listOf(newest, pause("tmdb:123", before + 1)), listOf(pause("tmdb:123", before + 1), newest))) {
+                val result = preview(*entries.toTypedArray())
+                assertEquals(newest, result.entries.single())
+                assertEquals(1, result.skipped)
+            }
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("history", JSONArray().put(JSONObject().put("metaId", "tt123").put("videoId", "tt123:1:1")
+                    .put("type", "series").put("name", "Fixture").put("watched", true).put("offsetMs", 0)
+                    .put("durationMs", 120_000).put("updatedAt", before + 5).put("timesWatched", 1)))
+                .put("continueWatching", JSONArray())
+            val older = pause("kitsu:1", before + 3).copy(videoId = "kitsu:1:2")
+            val other = pause("tt456", before + 5)
+            assertEquals(other, preview(older, other).entries.single())
+        }
+    }
+
+    @Test fun `stats refuses the wrong playback owner`() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val model = WatchStatsModel(NativeCatalogRepository { session })
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback")
+                .put("history", JSONArray()).put("continueWatching", JSONArray()).put("profileId", "someone-else")
+            model.load()
+            assertNull(model.state.value.stats)
+            assertTrue(model.state.value.availableYears.isEmpty())
+        }
     }
 
     @Test fun `unknown host profile fields survive known edits and known optional removal`() {

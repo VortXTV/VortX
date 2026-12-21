@@ -44,8 +44,8 @@ class WatchStatsModel(private val repository: CatalogRepository? = null) {
     /** The normalized records for the active profile, cached so a scope change is an in-memory recompute. */
     private var records: List<WatchRecord> = emptyList()
 
-    /** metaId -> genres, joined from the engine's in-memory catalog / detail state. */
-    private var genresByID: Map<String, List<String>> = emptyMap()
+    /** (type, metaId) -> genres, joined from the engine's in-memory catalog / detail state. */
+    private var genresByTitle: Map<Pair<String, String>, List<String>> = emptyMap()
     private var nativeSnapshot: NativeWatchStatsSnapshot? = null
 
     /**
@@ -59,7 +59,7 @@ class WatchStatsModel(private val repository: CatalogRepository? = null) {
             val native = checkNotNull(repository as? NativeCatalogRepository) { "Native stats repository unavailable" }
             val snapshot = native.watchStatsSnapshot()
             native.withWatchStatsSnapshot(snapshot) {
-                nativeSnapshot = snapshot; records = snapshot.records; genresByID = snapshot.genres
+                nativeSnapshot = snapshot; records = snapshot.records; genresByTitle = snapshot.genres
                 _state.update { it.copy(error = null) }; finishLoad()
             }
         } catch (_: Exception) { nativeUnavailable() }
@@ -76,7 +76,7 @@ class WatchStatsModel(private val repository: CatalogRepository? = null) {
     }
 
     private fun nativeUnavailable() {
-        records = emptyList(); genresByID = emptyMap(); nativeSnapshot = null
+        records = emptyList(); genresByTitle = emptyMap(); nativeSnapshot = null
         _state.value = WatchStatsUiState(isLoading = false, error = "Native watch history is unavailable for the current account.")
     }
 
@@ -103,7 +103,7 @@ class WatchStatsModel(private val repository: CatalogRepository? = null) {
         val label = year?.toString() ?: "All time"
         val stats = WatchStats.compute(
             records = scoped,
-            genresByID = genresByID,
+            genresByTitle = genresByTitle,
             scopeLabel = label,
             topTitles = WatchStats.TOP_TITLES_LIMIT,
             topGenres = WatchStats.TOP_GENRES_LIMIT,

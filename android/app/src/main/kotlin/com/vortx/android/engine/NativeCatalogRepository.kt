@@ -2737,15 +2737,33 @@ internal class NativeCatalogRepository(
     }
 
     fun watchStatsSnapshot(): NativeWatchStatsSnapshot {
-        val session = session(); val read = session.read()
-        return session.owned(read.owner) {
-            val genres = synchronized(this) { detailCache.values.filter { it.first == read.owner }.associate { it.second.id to it.second.genres } }
-            val records = NativeWatchStatsProjection.records(library(read))
-            val allowed = if (parental(read)) visibleLocal(records.map { MetaItem(it.id, MediaType.fromId(it.type), it.name) }, read).map { it.id }.toSet() else null
-            NativeWatchStatsSnapshot(read.owner, records.filter { allowed == null || it.id in allowed }, genres)
+        val current = session()
+        return current.withCurrentRead { read ->
+            val library = library(read)
+            val index = NativeResumeIndex(library)
+            val records = NativeWatchStatsProjection.records(playback(read, current), library, index)
+            val visible = if (parental(read)) {
+                val items = records.distinctBy { it.type to it.id }.map { MetaItem(it.id, MediaType.fromId(it.type), it.name) }
+                val allowed = visibleLocal(items, read, current).map { it.type.id to it.id }.toSet()
+                records.filter { (it.type to it.id) in allowed }
+            } else records
+            val genres = synchronized(this) {
+                detailCache.values.filter { it.first == read.owner }.associate {
+                    (it.second.type.id to index.key(it.second.id)) to it.second.genres
+                }
+            }
+            NativeWatchStatsSnapshot(read.owner, visible, genres)
         }
     }
-    fun <T> withWatchStatsSnapshot(snapshot: NativeWatchStatsSnapshot, publish: () -> T): T = session().owned(snapshot.owner, publish)
+    fun <T> withWatchStatsSnapshot(snapshot: NativeWatchStatsSnapshot, publish: () -> T): T {
+        val current = session()
+        return synchronized(current) {
+            // The snapshot was already admitted in withCurrentRead. An owner or profile change
+            // advances the session revision. Changing year never needs to serialize state again.
+            check(sessionProvider() === current && current.retainsPlaybackOwner(snapshot.owner))
+            publish()
+        }
+    }
     suspend fun addProfile(id: String, name: String) = attempt { session().dispatch(listOf(action("add_profile").put("id", id).put("name", name))); Unit }
     suspend fun switchProfile(id: String) = attempt {
         val session = session(); val read = session.read(); val target = read.state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(id)
