@@ -528,24 +528,26 @@ final class CoreBridge: ObservableObject {
         return snapshot
     }
 
+    private static func prepareHistoryImport(
+        _ history: PortableWatchHistory, from revision: VortxNativeCoreFacade.HistoryFileSnapshot
+    ) async throws -> (PortableWatchHistory.ImportPlan, VortxJSON?) {
+        try await Task.detached(priority: .userInitiated) {
+            let snapshot = try PortableWatchHistory.Snapshot(playback: JSONEncoder().encode(revision.playback),
+                                                            library: JSONEncoder().encode(revision.library))
+            let plan = try snapshot.plan(history)
+            let document = plan.count == 0 ? nil : try JSONDecoder().decode(VortxJSON.self, from: plan.document())
+            return (plan, document)
+        }.value
+    }
+
     /// An unchanged file needs no account fetch. A session with an authenticated
     /// account base already checks the entire updated backup during local commit.
     @MainActor
     func importWatchHistory(_ history: PortableWatchHistory, for reader: NativePlaybackReadCapability) async throws
         -> (imported: Int, unchanged: Int) {
         typealias Failure = PortableWatchHistory.Failure
-        func prepare(_ revision: VortxNativeCoreFacade.HistoryFileSnapshot) async throws
-            -> (PortableWatchHistory.ImportPlan, VortxJSON?) {
-            try await Task.detached(priority: .userInitiated) {
-                let snapshot = try PortableWatchHistory.Snapshot(playback: JSONEncoder().encode(revision.playback),
-                                                                library: JSONEncoder().encode(revision.library))
-                let plan = try snapshot.plan(history)
-                let document = plan.count == 0 ? nil : try JSONDecoder().decode(VortxJSON.self, from: plan.document())
-                return (plan, document)
-            }.value
-        }
         guard let initial = historyFileSnapshot(for: reader) else { throw Failure.unavailable }
-        let first = try await prepare(initial)
+        let first = try await Self.prepareHistoryImport(history, from: initial)
         try Task.checkCancellation()
         guard reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.unavailable }
         if first.0.count == 0 { return (0, first.0.unchanged) }
@@ -560,7 +562,7 @@ final class CoreBridge: ObservableObject {
         try Task.checkCancellation()
         guard let revision = historyFileSnapshot(for: reader),
               revision.usesRetainedAccount == initial.usesRetainedAccount else { throw Failure.unavailable }
-        let (plan, document) = revision == initial ? first : try await prepare(revision)
+        let (plan, document) = revision == initial ? first : try await Self.prepareHistoryImport(history, from: revision)
         try Task.checkCancellation()
         guard reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.unavailable }
         guard let document else { return (0, plan.unchanged) }

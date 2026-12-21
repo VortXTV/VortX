@@ -160,7 +160,10 @@ private final class QuickJSHost: @unchecked Sendable {
             for (name, value) in headers { let text = String(describing: value); guard Self.validHeader(name, value: text) else { return nil }; total += name.utf8.count + text.utf8.count; guard total <= 16 * 1024 else { return nil }; request.setValue(text, forHTTPHeaderField: name) }
         }
         if request.value(forHTTPHeaderField: "User-Agent") == nil { request.setValue(JSProviderURLPolicy.defaultUserAgent, forHTTPHeaderField: "User-Agent") }
-        if let body = options["body"] as? String { request.httpBody = Data(body.utf8) } else if let body = options["body"] { request.httpBody = try? JSONSerialization.data(withJSONObject: body) }
+        if let body = options["body"] {
+            guard let data = JSProviderURLPolicy.requestBody(body) else { return nil }
+            request.httpBody = data
+        }
         return (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes ? request : nil
     }
     private static func validHeader(_ name: String, value: String) -> Bool {

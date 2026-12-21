@@ -1486,6 +1486,11 @@ struct VortxProviderHealthMemory: Sendable {
 }
 
 actor VortxNativeSession {
+    /// Match the native host clock. Invalid and pre-epoch readings contribute zero seconds.
+    nonisolated static func unixSeconds(_ seconds: TimeInterval = Date().timeIntervalSince1970) -> UInt64 {
+        UInt64(exactly: seconds.rounded(.towardZero)) ?? 0
+    }
+
     enum CatalogScreen: String, Sendable { case board, discover, search }
     /// Installed by the real opener, never synthesized from a later account capture.
     /// Unconfigured synthetic/generic sessions keep nil and cannot select the typed owner.
@@ -2198,7 +2203,7 @@ actor VortxNativeSession {
                 sourceAuthority: source, queueAuthority: read.queueAuthority)
             // Keep the authenticated original carrier before DTO loss. The typed shadow
             // remains presentation only; mergeRaw validates headers and complete registers.
-            _ = try await dispatch([], now: UInt64(Date().timeIntervalSince1970),
+            _ = try await dispatch([], now: Self.unixSeconds(),
                 legacyMaterial: preparation.legacyMaterial, hostEdits: hostEdits,
                 legacyWatchlists: preparation.legacyWatchlists,
                 websiteEvents: preparation.websiteEvents, websiteAddonEvents: preparation.websiteAddonEvents,
@@ -2499,7 +2504,7 @@ actor VortxNativeSession {
         }
     }
     @discardableResult private static func apply(_ runtime: VortxNativeRuntime, action: String) throws -> VortxJSON {
-        let result = try runtime.dispatch(action, now: UInt64(max(0, Date().timeIntervalSince1970)))
+        let result = try runtime.dispatch(action, now: Self.unixSeconds())
         let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
         guard response["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
         return response
@@ -2614,7 +2619,7 @@ actor VortxNativeSession {
                                        "ownerProfileId": .string(scope.ownerProfileID),
                                        "material": materialValue])
         onStage(.replay)
-        let replayResult = try candidate.dispatch(String(decoding: JSONEncoder().encode(replay), as: UTF8.self), now: UInt64(Date().timeIntervalSince1970))
+        let replayResult = try candidate.dispatch(String(decoding: JSONEncoder().encode(replay), as: UTF8.self), now: Self.unixSeconds())
         if try JSONDecoder().decode(VortxJSON.self, from: Data(replayResult.utf8))["ok"] == .bool(true) { return .accepted }
         // Only the private kernel decides which old-peer causal changes are supported. Older
         // artifacts reject this additive action and remain closed; there is no host reducer.
@@ -2625,7 +2630,7 @@ actor VortxNativeSession {
         }
         onStage(.reconciliation)
         let result = try candidate.dispatch(String(decoding: JSONEncoder().encode(VortxJSON.object(reconciliation)), as: UTF8.self),
-                                            now: UInt64(Date().timeIntervalSince1970))
+                                            now: Self.unixSeconds())
         let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
         if response["ok"] == .bool(true) { return .accepted }
         // A rejected legacy delta must not take native restore, export and receive down with it.

@@ -1792,6 +1792,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     }
 
     static func main() async throws {
+        for clock: TimeInterval in [-45.75, -1, -0.5, 0, .nan, .infinity, -.infinity, Double(UInt64.max)] {
+            check(VortxNativeSession.unixSeconds(clock) == 0, "invalid or pre-epoch native clock")
+        }
+        check(VortxNativeSession.unixSeconds(123.875) == 123, "truncate fractional Unix seconds")
+        check(VortxNativeSession.unixSeconds(1_700_000_012) == 1_700_000_012, "preserve Unix seconds")
         let skewed: VortxJSON = .object(["event": .string("native_sync_merged"), "watchOrderUnresolved": .bool(true)])
         func clock(_ event: VortxJSON, ok: Bool = true) -> Bool? {
             VortxCheckpointDiagnostics.watchClockWarning(.object(["ok": .bool(ok), "events": .array([event])]))
