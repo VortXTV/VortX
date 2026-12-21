@@ -322,7 +322,7 @@ def check_apk(path, flavor, expected):
             require(not any(re.search(r"lib(mpv|avcodec|avformat|avutil|vortx_mpv_seam)\.so$", n) for n in names))
         for abi in ABIS:
             base = "lib/" + abi + "/"
-            native = ["libvortx_community_js.so"]
+            native = ["libvortx_community_js.so", "libvortx_storage.so"]
             if flavor == "full":
                 native += ["libmpv.so", "libavcodec.so", "libvortx_mpv_seam.so"]
             require(all(archive.getinfo(base + n).file_size > 0 for n in native))

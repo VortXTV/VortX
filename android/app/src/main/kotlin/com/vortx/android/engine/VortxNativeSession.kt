@@ -192,6 +192,34 @@ internal interface VortxCheckpointStore {
     }
 }
 
+/** Publish a fully written file without replacing a concurrent writer's first record. */
+internal object FirstFileInstall {
+    private external fun renameNew(directory: ByteArray, staged: ByteArray, destination: ByteArray): Int
+
+    fun move(staged: java.nio.file.Path, destination: java.nio.file.Path) {
+        val parent = requireNotNull(staged.toAbsolutePath().parent)
+        require(parent == destination.toAbsolutePath().parent && staged.fileName != destination.fileName)
+        if (System.getProperty("java.vm.name") != "Dalvik") {
+            // Desktop JVM fixtures have a create-only hard link. Android app storage forbids it.
+            Files.createLink(destination, staged)
+            Files.delete(staged)
+            return
+        }
+        val result = try {
+            System.loadLibrary("vortx_storage")
+            renameNew(parent.toString().toByteArray(), staged.fileName.toString().toByteArray(),
+                destination.fileName.toString().toByteArray())
+        } catch (failure: UnsatisfiedLinkError) {
+            throw java.io.IOException("Atomic file installation unavailable", failure)
+        }
+        when (result) {
+            0 -> return
+            1 -> throw java.nio.file.FileAlreadyExistsException(destination.toString())
+            else -> throw java.io.IOException("Atomic file installation failed ($result)")
+        }
+    }
+}
+
 /** Same sealed format as Apple: nonce(12) + AES-GCM ciphertext + tag(16), account+NUL+owner AAD. */
 internal class VortxEncryptedCheckpointStore(
     private val directory: File,
@@ -540,8 +568,7 @@ internal class VortxEncryptedCheckpointStore(
             if (replaceExisting) {
                 Files.move(pending, target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } else {
-                // Same-filesystem hard-link is create-only. A raced first checkpoint is never replaced.
-                Files.createLink(target.toPath(), pending)
+                FirstFileInstall.move(pending, target.toPath())
             }
             FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { it.force(true) }
             val installed = Files.readAllBytes(target.toPath())

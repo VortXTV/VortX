@@ -258,6 +258,7 @@ class LocalBuild(unittest.TestCase):
             folder = "lib/" + abi + "/"
             files[folder + app.ENGINE] = abi.encode()
             files[folder + "libvortx_community_js.so"] = b"runtime"
+            files[folder + "libvortx_storage.so"] = b"storage"
             if flavor == "full":
                 for native in ("libmpv.so", "libavcodec.so", "libvortx_mpv_seam.so"):
                     files[folder + native] = b"full"
@@ -287,7 +288,8 @@ class LocalBuild(unittest.TestCase):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 path = self.make_apk("play", lambda files: files.update({entry: b"unexpected"}))
                 app.check_apk(path, "play", self.pins)
-        for entry in ("lib/x86_64/libvortx_ffi.so", "lib/arm64-v8a/libvortx_mpv_seam.so", "classes.dex"):
+        for entry in ("lib/x86_64/libvortx_ffi.so", "lib/arm64-v8a/libvortx_mpv_seam.so",
+                      "lib/armeabi-v7a/libvortx_storage.so", "classes.dex"):
             with self.subTest(entry=entry), self.assertRaises((ValueError, KeyError)):
                 path = self.make_apk("full", lambda files: files.pop(entry))
                 app.check_apk(path, "full", self.pins)

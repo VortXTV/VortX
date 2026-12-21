@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(vortx_community_js C)
 
+# App storage has no interpreter or player dependencies. Keep its JNI symbol in a separate library.
+add_library(vortx_storage SHARED ../first_file_install.c)
+target_compile_options(vortx_storage PRIVATE -Wall -Wextra -Werror -fvisibility=hidden -fstack-protector-strong)
+
 # Official QuickJS 2026-06-04 source release from bellard.org. The SHA-256 is pinned so a changed
 # archive fails configuration instead of silently compiling different untrusted-code semantics.
 include(FetchContent)
