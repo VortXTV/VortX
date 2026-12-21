@@ -238,7 +238,9 @@ enum LiveReminderPolicy {
         "\(channelKey)@\(Int64(start.timeIntervalSince1970.rounded()))"
     }
 
-    static func canRemind(_ programme: LiveGuideProgramme, now: Date) -> Bool { programme.start > now }
+    static func canRemind(_ programme: LiveGuideProgramme, now: Date) -> Bool {
+        programme.attribution != .displayOnly && programme.start > now
+    }
 
     enum Slot { case free, set, ambiguous }
 
@@ -261,6 +263,7 @@ enum LiveReminderPolicy {
 
     static func reminder(for channel: LiveGuideChannel, programme: LiveGuideProgramme,
                          in list: [LiveReminder]) -> LiveReminder? {
+        guard programme.attribution == .local || programme.attribution == .station(channel.key) else { return nil }
         if let occurrence = programme.occurrence, occurrence.stationKey != channel.key { return nil }
         let sameTime = list.filter {
             channel.matches($0.channelKey) && $0.start.timeIntervalSince1970.rounded() == programme.start.timeIntervalSince1970.rounded()

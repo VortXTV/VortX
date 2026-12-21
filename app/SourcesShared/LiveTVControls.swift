@@ -12,8 +12,9 @@ extension View {
     /// The channel's menu: add or remove the favourite, and for a programme that has not started, a reminder.
     /// A long press on Apple TV and iPhone, a right click on Mac, and the same choices as VoiceOver actions.
     func liveChannelMenu(_ channel: LiveGuideChannel, programme: LiveGuideProgramme? = nil, now: Date = Date(),
-                         onPreview: (() -> Void)? = nil, onWatch: (() -> Void)? = nil) -> some View {
-        modifier(LiveChannelMenu(channel: channel, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
+                         guide: LiveGuideModel? = nil, onPreview: (() -> Void)? = nil, onWatch: (() -> Void)? = nil) -> some View {
+        modifier(LiveChannelMenu(channel: channel, programme: programme, now: now, guide: guide,
+                                 onPreview: onPreview, onWatch: onWatch))
     }
 }
 
@@ -46,6 +47,7 @@ private struct LiveChannelMenu: ViewModifier {
     let channel: LiveGuideChannel
     let programme: LiveGuideProgramme?
     let now: Date
+    let guide: LiveGuideModel?
     let onPreview: (() -> Void)?
     let onWatch: (() -> Void)?
     @ObservedObject private var live = LiveTVPreferences.shared
@@ -97,7 +99,8 @@ private struct LiveChannelMenu: ViewModifier {
     }
 
     private func toggleReminder(_ candidate: LiveReminder, wasSet: Bool) {
-        guard candidate.start > Date(),
+        guard let programme, programme.attribution == .local || guide?.admitsReminder(programme, for: channel) == true,
+              candidate.start > Date(),
               LiveReminderPolicy.slot(candidate, in: live.reminders) == (wasSet ? .set : .free) else { return }
         live.toggleReminder(candidate)
     }

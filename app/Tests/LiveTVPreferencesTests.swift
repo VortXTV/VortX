@@ -21,12 +21,13 @@ private final class MemoryStorage: LiveTVStorage {
 @main
 @MainActor
 enum LiveTVPreferencesTests {
-    static func main() {
+    static func main() async {
         library()
         numbers()
         stationNumbers()
         reminders()
         eventReminders()
+        await fetchedReminders()
         store()
         playback()
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
@@ -224,6 +225,53 @@ enum LiveTVPreferencesTests {
         check("unreadable reminder data reads as none", LiveReminderPolicy.decode(Data("nope".utf8)).isEmpty && LiveReminderPolicy.decode(nil).isEmpty)
     }
 
+    static func fetchedReminders() async {
+        let station = channel("news", "News")
+        let other = LiveGuideChannel(id: station.id, type: station.type, name: station.name, logo: nil,
+                                     addonBase: "https://other.invalid/manifest.json")
+        let now = ISO8601DateFormatter().date(from: "2027-01-15T08:00:00Z")!
+        for (identity, redirect, trusted) in [
+            (#""id":"news","type":"tv","#, false, true),
+            (#""id":"news","type":"tv","#, true, false),
+            (#""id":"news","#, false, false), (#""type":"tv","#, false, false), ("", false, false)
+        ] {
+            var publications = 0, clock = now
+            let model = LiveGuideModel(current: { true }, clock: { clock }, onLoaded: { _, _, _ in publications += 1 }) { request in
+                let body = """
+                    {"meta":{\(identity)"videos":[
+                        {"id":"current","title":"Morning","released":"2027-01-15T08:00:00Z"},
+                        {"id":"next","title":"Bulletin","released":"2027-01-15T08:10:00Z"},
+                        {"title":"Weather","released":"2027-01-15T08:20:00Z"}]}}
+                    """
+                let url = redirect ? LiveGuidePolicy.metaURL(for: other)! : request.url!
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            model.request(station)
+            for _ in 0..<20 { await Task.yield() }
+            guard case let .loaded(rows) = model.schedules[station], rows.count == 3 else {
+                check("guide preserves display rows including a missing event ID", false)
+                continue
+            }
+            check("only the requested station publishes a schedule or identifies a restart",
+                  publications == (trusted ? 1 : 0) && model.admitsReminder(rows[1], for: station) == trusted &&
+                  (LiveGuidePolicy.restartProgramme(in: rows, channelID: station.id, at: now) != nil) == trusted)
+            for row in rows.dropFirst() {
+                let saved = LiveReminder(channelKey: station.key, channelName: station.name, title: row.title,
+                                         start: row.start, end: row.end)
+                let candidate = LiveReminderPolicy.reminder(for: station, programme: row, in: [])
+                check("only exact station evidence admits creating and cancelling a reminder",
+                      LiveReminderPolicy.canRemind(row, now: now) == trusted && (candidate != nil) == trusted &&
+                      (LiveReminderPolicy.reminder(for: station, programme: row, in: [saved]) != nil) == trusted &&
+                      LiveReminderPolicy.reminder(for: other, programme: row, in: []) == nil)
+                if trusted {
+                    check("no provider ID means an explicit slot only", (candidate?.event == nil) == row.id.isEmpty)
+                }
+            }
+            clock = now.addingTimeInterval(15 * 60)
+            check("an open menu loses access at refresh time", !model.admitsReminder(rows[2], for: station))
+        }
+    }
+
     static func eventReminders() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let station = channel("news", "News")
@@ -250,6 +298,14 @@ enum LiveTVPreferencesTests {
               boundary.count == 1 || boundary.first?.occurrence == nil)
         let original = guide([listing(10)])[0]
         let first = LiveReminderPolicy.reminder(for: station, programme: original, in: [])!
+        let repeated = guide([listing(10), listing(20)])[0]
+        check("a verified repeated ID stays a manual slot on its own station",
+              LiveReminderPolicy.reminder(for: station, programme: repeated, in: [])?.slot == first.slot &&
+              LiveReminderPolicy.reminder(for: other, programme: repeated, in: []) == nil)
+        if case let .loaded(rows) = LiveGuideModel.Schedule.loaded([original]).unexpired(at: now) {
+            check("retained listings cannot cancel a saved reminder after refresh fails",
+                  LiveReminderPolicy.reminder(for: station, programme: rows[0], in: [first]) == nil)
+        } else { check("retained listings stay visible", false) }
         check("a warm store cannot revive yesterday's reminder when the provider recycles its ID",
               LiveReminderPolicy.reconciled([first], channel: station, programmes: guide([listing(1450)]), now: first.end).isEmpty)
         check("only the attributed station supplies an opaque event", first.event?.count == 64 &&

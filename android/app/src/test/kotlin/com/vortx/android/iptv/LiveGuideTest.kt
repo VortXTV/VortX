@@ -282,12 +282,21 @@ class LiveGuideTest {
             ?.programmes?.map { it.title }
         loader.request(firstProvider)
         advanceUntilIdle()
+        val selected = (loader.schedules.value[firstProvider.stationKey] as LiveGuideLoader.Schedule.Loaded).programmes.last()
+        assertTrue(loader.admitsReminder(firstProvider, selected))
+        assertFalse(loader.admitsReminder(otherProvider, selected))
+        assertFalse(loader.admitsReminder(firstProvider, selected.copy(title = "Different")))
         now = base + 15 * 60_000
+        assertFalse(loader.admitsReminder(firstProvider, selected))
         repeat(12) { loader.request(firstProvider) }
+        assertFalse(loader.admitsReminder(firstProvider, selected))
         assertEquals(listOf("Original"), titles())
         advanceUntilIdle()
         assertEquals(listOf("Original"), titles())
         assertEquals(listOf("Original"), reconciled)
+        assertFalse(loader.admitsReminder(firstProvider, selected))
+        val retained = (loader.schedules.value[firstProvider.stationKey] as LiveGuideLoader.Schedule.Loaded).programmes
+        assertTrue(retained.all { it.occurrence == null && !LiveReminderPolicy.canRemind(it, base) })
         now += 30_000
         loader.request(firstProvider)
         advanceUntilIdle()
@@ -297,6 +306,7 @@ class LiveGuideTest {
         loader.request(firstProvider)
         advanceUntilIdle()
         assertEquals("Revised", titles()?.last())
+        assertFalse(loader.admitsReminder(firstProvider, selected))
         now = base + 70 * 60_000
         loader.request(firstProvider)
         advanceUntilIdle()
@@ -404,21 +414,47 @@ class LiveGuideTest {
         assertEquals(3, schedules.map { requireNotNull(it.first().occurrence).station }.distinct().size)
         assertTrue(schedules.all { list -> list.drop(1).all { it.occurrence == null } })
         assertTrue(schedules.none { "private" in it.first().occurrence.toString() })
+        val verified = (loader.schedules.value[first.stationKey] as LiveGuideLoader.Schedule.Loaded).programmes
+        val state = LiveTVPreferences.State("viewer")
+        for (manual in listOf(verified[1], verified[4])) {
+            assertTrue(LiveReminderPolicy.canRemind(manual, base))
+            assertTrue(state.canToggle(first.key, manual))
+            assertFalse(state.canToggle(other.key, manual))
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `unattributed or contradictory metadata never moves a reminder`() = runTest {
         val channel = LiveGuideChannel("one", "tv", "One", null, "https://a.example/manifest.json")
-        for (metadata in listOf(JSONObject(), JSONObject().put("type", "tv").put("id", "other"),
+        val state = LiveTVPreferences.State("viewer")
+        for (metadata in listOf(JSONObject(), JSONObject().put("id", "one"), JSONObject().put("type", "tv"),
+            JSONObject().put("type", "tv").put("id", "other"),
             JSONObject().put("type", "channel").put("id", "one"))) {
-            val loader = LiveGuideLoader(this, clock = { base }) {
+            val loader = LiveGuideLoader(this, clock = { base }, onLoaded = { _, _ -> error("unverified publication") }) {
                 JSONObject().put("meta", metadata.put("videos", JSONArray(listOf(video("ev", "Film", iso(10)))))).toString()
             }
             loader.request(channel)
             advanceUntilIdle()
             val loaded = loader.schedules.value[channel.stationKey] as? LiveGuideLoader.Schedule.Loaded
             assertNull(loaded?.programmes?.single()?.occurrence)
-            if (!metadata.has("id")) assertEquals(channel.stationKey, loaded?.programmes?.single()?.stationKey)
+            if (!metadata.has("id") || !metadata.has("type")) {
+                val row = requireNotNull(loaded).programmes.single()
+                assertEquals(channel.stationKey, row.stationKey)
+                assertFalse(LiveReminderPolicy.canRemind(row, base))
+                assertFalse(state.canToggle(channel.key, row))
+            } else assertNull(loaded)
         }
+    }
+
+    @Test fun `redirected guide kept for display cannot authorize a reminder or restart`() = runTest {
+        val loader = LiveGuideLoader(this, clock = { base })
+        val response = IPTVHttp.Response(200, response("Later"), redirected = true)
+        val rows = (loader.schedule(firstProvider, response) as LiveGuideLoader.Schedule.Loaded).programmes
+        assertEquals("Later", rows.last().title)
+        assertFalse(LiveReminderPolicy.canRemind(rows.last(), base))
+        assertNull(LiveGuidePolicy.restartProgramme(rows, base))
+        val direct = (loader.schedule(firstProvider, response.copy(redirected = false)) as LiveGuideLoader.Schedule.Loaded).programmes
+        assertEquals(direct.first(), LiveGuidePolicy.restartProgramme(direct, base))
+        assertNull(LiveGuidePolicy.restartProgramme(listOf(direct.first(), rows.last()), base))
     }
 }

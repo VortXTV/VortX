@@ -195,6 +195,25 @@ enum LiveGuideTests {
         check("replacing the current provider invalidates an existing channel action",
               steps?.permits(channels[0], in: [channels[0], replaced, third]) == false)
 
+        let origin = URL(string: "https://one.invalid/meta/tv/news.json")!
+        let next = URL(string: "https://two.invalid/listing.json")!
+        let terminal = HTTPURLResponse(url: origin, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let chain = LiveGuideRedirects(), separate = LiveGuideRedirects()
+        var proposed = URLRequest(url: next)
+        proposed.setValue("fixture", forHTTPHeaderField: "X-VX-Sig")
+        proposed.setValue("fixture", forHTTPHeaderField: "Authorization")
+        let forwarded = chain.follow(proposed)
+        check("a redirected guide remains readable without forwarding the provider's signed request",
+              forwarded?.url == next && forwarded?.httpMethod == "GET" &&
+              forwarded?.value(forHTTPHeaderField: "X-VX-Sig") == nil &&
+              forwarded?.value(forHTTPHeaderField: "Authorization") == nil)
+        proposed.url = origin
+        check("returning to the requested URL remains display-only for that read alone",
+              chain.follow(proposed)?.url == origin && !chain.matches(terminal, original: origin) &&
+              separate.matches(terminal, original: origin) && !separate.matches(terminal, original: next))
+        check("a redirect cannot change the guide GET to a local file read",
+              chain.follow(URLRequest(url: URL(fileURLWithPath: "/fixture"))) == nil)
+
         await exerciseLoader(base: base, channels: channels)
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll TV guide checks passed")

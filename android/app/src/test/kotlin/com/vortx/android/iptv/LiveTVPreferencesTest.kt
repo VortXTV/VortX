@@ -425,9 +425,10 @@ class LiveTVPreferencesTest {
         var owner = "A"
         val live = LiveTVPreferences(MemoryStorage(), "A", guideNow, owner = { owner })
         val screen = live.state.value
-        live.toggleReminder(old, guideNow, screen)
+        assertTrue(live.toggleReminder(old, guideNow, screen))
+        assertFalse(live.toggleReminder(old, guideNow, screen))
         live.bind("B", guideNow)
-        live.toggleReminder(old, guideNow, screen)
+        assertFalse(live.toggleReminder(old, guideNow, screen))
         assertTrue(live.state.value.reminders.isEmpty())
         live.bind("A", guideNow)
         live.reconcile(screen, station, listOf(event(station, 60)), guideNow)

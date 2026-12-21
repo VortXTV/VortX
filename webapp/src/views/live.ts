@@ -25,7 +25,7 @@ const SCHEDULE_RETRY_MS = 30_000;
 const MAX_LOADS = 4;
 const BANNER_TICK_MS = 15_000;
 
-type Listing = { list: LiveGuideProgramme[]; attributed: boolean };
+type Listing = { list: LiveGuideProgramme[]; stationVerified: boolean; attributed: boolean };
 type Schedule = ({ state: "loaded"; at: number; failedAt?: number } & Listing) | { state: "none"; at: number };
 
 let prefs: LivePrefs | null = null;
@@ -497,7 +497,8 @@ function track(channel: LiveGuideChannel, now: number): string {
     if (segment.kind === "gap") return "";
     const { programme, x, width } = segment.cell;
     const onAir = isOn(programme, now);
-    const candidate = LiveReminderPolicy.forProgramme(channel, programme, live.reminders);
+    const candidate = schedule.stationVerified && !stale
+      ? LiveReminderPolicy.forProgramme(channel, programme, live.reminders) : undefined;
     const reminded = candidate && LiveReminderPolicy.slot(candidate, live.reminders) === "set";
     const range = `${time(programme.start)} to ${time(programme.end)}`;
     const label = `${programme.title}, ${range}${onAir ? ", on now" : ""}${reminded ? ", reminder set" : ""}`;
@@ -558,7 +559,8 @@ function requestSchedule(channel: LiveGuideChannel): void {
     }
   }
   pending.add(channel);
-  if (previous?.state === "loaded" && (now < previous.at || previous.list.some(p => p.end <= now))) {
+  if (previous?.state === "loaded" && (now < previous.at || now - previous.at >= SCHEDULE_FRESH_MS ||
+      previous.list.some(p => p.end <= now))) {
     repaintRow(channel);
   }
   queue.push(channel);
@@ -581,12 +583,13 @@ function pump(): void {
       const prior = schedules.get(channel);
       if (response?.list.some(p => p.end > now)) {
         schedules.set(channel, { state: "loaded", ...response, at: now });
-        if (owner.bound && memory().profileId === activeProfileId()) memory().reconcile(channel, response.list, binding, now);
+        if (response.stationVerified && owner.bound && memory().profileId === activeProfileId())
+          memory().reconcile(channel, response.list, binding, now);
       } else {
         // The last successful read keeps its original age. A retained row never authorises a restart.
         const keep = prior?.state === "loaded" && prior.at <= now ? prior.list.filter(p => p.end > now) : [];
         schedules.set(channel, prior?.state === "loaded" && keep.length
-          ? { ...prior, list: keep, failedAt: now, attributed: false }
+          ? { ...prior, list: keep, failedAt: now, stationVerified: false, attributed: false }
           : { state: "none", at: now });
       }
       if (guideVisible()) repaintRow(channel);
@@ -609,15 +612,15 @@ async function loadSchedule(channel: LiveGuideChannel, bound: boolean): Promise<
     const data = (await response.json()) as { meta?: MetaItem };
     const meta = data?.meta;
     if (!meta || ("id" in meta && meta.id !== channel.id) || ("type" in meta && meta.type !== channel.type)) return;
-    // A redirect or missing station identity can supply display data, never permission to move reminders.
-    const source = bound && !response.redirected && response.url === new URL(url).href &&
-      meta.id === channel.id && meta.type === channel.type ? channel : undefined;
-    const list = programmes(meta.videos, source);
-    const attributed = meta.id === channel.id && meta.type === channel.type && list.length === meta.videos?.length &&
+    // Manual slots require this station. Restart also needs an exact event and real boundaries.
+    const stationVerified = !response.redirected && response.url === new URL(url).href &&
+      !!channel.id && !!channel.type && meta.id === channel.id && meta.type === channel.type;
+    const list = programmes(meta.videos, bound && stationVerified ? channel : undefined);
+    const attributed = stationVerified && list.length === meta.videos?.length &&
       meta.videos.every(v => typeof v.id === "string" && !!v.id && typeof v.released === "string" &&
         /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released) &&
         new Date(v.released.slice(0, 10)).toISOString().startsWith(v.released.slice(0, 10)));
-    if (list.length) return { list, attributed };
+    if (list.length) return { list, stationVerified, attributed };
   } catch {
     return;
   } finally {
@@ -788,8 +791,11 @@ function handleClick(event: MouseEvent): void {
       event.preventDefault();
       const channel = channels.find((c) => keyOf(c) === node.dataset.key);
       const schedule = channel ? schedules.get(channel) : undefined;
-      const programme = schedule?.state === "loaded" ? schedule.list.find((p) => p.start === Number(node.dataset.start)) : undefined;
-      if (!channel || !programme || !LiveReminderPolicy.canRemind(programme, Date.now())) return;
+      const now = Date.now();
+      if (!channel || schedule?.state !== "loaded" || !schedule.stationVerified || schedule.failedAt !== undefined ||
+          now < schedule.at || now - schedule.at >= SCHEDULE_FRESH_MS || live.profileId !== activeProfileId()) return;
+      const programme = schedule.list.find((p) => p.start === Number(node.dataset.start));
+      if (!programme || !LiveReminderPolicy.canRemind(programme, now)) return;
       const candidate = LiveReminderPolicy.forProgramme(channel, programme, live.reminders);
       if (!candidate || (LiveReminderPolicy.slot(candidate, live.reminders) === "set") !== (node.getAttribute("aria-pressed") === "true")) return;
       live.toggleReminder(candidate);

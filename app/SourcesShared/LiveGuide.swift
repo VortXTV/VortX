@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 /// The TV guide: channels down the side, a few hours of programmes across, built from the schedule each live
 /// channel's add-on already publishes in its meta (`videos`, one per programme, `released` = start time; the
@@ -71,7 +72,17 @@ struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
     let start: Date
     let end: Date
     let overview: String?
+    // A station can be verified even when a provider supplies no stable programme ID.
+    enum Attribution: Equatable, Sendable { case local, station(String), displayOnly }
     var occurrence: LiveGuideOccurrence? = nil
+    var attribution: Attribution = .local
+
+    var displayOnly: Self {
+        var row = self
+        row.attribution = .displayOnly
+        row.occurrence = nil
+        return row
+    }
 
     func isOn(at now: Date) -> Bool { start <= now && now < end }
 }
@@ -97,7 +108,7 @@ enum LiveGuidePolicy {
     static let minimumCellWidth: Double = 24
 
     struct VideoInput: Decodable, Sendable {
-        let id: String
+        let id: String?
         let title: String?
         let name: String?
         let released: String?
@@ -115,9 +126,10 @@ enum LiveGuidePolicy {
             return (video, start)
         }.sorted { $0.1 < $1.1 }
         var ids: [String: Int] = [:], slots: [TimeInterval: Int] = [:]
+        let attribution = station.map { LiveGuideProgramme.Attribution.station($0.stationKey) } ?? .local
         if station != nil {
             // Count IDs before excluding undated rows. Slots use the persisted whole-second clock.
-            for video in videos { ids[video.id, default: 0] += 1 }
+            for video in videos { if let id = video.id { ids[id, default: 0] += 1 } }
             for (_, start) in dated { slots[start.timeIntervalSince1970.rounded(), default: 0] += 1 }
         }
         var next = 0
@@ -126,19 +138,21 @@ enum LiveGuidePolicy {
             while next < dated.count && dated[next].1 <= start { next += 1 }
             let end = next < dated.count ? dated[next].1 : start.addingTimeInterval(defaultLength)
             let title = (video.title ?? video.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = video.id ?? ""
             let occurrence: LiveGuideOccurrence?
             if let station, !station.id.isEmpty, !station.addonBase.isEmpty,
-               !video.id.isEmpty, video.id != station.id, video.id.lowercased() != "null",
-               video.id.trimmingCharacters(in: .whitespacesAndNewlines) == video.id,
+               !id.isEmpty, id != station.id, id.lowercased() != "null",
+               id.trimmingCharacters(in: .whitespacesAndNewlines) == id,
                !title.isEmpty, !["programme", "null"].contains(title.lowercased()),
-               ids[video.id] == 1, slots[start.timeIntervalSince1970.rounded()] == 1,
+               ids[id] == 1, slots[start.timeIntervalSince1970.rounded()] == 1,
                validReminderTime(video.released),
                next == dated.count || validReminderTime(dated[next].0.released) {
                 occurrence = .init(stationKey: station.stationKey,
-                                   event: LiveGuideChannel.digest("\(station.stationKey):\(video.id)"))
+                                   event: LiveGuideChannel.digest("\(station.stationKey):\(id)"))
             } else { occurrence = nil }
-            return LiveGuideProgramme(id: video.id, title: title.isEmpty ? String(localized: "Programme") : title,
-                                      start: start, end: end, overview: video.overview, occurrence: occurrence)
+            return LiveGuideProgramme(id: id, title: title.isEmpty ? String(localized: "Programme") : title,
+                                      start: start, end: end, overview: video.overview, occurrence: occurrence,
+                                      attribution: attribution)
         }
     }
 
@@ -263,19 +277,21 @@ enum LiveGuidePolicy {
     /// and an independently dated following slot on the same provider's channel.
     static func restartProgramme(in rows: [LiveGuideProgramme], channelID: String, at now: Date) -> LiveGuideProgramme? {
         let active = rows.filter { $0.isOn(at: now) }
-        guard active.count == 1, let show = active.first, !show.id.isEmpty, show.id != channelID,
+        guard active.count == 1, let show = active.first, show.attribution != .displayOnly,
+              !show.id.isEmpty, show.id != channelID,
               show.id.lowercased() != "null", show.id == show.id.trimmingCharacters(in: .whitespacesAndNewlines),
               rows.filter({ $0.id == show.id }).count == 1,
               show.start.timeIntervalSince1970 > 0, show.start.timeIntervalSince1970.rounded() == show.start.timeIntervalSince1970,
               show.end.timeIntervalSince1970.rounded() == show.end.timeIntervalSince1970,
-              rows.filter({ $0.start == show.end }).count == 1 else { return nil }
+              rows.filter({ $0.start == show.end }).count == 1,
+              rows.first(where: { $0.start == show.end })?.attribution == show.attribution else { return nil }
         return show
     }
 
     /// The provider's dated, continuously seekable range must still include the first second.
     /// A wall clock or a guide entry on its own never implies access to earlier media.
     static func restartOffset(for show: LiveGuideProgramme, from first: Date, to edge: Date, now: Date) -> TimeInterval? {
-        guard show.isOn(at: now), first.timeIntervalSince1970 > 0, first <= show.start,
+        guard show.attribution != .displayOnly, show.isOn(at: now), first.timeIntervalSince1970 > 0, first <= show.start,
               edge.timeIntervalSince(show.start) >= 1, (0...30).contains(now.timeIntervalSince(edge)) else { return nil }
         return show.start.timeIntervalSince(first)
     }
@@ -338,6 +354,30 @@ enum LiveGuidePolicy {
     }
 }
 
+/// One delegate per guide read. Returning to the original URL cannot restore station authority.
+final class LiveGuideRedirects: NSObject, URLSessionTaskDelegate {
+    private let redirected = OSAllocatedUnfairLock(initialState: false)
+
+    func matches(_ response: URLResponse, original: URL) -> Bool {
+        response.url == original && !redirected.withLock { $0 }
+    }
+
+    func follow(_ proposed: URLRequest) -> URLRequest? {
+        redirected.withLock { $0 = true }
+        guard let url = proposed.url, let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else { return nil }
+        // A new GET carries none of the original provider's signed headers.
+        var next = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: proposed.timeoutInterval)
+        next.httpMethod = "GET"
+        return next
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(follow(request))
+    }
+}
+
 /// Loads channel schedules on demand, a few at a time, and keeps them for a while.
 @MainActor
 final class LiveGuideModel: ObservableObject {
@@ -348,7 +388,7 @@ final class LiveGuideModel: ObservableObject {
 
         func unexpired(at now: Date) -> Schedule? {
             guard case let .loaded(rows) = self else { return nil }
-            let remaining = rows.filter { $0.end > now }
+            let remaining = rows.filter { $0.end > now }.map(\.displayOnly)
             return remaining.isEmpty ? nil : .loaded(remaining)
         }
 
@@ -368,7 +408,7 @@ final class LiveGuideModel: ObservableObject {
     private static let retryAfter: TimeInterval = 30
 
     private let clock: () -> Date
-    private let read: (URLRequest) async throws -> (Data, URLResponse)
+    private let read: (URLRequest, LiveGuideRedirects) async throws -> (Data, URLResponse)
     let current: () -> Bool
     private let listed: (LiveGuideChannel) -> Bool
     private let onLoaded: (LiveGuideChannel, [LiveGuideProgramme], Date) -> Void
@@ -382,12 +422,12 @@ final class LiveGuideModel: ObservableObject {
         self.clock = clock
         self.onLoaded = onLoaded
         if let read {
-            self.read = read
+            self.read = { request, _ in try await read(request) }
         } else {
             let configuration = URLSessionConfiguration.default
             configuration.timeoutIntervalForRequest = 15
             let session = URLSession(configuration: configuration)
-            self.read = { try await session.data(for: $0) }
+            self.read = { try await session.data(for: $0, delegate: $1) }
         }
     }
 
@@ -413,6 +453,15 @@ final class LiveGuideModel: ObservableObject {
         schedules[channel] = retained ?? .loading
         queue.append(channel)
         pump()
+    }
+
+    /// A context menu can outlive the schedule from which it was presented.
+    func admitsReminder(_ programme: LiveGuideProgramme, for channel: LiveGuideChannel) -> Bool {
+        guard current(), listed(channel), pending[channel] == nil,
+              let attempt = attempts[channel], !attempt.failed,
+              (0..<Self.freshFor).contains(clock().timeIntervalSince(attempt.at)),
+              case let .loaded(rows) = schedules[channel] else { return false }
+        return programme.attribution == .station(channel.stationKey) && rows.contains(programme)
     }
 
     private func discard(_ channel: LiveGuideChannel) {
@@ -462,7 +511,8 @@ final class LiveGuideModel: ObservableObject {
                     ? self.schedules[channel]?.unexpired(at: finished) ?? .unavailable
                     : result
                 // A stale listing retained after a failed refresh is display-only.
-                if case .loaded(let rows) = result, self.current(), self.listed(channel) {
+                if case .loaded(let rows) = result, rows.first?.attribution == .station(channel.stationKey),
+                   self.current(), self.listed(channel) {
                     self.onLoaded(channel, rows, finished)
                 }
             }
@@ -485,16 +535,18 @@ final class LiveGuideModel: ObservableObject {
             }
             let meta: Meta
         }
-        guard let (data, response) = try? await read(request),
+        let redirects = LiveGuideRedirects()
+        guard let (data, response) = try? await read(request, redirects),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
               envelope.meta.id.map({ $0 == channel.id }) != false,
               envelope.meta.type.map({ $0 == channel.type }) != false else { return .unavailable }
         let rows = envelope.meta.videos.compactMap(\.video)
         // A missing identity, redirect or undecodable row can hide a conflicting occurrence.
-        let attributed = response.url == url && envelope.meta.id == channel.id && envelope.meta.type == channel.type
+        let attributed = redirects.matches(response, original: url) && !channel.id.isEmpty && !channel.type.isEmpty
+            && envelope.meta.id == channel.id && envelope.meta.type == channel.type
             && rows.count == envelope.meta.videos.count
         let programmes = LiveGuidePolicy.programmes(from: rows, station: attributed ? channel : nil)
-        return programmes.isEmpty ? .unavailable : .loaded(programmes)
+        return programmes.isEmpty ? .unavailable : .loaded(attributed ? programmes : programmes.map(\.displayOnly))
     }
 }

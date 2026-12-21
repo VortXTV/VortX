@@ -262,7 +262,7 @@ private struct ViewerGuideGrid: View {
                                 ForEach(shown, id: \.key) { channel in
                                     LiveGuideRow(channel: channel, number: numbers.byKey[channel.key],
                                                  isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
-                                                 reminders: live.reminders,
+                                                 reminders: live.reminders, model: model,
                                                  schedule: admitted ? model.schedules[channel] : nil, window: window,
                                                  pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
                                         .id(channel.presentationID)
@@ -387,6 +387,7 @@ private struct LiveGuideRow: View {
     let isFavourite: Bool
     let reminders: [LiveReminder]
     @State private var preview: LiveGuideProgramme?
+    let model: LiveGuideModel
     let schedule: LiveGuideModel.Schedule?
     let window: ClosedRange<Date>
     let pointsPerMinute: Double
@@ -499,7 +500,7 @@ private struct LiveGuideRow: View {
         }
         .guideCellStyle()
         .accessibilityLabel(Text("\(cell.programme.title), \(timeRange(cell.programme))\(onAir ? ", on now" : "")\(reminded ? ", reminder set" : "")"))
-        .liveChannelMenu(channel, programme: cell.programme, now: now,
+        .liveChannelMenu(channel, programme: cell.programme, now: now, guide: model,
                          onPreview: { preview = cell.programme }, onWatch: { onOpen(channel) })
     }
 

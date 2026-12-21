@@ -308,6 +308,7 @@ fun LiveChannelMenu(
     nowMs: Long = System.currentTimeMillis(),
     preview: Pair<LiveGuideProgramme?, LiveGuideProgramme?>? = null,
     onWatch: (() -> Unit)? = null,
+    loader: LiveGuideLoader? = null,
 ) {
     val current = LocalLiveBoardCurrent.current
     val favouriteKey = state.favouriteKey(channel)
@@ -334,7 +335,10 @@ fun LiveChannelMenu(
         if (remindable != null) {
             DropdownMenuItem(
                 text = { Text(stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)) },
-                onClick = { onDismiss(); if (current()) toggleReminder(live, state, key, channel.name, remindable) },
+                onClick = {
+                    onDismiss()
+                    if (current()) toggleReminder(live, state, key, channel, remindable, loader)
+                },
             )
         }
         DropdownMenuItem(
@@ -352,6 +356,7 @@ fun liveChannelActions(
     live: LiveTVPreferences,
     programme: LiveGuideProgramme? = null,
     nowMs: Long = System.currentTimeMillis(),
+    loader: LiveGuideLoader? = null,
 ): List<CustomAccessibilityAction> {
     val current = LocalLiveBoardCurrent.current
     val favouriteKey = state.favouriteKey(channel)
@@ -361,17 +366,21 @@ fun liveChannelActions(
     val reminderLabel = stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)
     val favouriteLabel = stringResource(if (favouriteKey in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
     return buildList {
-        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { if (current()) toggleReminder(live, state, key, channel.name, remindable); true })
+        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) {
+            current() && toggleReminder(live, state, key, channel, remindable, loader)
+        })
         add(CustomAccessibilityAction(favouriteLabel) { if (current()) live.toggleFavourite(channel.key, channel.legacyKey, state); true })
     }
 }
 
 private fun toggleReminder(
-    live: LiveTVPreferences, state: LiveTVPreferences.State, key: String, name: String, programme: LiveGuideProgramme,
-) {
+    live: LiveTVPreferences, state: LiveTVPreferences.State, key: String, channel: LiveGuideChannel,
+    programme: LiveGuideProgramme, loader: LiveGuideLoader?,
+): Boolean {
     val now = System.currentTimeMillis()
-    if (!LiveReminderPolicy.canRemind(programme, now)) return
-    live.toggleReminder(LiveReminder(key, name, programme.title, programme.startMs, programme.endMs,
+    if (!LiveReminderPolicy.canRemind(programme, now) || !state.canToggle(key, programme) ||
+        loader?.admitsReminder(channel, programme) != true) return false
+    return live.toggleReminder(LiveReminder(key, channel.name, programme.title, programme.startMs, programme.endMs,
         programme.occurrence, programme.stationKey), now, state)
 }
 

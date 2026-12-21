@@ -9,8 +9,8 @@ import java.net.URL
 
 /// Minimal suspend HTTP helper for the hosted IPTV converter, mirroring [com.vortx.android.skip.SkipHttp]
 /// and [com.vortx.android.integrations.IntegrationsHttp]: `java.net.HttpURLConnection` (no new networking
-/// dependency, the register / revoke payloads are tiny JSON documents) run on [Dispatchers.IO], with every
-/// request signed by [VortXEdgeAuth] right before send.
+/// dependency, the register / revoke payloads are tiny JSON documents) run on [Dispatchers.IO], with each
+/// initial request signed by [VortXEdgeAuth] right before send.
 ///
 /// `iptv.vortx.tv` is in the signer's gated-host set, so [VortXEdgeAuth.sign] stamps the `X-VX-*` HMAC
 /// headers on every call here. Signing is a safe no-op that stays observe-safe until the edge secret is
@@ -27,7 +27,7 @@ internal object IPTVHttp {
 
     /// Status 0 is reserved for a transport failure (no HTTP response reached). A real HTTP status passes
     /// through untouched so the caller can branch on 2xx vs the worker's error codes exactly as Apple does.
-    data class Response(val status: Int, val body: String) {
+    data class Response(val status: Int, val body: String, val redirected: Boolean = false) {
         override fun toString(): String = "Response(status=$status)"
         val isSuccess: Boolean get() = status in 200..299
         val confirmedRevocation: Boolean get() = status == 200 || status == 204
@@ -42,17 +42,21 @@ internal object IPTVHttp {
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
         timeoutMs: Int = REGISTER_TIMEOUT_MS,
+        open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
     ): Response = withContext(Dispatchers.IO) {
+        val guideGet = method.equals("GET", ignoreCase = true) && headers.isEmpty() && body == null
+        fun connectionTo(url: URL) = open(url).apply {
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            useCaches = false
+        }
         var connection: HttpURLConnection? = null
         try {
-            connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            connection = connectionTo(URL(urlString)).apply {
                 requestMethod = method.uppercase()
-                // External guide downloads keep their normal GET redirects. A converter POST
-                // must never forward registration credentials or accept a redirected success.
-                if (requestMethod == "POST") instanceFollowRedirects = false
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                useCaches = false
+                // See the first guide redirect even when the chain ends at our original URL.
+                // Registration and revocation POSTs never follow a redirect.
+                if (requestMethod == "POST" || guideGet) instanceFollowRedirects = false
                 headers.forEach { (name, value) -> setRequestProperty(name, value) }
                 if (body != null) {
                     doOutput = true
@@ -63,10 +67,21 @@ internal object IPTVHttp {
             // written / the response is read, per the signer's contract.
             VortXEdgeAuth.sign(connection)
             if (body != null) connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val status = connection.responseCode
+            var status = connection.responseCode
+            val redirect = if (guideGet && HttpURLConnection.getFollowRedirects() &&
+                (status in 300..303 || status == 307 || status == 308))
+                connection.getHeaderField("Location")?.takeIf { it.isNotBlank() } else null
+            if (redirect != null) {
+                val target = URL(connection.url, redirect)
+                if (target.protocol != "http" && target.protocol != "https") return@withContext Response(status, "")
+                connection.disconnect()
+                // A clean GET carries no original signature. The platform bounds any further redirects.
+                connection = connectionTo(target)
+                status = connection.responseCode
+            }
             val stream = if (status in 200..399) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            Response(status, text)
+            Response(status, text, redirected = redirect != null || connection.url.toExternalForm() != urlString)
         } catch (_: IOException) {
             // Offline / DNS / TLS / timeout: report a transport failure (status 0) rather than throwing, so a
             // network outage never crashes the add-playlist flow.

@@ -186,7 +186,7 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                     ) {
                         items(shown, key = { it.key }) { channel ->
                             LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
-                            TvGuideRow(channel, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
+                            TvGuideRow(channel, loader, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }
                     }
@@ -205,6 +205,7 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
 @Composable
 private fun TvGuideRow(
     channel: LiveGuideChannel,
+    loader: LiveGuideLoader,
     number: Int?,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
@@ -239,7 +240,7 @@ private fun TvGuideRow(
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(20.dp))
         }
         val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
-            TvGuideCell(channel, title, detail, width, onAir, programme, state, live, now,
+            TvGuideCell(channel, loader, title, detail, width, onAir, programme, state, live, now,
                 (schedule as? LiveGuideLoader.Schedule.Loaded)?.programmes, onOpen)
         }
         Box(modifier = Modifier.width(trackWidth).height(ROW_HEIGHT), contentAlignment = Alignment.CenterStart) {
@@ -277,6 +278,7 @@ private fun TvGuideRow(
 @Composable
 private fun TvGuideCell(
     channel: LiveGuideChannel,
+    loader: LiveGuideLoader,
     title: String,
     detail: String?,
     width: Dp,
@@ -291,11 +293,11 @@ private fun TvGuideCell(
     val colors = VortXTheme.colors
     var menuOpen by remember(state.binding, channel.stationKey, programme) { mutableStateOf(false) }
     val reminded = programme != null && state.reminded(state.reminderKey(channel, programme), programme)
-    val actions = liveChannelActions(channel, state, live, programme, now)
+    val actions = liveChannelActions(channel, state, live, programme, now, loader)
     val reminderSet = stringResource(R.string.live_reminder_set)
     LiveChannelMenu(menuOpen, { menuOpen = false }, channel, state, live, programme, now,
             preview = if (menuOpen && schedule != null) LiveGuidePolicy.preview(channel, schedule, now) else null,
-            onWatch = onClick)
+            onWatch = onClick, loader = loader)
     Surface(
         onClick = onClick,
         onLongClick = { menuOpen = true },

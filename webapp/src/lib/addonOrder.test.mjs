@@ -929,18 +929,18 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   globalThis.fetch = async (url, init) => {
     if (String(url).includes("/meta/tv/centre") && location.hash === "#/live") {
       const start = Math.floor(Date.now() / 1000) * 1000;
-      return Response.json({ meta:{ id:"centre", type:"tv", videos:[
+      return guideReply(url, { id:"centre", type:"tv", videos:[
         { id:"news", title:"Headlines", released:new Date(start - 60000).toISOString() },
         { id:"weather", title:"Weather", released:new Date(start + 60000).toISOString() },
-      ] } });
+      ] });
     }
     if (String(url).includes("/meta/tv/next%2Fone")) {
       requests.push(["guide", "schedule"]);
       const start = Math.floor(Date.now() / 1000) * 1000;
-      return Response.json({ meta:{ id:"next/one", type:"tv", videos:[
+      return guideReply(url, { id:"next/one", type:"tv", videos:[
         { id:"noon", title:"Noon bulletin", released:new Date(start - 60000).toISOString().replace(".000Z", ".0001Z") },
         { id:"next", title:"Forecast", released:new Date(start + 60000).toISOString() },
-      ] } });
+      ] });
     }
     if (!String(url).includes("/catalog/")) return original(url, init);
     return Response.json({ metas: [
@@ -1756,10 +1756,10 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
     }
     assert.match(String(url), /\/meta\/tv\/same/);
     if (location.hash !== "#/live") requested.push(second ? "meta-east" : "meta-west");
-    return Response.json({ meta:{id:"same", type:"tv", name:second ? "East" : "West", videos:[
+    return guideReply(url, { id:"same", type:"tv", name:second ? "East" : "West", videos:[
       { id:second ? "east" : "west", title:"Today", released:new Date(start-60000).toISOString() },
       { id:"next", title:"Tomorrow", released:new Date(start+60000).toISOString() },
-    ] } });
+    ] });
   };
   location.hash = "#/live";
   renderLive(host, providers);
@@ -1852,6 +1852,12 @@ test("a sole catalogue station can still use independent metadata and streams un
   assert.equal(globalThis.episodePlays?.length ?? 0, before, "no stale shared source can play after the listing leaves");
 });
 
+function guideReply(url, meta, redirected = false) {
+  return Object.defineProperties(Response.json({ meta }), {
+    url: { value: url ? new URL(url).href : "" }, redirected: { value: redirected },
+  });
+}
+
 async function openRetryGuide(t, fetchGuide, providers = [C]) {
   const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
   const original = { fetch: globalThis.fetch, hash: location.hash, interval: window.setInterval,
@@ -1884,6 +1890,57 @@ async function openRetryGuide(t, fetchGuide, providers = [C]) {
     open, liveChannelLookup,
   };
 }
+
+for (const issue of ["missing id", "missing type", "no URL", "other provider", "redirect"]) {
+  test("Live guide display rows cannot grant reminders or restart with " + issue, async t => {
+    const guide = await openRetryGuide(t, async url => {
+      if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "Station" }] });
+      const meta = { type: "tv", id: "one", videos: [
+        { id: "morning", title: "Morning", released: "2027-01-15T08:00:00Z" },
+        { id: "next", title: "Weather", released: "2027-01-15T08:30:00Z" },
+      ] };
+      if (issue === "missing id") delete meta.id;
+      if (issue === "missing type") delete meta.type;
+      return guideReply(issue === "no URL" ? "" : issue === "other provider" ? "https://other.invalid/meta/tv/one.json" : url,
+        meta, issue === "redirect");
+    });
+    assert.match(find(".live-track").textContent, /Weather/);
+    assert.equal(find('[data-action="live-remind"]'), null);
+    // Even a stale button arriving through the delegated click handler must fail closed.
+    const cell = host.querySelectorAll('[data-action="live-open"]').find(node => Number(node.dataset.start) > Date.now());
+    const before = saved.get("vortx.live.reminders.one");
+    cell.setAttribute("data-action", "live-remind");
+    cell.setAttribute("aria-pressed", "false");
+    cell.click();
+    assert.equal(saved.get("vortx.live.reminders.one"), before);
+    location.hash = "#/detail/tv/one";
+    assert.equal(guide.liveChannelLookup("tv", "one").programme(C.transportUrl, Date.now()), null);
+  });
+}
+
+test("Live guide allows a verified manual slot without inventing an event ID", async t => {
+  const css = globalThis.CSS;
+  globalThis.CSS = { escape: value => String(value) };
+  t.after(() => { if (css) globalThis.CSS = css; else delete globalThis.CSS; });
+  await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "Station" }] });
+    return guideReply(url, { type: "tv", id: "one", videos: [
+      { title: "Weather", released: "2027-01-15T08:30:00Z" },
+      { id: "repeat", title: "News", released: "2027-01-15T09:00:00Z" },
+      { id: "repeat", title: "News", released: "2027-01-15T09:30:00Z" },
+    ] });
+  });
+  const buttons = '[data-action="live-remind"]';
+  assert.equal(host.querySelectorAll(buttons).length, 3);
+  for (const index of [0, 1]) {
+    host.querySelectorAll(buttons)[index].click();
+    const [slot] = JSON.parse(saved.get("vortx.live.reminders.one"));
+    assert.equal(slot.event, undefined);
+    assert.equal(host.querySelectorAll(buttons)[index].getAttribute("aria-pressed"), "true");
+    host.querySelectorAll(buttons)[index].click();
+    assert.equal(saved.has("vortx.live.reminders.one"), false);
+  }
+});
 
 test("Live guide retries a failed visible station from completion without disturbing a duplicate provider", async t => {
   const reads = [], slow = Promise.withResolvers();

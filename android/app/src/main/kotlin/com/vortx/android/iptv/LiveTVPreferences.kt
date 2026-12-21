@@ -251,7 +251,8 @@ object LiveReminderPolicy {
     }
 
     /** Only a programme that has not started yet can have a reminder. */
-    fun canRemind(programme: LiveGuideProgramme, nowMs: Long): Boolean = programme.startMs > nowMs
+    fun canRemind(programme: LiveGuideProgramme, nowMs: Long): Boolean =
+        !programme.displayOnly && programme.startMs > nowMs
 
     internal enum class Slot { FREE, SET, AMBIGUOUS }
 
@@ -426,7 +427,9 @@ class LiveTVPreferences(
                     LiveReminderPolicy.id(legacy, it.startMs) == slot }) legacy else channel.key
         }
         private fun slot(key: String, programme: LiveGuideProgramme) =
-            LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
+            if (programme.displayOnly || (programme.stationKey != null && key.startsWith("station.") &&
+                    key != "station.${programme.stationKey}")) LiveReminderPolicy.Slot.AMBIGUOUS
+            else LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
         fun reminded(key: String, programme: LiveGuideProgramme): Boolean =
             slot(key, programme) == LiveReminderPolicy.Slot.SET
         fun canToggle(key: String, programme: LiveGuideProgramme): Boolean =
@@ -550,9 +553,12 @@ class LiveTVPreferences(
     }
 
     @Synchronized
-    fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis(), expected: State = mutableState.value) {
-        if (!isCurrent(expected) || mutableState.value !== expected) return
-        saveReminders(expected, LiveReminderPolicy.toggled(reminder, expected.reminders, nowMs))
+    fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis(), expected: State = mutableState.value): Boolean {
+        if (!isCurrent(expected) || mutableState.value !== expected) return false
+        val updated = LiveReminderPolicy.toggled(reminder, expected.reminders, nowMs)
+        if (updated == LiveReminderPolicy.pruned(expected.reminders, nowMs)) return false
+        saveReminders(expected, updated)
+        return true
     }
 
     @Synchronized
