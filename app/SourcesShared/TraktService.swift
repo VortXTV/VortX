@@ -70,13 +70,15 @@ actor TraktService {
     func scrobbleStop(
         item: TraktScrobbleItem,
         progress: Double,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> TraktScrobbleResponse {
         try await scrobble(
             path: "/scrobble/stop",
             item: item,
             progress: progress,
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: beforeDispatch
         )
     }
 
@@ -84,14 +86,16 @@ actor TraktService {
         path: String,
         item: TraktScrobbleItem,
         progress: Double,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> TraktScrobbleResponse {
         let body = ScrobbleBody(item: item, progress: clampProgress(progress))
         let (data, status) = try await sendSessionBound(
             path: path,
             method: "POST",
             body: body,
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: beforeDispatch
         )
         if status == 422 { throw TraktServiceError.ignored }
         try expectSuccess(status)
@@ -377,13 +381,15 @@ actor TraktService {
         path: String,
         method: String,
         body: Body,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> (Data, Int) {
         try await sendSessionBound(
             path: path,
             method: method,
             bodyData: try JSONEncoder().encode(body),
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: beforeDispatch
         )
     }
 
@@ -404,7 +410,8 @@ actor TraktService {
         path: String,
         method: String,
         bodyData: Data?,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> (Data, Int) {
         let transport = transport
         let viewer = try await TrackerViewer.traktWrite(path: path, method: method)
@@ -426,13 +433,24 @@ actor TraktService {
             if let viewer {
                 guard try await TrackerViewer.traktWrite(path: path, method: method) == viewer else { throw TraktAuthError.sessionChanged }
             }
+            try beforeDispatch?()
+            // The durable claim can wait for a storage flush. A viewer change during
+            // that wait is a known non-send, unlike a lost response after dispatch.
+            if beforeDispatch != nil {
+                guard let viewer, (try? await TrackerViewer.traktWrite(path: path, method: method)) == viewer else {
+                    throw AuthenticatedHTTPTransportError.requestNotSent
+                }
+            }
             do {
                 let response = try await transport.send(
                     request,
                     allowedHosts: ["api.trakt.tv"],
-                    maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit
+                    maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit,
+                    reportNotSent: beforeDispatch != nil
                 )
                 return (response.data, response.statusCode, response.statusCode == 401 ? token : nil)
+            } catch AuthenticatedHTTPTransportError.requestNotSent {
+                throw AuthenticatedHTTPTransportError.requestNotSent
             } catch {
                 throw TraktServiceError.transport("Trakt request failed.")
             }

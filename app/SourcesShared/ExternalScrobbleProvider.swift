@@ -35,6 +35,8 @@ struct ExternalMediaRef: Sendable {
     let year: Int?
     /// Playback progress percentage 0...100 for scrobble ops; ignored by watchlist/history ops.
     var progress: Double
+    /// Opaque local identity for one completion. It is never included in a provider request.
+    var watchEventID: UUID? = nil
 
     /// True when this ref carries at least one usable id. A ref with neither a tt nor a tmdb id (e.g. a
     /// kitsu-only or pasted-magnet identity) can't be sent anywhere, so the coordinator drops it.
@@ -226,31 +228,18 @@ struct TraktProvider: ExternalScrobbleProvider {
     }
 
     func recordWatched(_ ref: ExternalMediaRef, session: ExternalProviderSession?) async {
-        // Record via the scrobble STOP endpoint rather than /sync/history: `scrobbleItem` models an
-        // episode-of-show by season/number (show imdb + S/E), which the flat `TraktSyncItems.episodes`
-        // array can't express from just the show's id. A stop at >=80% progress makes Trakt record the
-        // watch in history, so the coordinator passes progress 100 on the definitive-watch path.
         guard case .trakt(let sessionID) = session,
               TraktAuth.storedSessionID == sessionID,
-              let item = Self.scrobbleItem(ref) else { return }
-        let received: TraktScrobbleAction?
-        do {
-            let response = try await TraktService.shared.scrobbleStop(
-                item: item,
-                progress: 100,
-                expectedSession: sessionID
-            )
-            received = response.action
-        } catch {
-            guard let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled else { return }
-            enqueueIfTransient(ref, .watched, sessionID: sessionID, error)
-            received = nil
-        }
-        guard VXProbe.enabled, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true),
               let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled,
+              let eventID = ref.watchEventID, let item = Self.scrobbleItem(ref) else { return }
+        let receipt = await TraktSyncEngine.shared.recordWatched(
+            item, eventID: eventID, expectedSession: sessionID
+        )
+        guard VXProbe.enabled, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true),
+              await viewer.isCurrent(), scrobbleEnabled,
               TraktAuth.storedSessionID == sessionID,
               RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) else { return }
-        VXProbe.log("trakt", "scrobble requested=watched result=\(received?.rawValue ?? "unconfirmed")")
+        VXProbe.log("trakt", "scrobble requested=watched result=\(receipt.rawValue)")
     }
 
     func addToWatchlist(_ ref: ExternalMediaRef, session: ExternalProviderSession?) async {
@@ -294,12 +283,9 @@ struct TraktProvider: ExternalScrobbleProvider {
     ) {
         if let e = error as? TraktServiceError, e == .ignored || e == .unauthorized { return }
         if error as? TraktAuthError == .sessionChanged { return }
-        let viewer = TrackerViewer.origin
-        if kind == .watched && viewer == nil { return }
         TraktSyncEngine.shared.enqueue(TraktSyncEngine.PendingPush(
             kind: kind, isSeries: ref.isSeries, imdb: ref.imdb, tmdb: ref.tmdb,
-            season: ref.season, episode: ref.episode, sessionID: sessionID,
-            watchProfileID: kind == .watched ? viewer?.profileID : nil))
+            season: ref.season, episode: ref.episode, sessionID: sessionID))
     }
 
     // MARK: Mapping neutral ref -> Trakt wire types

@@ -13,6 +13,7 @@ enum AuthenticatedHTTPTransportError: Error, Equatable, Sendable, LocalizedError
     case invalidUTF8
     case invalidJSON
     case transportFailure
+    case requestNotSent
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,7 @@ enum AuthenticatedHTTPTransportError: Error, Equatable, Sendable, LocalizedError
         case .invalidUTF8: return "Authenticated JSON response was not valid UTF-8."
         case .invalidJSON: return "Authenticated JSON response was malformed."
         case .transportFailure: return "Authenticated request failed."
+        case .requestNotSent: return "Authenticated request could not connect."
         }
     }
 }
@@ -70,7 +72,8 @@ final class AuthenticatedHTTPTransport: @unchecked Sendable {
     func send(
         _ request: URLRequest,
         allowedHosts: Set<String>,
-        maxResponseBytes: Int
+        maxResponseBytes: Int,
+        reportNotSent: Bool = false
     ) async throws -> AuthenticatedHTTPResponse {
         guard maxResponseBytes >= 0,
               Self.isAllowed(request.url, allowedHosts: allowedHosts) else {
@@ -85,6 +88,7 @@ final class AuthenticatedHTTPTransport: @unchecked Sendable {
         return try await LiveRequest(
             allowedHosts: Self.normalizedHosts(allowedHosts),
             maxResponseBytes: maxResponseBytes,
+            reportNotSent: reportNotSent,
             protocolClasses: protocolClasses,
             conditionalBackupURL: Self.conditionalBackupURL(hardened)
         ).run(hardened)
@@ -156,6 +160,7 @@ final class AuthenticatedHTTPTransport: @unchecked Sendable {
     private final class LiveRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let allowedHosts: Set<String>
         private let maxResponseBytes: Int
+        private let reportNotSent: Bool
         private let protocolClasses: [AnyClass]?
         private let conditionalBackupURL: URL?
         private let lock = NSLock()
@@ -170,11 +175,13 @@ final class AuthenticatedHTTPTransport: @unchecked Sendable {
         init(
             allowedHosts: Set<String>,
             maxResponseBytes: Int,
+            reportNotSent: Bool,
             protocolClasses: [AnyClass]?,
             conditionalBackupURL: URL?
         ) {
             self.allowedHosts = allowedHosts
             self.maxResponseBytes = maxResponseBytes
+            self.reportNotSent = reportNotSent
             self.protocolClasses = protocolClasses
             self.conditionalBackupURL = conditionalBackupURL
         }
@@ -213,7 +220,12 @@ final class AuthenticatedHTTPTransport: @unchecked Sendable {
                 lock.unlock()
                 task.cancel()
                 session.invalidateAndCancel()
-                continuation.resume(throwing: CancellationError())
+                // Only this locked branch proves the task never reached resume().
+                if reportNotSent {
+                    continuation.resume(throwing: AuthenticatedHTTPTransportError.requestNotSent)
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
                 return
             }
             self.continuation = continuation
@@ -345,6 +357,14 @@ final class AuthenticatedHTTPTransport: @unchecked Sendable {
             let data = data
             lock.unlock()
 
+            // Only a failed connection with no upload and no response establishes a safe retry.
+            // Lost connections, timeouts and cancellations remain ambiguous even at zero bytes.
+            if reportNotSent, response == nil, data.isEmpty, task.countOfBytesSent == 0,
+               let code = (error as? URLError)?.code,
+               [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(code) {
+                finish(.failure(AuthenticatedHTTPTransportError.requestNotSent), cancelTask: false)
+                return
+            }
             guard error == nil, let response else {
                 finish(.failure(AuthenticatedHTTPTransportError.transportFailure), cancelTask: false)
                 return

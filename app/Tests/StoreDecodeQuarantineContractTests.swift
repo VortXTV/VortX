@@ -51,14 +51,19 @@ struct CoreStream {
     var behaviorHints: BehaviorHints?
 }
 
-// Pin quarantine only exercises reload and persistence. No provider is installed here.
+// Only the two fixture installations have a usable identity in this store harness.
 struct SourceOrigin { let id: String; let addon: String }
 enum PlaybackInstallation {
-    static func pinToken(for base: String, profile: String) -> String? { nil }
+    static func pinToken(for base: String, profile: String) -> String? {
+        guard profile != "default", ["one", "two"].contains(base) else { return nil }
+        return profile + "-" + base
+    }
 }
-struct EpisodeSourceOwner {
-    let installed: [(base: String, name: String)] = []
-    let isCurrent = false
+@MainActor struct EpisodeSourceOwner {
+    static var sources: [(base: String, name: String)] = []
+    static var current = false
+    let installed = Self.sources
+    let isCurrent = Self.current
     init(legacySources: [String], legacyIsCurrent: () -> Bool) {}
 }
 
@@ -340,6 +345,69 @@ func sourcePinContract() {
     for k in [primaryKey, sidecarKey, emptyPrimary, emptySidecar] { defaults().removeObject(forKey: k) }
 }
 
+@MainActor
+private func legacyPinChoices() {
+    let profile = UUID(), ctx = SourcePinContext(metaId: "show", isSeries: true)
+    let store = SourcePinStore.shared
+    let key = "stremiox.sourcePins." + profile.uuidString
+    let previous = ProfileStore.shared.activeID
+    defer {
+        defaults().removeObject(forKey: key)
+        EpisodeSourceOwner.sources = []
+        EpisodeSourceOwner.current = false
+        ProfileStore.shared.activeID = previous
+        store.reload()
+    }
+    ProfileStore.shared.activeID = profile
+    let legacy = SourcePin(addon: "SAME", quality: "1080p", flavor: "", bingeGroup: "release")
+    let saved = try! JSONEncoder().encode(SourcePinBlobProbe(entry: [ctx.metaId: legacy], global: legacy))
+    defaults().set(saved, forKey: key)
+    store.reload()
+    EpisodeSourceOwner.current = true
+    EpisodeSourceOwner.sources = [("one", "Same Plus")]
+    expect(store.effectivePin(ctx) == nil && store.repinAction(ctx) == nil, "missing is not ambiguous")
+    EpisodeSourceOwner.sources.append(("two", "Same"))
+    expect(store.effectivePin(ctx)?.pin.installation == profile.uuidString + "-two" &&
+           store.repinAction(ctx) == nil, "a similar name does not hide the unique exact match")
+    EpisodeSourceOwner.sources = [("one", "Same"), ("two", "same")]
+    expect(store.effectivePin(ctx) == nil && store.repinAction(ctx) == "Pin for this show",
+           "duplicate names have no ranking match and offer the entry action")
+    let movie = SourcePinContext(metaId: "movie", isSeries: false)
+    expect(store.repinAction(movie) == "Pin everywhere", "only the effective scope is suggested")
+    expect(store.repinAction(ctx, offersPinAt: { _ in false }) == nil,
+           "no actionable rows means no instruction to open a menu")
+    expect(store.repinAction(ctx, offersPinAt: { $0 == "unrelated" }) == nil,
+           "a visible menu for an unrelated installation cannot explain this collision")
+    expect(store.repinAction(ctx, offersPinAt: { $0 == "two" }) == "Pin for this show",
+           "one visible matching menu is enough when another installation is filtered")
+    EpisodeSourceOwner.sources = [("one", "Same"), ("retired", "same")]
+    expect(store.repinAction(movie, offersPinAt: { $0 == "retired" }) == nil,
+           "a row without pin permission cannot offer the action")
+    EpisodeSourceOwner.sources = [("one", "Same"), ("two", "same")]
+    expect(defaults().data(forKey: key) == saved, "reading and explaining a collision cannot bind a source")
+    EpisodeSourceOwner.current = false
+    expect(store.repinAction(ctx) == nil, "a stale provider list cannot request a new choice")
+    EpisodeSourceOwner.current = true
+    ProfileStore.shared.activeID = UUID()
+    expect(store.repinAction(ctx) == nil, "a different viewer cannot inherit a prompt")
+    ProfileStore.shared.activeID = profile
+    let stream = CoreStream(behaviorHints: .init(bingeGroup: "release"))
+    store.pin(stream, origin: SourceOrigin(id: "two", addon: "Same"), scope: .entry, context: ctx)
+    store.reload()
+    EpisodeSourceOwner.sources = [("one", "Same"), ("two", "Renamed")]
+    let pin = store.effectivePin(ctx)!
+    expect(pin.pin.installation == profile.uuidString + "-two" && store.repinAction(ctx) == nil,
+           "a manual pin survives a rename without binding to the remaining name")
+    expect(SourcePinStore.matches(stream, addon: "Renamed", groupID: "two", pin: pin) &&
+           !SourcePinStore.matches(stream, addon: "Same", groupID: "one", pin: pin) &&
+           !SourcePinStore.matches(CoreStream(behaviorHints: .init(bingeGroup: "other")),
+                                   addon: "Renamed", groupID: "two", pin: pin),
+           "a deliberate replacement still requires the chosen installation and release")
+    EpisodeSourceOwner.sources = [("one", "Same"), ("two", "same")]
+    expect(store.repinAction(ctx) == nil && store.repinAction(movie) == "Pin everywhere",
+           "replacing the entry neither rebinds nor hides the global collision elsewhere")
+}
+
 /// A structural probe matching `SourcePinStore.Blob`, to assert the persisted bytes decode as the real shape.
 private struct SourcePinBlobProbe: Codable {
     var entry: [String: SourcePin]
@@ -424,6 +492,7 @@ struct StoreDecodeQuarantineContract {
         lastStreamContract()
         lastStreamPrivacy()
         sourcePinContract()
+        legacyPinChoices()
         savedLinksContract()
         print("")
         print(failed == 0 ? "ALL PASS (\(passed) checks)" : "FAILURES: \(failed) of \(passed + failed) checks")

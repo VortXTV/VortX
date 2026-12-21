@@ -47,6 +47,20 @@ struct Issue164TraktContractTests {
         let iosHome = read(app, "SourcesiOS/iOSRootView.swift")
         let iosDetail = read(app, "SourcesiOS/iOSDetailView.swift")
 
+        let watchedCall = segment(in: provider, from: "func recordWatched(_ ref: ExternalMediaRef, session: ExternalProviderSession?) async {",
+                                  to: "func addToWatchlist(")
+        require(appearsInOrder(in: coordinator, ["if isFreshPlayback", "state.watchEventID = UUID()",
+                    "state.watchEventID)", "ref.watchEventID = watchEventID", "await provider.recordWatched("]) &&
+                watchedCall.contains("TraktSyncEngine.shared.recordWatched(") &&
+                !watchedCall.contains("TraktService.shared.scrobbleStop(") && !watchedCall.contains("enqueueIfTransient("),
+                "one per-play identity must reach the protected queue before the first watched stop")
+        require(appearsInOrder(in: service, ["try await auth.performSessionBoundWrite(",
+                    "guard try await TrackerViewer.traktWrite(", "try beforeDispatch?()",
+                    "try? await TrackerViewer.traktWrite(", "throw AuthenticatedHTTPTransportError.requestNotSent",
+                    "try await transport.send(",
+                    "reportNotSent: beforeDispatch != nil"]),
+                "a watched claim belongs after token and viewer checks, immediately before the request")
+
         // Blocker 1: start is a lifecycle transition only, and lifecycle operations cannot overtake.
         require(!coordinator.contains("func playbackProgressed("),
                 "coordinator must not expose periodic progress-as-start")
@@ -445,14 +459,14 @@ struct Issue164TraktContractTests {
         let queueDrain = segment(in: syncEngine, from: "private func drainQueue(", to: "/// Send one queued push")
         require(queueEnqueue.contains("Self.persistLocked(state)")
                     && appearsInOrder(in: queueDrain, [
+                        "let queue = capturedQueue.filter { !$0.isWatch }",
                         "if await send(push, expectedSession: expectedSession) == false",
                         "let failedSnapshot = stillFailing",
                         "cache.withLock { state in",
                         "state.generation == gen",
                         "state.stateSessionID == expectedSession",
-                        "let appendedDuringDrain = state.pendingPushes.filter { !queue.contains($0) }",
-                        "var merged = failedSnapshot",
-                        "state.pendingPushes = merged",
+                        "TraktAuth.storedSessionID == expectedSession",
+                        "state.pendingPushes.removeAll { queue.contains($0) && !failedSnapshot.contains($0) }",
                         "Self.persistLocked(state)",
                     ])
                     && watchedCommit.contains("try storage.save(prepared.data)")
