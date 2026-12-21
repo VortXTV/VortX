@@ -57,7 +57,7 @@ function libraryHost() {
 
 const myListsResponse = () => {
   const spec = fixture.myLists;
-  return { status: spec.status, type: "basic", headers: new Headers(spec.headers ?? {}), text: async () => JSON.stringify(spec.body) };
+  return new Response(JSON.stringify(spec.body), { status: spec.status, headers: spec.headers ?? {} });
 };
 
 test("Kids and locked profiles never get the section and never send a request", async () => {
@@ -104,7 +104,7 @@ test("a first load that never answers ends with the network message and a Refres
 const listReply = (spec, remaining) => {
   const headers = new Headers(spec.headers ?? {});
   if (remaining !== undefined) headers.set("X-RateLimit-Remaining", String(remaining));
-  return { status: spec.status, type: "basic", headers, text: async () => JSON.stringify(spec.body) };
+  return new Response(JSON.stringify(spec.body), { status: spec.status, headers });
 };
 
 for (const [index, expectedRemaining] of [[1, 0], [7, 412], [0, null], [3, null]]) {

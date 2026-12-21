@@ -336,3 +336,24 @@ test("live TV identifiers and scheduled rows never resolve to a movie or series 
   }
   assert.deepEqual(calls, []);
 });
+
+test("oversized TMDB video metadata is cancelled before reading and a labelled trailer still works", async t => {
+  const { autoplayTrailerUrl } = await import("./autoplayTrailer.ts");
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  let cancelled = 0, reads = 0;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    pull(stream) {
+      reads++;
+      stream.enqueue(new TextEncoder().encode(JSON.stringify({ results: [last] })));
+      stream.close();
+    },
+    cancel() { cancelled++; },
+  }, { highWaterMark: 0 }), { headers: { "content-length": String(8 * 1024 * 1024 + 1) } });
+  const item = { ...movie, id: "tmdb:7", trailerStreams: [{ ytId: first.key, title: first.name }] };
+  const url = await autoplayTrailerUrl(item, { ...prefs, trailerAutoplayOrder: "latest", tmdbKey: "fixture" },
+    new AbortController().signal);
+  assert.equal(url, "https://trailer.vortx.tv/yt/" + first.key);
+  assert.equal(cancelled, 1);
+  assert.equal(reads, 0);
+});

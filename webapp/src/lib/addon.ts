@@ -14,7 +14,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { baseLanguage } from "./subtitleLanguageFilter";
 import { noteSubtitleOwners } from "./streamSubtitles";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
-import { readCappedBytes } from "./subtitleCues";
+import { readCappedBytes, readProviderText, RESOURCE_BYTES } from "./responseBytes";
 import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
 
 // The Stremio add-on protocol client. This is the web equivalent of the embedded stremio-core engine:
@@ -40,7 +40,6 @@ const REQUEST_TIMEOUT_MS = 12_000;
 
 // Reserve up to 32 MiB of in-flight catalogue and stream bodies across the page. A waiting
 // request keeps its original deadline and must still belong to the view when a slot opens.
-const RESOURCE_BYTES = 8 * 1024 * 1024;
 const readers = new Set<() => void>();
 let availableReaders = 4;
 
@@ -91,7 +90,7 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
     if (!response.body?.getReader) throw new ProviderError("Invalid response");
-    const bytes = await readCappedBytes(response, RESOURCE_BYTES);
+    const bytes = await readCappedBytes(response, RESOURCE_BYTES, controller.signal);
     if (!bytes) throw new ProviderError("Response too large");
     check();
     let result: T;
@@ -124,7 +123,7 @@ function addonBaseDir(transportUrl: string): string {
 
 /** A bounded fetch + JSON parse. Throws on non-2xx or timeout so callers can fall back per add-on. */
 async function fetchJson<T>(url: string, controller = new AbortController(),
-  read: (response: Response) => Promise<T> = response => response.json(),
+  read: (text: string) => T = JSON.parse,
   options?: Pick<RequestInit, "redirect" | "credentials" | "referrerPolicy">): Promise<T> {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -132,7 +131,9 @@ async function fetchJson<T>(url: string, controller = new AbortController(),
     if (!res.ok) {
       throw new Error(`Add-on request failed (${res.status})`);
     }
-    return await read(res);
+    const text = await readProviderText(res, controller.signal);
+    try { return read(text); }
+    catch { throw new Error("Invalid add-on response"); }
   } finally {
     clearTimeout(timer);
   }
@@ -195,7 +196,7 @@ async function boundedJson(url: string, maxBytes: number, signal: AbortSignal): 
       cache: "no-store", mode: "cors", headers: { Accept: "application/json" },
     });
     if (!response.ok || response.redirected || !response.body?.getReader) throw new Error("Unavailable");
-    const bytes = await readCappedBytes(response, maxBytes);
+    const bytes = await readCappedBytes(response, maxBytes, request.signal);
     if (!bytes || request.signal.aborted) throw new Error("Unavailable");
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } finally {
@@ -553,7 +554,7 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"]): 
   };
   // Retire waiters even when a transport ignores abort. Their grant decides whether to fall back.
   controller.signal.addEventListener("abort", () => finish(null), { once: true });
-  void fetchJson(url, controller, response => response.text(), {
+  void fetchJson<string>(url, controller, text => text, {
     redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
   }).then(finish, () => finish(null));
   return flight;

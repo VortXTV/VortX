@@ -1942,6 +1942,22 @@ test("Live guide allows a verified manual slot without inventing an event ID", a
   }
 });
 
+test("a partial Live schedule is retried without caching or displaying its rows", async t => {
+  let reads = 0;
+  const guide = await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "Station" }] });
+    const partial = ++reads === 1;
+    return Response.json({ meta: { type: "tv", id: "one", videos: [
+      { id: "show", title: partial ? "Partial row" : "Fresh row", released: "2027-01-15T08:00:00Z" },
+    ] } }, { status: partial ? 206 : 200 });
+  });
+  assert.doesNotMatch(find(".live-track").textContent, /Partial row/);
+  guide.after(30_000);
+  await tick();
+  assert.equal(reads, 2);
+  assert.match(find(".live-track").textContent, /Fresh row/);
+});
+
 test("Live guide retries a failed visible station from completion without disturbing a duplicate provider", async t => {
   const reads = [], slow = Promise.withResolvers();
   t.after(async () => { slow.resolve(); await tick(); });
@@ -2442,4 +2458,54 @@ test("archive descriptors retain ordinal and member facts without exposing a sec
     for(const row of denied.slice(5,13)) assert.match(row.description,/conflict/i);
     for(const row of denied.slice(13)) assert.match(row.description,/invalid/i);
   }
+});
+
+test("aborting a stalled catalogue or community body releases even an uncooperative reader", async t => {
+  const { communityListings, fetchStreams, catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch;
+  const held = new Set();
+  t.after(() => {
+    globalThis.fetch = original;
+    for (const item of held) { try { item.close(); } catch {} }
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let stopped = 0;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) { held.add(controller); },
+    cancel() { stopped++; },
+  }));
+  const current = new AbortController();
+  const browse = communityListings(current.signal).catch(() => null);
+  const active = fetchStreams([...base, make("Delta")], "movie", "tt123");
+  await tick();
+  assert.equal(held.size, 5);
+  current.abort();
+  t.mock.timers.tick(12000);
+  await tick();
+  assert.equal(stopped, 5);
+  assert.equal(await browse, null);
+  assert.ok((await active).every(g => g.issue === "Request timed out"));
+  globalThis.fetch = original;
+  assert.equal((await catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true)).length, 2);
+});
+
+test("a streamed byte limit also bounds retained fragments and never falls back to a whole read", async () => {
+  const { readCappedBytes } = await import("./responseBytes.ts");
+  let i = 0;
+  const shared = new Uint8Array(1);
+  const body = new ReadableStream({
+    pull(controller) {
+      if (i === 8200) return controller.close();
+      shared[0] = i++ % 127;
+      controller.enqueue(shared);
+    },
+  }, { highWaterMark: 0 });
+  const bytes = await readCappedBytes(new Response(body), 8201);
+  assert.deepEqual(bytes, Uint8Array.from({ length: 8200 }, (_, index) => index % 127));
+  assert.equal(bytes.buffer.byteLength, 8200);
+  let whole = 0;
+  assert.equal(await readCappedBytes({
+    headers: new Headers(), body: null, arrayBuffer: async () => { whole++; return new ArrayBuffer(0); },
+  }, 1024), null);
+  assert.equal(whole, 0);
 });

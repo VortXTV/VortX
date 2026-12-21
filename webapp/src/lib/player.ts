@@ -2064,7 +2064,7 @@ async function loadSubtitleFile(
       ? { signal: abortCtrl.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store" }
       : { signal: abortCtrl.signal });
     if (!res.ok) return null;
-    const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES);
+    const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES, abortCtrl.signal);
     if (!bytes || abortCtrl.signal.aborted || !current()) return null;
     if (zipSignature(bytes)) return streamFile ? null : await archiveSubtitles(bytes, sub, index, episode, abortCtrl.signal, current);
     const text = decodeSubtitleBytes(bytes);

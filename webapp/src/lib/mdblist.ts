@@ -3,6 +3,8 @@
 // browser CORS, so the web client calls it directly with the user's key (no proxy). Fails soft (returns
 // null) so a missing / invalid key or a network hiccup never breaks the page.
 
+import { readCappedBytes, readProviderText } from "./responseBytes";
+
 export interface Ratings {
   imdb?: number; // native 0-10
   rottenTomatoes?: number; // 0-100
@@ -19,7 +21,7 @@ export async function fetchRatings(imdbID: string, type: string, key: string): P
   try {
     const resp = await fetch(url);
     if (!resp.ok) return null;
-    const root = (await resp.json()) as { ratings?: { source?: string; value?: number | null }[] };
+    const root = JSON.parse(await readProviderText(resp)) as { ratings?: { source?: string; value?: number | null }[] };
     const bySource: Record<string, number> = {};
     for (const e of root.ratings ?? []) {
       if (typeof e?.source === "string" && typeof e.value === "number") bySource[e.source] = e.value;
@@ -121,7 +123,23 @@ export interface MdblistHttpResponse {
 }
 export type MdblistFetch = (url: string, init: RequestInit) => Promise<MdblistHttpResponse>;
 
-const defaultFetch: MdblistFetch = (url, init) => fetch(url, init);
+const defaultFetch: MdblistFetch = async (url, init) => {
+  const response = await fetch(url, init);
+  return {
+    status: response.status, type: response.type, headers: response.headers,
+    async text() {
+      if (response.status === 206 || response.headers.has("content-range")) {
+        void response.body?.cancel().catch(() => undefined);
+        return "";
+      }
+      // The existing list limit counts UTF-16 code units. Even a three-byte
+      // character per unit fits this wire-independent bound, including a BOM.
+      const bytes = await readCappedBytes(response, 3 * MDBLIST_MAX_RESPONSE_CHARS + 3, init.signal ?? undefined);
+      if (!bytes) return "";
+      try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return ""; }
+    },
+  };
+};
 
 export const mdblistRowId = (id: number): string => `${MDBLIST_ROW_ID_PREFIX}${id}`;
 

@@ -8,6 +8,17 @@ globalThis.document = { documentElement: { dataset: {}, style: { setProperty() {
 const { normaliseSkipSegments, skipLabel, fetchSkipSegments, skipKey, mountedSkipTimeline } = await import("./skip.ts");
 const { getSettings, updateSettings, canonicalizeSettings } = await import("./settings.ts");
 
+function delayedJson(promise) {
+  return new Response(new ReadableStream({
+    async start(stream) {
+      const data = await promise;
+      if (!stream.desiredSize) return; // A withdrawn permission may already have cancelled this body.
+      stream.enqueue(new TextEncoder().encode(JSON.stringify(data)));
+      stream.close();
+    },
+  }));
+}
+
 const live = {
   intro: { start_ms: 448000, end_ms: 461000 },
   outro: { start_ms: 3630000, end_ms: 3699000 },
@@ -67,7 +78,7 @@ test("withdrawal aborts an in-flight lookup and a later opt-in cannot revive a s
       assert.equal(options.credentials, "omit");
       assert.equal(options.redirect, "error");
       assert.equal(options.referrerPolicy, "no-referrer");
-      return { ok: true, json: () => pending.promise };
+      return delayedJson(pending.promise);
     };
     const read = fetchSkipSegments("tt0944947", 1, 1, () => current);
     await Promise.resolve();
@@ -89,9 +100,11 @@ test("actual fetch accepts the live schema and remains fail soft", async () => {
     globalThis.fetch = async (url, options) => {
       assert.equal(url, "https://skip.vortx.tv/skip?key=imdb%3Att0944947%3A1%3A1");
       assert.ok(options.signal);
-      return { ok: true, json: async () => ({ segments: live }) };
+      return Response.json({ segments: live });
     };
     assert.equal((await fetchSkipSegments("tt0944947", 1, 1, () => true)).candidates.length, 3);
+    globalThis.fetch = async () => Response.json({ segments: live }, { headers: { "content-length": "99999999" } });
+    assert.deepEqual(await fetchSkipSegments("tt0944947", 1, 1, () => true), { candidates: [], stories: [] });
     globalThis.fetch = async () => { throw new Error("offline"); };
     assert.deepEqual(await fetchSkipSegments("tt0944947", undefined, undefined, () => true), { candidates: [], stories: [] });
     assert.deepEqual(await fetchSkipSegments("kitsu:42", undefined, undefined, () => true), { candidates: [], stories: [] });
@@ -200,7 +213,7 @@ test("other-tab withdrawal aborts an outstanding lookup, even across a quick re-
   let signal;
   globalThis.fetch = async (_, options) => {
     signal = options.signal;
-    return { ok: true, json: () => pending.promise };
+    return delayedJson(pending.promise);
   };
   const request = fetchSkipSegments("tt0944947", 1, 1, () => true);
   await Promise.resolve();

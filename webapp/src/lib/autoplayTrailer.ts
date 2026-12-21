@@ -1,4 +1,5 @@
 import { hasArchive } from "./archiveSource";
+import { readProviderText } from "./responseBytes";
 import { isSchedule } from "./series";
 import type { Settings } from "./settings";
 import { backendTrailerUrl, backendTrailerVideoUrl, userTrailerLang } from "./trailer";
@@ -59,7 +60,7 @@ export async function autoplayTrailerUrl(
         headers: { Authorization: `Bearer ${token}` }, signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
       });
       if (!response.ok || signal.aborted || !current()) return null;
-      const data = await response.json();
+      const data = JSON.parse(await readProviderText(response, signal));
       return !signal.aborted && current() ? data : null;
     };
     try {

@@ -37,6 +37,63 @@ beforeEach(() => {
   };
 });
 
+test("shared metadata counts decoded bytes, cancels an oversized stream and keeps fallback local", async () => {
+  const limit = 8 * 1024 * 1024;
+  const exact = new Uint8Array(limit).fill(32);
+  exact.set(new TextEncoder().encode(JSON.stringify({ meta: { ...meta, name: "Café" } })));
+  let cancelled = 0, pulls = 0;
+  reply = url => {
+    if (!url.includes("/one/")) return Response.json({ meta });
+    return new Response(new ReadableStream({
+      pull(stream) {
+        if (++pulls === 1) stream.enqueue(exact);
+        else if (pulls === 2) stream.enqueue(Uint8Array.of(32));
+        else stream.close();
+      },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-length": "64", "content-encoding": "gzip" } });
+  };
+  const reads = [open([a,b]), open([a])];
+  hold.resolve();
+  assert.deepEqual((await Promise.all(reads)).map(row => row?.name), ["Show", undefined]);
+  assert.equal(cancelled, 1);
+  assert.equal(pulls, 2);
+  assert.equal(calls.length, 2);
+  reply = () => new Response(exact);
+  assert.equal((await open()).name, "Café");
+});
+
+test("the last detail subscriber cancels a pending body read even if fetch ignores abort", async t => {
+  const started = deferred(), left = new AbortController(), right = new AbortController();
+  let cancelled = 0, body;
+  reply = () => new Response(new ReadableStream({
+    pull(stream) { body = stream; started.resolve(); },
+    cancel() { cancelled++; },
+  }, { highWaterMark: 0 }));
+  t.after(() => { if (!cancelled) body?.close(); });
+  const reads = [left, right].map(view => open([a,b], { signal: view.signal }));
+  hold.resolve();
+  await started.promise;
+  left.abort();
+  assert.equal(await reads[0], null);
+  assert.equal(cancelled, 0);
+  right.abort();
+  assert.equal(await reads[1], null);
+  assert.equal(cancelled, 1);
+  assert.equal(calls.length, 1);
+});
+
+test("direct metadata never falls back to an unbounded whole-body API", async () => {
+  let whole = 0;
+  reply = () => ({ ok: true, status: 200, headers: new Headers(), body: null,
+    json: async () => { whole++; return { meta }; },
+    arrayBuffer: async () => { whole++; return new ArrayBuffer(0); },
+  });
+  hold.resolve();
+  assert.equal(await fetchMeta([a], type, id), null);
+  assert.equal(whole, 0);
+});
+
 test("ten simultaneous reads share only transport, including nested JSON isolation, then retry fresh", async () => {
   const reads = Array.from({length:10}, () => open());
   hold.resolve();

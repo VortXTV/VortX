@@ -1,5 +1,6 @@
 // Title lookups can suggest a manual action. Only the mounted file supplies chapter evidence.
 import type { SkipSegment } from "./playerControls";
+import { readProviderText } from "./responseBytes";
 import { getSettings, onBrowserPermissionsChange } from "./settings";
 import { onSessionAuthority } from "./vault";
 
@@ -43,7 +44,7 @@ export async function fetchSkipSegments(
       signal: controller.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
     });
     if (!res.ok || !permitted()) return empty;
-    const data = await res.json();
+    const data = JSON.parse(await readProviderText(res, controller.signal));
     return permitted() ? normaliseSkipTimeline(data?.segments) : empty;
   } catch {
     return empty;

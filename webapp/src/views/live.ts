@@ -6,6 +6,7 @@ import { escapeHtml, httpUrl } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { acceptNewLocalViewer, activeProfileId, onProfilesChange } from "../lib/profiles";
 import { sessionOwner } from "../lib/vault";
+import { readProviderText } from "../lib/responseBytes";
 import { hashFor, parseRoute } from "../lib/router";
 import {
   LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy, onLiveMemoryPurged,
@@ -609,7 +610,7 @@ async function loadSchedule(channel: LiveGuideChannel, bound: boolean): Promise<
     if (!url) return;
     const response = await fetch(url, { signal: controller.signal, cache: "no-store", headers: { Accept: "application/json" } });
     if (!response.ok) return;
-    const data = (await response.json()) as { meta?: MetaItem };
+    const data = JSON.parse(await readProviderText(response, controller.signal)) as { meta?: MetaItem };
     const meta = data?.meta;
     if (!meta || ("id" in meta && meta.id !== channel.id) || ("type" in meta && meta.type !== channel.type)) return;
     // Manual slots require this station. Restart also needs an exact event and real boundaries.
