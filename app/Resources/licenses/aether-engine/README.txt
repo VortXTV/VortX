@@ -1,15 +1,15 @@
 AetherEngine and the libraries it ships with in VortX for Apple TV, iPhone, iPad and Mac
 
-AetherEngine 7.82.0 (Vincent Herbst), LGPL-3.0 with an App Store / DRM exception:
+AetherEngine 7.84.0 (Vincent Herbst), LGPL-3.0 with an App Store / DRM exception:
   AetherEngine-LICENSE.txt, which refers to the GNU GPL in GPL-3.0.txt.
-  Source: https://github.com/superuser404notfound/AetherEngine (tag 7.82.0)
+  Source: https://github.com/superuser404notfound/AetherEngine (tag 7.84.0)
 
-FFmpegBuild 4.1.3, the AetherLib* frameworks:
+FFmpegBuild 4.2.2, the AetherLib* frameworks:
   FFmpeg (libavcodec, libavformat, libavutil, libswresample, libswscale, libavfilter) under
   LGPL-2.1-or-later, built without GPL parts; libzvbi under LGPL-2.0-or-later (conveyed under
   LGPL-2.1) with ure.c under MIT; dav1d under BSD-2-Clause; zimg under WTFPL.
   See FFmpegBuild-README.md and the FFmpegBuild-*.txt files.
-  Source and build script: https://github.com/superuser404notfound/FFmpegBuild (tag 4.1.3)
+  Source and build script: https://github.com/superuser404notfound/FFmpegBuild (tag 4.2.2)
 
 LibDovi 2.2.0, MIT: LibDovi-LICENSE.txt. https://github.com/superuser404notfound/LibDovi (tag 2.2.0)
 SMBClient 0.3.1 (Kishikawa Katsumi), MIT: SMBClient-LICENSE.txt. https://github.com/kishikawakatsumi/SMBClient

@@ -60,7 +60,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.4.5"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -507,7 +507,7 @@ jobs:
 
   apple-shell-packaging:
     name: Apple tvOS/iOS/macOS shell packaging (secretless)
-    # AetherEngine 7.82.0 needs Xcode 27, which only the arm64 xcode-27 image carries; no Intel image
+    # AetherEngine 7.84.0 needs Xcode 27, which only the arm64 xcode-27 image carries; no Intel image
     # has it. The x86_64 tvOS simulator slices are still cross-built here and checked with lipo, nm and
     # the link probe; only the host changed.
     runs-on: xcode-27
@@ -605,23 +605,19 @@ jobs:
       # published C API patch (applied to a fresh copy; the pristine source stays clean and both
       # the patch and the patched tree are bound in the receipts), preserving the other upstream
       # bytes. All original universal/explicit-x86 shell gates remain.
-      # Every package in the resolved AetherEngine 7.82.0 graph is held to its exact commit and repository,
-      # not to its upToNextMinor range: AetherEngine 7.82.0, FFmpegBuild 4.1.3, LibDovi 2.2.0 and
-      # SMBClient 0.3.1, the same pins the release build checks (scripts/verify-protected-apple-aether.py
-      # CURRENT_PACKAGES). The resolve itself is free, so a newer patch tag upstream fails here, and the
-      # error names the package and the commit it was reviewed at. LibTrueHD is "absent or exact"
-      # (TRAIT_GATED there): AetherEngine reaches it only through its TrueHDObjectAudio trait, which is
-      # off, and Xcode 26.6 does not resolve it at all.
+      # Hold the selected AetherEngine 7.84.0 graph to reviewed repositories, versions and commits.
+      # The app pins FFmpegBuild 4.2.2, LibDovi 2.2.0 and SMBClient 0.3.1 within the upstream ranges.
+      # LibTrueHD may resolve only at its reviewed pin and must stay out of the linked product.
       - name: Resolve Aether packages into this job's owned directory
         run: |
           set -euo pipefail
           LOCK=app/VortX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           xcodebuild -resolvePackageDependencies -project app/VortX.xcodeproj -scheme VortXTVLite \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/aether-packages"
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = 422784f7f1309129537f307decddb29acb093062 ||
-            { echo "::error::AetherEngine checkout is missing or not at the reviewed 7.82.0 commit 422784f7f1309129537f307decddb29acb093062"; exit 1; }
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = ed3acf56523c8f8559994484ca5207faee103b0c ||
-            { echo "::error::FFmpegBuild checkout is missing or not at the reviewed 4.1.3 commit ed3acf56523c8f8559994484ca5207faee103b0c"; exit 1; }
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = da31ca6ab0286ae2363c6a53b728f7379e81bd76 ||
+            { echo "::error::AetherEngine checkout is missing or not at the reviewed 7.84.0 commit da31ca6ab0286ae2363c6a53b728f7379e81bd76"; exit 1; }
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = 1d079deaf86e1bc54e223951a77920bcb266db05 ||
+            { echo "::error::FFmpegBuild checkout is missing or not at the reviewed 4.2.2 commit 1d079deaf86e1bc54e223951a77920bcb266db05"; exit 1; }
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = caff700968700467c089a3f38c8b4180620518b5 ||
             { echo "::error::LibDovi checkout is missing or not at the reviewed 2.2.0 commit caff700968700467c089a3f38c8b4180620518b5"; exit 1; }
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/SMBClient" rev-parse HEAD)" = e636c2b2458930770932a36d311ec9d478575b90 ||
@@ -638,9 +634,9 @@ jobs:
               jq -e '[.pins[] | select(.identity == "libtruehd") | (.location | sub("\\.git$"; ""))] ==
                 ["https://github.com/superuser404notfound/LibTrueHD"]' "$LOCK" >/dev/null ||
                 { echo "::error::LibTrueHD is pinned to another repository than the reviewed https://github.com/superuser404notfound/LibTrueHD"; exit 1; }
-              jq -e '[.pins[] | select(.identity == "libtruehd") | .state.revision] ==
-                ["75d2090039f09a52ac7bcc81e78fb2dafb1371af"]' "$LOCK" >/dev/null ||
-                { echo "::error::LibTrueHD is pinned at another revision than the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
+              jq -e '[.pins[] | select(.identity == "libtruehd") | [.state.version, .state.revision]] ==
+                [["3.2.1", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"]]' "$LOCK" >/dev/null ||
+                { echo "::error::LibTrueHD differs from the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
               test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" rev-parse HEAD)" = 75d2090039f09a52ac7bcc81e78fb2dafb1371af ||
                 { echo "::error::LibTrueHD checkout is missing or not at the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
               echo "LibTrueHD: resolved at the reviewed 3.2.1 commit" ;;
@@ -650,14 +646,23 @@ jobs:
           # The four linked packages appear exactly once each; LibTrueHD appears not at all or exactly as reviewed.
           jq -e '([.pins[] | select(.identity == "aetherengine" or .identity == "ffmpegbuild" or
                     .identity == "libdovi" or .identity == "smbclient") |
-                  [.identity, (.location | sub("\\.git$"; "")), .state.revision]] | sort) == [
-            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "422784f7f1309129537f307decddb29acb093062"],
-            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "ed3acf56523c8f8559994484ca5207faee103b0c"],
-            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "caff700968700467c089a3f38c8b4180620518b5"],
-            ["smbclient", "https://github.com/kishikawakatsumi/SMBClient", "e636c2b2458930770932a36d311ec9d478575b90"]
+                  [.identity, (.location | sub("\\.git$"; "")), .state.version, .state.revision]] | sort) == [
+            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "7.84.0", "da31ca6ab0286ae2363c6a53b728f7379e81bd76"],
+            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "4.2.2", "1d079deaf86e1bc54e223951a77920bcb266db05"],
+            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5"],
+            ["smbclient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1", "e636c2b2458930770932a36d311ec9d478575b90"]
           ] and ([.pins[] | select(.identity == "libtruehd") | [(.location | sub("\\.git$"; "")), .state.revision]] |
                  . == [] or . == [["https://github.com/superuser404notfound/LibTrueHD", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"]])
           ' "$LOCK" >/dev/null
+
+      - name: Verify FFmpegBuild release and licence notes
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild"
+          # Upstream's release README and the bundled licence notice are distinct files.
+          test "$(git -C "$package" hash-object --no-filters -- README.md)" = 78b1353e1a173db77b1403f608334be2694df8aa
+          test "$(git -C "$package" hash-object --no-filters -- LICENSES/README.md)" = ae3b2dc6fbc258d4b34602499015146df557bbf7
+          cmp "$package/LICENSES/README.md" app/Resources/licenses/aether-engine/FFmpegBuild-README.md
 
       - name: Acquire the exact public libdovi source
         run: |
