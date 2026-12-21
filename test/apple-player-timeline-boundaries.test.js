@@ -254,7 +254,10 @@ test("player controls retain clear glass and a profile rim, white glyphs and sha
     assert(panelClose.includes(".buttonStyle(.plain)"), "selection-panel close must not inherit AppKit chrome");
     assert(panelRows.includes(".buttonStyle(.plain)"), "selection-panel rows must not inherit AppKit chrome");
     assert(source.includes("struct AirPlayRoutePickerButton: View"), "native AirPlay wrapper remains present");
-    assert(source.includes(".playerControlSurface(in: Circle())\n            .accessibilityLabel(\"AirPlay\")"),
+    assert(source.includes('.playerControlSurface(in: Circle())\n            .accessibilityLabel(video ? "AirPlay video and audio" : "AirPlay audio")')
+        && source.includes("AirPlayPickerRepresentable(video: video)")
+        && source.includes("let v = AVRoutePickerView()") && source.includes("v.prioritizesVideoDevices = video")
+        && source.includes("uiView.prioritizesVideoDevices = video"),
         "AirPlay wrapper keeps the player glass surface without replacing AVRoutePickerView");
     assert(source.includes("private struct AVPlayerPictureInPictureButton<Controller: PlayerPictureInPictureControlling>: View")
         && source.includes("extension AVPlayerEngineController: PlayerPictureInPictureControlling")

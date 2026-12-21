@@ -65,7 +65,12 @@ if r".environment(\.ambientShowing, ambient.phase == .showing)" not in root:
     failed.append("the shell must tell Home when ambient starts and ends")
 if r"@Environment(\.ambientShowing)" not in hero or "!ambientShowing && presenter.request == nil" not in hero:
     failed.append("the hero must release the hidden trailer and allow it to rebuild on dismissal")
-if "if let presentation, let url = model.url(for: presentation)" not in hero or "model.updatePresentation(presenter, generation: generation)" not in hero:
+if not all(marker in hero for marker in (
+        "if let presentation, let hero = model.settledHero(for: presentation)",
+        "await model.fetchTrailer(for: hero, generation: presentation)", ".id(presentation)",
+        "model.updatePresentation(presenter, generation: generation)",
+        "presenter?.request == nil && presenter?.requestGeneration == generation",
+        "presentationGeneration == generation ? settled : nil")):
     failed.append("the hero view and pending trailer task must follow presentation changes")
 sync = root.split("private func syncShellCover()", 1)[1]
 presented = sync.split("case .ambientResume(let route):", 1)[1].split("guard shellVisible else", 1)[0]
@@ -88,6 +93,7 @@ phone = (phone.partition(".modifier(BrowseAmbientHost")[2].partition("private va
          + phone.partition("homeForYouObservers\n            .preference(key: ")[2].partition("private var homeForYouObservers")[0])
 prefs = Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
 phone_hero = Path("app/SourcesiOS/FeaturedHeroView.swift").read_text()
+preview = Path("app/SourcesShared/TrailerAutoplayView.swift").read_text()
 for label, text, required in (
         ("Home", phone, ("(allowed: browseAmbientAllowed,", "tab == .home", "!homeBrowse",
                         "launchReady", "shellVisible", "!controllerMenuOpen", "!playbackGate.playerActive", "quickViewPresenter.presentation == nil",
@@ -102,7 +108,11 @@ for label, text, required in (
                           "homeSelected && optedIn && !voiceOver && home != nil", "clock.pausedViewer == home",
                           ".disabled(showing || holdingWake)", "clock?.setHeld(held)", "BrowseAmbientHomeKey.self", "AmbientIdle.dimLevel", "AmbientIdle.drift")),
         ("settings", prefs, ("BrowseAmbientSettings()",)),
-        ("hero", phone_hero, ("@Environment(\\.ambientShowing)", "!ambientShowing", "heroTrailerRequestIsCurrent"))):
+        ("hero", phone_hero, ("@Environment(\\.ambientShowing)", "if !ambientShowing { heroClip }",
+                              "if heroTrailerBlockReason == nil, let hero", "TrailerAutoplayView(metaID: hero.id")),
+        ("preview", preview, ("guard appeared, onScreen, isEnabled, !covered", ".onDisappear { appeared = false }",
+                              ".id(request)", ".task { await resolve() }",
+                              "guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }\n            source ="))):
     for marker in required:
         if marker not in text: failed.append(f"{label} idle guard missing {marker}")
 for forbidden in ("isIdleTimerDisabled", "addGlobalMonitor", "URLSession", "LandscapeBackdropCache",
