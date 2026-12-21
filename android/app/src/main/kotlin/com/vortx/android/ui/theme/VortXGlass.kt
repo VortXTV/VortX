@@ -103,6 +103,10 @@ object VortXGlass {
         scrimColor.copy(alpha = 0.92f), androidx.compose.ui.geometry.Offset(0f, 1f), 3f,
     )
 
+    // A dark glyph already contrasts with its selected fill. Keep the lift on the control.
+    fun shadowForInk(ink: Color) =
+        if (ink == Color.Black) androidx.compose.ui.graphics.Shadow.None else inkShadow
+
     const val barFillAlpha = 0.10f
     const val navigationFillAlpha = 0.24f
     const val sourceFillAlpha = 0.24f

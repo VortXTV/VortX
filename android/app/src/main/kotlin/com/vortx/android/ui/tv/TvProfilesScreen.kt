@@ -351,7 +351,7 @@ private fun TvProfileEditor(
             if (canDelete) item {
                 TvProfileButton("Delete profile", modifier = Modifier.focusRequester(deleteFocus).testTag("tv-profile-delete"), dialog = true, onClick = { confirming = true })
             } else if (!adding) item { Text("The main or last profile cannot be deleted.", style = VortXTheme.type.label) }
-            item { TvProfileButton("Cancel", onClick = onBack) }
+            item { TvProfileButton("Cancel", modifier = Modifier.testTag("tv-profile-cancel"), onClick = onBack) }
         }
         if (confirming) {
             Box(Modifier.fillMaxSize().background(VortXTheme.colors.canvas), contentAlignment = Alignment.Center) {
@@ -399,8 +399,8 @@ internal fun TvProfileButton(
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(if (dialog) 3.dp else 2.dp, action?.ink ?: colors.accentBright), shape = VortXShapes.control))) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
-            Text(label, style = VortXTheme.type.body.copy(color = ink), maxLines = if (dialog) 2 else 1, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = action?.ink ?: colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            Text(label, style = VortXTheme.type.body.copy(color = ink, shadow = VortXGlass.shadowForInk(ink)), maxLines = if (dialog) 2 else 1, overflow = TextOverflow.Ellipsis)
+            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = action?.ink ?: colors.textSecondary, shadow = VortXGlass.shadowForInk(ink)), maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
     }
 }

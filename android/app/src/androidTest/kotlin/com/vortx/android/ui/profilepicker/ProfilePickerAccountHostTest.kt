@@ -124,6 +124,8 @@ class ProfilePickerAccountHostTest {
                 f.model.viewModelScope.launch {
                     f.model.completeRegistration(VortXSyncManager.RegisterResult(VortXSyncManager.AuthResult.Ok,
                         "fixture recovery code"), original, adopted)
+                    // adopt() restores a session. Supply the pending choice that an interactive sign-up creates.
+                    f.model.requireAccountReconcile()
                 }
             }
             compose.waitUntil { f.model.recoveryCode.value != null && f.model.showReconcile.value }
@@ -154,6 +156,7 @@ class ProfilePickerAccountHostTest {
                 f.model.viewModelScope.launch {
                     f.model.completeRegistration(VortXSyncManager.RegisterResult(VortXSyncManager.AuthResult.Ok,
                         "fixture recovery code"), original, adopted)
+                    f.model.requireAccountReconcile()
                 }
             }
             compose.waitUntil { f.model.recoveryCode.value != null && f.model.showReconcile.value }

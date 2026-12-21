@@ -1,5 +1,6 @@
 package com.vortx.android.ui.tv
 
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -21,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,9 +35,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,12 +51,13 @@ import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.profilepicker.ProfilePickerAvatar
 import com.vortx.android.ui.profilepicker.ProfilePickerCinematicBackdrop
+import com.vortx.android.ui.profilepicker.ProfilePickerColumn
 import com.vortx.android.ui.profilepicker.ProfilePickerLayoutPolicy
 import com.vortx.android.ui.profilepicker.ProfilePickerAccountControl
 import com.vortx.android.ui.profilepicker.rememberProfilePickerLifecycleActive
 import com.vortx.android.ui.profilepicker.rememberProfilePickerMovie
-import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXGlass
@@ -175,6 +180,7 @@ internal fun TvProfilePicker(
         }
     }
     fun choose(profile: UserProfile) {
+        pickerError = null
         restore = profile.id
         val captured = gateway.capture(profile, selection = true)
         if (captured == null) {
@@ -215,6 +221,7 @@ internal fun TvProfilePicker(
         restore = "edit"
     }
     fun requestManagement(action: TvPickerTile.Action) {
+        pickerError = null
         if (action.key == "add") {
             restore = "add"
             managementRequest = TvManagementRequest.Add
@@ -242,17 +249,7 @@ internal fun TvProfilePicker(
     }
     BackHandler {
         if (privatePicker) return@BackHandler
-        roster.find { it.id == activeId }?.let { profile ->
-            val captured = gateway.capture(profile, selection = true)
-            if (captured == null) {
-                pickerError = "The profile changed. Open it again before switching."
-            } else if (profile.hasPin) {
-                restore = profile.id
-                pinTarget = TvPendingPinAction.Select(profile, captured)
-            } else {
-                commit(profile, captured)
-            }
-        }
+        roster.find { it.id == activeId }?.let(::choose)
     }
     managementRequest?.let { request ->
         TvProfileManagement(
@@ -310,19 +307,21 @@ internal fun TvProfilePicker(
             ProfilePickerLayoutPolicy(widthDp = maxWidth.value, largeText = largeText, isTv = true)
         }
         ProfilePickerCinematicBackdrop(movie = movie, reducedMotion = reducedMotion, modifier = Modifier.fillMaxSize())
-        Column(
+        ProfilePickerColumn(
+            error = pickerError,
             modifier = Modifier.fillMaxSize().padding(horizontal = TvDimens.edge).verticalScroll(rosterScroll),
             verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap, Alignment.CenterVertically),
-            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = movie?.name ?: "Who's watching?",
-                style = VortXTheme.type.hero.copy(color = Color.White),
-                textAlign = TextAlign.Center,
-            )
+            movie?.let {
+                Text(
+                    text = it.name,
+                    style = VortXTheme.type.sectionTitle.copy(color = Color.White),
+                    textAlign = TextAlign.Center,
+                )
+            }
             Text(
                 text = "Who's watching?",
-                style = VortXTheme.type.sectionTitle.copy(color = Color.White),
+                style = VortXTheme.type.hero.copy(color = Color.White),
                 textAlign = TextAlign.Center,
             )
             val tiles = buildList<TvPickerTile> {
@@ -362,9 +361,13 @@ internal fun TvProfilePicker(
                     }
                 }
             }
-            pickerError?.let { Text(it, style = VortXTheme.type.label.copy(color = Color.White), textAlign = TextAlign.Center) }
             accountControl?.let { control ->
-                TvProfileButton(control.label, modifier = Modifier.width(300.dp).testTag("profile-picker-account"), onClick = { if (pinTarget == null && managementRequest == null) control.onClick() })
+                TvProfileButton(control.label, modifier = Modifier.width(300.dp).testTag("profile-picker-account"), onClick = {
+                    if (pinTarget == null && managementRequest == null) {
+                        pickerError = null
+                        control.onClick()
+                    }
+                })
             }
         }
     }
@@ -414,7 +417,6 @@ private fun TvWhosWatchingTile(
     focusRequester: FocusRequester?,
 ) {
     val colors = VortXTheme.colors
-    val accent = VortXAccents.byId(profile.accentID).base
     Surface(
         onClick = onClick,
         modifier = Modifier
@@ -442,54 +444,7 @@ private fun TvWhosWatchingTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Box(
-                    modifier = Modifier
-                        .size(avatarSideDp.dp)
-                        .clip(VortXShapes.card)
-                        .background(
-                            androidx.compose.ui.graphics.Brush.linearGradient(
-                                listOf(accent, accent.copy(alpha = if (isActive) 0.72f else 0.48f)),
-                            ),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(profile.avatar, style = VortXTheme.type.hero)
-                }
-                if (profile.hasPin) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.control),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            VortXIcons.lock,
-                            contentDescription = "Locked",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                } else if (isActive) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.control),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            VortXIcons.checkmarkCircle,
-                            contentDescription = "Active profile",
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
+            ProfilePickerAvatar(profile, isActive, avatarSideDp.dp, VortXShapes.card, isTv = true)
             Text(
                 text = profile.name.ifBlank { "Profile" },
                 style = VortXTheme.type.cardTitle.copy(
@@ -503,10 +458,10 @@ private fun TvWhosWatchingTile(
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(colors.control)
+                        .background(colors.canvas)
                         .padding(horizontal = VortXTheme.spacing.sm, vertical = 2.dp),
                 ) {
-                    Text("Kids", style = VortXTheme.type.eyebrow.copy(color = colors.accent))
+                    Text("Kids", style = VortXTheme.type.eyebrow.copy(color = Color.White))
                 }
             }
         }
@@ -588,51 +543,61 @@ internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, o
     var wrong by remember(profile) { mutableStateOf(false) }
     val firstKeyFocus = remember { FocusRequester() }
     BackHandler { onCancel() }
-    Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) { Box(
-        modifier = Modifier.fillMaxSize().background(colors.canvas),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 460.dp)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(VortXTheme.spacing.lg),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+    Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // The TV keypad has no text input. Letting an IME attach can consume the first remote Back.
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(window) {
+            val flag = WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            val added = window != null && (window.attributes.flags and flag) == 0
+            if (added) window?.addFlags(flag)
+            onDispose { if (added) window?.clearFlags(flag) }
+        }
+        Box(
+            modifier = Modifier.fillMaxSize().background(colors.canvas),
+            contentAlignment = Alignment.Center,
         ) {
-            Text(if (privatePrompt) androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tv_pin_prompt_title)
-                else "Enter PIN for ${profile.name}", style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(
-                text = if (input.isEmpty()) "----" else "•".repeat(input.length).padEnd(4, '-'),
-                style = VortXTheme.type.hero.copy(color = colors.textPrimary),
-            )
-            if (wrong) Text("Wrong PIN", style = VortXTheme.type.label.copy(color = colors.danger))
-            val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"))
-            rows.forEach { row ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                    row.forEach { digit ->
-                        TvPinKey(label = digit, modifier = Modifier.weight(1f)
-                            .then(if (digit == "1") Modifier.focusRequester(firstKeyFocus) else Modifier), onClick = {
-                            if (input.length < 4) { input += digit; wrong = false }
-                        })
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 460.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(VortXTheme.spacing.lg),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+            ) {
+                Text(if (privatePrompt) androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tv_pin_prompt_title)
+                    else "Enter PIN for ${profile.name}", style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    text = if (input.isEmpty()) "----" else "•".repeat(input.length).padEnd(4, '-'),
+                    style = VortXTheme.type.hero.copy(color = colors.textPrimary),
+                )
+                if (wrong) Text("Wrong PIN", style = VortXTheme.type.label.copy(color = colors.danger))
+                val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"))
+                rows.forEach { row ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        row.forEach { digit ->
+                            TvPinKey(label = digit, modifier = Modifier.weight(1f)
+                                .then(if (digit == "1") Modifier.focusRequester(firstKeyFocus) else Modifier), onClick = {
+                                if (input.length < 4) { input += digit; wrong = false }
+                            })
+                        }
                     }
                 }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    TvPinKey(modifier = Modifier.weight(1f), label = "Del", onClick = { input = input.dropLast(1); wrong = false })
+                    TvPinKey(modifier = Modifier.weight(1f), label = "0", onClick = { if (input.length < 4) { input += "0"; wrong = false } })
+                    TvPinKey(modifier = Modifier.weight(1f), label = "Cancel", onClick = onCancel)
+                }
+                TvPinKey(
+                    label = "Unlock",
+                    wide = true,
+                    enabled = input.length == 4,
+                    onClick = { if (profile.pinMatches(input)) onUnlock() else wrong = true },
+                )
             }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                TvPinKey(modifier = Modifier.weight(1f), label = "Del", onClick = { input = input.dropLast(1); wrong = false })
-                TvPinKey(modifier = Modifier.weight(1f), label = "0", onClick = { if (input.length < 4) { input += "0"; wrong = false } })
-                TvPinKey(modifier = Modifier.weight(1f), label = "Cancel", onClick = onCancel)
-            }
-            TvPinKey(
-                label = "Unlock",
-                wide = true,
-                enabled = input.length == 4,
-                onClick = { if (profile.pinMatches(input)) onUnlock() else wrong = true },
-            )
+            LaunchedEffect(profile.id) { withFrameNanos { }; firstKeyFocus.requestFocus() }
         }
-    } }
-    LaunchedEffect(Unit) { withFrameNanos { }; runCatching { firstKeyFocus.requestFocus() } }
+    }
 }
 
 /// The D-pad skips Unlock until four digits have been entered.
@@ -666,7 +631,7 @@ private fun TvPinKey(label: String, onClick: () -> Unit, enabled: Boolean = true
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, style = VortXTheme.type.body.copy(color = action.ink), textAlign = TextAlign.Center)
+            Text(label, style = VortXTheme.type.body.copy(color = action.ink, shadow = VortXGlass.shadowForInk(action.ink)), textAlign = TextAlign.Center)
         }
     }
 }
