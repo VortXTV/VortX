@@ -186,6 +186,34 @@ for name in names:
         self.assertIn('fetch_commit libplacebo https://code.videolan.org/videolan/libplacebo.git "$v_libplacebo_sha"', download)
         self.assertIn('[ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ]', download)
 
+    def test_android_build_outputs_stay_outside_captured_source_roots(self):
+        hosted = ROOT / "scripts/native-media-hosted"
+        ffmpeg = (hosted / "android/buildscripts/scripts/ffmpeg.sh").read_text()
+        libass = (hosted / "android-assembly.patch").read_text().split(
+            '+++ b/buildscripts/scripts/libass.sh\n', 1)[1]
+        for name, script in (("ffmpeg", ffmpeg), ("libass", libass)):
+            with self.subTest(name=name):
+                self.assertIn(f'build_dir="$source_dir/../.vortx-outputs/{name}/_build$ndk_suffix"', script)
+                self.assertIn('cd "$build_dir"', script)
+                self.assertIn('"$source_dir/configure"', script)
+        producer = (hosted / "build.sh").read_text()
+        capture = producer.split('tar -czf "$out/android-build-configs.tar.gz"', 1)[1]
+        self.assertIn('-C buildscripts/deps/.vortx-outputs/ffmpeg', capture)
+        for suffix in ("", "-arm64", "-x64"):
+            self.assertIn(f"_build{suffix}/ffbuild/config.mak _build{suffix}/config.h", capture)
+
+    def test_capture_still_rejects_untracked_build_files_in_source(self):
+        def query(root, *args):
+            if args[:2] == ("ls-files", "--others"):
+                return b"_build/config.h\x00"
+            return b""
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(MODULE, "source_git", query):
+            root = Path(temp).resolve() / "ffmpeg"
+            root.mkdir()
+            with self.assertRaisesRegex(ValueError, r"unapproved untracked.*ffmpeg.*_build/config\.h"):
+                MODULE.source_paths(root, {})
+
     def test_both_candidate_recipes_apply_the_same_player_patches(self):
         apple = (ROOT / "scripts/build-mpvkit-dvfel.sh").read_text()
         android = (ROOT / "scripts/native-media-hosted/build.sh").read_text()

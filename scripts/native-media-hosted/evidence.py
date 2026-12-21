@@ -4657,7 +4657,7 @@ def source_paths(root, allowed_untracked):
         for name in filter(None, source_git(tree, 'ls-files', '--others', '--exclude-standard', '-z').decode().split('\0')):
             relative = source_name(prefix + source_name(name))
             if relative not in allowed_untracked:
-                raise ValueError('unapproved untracked native source path')
+                raise ValueError(f'unapproved untracked native source path: {root.name!r}/{relative!r}')
             paths.append(relative)
     visit(root)
     if set(paths) - tracked != set(allowed_untracked):

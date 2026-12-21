@@ -289,6 +289,8 @@ PYTHON_TOOLCHAIN
     cp deps/ffmpeg/libavformat/tls_mbedtls_vortx_distrust.h "$out/tls_mbedtls_vortx_distrust.h"
     # Includes non-Git Lua/libunibreak and submodule contents; captured before generated build files.
     tar -czf "$out/android-corresponding-sources.tar.gz" --exclude=.git -C "$upstream/buildscripts" deps
+    # Autoconf and FFmpeg outputs live outside their Git roots. The final
+    # capture can still reject every unapproved source, including new files.
     export cores=2 CMAKE_BUILD_PARALLEL_LEVEL=2
     for arch in armv7l arm64 x86_64; do bash -e build.sh --arch "$arch" mpv; done
     cd "$upstream"
@@ -297,7 +299,7 @@ PYTHON_TOOLCHAIN
     cp libmpv/build/outputs/aar/libmpv-release.aar "$out/libmpv-release-candidate.aar"
     python3 "$root/scripts/native-media-hosted/evidence.py" android "$out" "$upstream" "$ANDROID_HOME"
     # Source manifests are not a substitute for corresponding-source packaging at public distribution.
-    tar -czf "$out/android-build-configs.tar.gz" -C buildscripts/deps/ffmpeg \
+    tar -czf "$out/android-build-configs.tar.gz" -C buildscripts/deps/.vortx-outputs/ffmpeg \
         _build/ffbuild/config.mak _build/config.h \
         _build-arm64/ffbuild/config.mak _build-arm64/config.h \
         _build-x64/ffbuild/config.mak _build-x64/config.h

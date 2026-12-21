@@ -76,3 +76,38 @@ diff --git a/buildscripts/scripts/mpv.sh b/buildscripts/scripts/mpv.sh
 +	-Dmanpage-build=disabled -Dlibcurl=disabled
 
  ninja -C $build -j$cores
+diff --git a/buildscripts/scripts/libass.sh b/buildscripts/scripts/libass.sh
+--- a/buildscripts/scripts/libass.sh
++++ b/buildscripts/scripts/libass.sh
+@@ -4,3 +4,6 @@
+ . ../../include/path.sh
+
++source_dir="$PWD"
++build_dir="$source_dir/../.vortx-outputs/libass/_build$ndk_suffix"
++
+ if [ "$1" == "build" ]; then
+@@ -8,4 +11,4 @@
+ elif [ "$1" == "clean" ]; then
+-	rm -rf _build$ndk_suffix
+-	exit 0
++	rm -rf -- "$build_dir"
++	exit 0
+ else
+@@ -15,11 +18,11 @@
+ [ -f configure ] || ./autogen.sh
+
+-mkdir -p _build$ndk_suffix
+-cd _build$ndk_suffix
++mkdir -p "$build_dir"
++cd "$build_dir"
+
+-../configure \
+-	--host=$ndk_triple --with-pic \
+-	--enable-static --disable-shared \
+-	--enable-libunibreak --enable-fontconfig
++"$source_dir/configure" \
++	--host=$ndk_triple --with-pic \
++	--enable-static --disable-shared \
++	--enable-libunibreak --enable-fontconfig
+
+ make -j$cores

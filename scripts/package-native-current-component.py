@@ -25,7 +25,7 @@ import zipfile
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
 PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate"
-PROFILE_MANIFEST_SHA256 = "2fdd7c0c4b185a25b0828837e6636b70318a60abe054965690120875ff5d14d4"
+PROFILE_MANIFEST_SHA256 = "9551587cd72a3eb6f1ab1ed23cb44b3149633aaeb73abcaa3a187ad44c4d8670"
 NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
