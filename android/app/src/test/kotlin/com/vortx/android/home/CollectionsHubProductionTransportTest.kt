@@ -121,8 +121,8 @@ class CollectionsHubProductionTransportTest {
         }.exceptionOrNull()
 
         assertTrue(malformed is CollectionsHubTransportFailure.MalformedJson)
-        assertTrue(io is IOException)
-        assertEquals(transportFailure.message, io?.message)
+        val failure = io as? IOException ?: throw AssertionError("Expected an IOException", io)
+        assertEquals(transportFailure.message, failure.message)
     }
 
     @Test

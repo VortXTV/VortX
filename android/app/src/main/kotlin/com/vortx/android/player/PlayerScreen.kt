@@ -2972,7 +2972,8 @@ fun PlayerScreen(
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
             val positionMs = engine.state.value.positionMs
             val active = activeSkipSegment(latestSkipSegments, positionMs)
-            val previousDelay = active?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)
+            fun currentDelay(): Double = active?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0
+            val previousDelay = currentDelay()
             when {
                 prefs === skipStore.skipKindPrefs -> {
                     val updated = skipStore.autoSkipKinds
@@ -2984,7 +2985,7 @@ fun PlayerScreen(
                 }
                 else -> return@OnSharedPreferenceChangeListener
             }
-            if (active?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) != previousDelay) {
+            if (currentDelay() != previousDelay) {
                 invalidateAutoSkipPending(positionMs)
             }
         }

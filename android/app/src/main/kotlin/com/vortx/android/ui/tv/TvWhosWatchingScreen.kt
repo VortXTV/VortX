@@ -548,9 +548,9 @@ internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, o
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
         DisposableEffect(window) {
             val flag = WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-            val added = window != null && (window.attributes.flags and flag) == 0
-            if (added) window?.addFlags(flag)
-            onDispose { if (added) window?.clearFlags(flag) }
+            val modifiedWindow = window?.takeIf { (it.attributes.flags and flag) == 0 }
+            modifiedWindow?.addFlags(flag)
+            onDispose { modifiedWindow?.clearFlags(flag) }
         }
         Box(
             modifier = Modifier.fillMaxSize().background(colors.canvas),
