@@ -33,20 +33,40 @@ enum DebridService: String, CaseIterable { case torBox }
 
 struct DebridEpisode { let season: Int; let episode: Int; var sourceFilename: String? = nil }
 
-enum LastStreamStore {
+@MainActor enum LastStreamStore {
     struct Entry {
         let videoId: String
-        let url: String
+        var url: String
         let type: String
-        let debridService: String?
+        var debridService: String?
         var debridOrigin: String? = nil
-        let infoHash: String?
-        let linkSavedAt: Date?
-        let debridTorrentId: Int?
-        let debridFileId: Int?
+        var infoHash: String?
+        var linkSavedAt: Date?
+        var debridTorrentId: Int?
+        var debridFileId: Int?
         let fileIdx: Int?
         let season: Int?
         let episode: Int?
+        var headers: [String: String]? = nil
+        var approvedPublicFile: Bool? = nil
+    }
+
+    // CoreModels compiles its real recordPresented extension in these non-playback harnesses.
+    // Keep this fixture's viewer and route dependencies local to that extension.
+    struct CredentialScopeRegistry: Sendable {
+        struct Capture: Sendable {}
+        static let shared = Self()
+        func capture() -> Capture { preconditionFailure("Unexpected playback owner read") }
+        func isCurrent(_ capture: Capture) -> Bool { false }
+    }
+
+    enum WatchPartyCatalog {
+        static func directMedia(_ stream: CoreStream, episode: Bool) -> URL? { nil }
+    }
+
+    static func record(libraryId: String, entry: Entry, profileID: UUID?,
+                       isCurrent: @escaping @MainActor () -> Bool) {
+        preconditionFailure("Unexpected playback write")
     }
 }
 
@@ -65,6 +85,7 @@ enum AddonTombstones { static func normalize(_ value: String) -> String { value 
 
 final class DebridKeys {
     static let shared = DebridKeys()
+    var revision: UInt64 { 0 }
     func isConfigured(_ service: DebridService) -> Bool { false }
 }
 

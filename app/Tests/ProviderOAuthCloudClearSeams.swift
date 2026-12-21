@@ -147,6 +147,7 @@ enum ProviderOAuthCloudClearFixture {
             events: [String: VortxNativeProviderCredentials.Register], sourceAuthority: (any VortxMutationAuthority)?) async -> Bool
     }
     actor TraktAuth: ClearDriver {
+        static let sessionDidSettle = Notification.Name("fixture.trakt.sessionDidSettle")
         var nativeCredentialGeneration = UUID()
         var session = UUID()
         let credentials = Credentials(), loginAttempts = LoginAttempts()
