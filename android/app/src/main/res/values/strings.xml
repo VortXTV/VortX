@@ -541,6 +541,9 @@
     <string name="xperience_settings_detail">Import, review, and browse saved collections</string>
     <string name="xperience_back">Back</string>
     <string name="xperience_import_file">Choose JSON file</string>
+    <string name="xperience_missing_picker">No file picker is available. Choose Paste JSON or install a compatible file manager.</string>
+    <string name="xperience_paste_replacement">No file picker is available. Choose Paste replacement JSON in this preview.</string>
+    <string name="xperience_reopen_replacement">No file picker is available. On the saved import, choose Review or refresh, then Paste replacement JSON.</string>
     <string name="xperience_paste">Paste JSON</string>
     <string name="xperience_json">Collection JSON</string>
     <string name="xperience_paste_privacy">This private text is cleared when submitted or dismissed. Imported addresses do not install add-ons.</string>

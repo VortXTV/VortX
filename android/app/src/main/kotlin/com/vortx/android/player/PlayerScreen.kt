@@ -116,6 +116,7 @@ import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.ui.requireDocumentPicker
 import com.vortx.android.ui.components.ReadRevision
 import com.vortx.android.ui.components.ReadWindowHistory
 import com.vortx.android.ui.theme.VortXGlass
@@ -2402,7 +2403,8 @@ fun PlayerScreen(
         if (!admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }) return
         try {
             ownSubtitleFilePicker.launch(arrayOf("*/*"))
-        } catch (_: ActivityNotFoundException) {
+        } catch (failure: RuntimeException) {
+            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
             subtitleImports.takePicker()
             ownSubtitlePickerAvailable = false
         }
@@ -5114,12 +5116,13 @@ private object OpenableSubtitleDocument : ActivityResultContracts.OpenDocument()
     override fun createIntent(context: Context, input: Array<String>): Intent =
         super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
             .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+            .requireDocumentPicker(context)
 }
 
 /** True when a document picker on this device can answer the own-file picker (often not on Android TV). */
 private fun canPickSubtitleDocument(context: Context): Boolean = runCatching {
-    OpenableSubtitleDocument.createIntent(context, arrayOf("*/*")).resolveActivity(context.packageManager) != null
-}.getOrDefault(false)
+    OpenableSubtitleDocument.createIntent(context, arrayOf("*/*"))
+}.isSuccess
 
 /**
  * Reads a picked document once (design S6): its declared size first, then at most one byte past the bound. Any

@@ -382,7 +382,9 @@ class ViewerSubtitleFileTest {
         // Opening the picker is not the viewer leaving the player: it never sends the player to picture-in-picture.
         assertTrue(screen.contains("addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)"))
         // The row is offered only when the very intent the picker launches resolves on this device.
-        assertTrue(screen.contains("OpenableSubtitleDocument.createIntent(context, arrayOf(\"*/*\")).resolveActivity("))
+        val opener = screen.substringAfter("private object OpenableSubtitleDocument").substringBefore("private fun canPickSubtitleDocument")
+        assertTrue(opener.contains(".requireDocumentPicker(context)"))
+        assertTrue(screen.contains("OpenableSubtitleDocument.createIntent(context, arrayOf(\"*/*\"))"))
         assertTrue(screen.contains("rememberLauncherForActivityResult(OpenableSubtitleDocument)"))
         assertTrue(screen.contains("onAddSubtitleFile = if (ownSubtitlePickerAvailable)"))
         assertTrue(screen.contains("ViewerSubtitleFile.readCapped("))

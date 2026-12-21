@@ -8,7 +8,7 @@ This guide covers the Beta 4 preview. The history file contains the titles, date
 | --- | --- |
 | iPhone, iPad or Mac | Open Settings → Backup & Restore → Watch History. |
 | Android phone or tablet | Open Settings → Library → Watch history. |
-| Android TV | Search Settings for Watch history. You need a file picker on the TV. |
+| Android TV | Search Settings for Watch history. If the TV has no compatible file picker, use a phone or tablet with the same profile and enable profile sync to transfer changes. |
 | Apple TV | Use your iPhone, iPad or Mac with the same profile. Enable profile sync if you want changes to reach the TV. |
 | Web | Open Settings → Watch history. Imports stay in that browser profile. |
 

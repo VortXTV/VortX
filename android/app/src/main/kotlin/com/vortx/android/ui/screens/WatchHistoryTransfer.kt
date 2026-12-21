@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -30,6 +29,8 @@ import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.engine.NativeHistoryTransfer
 import com.vortx.android.engine.WatchHistoryFile
 import com.vortx.android.engine.WatchHistoryFile.Format
+import com.vortx.android.ui.CheckedCreateDocument
+import com.vortx.android.ui.CheckedOpenDocument
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -160,7 +161,9 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
     picker?.let { request ->
         key(request) {
             HistoryFilePicker(request, onUnavailable = {
-                settle("No document picker is available. Install a compatible file manager or use another device.")
+                if (picker === request) {
+                    settle("No file picker is available. Install a compatible file manager or use another device.")
+                }
             }) { uri ->
                 if (picker !== request) return@HistoryFilePicker
                 picker = null
@@ -221,11 +224,11 @@ internal fun watchHistoryImportTypes() = arrayOf(
 private fun HistoryFilePicker(request: HistoryPicker, onUnavailable: () -> Unit, onResult: (Uri?) -> Unit) {
     val format = request.format
     val launch = if (format != null) {
-        val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(format.mime), onResult)
+        val saver = rememberLauncherForActivityResult(CheckedCreateDocument(format.mime), onResult)
         val action: () -> Unit = { saver.launch("VortX-history." + format.extension) }
         action
     } else {
-        val opener = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), onResult)
+        val opener = rememberLauncherForActivityResult(CheckedOpenDocument(), onResult)
         val action: () -> Unit = {
             opener.launch(watchHistoryImportTypes())
         }
