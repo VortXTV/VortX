@@ -428,7 +428,9 @@ actor SkipTimestampStore {
         static func miss() -> Entry { Entry(fetchedAt: Date(), spans: [], introEstimateMs: nil) }
     }
 
-    private var entries: [String: Entry]?
+    // Keep the original JSON object for small caches. Larger ones use the same format per page.
+    private static let single = -1
+    private var pages: [Int: [String: Entry]] = [:]
     // Only explicit edits need a revision. A late lookup must not undo an accepted submission.
     private var edits: [String: UUID] = [:]
 
@@ -446,8 +448,8 @@ actor SkipTimestampStore {
     }
 
     func entry(for key: String) -> Entry? {
-        loadIfNeeded()
-        guard let entry = entries?[key] else { return nil }
+        let id = page(for: key)
+        guard let entry = pages[id]?[key] else { return nil }
         guard Self.fresh(entry, at: Date()) else { return nil }
         return entry
     }
@@ -464,11 +466,7 @@ actor SkipTimestampStore {
     }
 
     func store(_ entry: Entry, for key: String) {
-        loadIfNeeded()
-        entries?[key] = entry
-        if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        put(entry, for: key)
     }
 
     func introEstimate(for key: String?) -> Int? {
@@ -477,12 +475,8 @@ actor SkipTimestampStore {
     }
 
     func invalidate(for key: String) {
-        loadIfNeeded()
         edits[key] = UUID()
-        entries?[key] = nil
-        if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        put(nil, for: key)
     }
 
     /// Isolate damaged cache rows. A direct cache hit must still carry the evidence we accepted on the wire.
@@ -526,19 +520,68 @@ actor SkipTimestampStore {
         }
     }
 
-    private func loadIfNeeded() {
-        guard entries == nil else { return }
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([String: DiskRow].self, from: data) else {
-            entries = [:]
-            return
-        }
-        // Prune rows already past their TTL on this first load, so the map, and every whole-map
-        // re-encode in store(), stops carrying expired entries forever.
+    private var partsURL: URL { fileURL.appendingPathExtension("parts") }
+
+    // The bucket must be stable across launches. Swift's hashValue is process-specific.
+    private func part(for key: String) -> Int {
+        let hash = key.utf8.reduce(UInt32(0)) { ($0 &* 31) &+ UInt32($1) }
+        return Int((hash ^ (hash >> 16)) & 63)
+    }
+
+    private func read(_ url: URL) -> [String: Entry] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: DiskRow].self, from: data) else { return [:] }
         let now = Date()
-        entries = decoded.compactMapValues(\.entry).filter {
-            Self.fresh($0.value, at: now)
+        return decoded.compactMapValues(\.entry).filter { Self.fresh($0.value, at: now) }
+    }
+
+    private func page(for key: String) -> Int {
+        if pages.isEmpty, (try? partsURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
+            pages[Self.single] = read(fileURL)
+            _ = splitIfNeeded()
         }
+        if pages[Self.single] != nil { return Self.single }
+        let id = part(for: key)
+        if pages[id] == nil { pages[id] = read(partsURL.appendingPathComponent("\(id).json")) }
+        return id
+    }
+
+    private func put(_ entry: Entry?, for key: String) {
+        let id = page(for: key)
+        pages[id]?[key] = entry
+        let now = Date()
+        let live = pages[id, default: [:]].filter { Self.fresh($0.value, at: now) }
+        pages[id] = live
+        if id == Self.single && splitIfNeeded() { return }
+        let target = id == Self.single ? fileURL : partsURL.appendingPathComponent("\(id).json")
+        // The system may purge this cache directory while the actor is still alive.
+        try? Foundation.FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                           withIntermediateDirectories: true)
+        try? JSONEncoder().encode(live).write(to: target, options: .atomic)
+    }
+
+    // Publish a complete directory in one same-volume rename. Before that rename the old file
+    // wins. Afterwards only the directory is authoritative, even if removal of the old file failed.
+    private func splitIfNeeded() -> Bool {
+        guard let rows = pages[Self.single], rows.count > 512 else { return false }
+        var split: [Int: [String: Entry]] = [:]
+        for (key, entry) in rows { split[part(for: key), default: [:]][key] = entry }
+        let manager = Foundation.FileManager.default
+        let staged = fileURL.appendingPathExtension("pending")
+        do {
+            if manager.fileExists(atPath: staged.path) { try manager.removeItem(at: staged) }
+            try manager.createDirectory(at: staged, withIntermediateDirectories: false)
+            for (id, page) in split {
+                try JSONEncoder().encode(page).write(to: staged.appendingPathComponent("\(id).json"), options: .atomic)
+            }
+            try manager.moveItem(at: staged, to: partsURL)
+        } catch {
+            try? manager.removeItem(at: staged)
+            return false
+        }
+        pages = split
+        try? manager.removeItem(at: fileURL)
+        return true
     }
 }
 
