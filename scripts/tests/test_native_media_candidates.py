@@ -1,4 +1,5 @@
 """Secretless producer contracts. Synthetic ELF text is not actual native acceptance."""
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -6,7 +7,9 @@ import io
 import json
 import os
 import plistlib
+import shlex
 import stat
+import struct
 import subprocess
 import sys
 from contextlib import redirect_stdout
@@ -34,15 +37,15 @@ class NativeMediaProducer(unittest.TestCase):
         self.assertEqual(apple.count(signature), 1)
         function = signature + apple.split(signature, 1)[1].split('\n)\n', 1)[0] + '\n)\n'
         self.assertNotIn('(deny network', function)
-        self.assertEqual(function.count('(subpath (param '), 4)
+        self.assertEqual(function.count('(subpath (param '), 5)
         call = 'run_with_subtitle_sources_readonly "$(cd "$WORK" && pwd -P)" /usr/bin/env swift run --jobs 1'
         self.assertEqual(apple.count(call), 1)
         self.assertLess(apple.index('\nprepare_subtitle_sources\n'), apple.index(call))
         self.assertIn('"$SUBTITLE_SOURCE_HELPER" verify "$WORK"', apple)
         if sys.platform != 'darwin' or not Path('/usr/bin/sandbox-exec').is_file():
             self.skipTest('actual source-write sandbox regression requires macOS')
-        names = ('libunibreak-8.0-9c4fad6e', 'libfribidi-1.0.17-6949dcde',
-                 'libharfbuzz-15.0.0-968536e9', 'libbluray-1.5.0-f676408e')
+        names = ('libunibreak-8.0.1-ac0dcc96', 'libfribidi-1.0.18-1de5e807',
+                 'libharfbuzz-15.2.0-e2ec4909', 'libbluray-1.5.0-f676408e', 'libfreetype-2.15.0-37515cf5')
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary).resolve() / 'work with spaces'
             work.mkdir()
@@ -61,7 +64,7 @@ class NativeMediaProducer(unittest.TestCase):
             script.write_text('''import os, shutil, sys
 from pathlib import Path
 work, mode = Path(sys.argv[1]), sys.argv[2]
-names = ('libunibreak-8.0-9c4fad6e', 'libfribidi-1.0.17-6949dcde', 'libharfbuzz-15.0.0-968536e9', 'libbluray-1.5.0-f676408e')
+names = ('libunibreak-8.0.1-ac0dcc96', 'libfribidi-1.0.18-1de5e807', 'libharfbuzz-15.2.0-e2ec4909', 'libbluray-1.5.0-f676408e', 'libfreetype-2.15.0-37515cf5')
 for name in names:
     source = work / 'dist' / name / 'shader.hh'
     output = work / 'outputs' / name / 'shader.hh'
@@ -112,7 +115,7 @@ for name in names:
             self.assertNotIn(name, names)
             names.add(name)
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(len(names), 37)
+        self.assertEqual(len(names), 36)
         self.assertEqual(names, {
             'scripts/assemble-mpvkit-dvfel.sh',
             'scripts/build-mpvkit-dvfel.sh',
@@ -125,6 +128,7 @@ for name in names:
             'scripts/ffmpeg-original-transport-evidence.patch',
             'scripts/mpv-original-transport-evidence.patch',
             'scripts/ffmpeg-finite-reference-reader.patch',
+            'scripts/ffmpeg-http-completeness.patch',
             'scripts/mpv-finite-reference-reader.patch',
             'scripts/mpv-avfoundation-feed-backoff.patch',
             'scripts/mpv-coreaudio-hotplug-lifecycle.patch',
@@ -135,9 +139,6 @@ for name in names:
             'scripts/mpv-original-http-cancel-lifetime.patch',
             'scripts/mpv-owned-subtitle-constructor.patch',
             'scripts/mpv-owned-subtitle-publication.patch',
-            'scripts/mpv-upstream-audio-layout-bounds.patch',
-            'scripts/mpv-upstream-edition-title-lifetime.patch',
-            'scripts/mpv-upstream-gpu-next-seek-reset.patch',
             'scripts/mpvkit-dvfel.patch',
             'scripts/native-media-hosted/android-assembly.patch',
             'scripts/native-media-hosted/android/buildscripts/include/depinfo.sh',
@@ -149,15 +150,16 @@ for name in names:
             'scripts/native-media-hosted/android/buildscripts/scripts/ffmpeg.sh',
             'scripts/native-media-hosted/build.sh',
             'scripts/native-media-hosted/evidence.py',
+            'scripts/native-media-hosted/dovi-source-policy.json',
             'scripts/verify-mpvkit-dvfel-apple-tls.sh',
             'scripts/verify-mpvkit-dvfel-artifacts.sh',
         })
         self.assertIn('scripts/native-media-hosted/android/buildscripts/include/download-libunibreak.sh', names)
         self.assertIn('scripts/native-media-hosted/android/buildscripts/scripts/ffmpeg.sh', names)
-        self.assertIn('scripts/mpv-upstream-audio-layout-bounds.patch', names)
-        self.assertIn('scripts/mpv-upstream-gpu-next-seek-reset.patch', names)
         self.assertIn('scripts/mpv-original-local-file-witness.patch', names)
-        self.assertIn('scripts/mpv-upstream-edition-title-lifetime.patch', names)
+        self.assertIn('scripts/ffmpeg-http-completeness.patch', names)
+        for integrated in ('audio-layout-bounds', 'gpu-next-seek-reset', 'edition-title-lifetime'):
+            self.assertNotIn('scripts/mpv-upstream-' + integrated + '.patch', names)
         self.assertIn('scripts/mpv-owned-subtitle-constructor.patch', names)
         self.assertIn('scripts/mpv-owned-subtitle-publication.patch', names)
         self.assertIn('scripts/mpv-original-http-reference-recipe.patch', names)
@@ -173,7 +175,10 @@ for name in names:
             actual = re.search(r"^" + android_key + r"=([0-9a-f]{40})$", android, re.M).group(1)
             expected = re.search(r"static let " + apple_key + r' = "([0-9a-f]{40})"', apple).group(1)
             self.assertEqual(actual, expected, android_key)
-        self.assertIn("v_ffmpeg=9.0.2\n", android)
+        self.assertIn("v_ffmpeg=9.1\n", android)
+        self.assertIn('static let mpvPinnedBranch = "v0.42.0"', apple)
+        self.assertIn('branch: Library.mpvPinnedBranch', apple)
+        self.assertIn('static let ffmpegPinnedBranch = "n9.1"', apple)
         self.assertNotIn("v_mpv=0.41.0", android)
         self.assertNotIn("v_libplacebo=7.360.1", android)
         download = (ROOT / "scripts/native-media-hosted/android/buildscripts/include/download-deps.sh").read_text()
@@ -181,15 +186,12 @@ for name in names:
         self.assertIn('fetch_commit libplacebo https://code.videolan.org/videolan/libplacebo.git "$v_libplacebo_sha"', download)
         self.assertIn('[ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ]', download)
 
-    def test_both_candidate_recipes_apply_the_same_backports(self):
+    def test_both_candidate_recipes_apply_the_same_player_patches(self):
         apple = (ROOT / "scripts/build-mpvkit-dvfel.sh").read_text()
         android = (ROOT / "scripts/native-media-hosted/build.sh").read_text()
         for source, apple_number, android_number in [
                 ("mpv-http-seek-interrupt.patch", "0006-http-seek-interrupt.patch", "0001-http-seek-interrupt.patch"),
-                ("mpv-upstream-audio-layout-bounds.patch", "0007-upstream-audio-layout-bounds.patch", "0002-upstream-audio-layout-bounds.patch"),
-                ("mpv-upstream-gpu-next-seek-reset.patch", "0008-upstream-gpu-next-seek-reset.patch", "0003-upstream-gpu-next-seek-reset.patch"),
                 ("mpv-original-local-file-witness.patch", "0009-original-local-file-witness.patch", "0004-original-local-file-witness.patch"),
-                ("mpv-upstream-edition-title-lifetime.patch", "0010-upstream-edition-title-lifetime.patch", "0005-upstream-edition-title-lifetime.patch"),
                 ("mpv-owned-subtitle-constructor.patch", "0011-owned-subtitle-constructor.patch", "0006-owned-subtitle-constructor.patch"),
                 ("mpv-owned-subtitle-publication.patch", "0012-owned-subtitle-publication.patch", "0007-owned-subtitle-publication.patch"),
                 ("mpv-original-http-reference-recipe.patch", "0013-original-http-reference-recipe.patch", "0008-original-http-reference-recipe.patch"),
@@ -217,9 +219,9 @@ for name in names:
             self.assertIn('cp "$root/scripts/' + source + '" "$upstream/buildscripts/patches/mpv/' + android_number + '"', android)
         self.assertLess(android.index("0006-owned-subtitle-constructor.patch"),
                         android.index("bash patch.sh"))
-        self.assertLess(apple.index('copy_exact "$REPO/scripts/mpv-upstream-edition-title-lifetime.patch"'),
+        self.assertLess(apple.index('copy_exact "$REPO/scripts/mpv-original-local-file-witness.patch"'),
                         apple.index('copy_exact "$REPO/scripts/mpv-owned-subtitle-constructor.patch"'))
-        self.assertLess(android.index('cp "$root/scripts/mpv-upstream-edition-title-lifetime.patch"'),
+        self.assertLess(android.index('cp "$root/scripts/mpv-original-local-file-witness.patch"'),
                         android.index('cp "$root/scripts/mpv-owned-subtitle-constructor.patch"'))
         self.assertLess(apple.index('copy_exact "$REPO/scripts/mpv-owned-subtitle-constructor.patch"'),
                         apple.index('copy_exact "$REPO/scripts/mpv-owned-subtitle-publication.patch"'))
@@ -255,7 +257,7 @@ for name in names:
         relative = "scripts/ffmpeg-response-witness.patch"
         patch_bytes = (ROOT / relative).read_bytes()
         self.assertEqual(hashlib.sha256(patch_bytes).hexdigest(),
-                         "6a2bf6d0feff31280470ac46e9c56b2e0a4522513959784dcb04aaf196334b9b")
+                         "c92c5107957c9c57eb1f665e294c76026803a4860ff96c6efd8875d6c73dca37")
         patch_text = patch_bytes.decode()
         self.assertEqual([line for line in patch_text.splitlines() if line.startswith("--- ")],
                          ["--- a/libavformat/http.c"])
@@ -286,8 +288,8 @@ for name in names:
         # The original witness delta is pinned above; final source includes the
         # complete later finite/sparse sequence rather than its historical HTTP.
         for recipe in (apple, android):
-            self.assertIn("946fcce07b6dcd0331c8cc609192aeff5e1924f8", recipe)
-            self.assertIn("d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831", recipe)
+            self.assertIn("74e4393595cf2b5857f0da925c4e0dd74ea306e5", recipe)
+            self.assertIn("86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1", recipe)
         # The preexisting lexical patcher remains the dependency sequence authority.
         patcher = (ROOT / "scripts/native-media-hosted/android/buildscripts/patch.sh").read_text()
         self.assertIn('PATCHES=(patches/*)', patcher)
@@ -333,8 +335,8 @@ for name in names:
         self.assertLess(android.index('cp "$root/scripts/ffmpeg-response-witness.patch"'), android.index(copy))
         self.assertLess(android.index(copy), android.index("bash patch.sh"))
         for recipe in (apple, android):
-            for afterimage in ("d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831",
-                               "650bf7b94771e70a6b934b21e362bc77f66ceb1d23ee684d2b169c6e694544a5",
+            for afterimage in ("86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1",
+                               "becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1",
                                "1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29"):
                 self.assertIn(afterimage, recipe)
         # Source contracts only. This does not exercise an HTTP owner or reader.
@@ -342,7 +344,7 @@ for name in names:
     def test_sent_request_private_header_and_native_only_link_contract(self):
         ffmpeg = (ROOT / "scripts/ffmpeg-sent-request-evidence.patch").read_bytes()
         mpv = (ROOT / "scripts/mpv-sent-request-evidence.patch").read_bytes()
-        self.assertEqual(hashlib.sha256(ffmpeg).hexdigest(), "085b66cb5623ed8087481d3217b65da587b2970cd345a45896e7e87823dec9c9")
+        self.assertEqual(hashlib.sha256(ffmpeg).hexdigest(), "a46d2fdf098ec499f7fe8f12d66d6b159c1d49e68b81e3c876ff2c737f73f10c")
         self.assertEqual(hashlib.sha256(mpv).hexdigest(), "e3840084725be1f4948fb90c6fec87c35d55665f8310854713ebff496e1358bf")
         self.assertEqual([line for line in ffmpeg.decode().splitlines() if line.startswith("+++ ")],
                          ["+++ b/libavformat/http.c", "+++ b/libavformat/vortx_http_request.h"])
@@ -414,7 +416,7 @@ for name in names:
         ffmpeg = (ROOT / "scripts/ffmpeg-original-transport-evidence.patch").read_bytes()
         mpv = (ROOT / "scripts/mpv-original-transport-evidence.patch").read_bytes()
         self.assertEqual(hashlib.sha256(ffmpeg).hexdigest(),
-                         "480302686b9fff135cd0665e7af76d635fc21d83f54ee0096578ddd6bd6d83e5")
+                         "15c5231c606ef4f7d4367e38db1e087cb364c3699b138af2c6cb5cb06eaa2e10")
         self.assertEqual(hashlib.sha256(mpv).hexdigest(),
                          "dad7f2d20ea14eb4661ef853978be78806e1b01fce67653e3ffec9b57d4a0e82")
         self.assertEqual([line for line in ffmpeg.decode().splitlines() if line.startswith("+++ ")],
@@ -467,9 +469,9 @@ for name in names:
         ffmpeg = (ROOT / 'scripts/ffmpeg-finite-reference-reader.patch').read_bytes()
         mpv = (ROOT / 'scripts/mpv-finite-reference-reader.patch').read_bytes()
         self.assertEqual(hashlib.sha256(ffmpeg).hexdigest(),
-                         'a06f4b8b9eadc12eace93b1b340e0555116061188d0674f063698ea75d953abd')
+                         '3aa3f61998bba077e956938e4a9443d3725a1e9ea73c95d7d87f7ebd2a6e95cc')
         self.assertEqual(hashlib.sha256(mpv).hexdigest(),
-                         '42c020f9f6550af5072a8eff1b5860249bb9df5f9418855cb4636cd15854f7f2')
+                         '1c61080c31c219b261912930a18950fb231bf4ccbac0a712e594b8034dbd0da2')
         self.assertEqual([line for line in ffmpeg.decode().splitlines() if line.startswith('+++ ')],
                          ['+++ b/libavformat/' + name for name in
                           ('http.c', 'url.h', 'avio.c', 'tcp.c', 'tls.c',
@@ -521,19 +523,329 @@ for name in names:
             self.assertEqual(MODULE.CURRENT_UNTRACKED_FILES[lane][ffroot]['libavformat/vortx_reference_reader_stream.h'],
                              MODULE.CURRENT_UNTRACKED_FILES[lane][mproot]['stream/vortx_reference_reader_stream.h'])
 
+    @staticmethod
+    def _dovi_object(arch, platform, minimum, sdk, names=(), *, probe=False):
+        """Synthetic metadata, never executed or used as playback evidence."""
+        cpu, subtype = {'arm64': (0x0100000c, 0), 'arm64e': (0x0100000c, 2),
+                        'x86_64': (0x01000007, 3)}[arch]
+        pack = struct.pack
+        payload = (pack('<10Q', 0x564f525458444f56, 16, 8, 0, 8, 24, 8, 0, 8, 16)
+                   if probe else bytes(4 * len(names)))
+        strings, symbols = bytearray(b'\0'), bytearray()
+        for index, name in enumerate(names):
+            symbols += pack('<IBBHQ', len(strings), 0x0f, 1, 0, 4 * index)
+            strings += b'_' + name.encode() + b'\0'
+        # A build version, one section and a symbol table follow the header.
+        offset, length = 32 + 24 + 152 + 24, len(payload)
+        section = b'__const' if probe else b'__text'
+        body = (pack('<8I', 0xfeedfacf, cpu, subtype, 1, 3, offset - 32, 0, 0) +
+                pack('<6I', 0x32, 24, platform, minimum, sdk, 0) +
+                pack('<II16s4Q4I', 0x19, 152, b'__TEXT', 0, length, offset, length, 7, 5, 1, 0) +
+                pack('<16s16sQQ8I', section, b'__TEXT', 0, length, offset, 2, 0, 0,
+                     0 if probe else 0x80000000, 0, 0, 0) +
+                pack('<6I', 2, 24, offset + length, len(names),
+                     offset + length + len(symbols), len(strings)) +
+                payload + symbols + strings)
+        if probe:
+            return body
+        body += bytes(-len(body) % 4)
+        header = f'{"fixture.o/":<16}{0:<12}{0:<6}{0:<6}{"100644":<8}{len(body):<10}'
+        return b'!<arch>\n' + header.encode() + b'`\n' + body
+
+    def _dovi_fixture(self, consumer, synthetic_tar, inline, blob_id):
+        """Exercise both receipt readers with inert sources and target records."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        dist = work / 'dist'
+        root = dist / 'dovi-inputs'
+
+        def sha(body):
+            return hashlib.sha256(body).hexdigest()
+
+        def encode(value):
+            return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+        def write(path, body):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return {'path': path.relative_to(work).as_posix(), 'bytes': len(body), 'sha256': sha(body)}
+
+        # Read data from the pinned patch. Do not run the upstream build script.
+        delta = (ROOT / 'scripts/mpvkit-dvfel.patch').read_text()
+
+        def added_file(name):
+            section = delta.split('+++ b/Sources/BuildScripts/' + name + '\n', 1)[1]
+            lines = section.split('\ndiff --git ', 1)[0].splitlines()[1:]
+            return ''.join(line[1:] + '\n' for line in lines if line.startswith('+')).encode()
+
+        for key in ('CRYPTO_INSTALLED_HELPERS', 'SUBTITLE_INSTALLED_HELPERS',
+                    'DOVI_INSTALLED_HELPERS', 'PLACEBO_INSTALLED_HELPERS'):
+            helpers = getattr(consumer, key)
+            self.assertEqual(getattr(MODULE, key), helpers)
+            for path, expected in helpers.items():
+                self.assertEqual(sha(added_file(Path(path).name)), expected, path)
+        policy_body = added_file('dovi-source-policy.json')
+        map_body = added_file('dovi-source-map.json')
+        self.assertEqual(sha(policy_body), consumer.DOVI_POLICY_SHA)
+        self.assertEqual(sha(map_body), consumer.DOVI_MAP_SHA)
+        policy, mapping = json.loads(policy_body), json.loads(map_body)
+        build = added_file('dovi-source-build.py').decode()
+        abi = ast.literal_eval(build.split('ABI_PROBE = ', 1)[1].splitlines()[0]).encode()
+        self.assertEqual(sha(abi), policy['abiProbeSourceSHA256'])
+        self.assertEqual(len(mapping['blobs']), 209)
+        self.assertEqual(MODULE.DOVI_MATRIX, consumer.DOVI_MATRIX)
+        write(work / 'Sources/BuildScripts/dovi-source-policy.json', policy_body)
+        tool = work / policy['selectedHostToolchain']
+        source = dist / consumer.DOVI_SOURCE_ROOT
+
+        # One registry crate shared by the three distinct locks. Retain real
+        # compressed, extracted and checksum-file correspondence.
+        manifest = b'[package]\nname = "fixture"\nversion = "1.0.0"\n'
+        crate = synthetic_tar({'fixture-1.0.0/Cargo.toml': manifest}, True)
+        crate_path = 'crates/fixture-1.0.0.crate'
+        vendor = synthetic_tar({crate_path: crate}, False)
+        checksum = encode({'files': {'Cargo.toml': sha(manifest)}, 'package': sha(crate)})
+        vendor_index = encode([{
+            'name': 'fixture', 'version': '1.0.0', 'checksum': sha(crate),
+            'path': crate_path, 'bytes': len(crate), 'sha256': sha(crate),
+            'checksumFile': inline('vendor/fixture-1.0.0/.cargo-checksum.json', checksum)}])
+        lock = ('[[package]]\nname = "fixture"\nversion = "1.0.0"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{sha(crate)}"\n').encode()
+        host_lock, library_lock, std_lock = (b'# ' + title + b'\n' + lock
+                                             for title in (b'host', b'library', b'std'))
+        host_name = 'cargo-c-' + policy['cargoCVersion']
+        host_manifest = f'[package]\nname = "cargo-c"\nversion = "{policy["cargoCVersion"]}"\n'
+        host_crate = synthetic_tar({
+            host_name + '/Cargo.lock': host_lock,
+            host_name + '/Cargo.toml': host_manifest.encode(),
+            host_name + '/.cargo_vcs_info.json': encode({'git': {'sha1': policy['cargoCCommit']}})
+        }, True).ljust(policy['cargoCSourceBytes'], b'\0')
+        operator = b'# Inert fixture operator\n'
+        write(root / 'vendor-crates.tar', vendor)
+        write(root / 'vendor-index.json', vendor_index)
+        write(root / 'cargo-c-host-operator.py', operator)
+        write(root / 'cargo-c-Cargo.lock', host_lock)
+        write(root / (host_name + '.crate'), host_crate)
+        std_path = 'lib/rustlib/src/rust/library/Cargo.lock'
+        write(tool / std_path, std_lock)
+        group = {'directory': consumer.DOVI_SOURCE_ROOT, 'root': 'source-5',
+                 'commit': policy['sourceCommit'], 'gitlinks': []}
+        native_files = {}
+        for row in mapping['blobs']:
+            name = row['path']
+            body = library_lock if name == mapping['libraryLock'] else ('fixture ' + name).encode()
+            row.update(size=len(body), sha=blob_id(body))
+            write(source / name, body)
+            native_files[group['root'] + '/' + name] = body
+        map_body = encode(mapping)
+        write(work / 'Sources/BuildScripts/dovi-source-map.json', map_body)
+        # Substitute fixture byte identities only. All validators, target
+        # requirements, provider histories and capability gates remain live.
+        for key, body in {'DOVI_MAP_SHA': map_body, 'DOVI_LIBRARY_LOCK_SHA': library_lock,
+                          'DOVI_STD_LOCK_SHA': std_lock, 'DOVI_CARGO_C_SHA': host_crate,
+                          'DOVI_CARGO_C_LOCK_SHA': host_lock,
+                          'DOVI_BOOTSTRAP_OPERATOR_SHA': operator}.items():
+            self.assertEqual(getattr(MODULE, key), getattr(consumer, key))
+            for module in (MODULE, consumer):
+                self.enterContext(patch.object(module, key, sha(body)))
+
+        def node(path, body, mode=0o644):
+            return dict(path=path, type='file', mode=mode, bytes=len(body), sha256=sha(body))
+
+        tools = {'bin/rustc': 'caa545e7a0443d8c3a58e2f8cc0dbb3aac00a9e157b722da01c633271fe45687',
+                 'bin/cargo': '15d061d140be9e57ee7768d7897c473d4d7488c2b7f52f849953b9e58ab88080',
+                 'lib/rustlib/multirust-channel-manifest.toml':
+                     'f94158eb7d97e7ba5ea73e500c46ea48268aeb12d2cc28a40566a004b85861a8',
+                 std_path: sha(std_lock)}
+        tool_nodes = [dict(path=name, type='file', mode=0o755 if name.startswith('bin/') else 0o644,
+                           bytes=len(std_lock) if name == std_path else 1, sha256=digest)
+                      for name, digest in sorted(tools.items())]
+        sdk_files = {'SDKSettings.json': b'{"Version":"26.1"}',
+                     'usr/lib/libSystem.tbd': b'--- !tapi-tbd\ninstall-name: /usr/lib/libSystem.B.dylib\n'}
+        sdks = {}
+        for stem in ('MacOSX', 'iPhoneOS', 'iPhoneSimulator', 'AppleTVOS', 'AppleTVSimulator'):
+            selected = work / 'SDKs' / (stem + '.sdk')
+            for name, body in sdk_files.items():
+                write(selected / name, body)
+            sdks[stem.lower()] = {
+                'selectedRoot': str(selected), 'resolvedRoot': str(selected), 'version': '26.1',
+                'files': [node(name, body) for name, body in sdk_files.items()],
+                'nativeLibraries': {'-lSystem': 'usr/lib/libSystem.tbd'}}
+        install = root / 'cargo-c-install'
+        tool_binary = node('bin/cargo-cinstall', b'inert tool identity', 0o755)
+        pins = {
+            'schema': 1, 'profile': consumer.DOVI_SOURCE_PROFILE, 'sourceCommit': policy['sourceCommit'],
+            'cargoCCommit': policy['cargoCCommit'], 'toolchainRoot': str(tool), 'toolchainNodes': tool_nodes,
+            'cargoCRoot': str(install), 'cargoCNodes': [tool_binary], 'vendorRoot': str(root / 'vendor'),
+            'vendorNodes': [node('fixture-1.0.0/.cargo-checksum.json', checksum),
+                            node('fixture-1.0.0/Cargo.toml', manifest)],
+            'appleTools': {name: {'path': '/usr/bin/' + name} for name in ('clang', 'ar')},
+            'hostNativeTools': {name: {'path': '/usr/bin/' + ('clang++' if name == 'clangxx' else name)}
+                                for name in ('clangxx', 'cmake', 'make', 'perl', 'ranlib')},
+            'sdks': sdks, 'sandboxExec': {'path': '/usr/bin/sandbox-exec', 'sha256': sha(b'fixture')}}
+        bootstrap = encode(pins)
+        admission = encode({'profile': pins['profile'], 'inputsPayloadSHA256': sha(bootstrap),
+                            'sourceInputsAccepted': True})
+        bootstrap_admission = encode({'scope': 'cargo-c-host-bootstrap-only',
+                                      'sourceInputsAccepted': True, 'inputsSHA256': sha(bootstrap)})
+        pins.update(admissionReceiptPath=str(root / 'admission.json'), admissionReceiptSHA256=sha(admission))
+        inputs = encode(pins)
+        write(root / 'admission.json', admission)
+        write(root / 'bootstrap-inputs.json', bootstrap)
+        write(root / 'bootstrap-admission.json', bootstrap_admission)
+        write(root / 'inputs.json', inputs)
+
+        cargo = str(tool / 'bin/cargo')
+        clang = pins['appleTools']['clang']['path']
+        rustflags = ['-Zthreads=1', '-Ccodegen-units=1', '-Clinker=' + clang]
+
+        def environment(home, target, sdk, target_flags, deployment_key, floor):
+            flags = shlex.join(target_flags + ['-isysroot', sdk])
+            return {'PATH': str(tool / 'bin') + ':/usr/bin:/bin', 'LC_ALL': 'C', 'CARGO_HOME': str(home),
+                    'CARGO_TARGET_DIR': str(target), 'CARGO': cargo, 'RUSTC': str(tool / 'bin/rustc'),
+                    'RUSTDOC': str(tool / 'bin/rustdoc'), 'CARGO_NET_OFFLINE': 'true', 'CARGO_BUILD_JOBS': '1',
+                    'CARGO_INCREMENTAL': '0', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '1',
+                    'CARGO_ENCODED_RUSTFLAGS': '\x1f'.join(rustflags), 'CARGO_PROFILE_RELEASE_PANIC': 'abort',
+                    'CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER': clang, 'NUM_JOBS': '1', 'MAKEFLAGS': '-j1',
+                    'SDKROOT': sdk, deployment_key: floor, 'CC': clang, 'AR': pins['appleTools']['ar']['path'],
+                    'CFLAGS': flags, 'CXXFLAGS': flags, 'CPPFLAGS': flags, 'ASMFLAGS': flags,
+                    'DYLD_LIBRARY_PATH': str(tool / 'lib')}
+
+        host_source = root / 'host-source' / host_name
+        host_sdk = sdks['macosx']['selectedRoot']
+        host_env = environment(root / 'host-cargo-home', root / 'host-target', host_sdk,
+                               ['--target=arm64-apple-macos12.0'], 'MACOSX_DEPLOYMENT_TARGET', '12.0')
+        host_env.update(CMAKE_BUILD_PARALLEL_LEVEL='1', CXX='/usr/bin/clang++', RANLIB='/usr/bin/ranlib',
+                        CMAKE='/usr/bin/cmake', MAKE='/usr/bin/make', PERL='/usr/bin/perl',
+                        PKG_CONFIG='/usr/bin/false', PKG_CONFIG_LIBDIR='', PKG_CONFIG_PATH='',
+                        CARGO_ENCODED_RUSTFLAGS='\x1f'.join(rustflags + ['-Clink-arg=-isysroot',
+                                                                      '-Clink-arg=' + host_sdk]))
+        host_command = [cargo, 'build', '--frozen', '--offline', '--release', '--features=vendored-openssl',
+                        '--bin=cargo-cinstall', '-j1', '--manifest-path=' + str(host_source / 'Cargo.toml'),
+                        '--target-dir=' + str(root / 'host-target'), '-vv']
+        host_prefix = [pins['sandboxExec']['path'], '-D', 'SOURCE=' + str(host_source),
+                       '-D', 'VENDOR=' + pins['vendorRoot'], '-D', 'TOOLCHAIN=' + str(tool),
+                       '-p', consumer.DOVI_SANDBOX_PROFILE]
+        write(root / 'cargo-c-build.json', encode({
+            'schema': 1, 'sourceCrateSHA256': sha(host_crate), 'packageLockSHA256': sha(host_lock),
+            'compilerSHA256': tools['bin/rustc'], 'cargoCinstallSHA256': tool_binary['sha256'],
+            'compiled': True, 'downloadedExecutable': False, 'globallyInstalled': False,
+            'operatorSHA256': sha(operator), 'vendorIndexSHA256': sha(vendor_index),
+            'vendorCaptureSHA256': sha(vendor), 'bootstrapInputsSHA256': sha(bootstrap),
+            'bootstrapAdmissionSHA256': sha(bootstrap_admission), 'sourceDirectory': str(host_source),
+            'command': host_command, 'executionCommand': host_prefix + host_command, 'executionTimeoutSeconds': 600,
+            'sandboxProfileSHA256': sha(consumer.DOVI_SANDBOX_PROFILE.encode()), 'environment': host_env}))
+
+        names = policy['requiredSymbols']
+        header = ('#ifndef DOVI_H\n#define DOVI_H\n/* SPDX-License-Identifier: MIT */\n' +
+                  ''.join(f'void {name}(void);\n' for name in names) + '#endif\n').encode()
+        envelope = MODULE.dovi_library_envelope(work, pins)
+        thin = {}
+        for platform, arch, target, sdk_name, floor_var, floor, triple, slice_name, sdk_id in MODULE.DOVI_MATRIX:
+            sdk = sdks[sdk_name]
+            selected = sdk['selectedRoot']
+            args = arch, sdk_id, MODULE.dv_version(floor), MODULE.dv_version(sdk['version'])
+            provider = self._dovi_object(*args, names)
+            placebo = self._dovi_object(*args, ['fixture_consumer'])
+            probe = self._dovi_object(*args, probe=True)
+            thin['Libdovi', slice_name, arch] = provider
+            thin['Libplacebo', slice_name, arch] = placebo
+            scratch = dist / 'libdovi' / platform / 'scratch' / arch
+            prefix = dist / 'libdovi' / platform / 'thin' / arch
+            pc = (f'prefix={prefix}\nlibdir=${{prefix}}/lib\nincludedir=${{prefix}}/include\n'
+                  'Version: 3.4.0\nLibs: -L${libdir} -ldovi\nLibs.private: -lSystem\n'
+                  'Cflags: -I${includedir}\n').encode()
+            outputs = [write(prefix / 'lib/libdovi.a', provider),
+                       write(prefix / 'include/libdovi/rpu_parser.h', header),
+                       write(prefix / 'lib/pkgconfig/dovi.pc', pc)]
+            log = b'fixture build record\n'
+            write(scratch / 'cargo-cinstall.log', log)
+            write(scratch / 'dovi-api-abi.c', abi)
+            write(scratch / 'dovi-api-abi.o', probe)
+            api = [clang, '-target', triple, '-isysroot', selected, '-std=c11', '-Werror', '-fno-common',
+                   '-I' + str(prefix / 'include'), '-c', str(scratch / 'dovi-api-abi.c'),
+                   '-o', str(scratch / 'dovi-api-abi.o')]
+            command = [str(install / 'bin/cargo-cinstall'), 'cinstall', '--frozen', '--offline', '-j1',
+                       '-Zbuild-std=std,panic_abort', '--release', '--library-type=staticlib',
+                       '--no-default-features', '--features=capi',
+                       '--manifest-path=' + str(source / 'dolby_vision/Cargo.toml'), '--target=' + target,
+                       '--target-dir=' + str(scratch / 'target'), '--prefix=' + str(prefix), '--libdir=lib', '-vv']
+            env = environment(scratch / 'cargo-home', scratch / 'target', selected,
+                              ['-target', triple], floor_var, floor)
+            env['CARGO_C_CARGO'] = cargo
+            write(scratch / 'vortx-dovi-build.json', encode({
+                'schema': 1, 'profile': pins['profile'], 'version': '3.4.0', 'sourceCommit': policy['sourceCommit'],
+                'platform': platform, 'arch': arch, 'rustTarget': target, 'clangTarget': triple,
+                'sourceInputsSHA256': sha(inputs), 'sourceMapSHA256': sha(map_body),
+                'command': command, 'executionCommand': envelope + command, 'executionTimeoutSeconds': 600,
+                'sandboxProfileSHA256': sha(consumer.DOVI_LIBRARY_SANDBOX_PROFILE.encode()),
+                'environment': env, 'logSHA256': sha(log), 'outputs': outputs, 'compiled': True, 'installed': True,
+                'archiveInspectionAccepted': False, 'apiAbiAccepted': False, 'sdkAccepted': False,
+                'shippingAccepted': False, 'apiProbe': {
+                    'command': api, 'executionCommand': envelope + api, 'executionTimeoutSeconds': 60,
+                    'sourceSHA256': sha(abi), 'objectSHA256': sha(probe)}}))
+            consumer_scratch = dist / 'libplacebo' / platform / 'scratch' / arch
+            deps = encode([{'name': 'dovi', 'version': '3.4.0', 'compile_args': ['-I' + str(prefix / 'include')],
+                            'link_args': [str(prefix / 'lib/libdovi.a'), '-lSystem']}])
+            write(dist / 'libplacebo' / platform / 'thin' / arch / 'lib/libplacebo.a', placebo)
+            write(consumer_scratch / 'meson-info/intro-dependencies.json', deps)
+            write(consumer_scratch / 'vortx-dovi-consumer.json', encode({
+                'schema': 1, 'sourceCommit': '275f7dea27924cdd34ab2e6c20e448b6bc4fab65',
+                'platform': platform, 'arch': arch, 'providerArchiveSHA256': sha(provider),
+                'providerHeaderSHA256': sha(header), 'providerPcSHA256': sha(pc),
+                'dependencyBytesSHA256': sha(deps), 'consumerArchiveSHA256': sha(placebo),
+                'consumerArchiveBytes': len(placebo), 'compiled': True, 'installed': True}))
+
+        receipt = dist / 'dovi-builds/vortx-dovi-builds.json'
+        with redirect_stdout(io.StringIO()):
+            MODULE.apple_dovi_builds(work)
+            MODULE.apple_dovi_receipt(receipt)
+        return group, synthetic_tar(native_files, True), vendor, receipt.read_bytes(), thin, header
+
+    def test_hosted_apple_python_capability_matches_the_packaging_reader(self):
+        spec = importlib.util.spec_from_file_location(
+            "hosted_apple_reader", ROOT / "scripts/package-native-current-component.py")
+        consumer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(consumer)
+        workflow = (ROOT / ".github/workflows/native-media-candidates.yml").read_text()
+        line, = (line for line in workflow.splitlines()
+                 if line.endswith("> _build/native-media/apple/apple-python-capability.json"))
+        command = shlex.split(line)
+        self.assertIn("vortx-apple-native-python-capability-v1", command[command.index("-c") + 1])
+        value = {"schema": "vortx-apple-native-python-capability-v1",
+                 "executable": "/fixture/bin/python3", "executableSHA256": "a" * 64,
+                 "version": [3, 11, 0], "minimumVersion": [3, 11],
+                 "tomllibOrigin": "/fixture/lib/python3.11/tomllib/__init__.py",
+                 "tomllibSHA256": "b" * 64, "isolated": True, "targetHelpersImported": False}
+        consumer.check_apple_helper_python(value)
+        for key, changed in (("isolated", 1), ("targetHelpersImported", True),
+                             ("version", [3, 10, 9]), ("version", [3, 11, False]),
+                             ("minimumVersion", [3, 10]), ("tomllibSHA256", "missing"),
+                             ("executable", "../python3"), ("tomllibOrigin", "/tmp/fake.py"),
+                             ("extra", True)):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                consumer.check_apple_helper_python({**value, key: changed})
+
     def test_response_witness_source_evidence_profile_preserves_exact_capture_and_consumer(self):
         spec = importlib.util.spec_from_file_location(
             "current_native_response_packager", ROOT / "scripts/package-native-current-component.py")
         consumer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(consumer)
         self.assertEqual(MODULE.CURRENT_SOURCE_PROFILE, consumer.PROFILE)
-        self.assertEqual(consumer.PROFILE, "original-http-sparse-native-reference-reader-v2-dependencies-openssl410-crypto-subtitles-bluray150-candidate")
+        self.assertEqual(consumer.PROFILE, "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate")
         self.assertEqual(MODULE.CURRENT_RECIPE_PATHS, consumer.RECIPE_PATHS)
         self.assertEqual(len(consumer.RECIPE_PATHS), 36)
         manifest = ROOT / "scripts/native-media-hosted/inputs.sha256"
         self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(), consumer.PROFILE_MANIFEST_SHA256)
         recipe = dict((name, checksum) for checksum, name in
                       (line.split("  ", 1) for line in manifest.read_text().splitlines()))
+        reviewed = manifest.read_bytes()
+        self.assertEqual(consumer.reviewed_recipe(reviewed), recipe)
+        first, _, rest = reviewed.partition(b"\n")
+        for changed in (rest, reviewed + first + b"\n",
+                        first[:66] + b"scripts/unexpected.patch\n" + rest):
+            with self.assertRaises(ValueError):
+                consumer.reviewed_recipe(changed)
         self.assertEqual(MODULE.CURRENT_RESPONSE_FILES, consumer.RESPONSE)
         self.assertEqual(MODULE.CURRENT_READER_FFMPEG_CREATED, consumer.READER_FFMPEG_CREATED)
         self.assertEqual(MODULE.CURRENT_READER_MPV_FILES, consumer.READER_MPV)
@@ -545,12 +857,12 @@ for name in names:
             "libavformat/vortx_reference_sparse.inc": "0e3201c26657765a1e6e7a15fe9db1bcac5cf96a8cb7e9d691533e0f4bf3f15f",
         })
         self.assertEqual(consumer.RESPONSE["libavformat/http.c"],
-                         "d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831")
+                         "86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1")
         self.assertEqual(len(consumer.READER_MPV), 25)
         self.assertNotIn("meson.build", consumer.READER_MPV)
         native_created = {
             "demux/reference_mkv.h": "38df7814efc3aa7434e5afe269406a989ab6a5fa22a200aa28149a3ab68e46d9",
-            "demux/reference_mkv_reader.c": "3ac442e8ff489d11f4a5df6b86f8d964457753f66ce5f3eb530d7db3746b6f7c",
+            "demux/reference_mkv_reader.c": "8059cd92571f6d4ee0a0bb141c2b5c610573c4447123b0e1d59da11e9bd6db02",
             "demux/reference_mkv_sparse.h": "4b013b6e794257a576bc01f6becb9d120cb878e0851b2e0bdd2225dcf7b18df2",
             "demux/reference_mkv_sparse_planner.c": "e36c6a879138b26e125f647c9254b41674b22b338ab12838376fe8d38bdae056",
             "demux/reference_mkv_sparse_planner.h": "c88597a42186ceb81f45f1f44b3734469cf06889ea3bf91e4853b861943e84fe",
@@ -560,15 +872,15 @@ for name in names:
         self.assertEqual({name: consumer.READER_MPV[name] for name in native_created},
                          native_created)
         self.assertEqual(consumer.READER_MPV["demux/demux_mkv.c"],
-                         "1b7cc4d40efa0620bd10669dc44a7d6b32d0236e2ae2be3510a3bac0829e39c2")
+                         "092ebb86c000764be223526b31fd461bdc922fce934191f70bad1e188934220b")
         self.assertEqual(consumer.READER_MPV["demux/reference_reader.c"],
                          "222ec8920d38971d386470d8172e45a89a52350eb352124ddf954be9409b792b")
         self.assertEqual(consumer.READER_MPV["demux/demux.c"],
-                         "f5a4cd7bf4e29902ef965e43027755c19ded1423129a3fbe9808ad89e64c0e1c")
+                         "c9fa0d57ff5aef513cea5b1037398624888b9ef13d65c2380d2a8ab845aba849")
         self.assertEqual(consumer.READER_MPV["demux/reference_reader.h"],
                          "59d669fb370bc12f01856031b8f9d908eb1d50a927d955ecb1fe0b4484c2407d")
         self.assertEqual(consumer.READER_MPV["player/command.c"],
-                         "e7a19f392bb69e9d208382f157234ac3c908d22a0d4afee5f372ee8f9d33dade")
+                         "50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020")
         self.assertEqual(consumer.READER_MPV["player/owned_subtitle.c"],
                          "014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29")
         self.assertEqual(consumer.READER_MPV["player/reference_owned.inc"],
@@ -582,14 +894,14 @@ for name in names:
         self.assertEqual({name: consumer.CREATED_MPV[name] for name in native_created},
                          native_created)
         meson = {
-            "apple": "c2abd8f89a772717fdd4bcdbb4a2236d9fb28eca029acfe84bf12f7333df5a55",
-            "android": "32c9a1321883f6a980652173061c9c01727ef83b7a0dfe6e8e3a22364b753d47"}
+            "apple": "7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d",
+            "android": "42eb6748e8f8b1a23f28a8a228b56769ad627a8ad74372c8c5cc1a222b2f2aa1"}
         self.assertEqual(MODULE.CURRENT_READER_MPV_MESON, meson)
         self.assertEqual(consumer.READER_MPV_MESON, meson)
         self.assertEqual(MODULE.CURRENT_MBEDTLS_FILES, consumer.MBEDTLS)
         self.assertEqual(consumer.MBEDTLS, {
-            "apple": "77d72cb88fc662b984f051335b356abc3e76e97ce39302dde6961ecdbba7a332",
-            "android": "7099664b2c15a784db38a0db7956f718862201ef6c02d27779b2fc654b44aeac"})
+            "apple": "98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f",
+            "android": "8ba2b789fd04c7e2771a82908d310d0049426831197f43dc94af96db3b993fe3"})
         for lane, groups in MODULE.CURRENT_SOURCE_ROOTS.items():
             self.assertEqual(len(consumer.READER_MPV | {"meson.build": consumer.READER_MPV_MESON[lane]}), 26)
             for directory, commit in groups.items():
@@ -647,71 +959,76 @@ for name in names:
                 with self.assertRaises(ValueError):
                     guard(valid, other)
 
-        # The dependency candidate retains seven strict Apple Git roots, adds
-        # seven independently authenticated archive-backed source roots, and
-        # carries the fixed Shaderc/OpenSSL/crypto/subtitle receipt families.
-        # Synthetic
-        # bytes below test policy only; fixed production pins are asserted before
-        # substitutions.
+        # The dependency candidate retains eight strict Apple Git roots, adds
+        # eight independently authenticated archive-backed source roots, and
+        # carries the fixed Shaderc/OpenSSL/crypto/subtitle/dovi receipt families.
+        # The bytes below are synthetic. Check production pins before
+        # substituting fixture identities.
         expected_apple_roots = {
             '_native-mpvkit': '2103893078c5e339073b11737b86f7f22b9c4491',
-            'libmpv-master-8c67647b': '8c67647b50059406c5c0444903597281b81516cf',
-            'FFmpeg-9.0.2-946fcce0': '946fcce07b6dcd0331c8cc609192aeff5e1924f8',
+            'libmpv-0.42.0-b0841e8c': 'b0841e8c4d156b8403dc1876c4cbd9011eb583f3',
+            'FFmpeg-9.1-74e43935': '74e4393595cf2b5857f0da925c4e0dd74ea306e5',
             'libplacebo-7.387.0-275f7dea': '275f7dea27924cdd34ab2e6c20e448b6bc4fab65',
-            'lcms2-2.20rc1-13154341': '1315434113566bcf3eb46c2485fcc1c0a56ab806',
-            'libdav1d-1.5.4-54706fc6': '54706fc6bc0cdecab7e9593974a4039cc038fca7',
-            'openssl-4.1.0-2f4e3a5f': '2f4e3a5fec05394068cfa7379890ab552483a8a6'}
+            'lcms2-2.20-7717fce0': '7717fce0d85447ef3b2df0cca2e99207c15eeecd',
+            'libdovi-3.4.0-d1abe0e2': 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2',
+            'libdav1d-1.5.5-6c7bee68': '6c7bee685677fd997a431302be4fea8ea4017606',
+            'openssl-4.1.1-e6d19b7e': 'e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39'}
         self.assertEqual(MODULE.CURRENT_SOURCE_ROOTS['apple'], expected_apple_roots)
-        self.assertEqual(len(MODULE.CURRENT_SOURCE_ROOTS['apple']), 7)
-        self.assertEqual(len(consumer.OUTPUTS['apple']), 20)
-        self.assertEqual(MODULE.CURRENT_UNTRACKED_FILES['apple']['libdav1d-1.5.4-54706fc6'], {})
-        self.assertEqual(MODULE.CURRENT_UNTRACKED_FILES['apple']['openssl-4.1.0-2f4e3a5f'], {})
+        self.assertEqual(len(MODULE.CURRENT_SOURCE_ROOTS['apple']), 8)
+        self.assertEqual(len(consumer.OUTPUTS['apple']), 23)
+        self.assertEqual(MODULE.CURRENT_UNTRACKED_FILES['apple']['libdav1d-1.5.5-6c7bee68'], {})
+        self.assertEqual(MODULE.CURRENT_UNTRACKED_FILES['apple']['openssl-4.1.1-e6d19b7e'], {})
         self.assertEqual(MODULE.CURRENT_SOURCE_ROOTS['android']['harfbuzz'],
-                         '35f656a1a2bab548ea7f54a6dd3fba2b09680d14')
+                         'ed51d202cfd0c29372d3ee056eb0dc715688a410')
         self.assertEqual(consumer.ANDROID_PINS['harfbuzz'],
-                         '35f656a1a2bab548ea7f54a6dd3fba2b09680d14')
-        self.assertNotIn(expected_apple_roots['lcms2-2.20rc1-13154341'],
+                         'ed51d202cfd0c29372d3ee056eb0dc715688a410')
+        self.assertNotIn(expected_apple_roots['lcms2-2.20-7717fce0'],
                          MODULE.CURRENT_SOURCE_ROOTS['android'].values())
         libraries = ('Libmpv', 'Libavcodec', 'Libavdevice', 'Libavfilter', 'Libavformat',
                      'Libavutil', 'Libswresample', 'Libswscale', 'Libplacebo', 'lcms2', 'Libdav1d',
                      'Libssl', 'Libcrypto', 'gmp', 'nettle', 'hogweed', 'gnutls', 'Libsmbclient',
-                     'Libunibreak', 'Libfribidi', 'Libharfbuzz', 'Libbluray')
+                     'Libunibreak', 'Libfribidi', 'Libharfbuzz', 'Libbluray', 'Libfreetype', 'Libdovi')
         self.assertEqual(tuple(consumer.LIBRARIES), libraries)
         self.assertEqual(consumer.NATIVE_UPGRADES_PROFILE,
-                         'native-upgrades-openssl410-crypto-subtitles-bluray150-v6')
+                         'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8')
         self.assertEqual(consumer.PROFILE,
-                         'original-http-sparse-native-reference-reader-v2-dependencies-openssl410-crypto-subtitles-bluray150-candidate')
-        self.assertEqual(consumer.CRYPTO_CHAIN_PROFILE, 'native-upgrades-crypto-chain-v1')
+                         'original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate')
+        self.assertEqual(consumer.CRYPTO_CHAIN_PROFILE, 'native-upgrades-crypto-chain-v2')
         self.assertEqual(consumer.CRYPTO_INSTALLED_HELPERS['Sources/BuildScripts/crypto-chain-gate.py'],
-                         'be5bc18e00b9b1cb4c4c5889b0935b4cd5d1538a98bcfb985ccbfcb208825a9b')
+                         '05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4')
         self.assertEqual(MODULE.CRYPTO_INSTALLED_HELPERS, consumer.CRYPTO_INSTALLED_HELPERS)
         self.assertEqual(consumer.CRYPTO_SOURCE_PROFILE,
-                         'gmp630-nettle400-gnutls3813-release-sources-v1')
+                         'gmp630-nettle400-gnutls3814-release-sources-v2')
         self.assertEqual(tuple(row['id'] for row in consumer.CRYPTO_SOURCE_OUTPUTS),
                          ('gmp', 'nettle', 'gnutls'))
         self.assertEqual(len(consumer.CRYPTO_MATRIX), 9)
         self.assertEqual(tuple(row[0] for row in consumer.CRYPTO_LIBRARIES),
                          ('gmp', 'nettle', 'hogweed', 'gnutls', 'Libsmbclient'))
         self.assertEqual(consumer.SUBTITLE_SOURCE_PROFILE,
-                         'unibreak800-fribidi1017-harfbuzz1500-bluray150-release-sources-v3-pax-ns')
+                         'unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns')
         self.assertEqual(
             consumer.SUBTITLE_INSTALLED_HELPERS['Sources/BuildScripts/subtitle-release-sources.py'],
-            'f082ea41b939e8152a2571636f937e2bb9dcfed57ffd2f1dbe65ed68522800df')
+            'ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348')
         self.assertEqual(tuple(row['id'] for row in consumer.SUBTITLE_SOURCE_OUTPUTS),
-                         ('libunibreak', 'libfribidi', 'libharfbuzz', 'libbluray'))
+                         ('libunibreak', 'libfribidi', 'libharfbuzz', 'libbluray', 'libfreetype'))
         self.assertEqual(tuple(row['version'] for row in consumer.SUBTITLE_SOURCE_OUTPUTS),
-                         ('8.0', '1.0.17', '15.0.0', '1.5.0'))
+                         ('8.0.1', '1.0.18', '15.2.0', '1.5.0', '2.15.0'))
         self.assertEqual(tuple(row['sha256'] for row in consumer.SUBTITLE_SOURCE_OUTPUTS),
-                         ('9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4',
-                          '6949dcde27d41cebad1fd741fcafc36d55a1020d2d872d4a6eb3914caabbada2',
-                          '968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df',
-                          'f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2'))
-        bluray_pin = consumer.SUBTITLE_SOURCE_OUTPUTS[-1]
+                         ('ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b',
+                          '1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f',
+                          'e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb',
+                          'f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2',
+                          '9efee8b0508e142f38d1c7e2e192d3e5041aa4bbf6c2ab1a901518211f76a914'))
+        bluray_pin = next(pin for pin in consumer.SUBTITLE_SOURCE_OUTPUTS if pin['id'] == 'libbluray')
+        driver = (ROOT / 'scripts/build-mpvkit-dvfel.sh').read_text()
+        for pin in consumer.SUBTITLE_SOURCE_OUTPUTS:
+            self.assertIn(pin['url'], driver)
         self.assertEqual((bluray_pin['bytes'], bluray_pin['sourceRoot'], bluray_pin['output']),
                          (473072, 'libbluray-1.5.0-f676408e', 'apple-bluray-source.tar.xz'))
         self.assertEqual(tuple(pin.get('sourceTransformPolicy', 'none')
                                for pin in consumer.SUBTITLE_SOURCE_OUTPUTS),
-                         ('none', 'none', 'none', 'bluray150-retained-apple-mobile-v1'))
+                         ('none', 'none', 'none', 'bluray150-retained-apple-mobile-v1',
+                          'freetype2150-git-membership-empty-dlg-v1'))
         self.assertEqual(set(consumer.BLURAY_SOURCE_TRANSFORMS),
                          {'meson.build', 'src/file/mount_darwin.c', 'src/libbluray/bdj/bdj.c'})
         self.assertEqual(MODULE.BLURAY_SOURCE_TRANSFORMS, consumer.BLURAY_SOURCE_TRANSFORMS)
@@ -726,26 +1043,29 @@ for name in names:
             'src/libbluray/bdj/bdj.c': ('5fbe6d6bde9ac48a89399553d1cd1bcbfd7cffbcbc6f88aa6f010e91f1307e1f',
                                       'a5111e63b6b557820f395cbcd140d070c5181187b07ddf9fe5085fd0f33f78aa')})
         self.assertEqual(tuple(row['entryPoint'] for row in consumer.SUBTITLE_SOURCE_OUTPUTS),
-                         ('configure', 'meson.build', 'meson.build', 'meson.build'))
+                         ('configure', 'meson.build', 'meson.build', 'meson.build', 'meson.build'))
         self.assertEqual(tuple(row[0] for row in consumer.SUBTITLE_MATRIX),
                          tuple(row[0] for row in consumer.CRYPTO_MATRIX))
         self.assertEqual(consumer.SUBTITLE_VERSIONS,
-                         {'libunibreak': '8.0', 'libfribidi': '1.0.17',
-                          'libharfbuzz': '15.0.0', 'libbluray': '1.5.0'})
+                         {'libunibreak': '8.0.1', 'libfribidi': '1.0.18',
+                          'libharfbuzz': '15.2.0', 'libbluray': '1.5.0',
+                          'libfreetype': '2.15.0'})
         self.assertEqual(consumer.SUBTITLE_SELECTORS,
-                         {'libunibreak': '8.0-9c4fad6e',
-                          'libfribidi': '1.0.17-6949dcde',
-                          'libharfbuzz': '15.0.0-968536e9',
-                          'libbluray': '1.5.0-f676408e'})
+                         {'libunibreak': '8.0.1-ac0dcc96',
+                          'libfribidi': '1.0.18-1de5e807',
+                          'libharfbuzz': '15.2.0-e2ec4909',
+                          'libbluray': '1.5.0-f676408e',
+                          'libfreetype': '2.15.0-37515cf5'})
         self.assertEqual(consumer.SUBTITLE_ROUTES,
                          {'libunibreak': 'release-autoconf',
                           'libfribidi': 'release-meson',
-                          'libharfbuzz': 'release-meson', 'libbluray': 'release-meson'})
+                          'libharfbuzz': 'release-meson', 'libbluray': 'release-meson',
+                          'libfreetype': 'release-meson'})
         self.assertEqual(tuple(consumer.SUBTITLE_MAKE_ARGUMENTS),
                          ('-j1', 'AUTOCONF=/usr/bin/false', 'AUTOHEADER=/usr/bin/false',
                           'AUTOMAKE=/usr/bin/false', 'ACLOCAL=/usr/bin/false'))
-        self.assertEqual(7 + len(consumer.CRYPTO_SOURCE_OUTPUTS) +
-                         len(consumer.SUBTITLE_SOURCE_OUTPUTS), 14)
+        self.assertEqual(len(expected_apple_roots) + len(consumer.CRYPTO_SOURCE_OUTPUTS) +
+                         len(consumer.SUBTITLE_SOURCE_OUTPUTS), 16)
         self.assertEqual(set(consumer.OUTPUTS['apple']), {
             'apple-candidate.tar.gz', 'apple-original-library-zips.tar',
             'apple-artifact-gate.txt', 'apple-shaderc-original-all.zip',
@@ -756,14 +1076,15 @@ for name in names:
             'apple-crypto-chain.json', 'apple-subtitle-source-unibreak.tar.gz',
             'apple-subtitle-source-fribidi.tar.xz', 'apple-subtitle-source-harfbuzz.tar.xz',
             'apple-subtitle-release-sources.tar', 'apple-subtitle-release-sources.json',
-            'apple-subtitle-builds.json', 'apple-bluray-source.tar.xz'})
+            'apple-subtitle-builds.json', 'apple-bluray-source.tar.xz', 'apple-freetype-source.tar.gz',
+            'apple-dovi-builds.json', 'apple-dovi-vendor-crates.tar'})
         self.assertEqual(tuple(consumer.OPENSSL_ENV_KEYS[-3:]),
                          ('MAKEFLAGS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'CARGO_BUILD_JOBS'))
         self.assertEqual(consumer.OPENSSL_SOURCE_SHA,
-                         '2f4e3a5fec05394068cfa7379890ab552483a8a6')
-        self.assertEqual(consumer.OPENSSL_SOURCE_TAG, 'openssl-4.1.0')
-        self.assertEqual(consumer.OPENSSL_SOURCE_VERSION, '4.1.0')
-        self.assertEqual(consumer.OPENSSL_BOM_PROFILE, 'openssl-4.1.0-source-v1')
+                         'e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39')
+        self.assertEqual(consumer.OPENSSL_SOURCE_TAG, 'openssl-4.1.1')
+        self.assertEqual(consumer.OPENSSL_SOURCE_VERSION, '4.1.1')
+        self.assertEqual(consumer.OPENSSL_BOM_PROFILE, 'openssl-4.1.1-source-v1')
         self.assertEqual(consumer.OPENSSL_OUTPUT_ROOT, 'openssl')
         self.assertEqual(len(consumer.OPENSSL_GITLINKS), 11)
         self.assertEqual(consumer.OPENSSL_GITLINKS['cloudflare-quiche'],
@@ -935,8 +1256,8 @@ for name in names:
                   b'# scripts/build-mpvkit-dvfel.sh. Must never enter git history.\nartifacts/\n')
         profile_receipt = 'PASS dependency-profile ' + consumer.NATIVE_UPGRADES_PROFILE
         gates = ['TLS VERIFY PASSED: 5 Apple slices and 9 architectures use SecureTransport',
-                 'MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.0.2 (libavcodec/libavformat 63.1.102), dovi_split, and Apple TLS gates',
-                 'PASS openssl-profile openssl-4.1.0-source-v1',
+                 'MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.1 (libavcodec 63.24.100, libavformat 63.16.100), mpv 0.42.0, dovi_split, and Apple TLS gates',
+                 'PASS openssl-profile openssl-4.1.1-source-v1',
                  'PASS apple-openssl-receipt',
                  'PASS apple-shaderc-receipt',
                  'PASS ' + consumer.CRYPTO_SOURCE_PROFILE + ' verify',
@@ -944,6 +1265,8 @@ for name in names:
                      'PASS ' + consumer.SUBTITLE_SOURCE_PROFILE + ' verify',
                      'PASS subtitle-profile ' + consumer.SUBTITLE_SOURCE_PROFILE,
                      'PASS apple-subtitle-receipt',
+                 'PASS dovi-profile ' + consumer.DOVI_SOURCE_PROFILE,
+                 'PASS apple-dovi-receipt',
                  'PASS apple-sent-abi', 'PASS apple-reference-abi']
 
         def synthetic_tar(files, compressed, links=None):
@@ -968,8 +1291,8 @@ for name in names:
                  'gmp-6.3.0-a3c2b802', 'https://fixture.invalid/gmp-6.3.0.tar.xz'),
                 ('nettle', '4.0', 'nettle-4.0', 'nettle-4.0.tar.gz', 'gz',
                  'nettle-4.0-3addbc00', 'https://fixture.invalid/nettle-4.0.tar.gz'),
-                ('gnutls', '3.8.13', 'gnutls-3.8.13', 'gnutls-3.8.13.tar.xz', 'xz',
-                 'gnutls-3.8.13-ffed8ec1', 'https://fixture.invalid/gnutls-3.8.13.tar.xz'))
+                ('gnutls', '3.8.14', 'gnutls-3.8.14', 'gnutls-3.8.14.tar.xz', 'xz',
+                 'gnutls-3.8.14-7e2d2580', 'https://fixture.invalid/gnutls-3.8.14.tar.xz'))
             pins, verified, bodies = [], [], {}
             for identifier, version, archive_root, filename, compression, source_root, url in definitions:
                 configure = ('#!/bin/sh\n# inert source-policy fixture: ' + identifier + '\n').encode()
@@ -1025,29 +1348,48 @@ for name in names:
                 'replacements': [{'before': 'fixture-mobile-anchor',
                                   'after': 'fixture-mobile-afterimage'}]}
 
+        def blob_id(body):
+            raw = b'blob ' + str(len(body)).encode('ascii') + b'\0' + body
+            return hashlib.sha1(raw, usedforsecurity=False).hexdigest()
+
+        # Keep the real filename/mode inventory. Only the bytes and their fixture
+        # digests change, so both source readers must still match every member.
+        self.assertEqual(MODULE.FREETYPE_GIT_FILES, consumer.FREETYPE_GIT_FILES)
+        self.assertEqual(len(consumer.FREETYPE_GIT_FILES), 775)
+        freetype_files = {name: ('fixture ' + name + '\n').encode()
+                          for name in consumer.FREETYPE_GIT_FILES}
+        freetype_pins = {name: (mode, blob_id(freetype_files[name]))
+                         for name, (mode, _) in consumer.FREETYPE_GIT_FILES.items()}
+        for module in (MODULE, consumer):
+            self.enterContext(patch.object(module, 'FREETYPE_GIT_FILES', freetype_pins))
+
         def subtitle_source_fixture():
-            """Tiny four-root release archives exercise raw/derived capture binding."""
+            """Synthetic five-root release archives exercise raw/derived capture binding."""
             definitions = (
-                ('libunibreak', '8.0', 'libunibreak-8.0', 'libunibreak-8.0.tar.gz',
-                 'gz', 'libunibreak-8.0-9c4fad6e', 'configure',
-                 'https://fixture.invalid/libunibreak-8.0.tar.gz', 0o755,
+                ('libunibreak', '8.0.1', 'libunibreak-8.0.1', 'libunibreak-8.0.1.tar.gz',
+                 'gz', 'libunibreak-8.0.1-ac0dcc96', 'configure',
+                 'https://fixture.invalid/libunibreak-8.0.1.tar.gz', 0o755,
                  1789445730.0),
-                ('libfribidi', '1.0.17', 'fribidi-1.0.17', 'fribidi-1.0.17.tar.xz',
-                 'xz', 'libfribidi-1.0.17-6949dcde', 'meson.build',
-                 'https://fixture.invalid/fribidi-1.0.17.tar.xz', 0o644,
+                ('libfribidi', '1.0.18', 'fribidi-1.0.18', 'fribidi-1.0.18.tar.xz',
+                 'xz', 'libfribidi-1.0.18-1de5e807', 'meson.build',
+                 'https://fixture.invalid/fribidi-1.0.18.tar.xz', 0o644,
                  1789883576.0),
-                ('libharfbuzz', '15.0.0', 'harfbuzz-15.0.0', 'harfbuzz-15.0.0.tar.xz',
-                 'xz', 'libharfbuzz-15.0.0-968536e9', 'meson.build',
-                 'https://fixture.invalid/harfbuzz-15.0.0.tar.xz', 0o644,
+                ('libharfbuzz', '15.2.0', 'harfbuzz-15.2.0', 'harfbuzz-15.2.0.tar.xz',
+                 'xz', 'libharfbuzz-15.2.0-e2ec4909', 'meson.build',
+                 'https://fixture.invalid/harfbuzz-15.2.0.tar.xz', 0o644,
                  1792687043.4438004),
                 ('libbluray', '1.5.0', 'libbluray-1.5.0', 'libbluray-1.5.0.tar.xz',
                  'xz', 'libbluray-1.5.0-f676408e', 'meson.build',
-                 'https://fixture.invalid/libbluray-1.5.0.tar.xz', 0o644, 1792339200.0))
+                 'https://fixture.invalid/libbluray-1.5.0.tar.xz', 0o644, 1792339200.0),
+                ('libfreetype', '2.15.0', 'freetype-2.15.0', 'freetype-2.15.0.tar.gz',
+                 'gz', 'libfreetype-2.15.0-37515cf5', 'meson.build',
+                 'https://fixture.invalid/freetype-2.15.0.tar.gz', 0o644, 1792339200.0))
             pins, verified, bodies, raw_files = [], [], {}, {}
             for identifier, version, archive_root, filename, compression, source_root, entry_point, url, mode, mtime in definitions:
                 source_body = ('#!/bin/sh\n# inert subtitle source-policy fixture: ' +
                                identifier + '\n').encode()
                 files = (dict(bluray_fixture_files) if identifier == 'libbluray'
+                         else freetype_files if identifier == 'libfreetype'
                          else {entry_point: source_body})
                 raw_files[identifier] = files
                 encoded = io.BytesIO()
@@ -1066,6 +1408,8 @@ for name in names:
                     for name, file_body in files.items():
                         entry = tarfile.TarInfo(archive_root + '/' + name)
                         entry.mode, entry.mtime, entry.size = mode, mtime, len(file_body)
+                        if identifier == 'libfreetype':
+                            entry.mode = freetype_pins[name][0]
                         if mtime % 1:
                             entry.pax_headers['mtime'] = (
                                 '1792687043.4438004' if identifier == 'libharfbuzz'
@@ -1078,8 +1422,11 @@ for name in names:
                        'entryPoint': entry_point, 'sha256': hashlib.sha256(body).hexdigest(),
                        'sourceRoot': source_root, 'url': url,
                        'sourceTransformPolicy': ('bluray150-retained-apple-mobile-v1'
-                                                 if identifier == 'libbluray' else 'none'),
+                                                 if identifier == 'libbluray' else
+                                                 'freetype2150-git-membership-empty-dlg-v1'
+                                                 if identifier == 'libfreetype' else 'none'),
                        'output': ('apple-bluray-source.tar.xz' if identifier == 'libbluray'
+                                  else 'apple-freetype-source.tar.gz' if identifier == 'libfreetype'
                                   else 'apple-subtitle-source-' + identifier.removeprefix('lib') +
                                   ('.tar.gz' if compression == 'gz' else '.tar.xz'))}
                 with patch.object(consumer, 'BLURAY_SOURCE_TRANSFORMS', bluray_fixture_transforms), \
@@ -1097,7 +1444,9 @@ for name in names:
                 bodies[pin['output']] = body
             expected = {
                 'schema': 3, 'profile': consumer.SUBTITLE_SOURCE_PROFILE,
-                'identityBasis': 'fixed-sha256-from-upstream-release-metadata-maintained-android-pin-or-official-sidecar; fixed-apple-source-transforms',
+                'identityBasis': ('fixed-sha256-from-upstream-release-metadata-maintained-android-pin-'
+                                  'or-official-sidecar; fixed-apple-source-transforms; '
+                                  'official-freetype-git-membership-empty-dlg-v1'),
                 'upstreamSignatureVerified': False, 'roots': []}
             for pin, body, rows in verified:
                 expected['roots'].append({
@@ -1185,11 +1534,11 @@ for name in names:
         # body and must fail before receipt construction.
         bad_pax = io.BytesIO()
         with tarfile.open(fileobj=bad_pax, mode='w:xz', format=tarfile.PAX_FORMAT) as source:
-            root = tarfile.TarInfo('harfbuzz-15.0.0/')
+            root = tarfile.TarInfo('harfbuzz-15.2.0/')
             root.type, root.mode, root.mtime = tarfile.DIRTYPE, 0o755, 1.0
             root.pax_headers['mtime'] = '1.1234567890'
             source.addfile(root)
-            entry = tarfile.TarInfo('harfbuzz-15.0.0/meson.build')
+            entry = tarfile.TarInfo('harfbuzz-15.2.0/meson.build')
             entry.mode, entry.mtime, entry.size = 0o644, 1.0, 1
             entry.pax_headers['mtime'] = '1.1234567890'
             source.addfile(entry, io.BytesIO(b'x'))
@@ -1257,7 +1606,7 @@ for name in names:
             'hogweed': (b'#define NETTLE_VERSION_MAJOR 4\n#define NETTLE_VERSION_MINOR 0\n'
                         b'#define NETTLE_USE_MINI_GMP 0\n'),
             'gnutls': (b'#define GNUTLS_VERSION_MAJOR 3\n#define GNUTLS_VERSION_MINOR 8\n'
-                       b'#define GNUTLS_VERSION_PATCH 13\n#define GNUTLS_VERSION "3.8.13"\n'),
+                       b'#define GNUTLS_VERSION_PATCH 14\n#define GNUTLS_VERSION "3.8.14"\n'),
             'libsmbclient.h': b'fixture libsmbclient public header\n',
             'samba/version.h': b'fixture samba version header\n'}
         crypto_smb_headers = {
@@ -1348,6 +1697,20 @@ for name in names:
             self.assertTrue(consumer_platform[1].startswith(compiler_cpu + '-apple-'))
             self.assertEqual(consumer_platform[6], compiler_cpu)
 
+        ft_header = (b'#define FREETYPE_MAJOR 2\n#define FREETYPE_MINOR 15\n'
+                     b'#define FREETYPE_PATCH 0\n')
+        ft_config = {
+            'ftoption.h': (consumer.FREETYPE_OPTION_TOKENS + '\n').encode(),
+            'ftmodule.h': consumer.FREETYPE_MODULE_HEADER,
+            'ftconfig.h': freetype_files['include/freetype/config/ftconfig.h']}
+
+        def freetype_pc(prefix):
+            return ('prefix=' + str(prefix) + '\n'
+                    'libdir=${prefix}/lib\nincludedir=${prefix}/include\n'
+                    'Name: FreeType 2\nDescription: inert target Freetype fixture\n'
+                    'Version: 26.7.20\nRequires: zlib\nLibs: -L${libdir} -lfreetype\n'
+                    'Cflags: -I${includedir}/freetype2\n').encode()
+
         subtitle_library_specs = (
             ('Libunibreak', 'libunibreak', 'libunibreak.a', 'Libunibreak',
              'include/unibreakbase.h', 'lib/pkgconfig/libunibreak.pc',
@@ -1355,19 +1718,21 @@ for name in names:
              b'extern const int unibreak_version;\n'),
             ('Libfribidi', 'libfribidi', 'libfribidi.a', 'Libfribidi',
              'include/fribidi/fribidi-config.h', 'lib/pkgconfig/fribidi.pc',
-             b'#define FRIBIDI_VERSION "1.0.17"\n'
+             b'#define FRIBIDI_VERSION "1.0.18"\n'
              b'#define FRIBIDI_MAJOR_VERSION 1\n#define FRIBIDI_MINOR_VERSION 0\n'
-             b'#define FRIBIDI_MICRO_VERSION 17\nvoid fribidi_version_info(void);\n'),
+             b'#define FRIBIDI_MICRO_VERSION 18\nvoid fribidi_version_info(void);\n'),
             ('Libharfbuzz', 'libharfbuzz', 'libharfbuzz.a', 'Libharfbuzz',
              'include/harfbuzz/hb-version.h', 'lib/pkgconfig/harfbuzz.pc',
-             b'#define HB_VERSION_STRING "15.0.0"\n'
-             b'#define HB_VERSION_MAJOR 15\n#define HB_VERSION_MINOR 0\n'
+             b'#define HB_VERSION_STRING "15.2.0"\n'
+             b'#define HB_VERSION_MAJOR 15\n#define HB_VERSION_MINOR 2\n'
              b'#define HB_VERSION_MICRO 0\nvoid hb_version_string(void);\n'),
             ('Libbluray', 'libbluray', 'libbluray.a', 'Libbluray',
              'include/libbluray/bluray-version.h', 'lib/pkgconfig/libbluray.pc',
              b'#define BLURAY_VERSION_STRING "1.5.0"\n'
              b'#define BLURAY_VERSION_MAJOR 1\n#define BLURAY_VERSION_MINOR 5\n'
-             b'#define BLURAY_VERSION_MICRO 0\n'))
+             b'#define BLURAY_VERSION_MICRO 0\n'),
+            ('Libfreetype', 'libfreetype', 'libfreetype.a', 'Libfreetype',
+             'include/freetype2/freetype/freetype.h', 'lib/pkgconfig/freetype2.pc', ft_header))
         self.assertEqual(tuple(consumer.SUBTITLE_LIBRARIES),
                          tuple(spec[:4] for spec in subtitle_library_specs))
 
@@ -1382,9 +1747,9 @@ for name in names:
             info.external_attr = mode << 16
             archive.writestr(info, (target.encode() if target is not None else payload))
 
-        def subtitle_library_fixture():
+        def library_fixture(specs, thin_inputs=None):
             bodies, thin_bodies = {}, {}
-            for target, directory, archive_name, binary_name, header_path, pc_path, header_body in subtitle_library_specs:
+            for target, directory, archive_name, binary_name, header_path, pc_path, header_body in specs:
                 members = {}
                 metadata = {'CFBundlePackageType': 'XFWK',
                             'XCFrameworkFormatVersion': '1.0', 'AvailableLibraries': []}
@@ -1403,7 +1768,8 @@ for name in names:
                                  binary_name + '.framework')
                     parts = []
                     for arch in arches:
-                        thin = ('!<arch>\nfixture-' + target + '-' + slice_name + '-' + arch).encode()
+                        thin = (thin_inputs[target, slice_name, arch] if thin_inputs is not None else
+                                ('!<arch>\nfixture-' + target + '-' + slice_name + '-' + arch).encode())
                         thin_bodies[(target, slice_name, arch)] = thin
                         parts.append((arch, thin))
                     packaged = parts[0][1] if len(parts) == 1 else synthetic_fat(parts)
@@ -1416,6 +1782,9 @@ for name in names:
                     else:
                         members[framework + '/' + binary_name] = packaged
                     members[framework + '/Headers/' + header_path.removeprefix('include/')] = header_body
+                    if target == 'Libfreetype':
+                        for name, data in ft_config.items():
+                            members[framework + '/Headers/freetype2/freetype/config/' + name] = data
                 members[target + '.xcframework/Info.plist'] = plistlib.dumps(
                     metadata, fmt=plistlib.FMT_XML, sort_keys=True)
                 output = io.BytesIO()
@@ -1428,9 +1797,9 @@ for name in names:
                 bodies[target] = output.getvalue()
             return bodies, thin_bodies
 
-        subtitle_zip_bodies, subtitle_thin_bodies = subtitle_library_fixture()
-        self.assertEqual(len(subtitle_zip_bodies), 4)
-        self.assertEqual(len(subtitle_thin_bodies), 36)
+        subtitle_zip_bodies, subtitle_thin_bodies = library_fixture(subtitle_library_specs)
+        self.assertEqual(len(subtitle_zip_bodies), 5)
+        self.assertEqual(len(subtitle_thin_bodies), 45)
         self.assertTrue(all(body.startswith(b'!<arch>\n')
                             for body in subtitle_thin_bodies.values()))
 
@@ -1438,6 +1807,15 @@ for name in names:
             return {'path': path, 'bytes': len(body),
                     'sha256': hashlib.sha256(body).hexdigest(),
                     'bodyBase64': base64.b64encode(body).decode('ascii')}
+
+        dovi_group, dovi_native, dovi_vendor, dovi_receipt, dovi_thin, dovi_header = self._dovi_fixture(
+            consumer, synthetic_tar, crypto_inline, blob_id)
+        dovi_zips, _ = library_fixture((
+            ('Libdovi', 'libdovi', 'libdovi.a', 'Libdovi', 'include/libdovi/rpu_parser.h', '', dovi_header),
+            ('Libplacebo', 'libplacebo', 'libplacebo.a', 'Libplacebo',
+             'include/libplacebo/common.h', '', b'/* fixture */\n')), dovi_thin)
+        self.assertEqual(len(dovi_thin), 18)
+        self.assertEqual(len(json.loads(dovi_receipt)['rows']), 9)
 
         def subtitle_equal_fake_value(value):
             """Keep the record wrapper/hash coherent while retaining a false body."""
@@ -1535,7 +1913,7 @@ for name in names:
                         return consumer.subtitle_source_outputs(archive)
 
         subtitle_archive_source_rows = subtitle_archive_sources()
-        self.assertEqual(len(subtitle_archive_source_rows['roots']), 4)
+        self.assertEqual(len(subtitle_archive_source_rows['roots']), 5)
         for mutation in ('missing-new-raw', 'changed-new-raw', 'changed-derived-capture',
                          'wrong-transform-policy', 'wrong-derived-member'):
             bodies = dict(subtitle_sources['bodies'])
@@ -1808,7 +2186,7 @@ for name in names:
                                     'sha256': hashlib.sha256(package_body).hexdigest()},
                 'xcframeworkInfo': xcframework_info,
                 'releaseSourceBoundary': {
-                    'path': 'dist/crypto-sources/receipt.json',
+                    'path': 'dist/crypto-sources-v2/receipt.json',
                     'bytes': source_receipt['bytes'], 'sha256': source_receipt['sha256']},
                 'rows': rows, 'acceptance': consumer.CRYPTO_ACCEPTANCE,
                 'openGates': list(consumer.CRYPTO_OPEN_GATES)}
@@ -1831,9 +2209,9 @@ for name in names:
                     freetype = work / 'dist/libfreetype' / platform / 'thin' / arch
                     cflags += ' -I' + str(freetype / 'include')
                     ldflags += ' -L' + str(freetype / 'lib') + ' -lfreetype'
-                pkg_roots = [str(work / 'dist' / name / platform / 'thin' / arch /
-                                 'lib/pkgconfig')
-                             for name in consumer.OPENSSL_PKG_LIBRARIES]
+                dependencies = () if library == 'libfreetype' else consumer.OPENSSL_PKG_LIBRARIES
+                pkg_roots = [str(work / 'dist' / name / platform / 'thin' / arch / 'lib/pkgconfig')
+                             for name in dependencies]
                 pkg_roots.append(str(build / 'vortx-sdk-pkgconfig'))
                 return {
                     'LC_CTYPE': 'C', 'MAKEFLAGS': '-j1',
@@ -1870,6 +2248,12 @@ for name in names:
                                       if library == 'libunibreak' else []),
                     'compiled': True, 'installed': True}
 
+            zlib_header = b'#define ZLIB_VERSION "1.2.12"\n'
+            zlib_pc = (b'Name: zlib\nDescription: Target Apple SDK zlib\n'
+                       b'Version: 1.2.12\nLibs: -lz\nCflags:\n')
+            zlib_stub = (b'--- !tapi-tbd\ntbd-version: 4\n'
+                         b'install-name: "/usr/lib/libz.1.dylib"\n...\n')
+
             def generated_body(library, name, platform, arch, expected, prefix):
                 """Build bounded inert files that satisfy the fixed policy checks."""
                 if library == 'libunibreak':
@@ -1879,7 +2263,7 @@ for name in names:
                                  'CFLAGS = ' + environment['CFLAGS'] + '\n' +
                                  'CPPFLAGS = ' + environment['CPPFLAGS'] + '\n' +
                                  'LDFLAGS = ' + environment['LDFLAGS'] + '\n' +
-                                 'PACKAGE_VERSION = 8.0\n' +
+                                 'PACKAGE_VERSION = 8.0.1\n' +
                                  'prefix = ' + str(prefix) + '\n').encode())
                     if name in ('config.status', 'config.log'):
                         return ('inert configure trace\n' +
@@ -1935,6 +2319,14 @@ objcpp_link_args = [{ldflags}]
                 if name == 'build.ninja':
                     return b'ninja_required_version = 1.10\n'
                 if name == 'compile_commands.json':
+                    if library == 'libfreetype':
+                        path = '../../../../libfreetype-2.15.0-37515cf5/src/base/ftbase.c'
+                        output = 'libfreetype.a.p/ftbase.c.o'
+                        args = (['/usr/bin/clang'] + environment['CFLAGS'].split() +
+                                ['-O3', '-DFT2_BUILD_LIBRARY=1', '-DFT_CONFIG_MODULES_H=<ftmodule.h>',
+                                 '-DFT_CONFIG_OPTIONS_H=<ftoption.h>', '-o', output, '-c', path])
+                        return json.dumps([{'directory': expected['buildDirectory'],
+                                            'arguments': args, 'file': path, 'output': output}]).encode()
                     if library == 'libbluray':
                         source_root = '../../../../libbluray-1.5.0-f676408e/'
                         rows = []
@@ -1952,7 +2344,7 @@ objcpp_link_args = [{ldflags}]
                     if library == 'libfribidi':
                         # Pinned gen.tab/meson.build native:true generators and
                         # lib/meson.build's distinct shipping static-library list.
-                        root = '../../../../libfribidi-1.0.17-6949dcde/'
+                        root = '../../../../libfribidi-1.0.18-1de5e807/'
                         rows = []
                         for program in ('gen-unicode-version', 'gen-bidi-type-tab',
                                         'gen-joining-type-tab', 'gen-arabic-shaping-tab',
@@ -2011,12 +2403,19 @@ objcpp_link_args = [{ldflags}]
                             value = {'true': True, 'false': False}.get(raw, raw)
                         options.append({'name': option, 'value': value})
                     return json.dumps(options, sort_keys=True).encode()
+                if library == 'libfreetype':
+                    if name == 'meson-info/intro-dependencies.json':
+                        return json.dumps([{'name': 'zlib', 'version': '1.2.12',
+                                            'compile_args': [], 'link_args': ['-lz']}]).encode()
+                    if name == 'vortx-sdk-pkgconfig/zlib.pc':
+                        return zlib_pc
+                    return ft_config[name]
                 if name == 'meson-info/intro-dependencies.json':
                     if library == 'libbluray':
                         freetype = work / 'dist/libfreetype' / platform / 'thin' / arch
                         sdk = crypto_tool_rows['platforms'][platform]['sdkRoot']
                         return json.dumps([
-                            {'name': 'freetype2', 'type': 'pkgconfig', 'version': '26.6.20',
+                            {'name': 'freetype2', 'type': 'pkgconfig', 'version': '26.7.20',
                              'compile_args': ['-I' + str(freetype / 'include/freetype2')],
                              'link_args': ['-L' + str(freetype / 'lib'), '-lfreetype']},
                             {'name': 'libxml-2.0', 'type': 'pkgconfig', 'version': '2.9.13',
@@ -2034,6 +2433,11 @@ objcpp_link_args = [{ldflags}]
                 raise AssertionError('unknown subtitle generated file ' + name)
 
             def installed_body(library, relative, platform, arch, prefix):
+                if library == 'libfreetype':
+                    if relative == 'lib/pkgconfig/freetype2.pc':
+                        return freetype_pc(prefix)
+                    if relative.startswith('include/freetype2/freetype/config/'):
+                        return ft_config[Path(relative).name]
                 for target, _, _, _, header_path, pc_path, header in subtitle_library_specs:
                     if library == target.lower():
                         if relative == header_path:
@@ -2050,7 +2454,7 @@ objcpp_link_args = [{ldflags}]
                                      '\nCflags: -I${includedir}\n' + requires).encode())
                 raise AssertionError('unknown subtitle installed identity ' + library + '/' + relative)
 
-            def build_value(library, platform, arch):
+            def build_value(library, platform, arch, slice_name):
                 expected = record_template(library, platform, arch)
                 base_flags = expected['environment']['CPPFLAGS']
                 optimized_flags = base_flags + (' -O2' if library == 'libunibreak' else '')
@@ -2092,56 +2496,48 @@ objcpp_link_args = [{ldflags}]
                     'record': crypto_inline(
                         (scratch / 'vortx-subtitle-build.json').relative_to(work).as_posix(),
                         record_body)}
-                if library == 'libbluray':
+                if library in ('libbluray', 'libfreetype'):
                     freetype = work / 'dist/libfreetype' / platform / 'thin' / arch
                     sdk = crypto_tool_rows['platforms'][platform]['sdkRoot']
-                    freetype_archive = b'!<arch>\ninert retained target Freetype identity\n'
-                    freetype_pc = (
-                        'prefix=' + str(freetype) + '\n'
-                        'libdir=${prefix}/lib\nincludedir=${prefix}/include\n'
-                        'Name: FreeType 2\nDescription: inert target Freetype fixture\n'
-                        'Version: 26.6.20\nRequires: zlib\nLibs: -L${libdir} -lfreetype\n'
-                        'Cflags: -I${includedir}/freetype2\n').encode()
-                    freetype_header = (b'#define FREETYPE_MAJOR 2\n#define FREETYPE_MINOR 13\n'
-                                       b'#define FREETYPE_PATCH 3\n')
+                    freetype_archive = subtitle_thin_bodies['Libfreetype', slice_name, arch]
+                    inputs = {
+                        'freetypeArchive': {
+                            'path': str((freetype / 'lib/libfreetype.a').relative_to(work)),
+                            'bytes': len(freetype_archive),
+                            'sha256': hashlib.sha256(freetype_archive).hexdigest()},
+                        'sdkZlibHeader': crypto_inline(sdk + '/usr/include/zlib.h', zlib_header),
+                        'sdkZlibStub': crypto_inline(sdk + '/usr/lib/libz.tbd', zlib_stub)}
+                    if library == 'libfreetype':
+                        inputs['sdkSettings'] = crypto_inline(sdk + '/SDKSettings.json', b'{"Version":"26.1"}')
+                        value['dependencyInputs'] = inputs
+                        return value
                     xml_header = b'#define LIBXML_DOTTED_VERSION "2.9.13"\n'
                     xml_pc = ('Name: libxml-2.0\nDescription: Target Apple SDK libxml2\n'
                               'Version: 2.9.13\nLibs: -lxml2\nCflags: -I"' + sdk +
                               '/usr/include/libxml2"\n').encode()
                     xml_stub = (b'--- !tapi-tbd\ntbd-version: 4\n'
                                 b'install-name: "/usr/lib/libxml2.2.dylib"\n...\n')
-                    zlib_header = b'#define ZLIB_VERSION "1.2.12"\n'
-                    zlib_pc = (b'Name: zlib\nDescription: Target Apple SDK zlib\n'
-                               b'Version: 1.2.12\nLibs: -lz\nCflags:\n')
-                    zlib_stub = (b'--- !tapi-tbd\ntbd-version: 4\n'
-                                 b'install-name: "/usr/lib/libz.1.dylib"\n...\n')
-                    value['dependencyInputs'] = {
-                        'freetypeArchive': {
-                            'path': str((freetype / 'lib/libfreetype.a').relative_to(work)),
-                            'bytes': len(freetype_archive),
-                            'sha256': hashlib.sha256(freetype_archive).hexdigest()},
+                    value['dependencyInputs'] = {**inputs,
                         'freetypePC': crypto_inline(
                             str((freetype / 'lib/pkgconfig/freetype2.pc').relative_to(work)),
-                            freetype_pc),
+                            freetype_pc(freetype)),
                         'freetypeHeader': crypto_inline(
                             str((freetype / 'include/freetype2/freetype/freetype.h').relative_to(work)),
-                            freetype_header),
+                            ft_header),
                         'sdkLibxmlPC': crypto_inline(
                             str((scratch / 'vortx-sdk-pkgconfig/libxml-2.0.pc').relative_to(work)), xml_pc),
                         'sdkLibxmlHeader': crypto_inline(
                             sdk + '/usr/include/libxml2/libxml/xmlversion.h', xml_header),
                         'sdkLibxmlStub': crypto_inline(sdk + '/usr/lib/libxml2.tbd', xml_stub),
                         'sdkZlibPC': crypto_inline(
-                            str((scratch / 'vortx-sdk-pkgconfig/zlib.pc').relative_to(work)), zlib_pc),
-                        'sdkZlibHeader': crypto_inline(sdk + '/usr/include/zlib.h', zlib_header),
-                        'sdkZlibStub': crypto_inline(sdk + '/usr/lib/libz.tbd', zlib_stub)}
+                            str((scratch / 'vortx-sdk-pkgconfig/zlib.pc').relative_to(work)), zlib_pc)}
                 return value
 
             for platform, arch, slice_name in consumer.SUBTITLE_MATRIX:
                 identity = (platform, arch, slice_name)
                 build_rows[identity] = {
-                    library: build_value(library, platform, arch)
-                    for library in ('libunibreak', 'libfribidi', 'libharfbuzz', 'libbluray')}
+                    library: build_value(library, platform, arch, slice_name)
+                    for library in consumer.SUBTITLE_VERSIONS}
 
             receipt_rows = []
             for platform, arch, slice_name in consumer.SUBTITLE_MATRIX:
@@ -2155,12 +2551,13 @@ objcpp_link_args = [{ldflags}]
                 'versions': dict(consumer.SUBTITLE_VERSIONS),
                 'selectors': dict(consumer.SUBTITLE_SELECTORS),
                 'releaseSourceBoundary': {
-                    'path': 'dist/subtitle-sources-v3/receipt.json',
+                    'path': 'dist/subtitle-sources-v5/receipt.json',
                     'bytes': source_receipt['bytes'], 'sha256': source_receipt['sha256']},
                 'rows': receipt_rows,
                 'retainedLibassCompatibility': 'HOLD',
                 'retainedBlurayCompatibility': 'HOLD',
                 'retainedFreetypeAuthentication': 'HOLD',
+                'sourceFreetypeAuthentication': 'SOURCE_AND_COMPILER_BOUND',
                 'runtimeSecurityTested': False,
                 'promotionEligible': False}
             return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode(), value
@@ -2280,7 +2677,7 @@ objcpp_link_args = [{ldflags}]
                                                       '--prefix=' + prefix,
                                                       *consumer.OPENSSL_CONFIGURE_FLAGS, target],
                                'sdkRoot': sdk,
-                               'sourceDirectory': '/fixture/work/dist/openssl-4.1.0-2f4e3a5f',
+                               'sourceDirectory': '/fixture/work/dist/openssl-4.1.1-e6d19b7e',
                                'buildDirectory': build_directory, 'prefix': prefix,
                                'environment': env, 'targetConfig': target_config,
                                'targetConfigSHA256': hashlib.sha256(target_config.encode()).hexdigest(),
@@ -2309,13 +2706,27 @@ objcpp_link_args = [{ldflags}]
                               subtitle_wrong_root=False, subtitle_extra_options=False,
                               subtitle_header_mismatch=False, subtitle_open_link=False,
                               subtitle_shaping_gate=False, missing_bluray=False,
-                              local_bluray=True, bluray_header_mismatch=False):
+                              local_bluray=True, bluray_header_mismatch=False,
+                              missing_macos=None, wrong_vendor=False):
             originals, candidate, candidate_links, package = {}, {}, {}, []
             subtitle_zip_variants = dict(subtitle_zip_bodies)
+            original_library_zips = {**crypto_zip_bodies, **dovi_zips}
+            if missing_macos:
+                target, relative = missing_macos
+                zips = subtitle_zip_variants if target in subtitle_zip_variants else original_library_zips
+                member = f'{target}.xcframework/macos-arm64_x86_64/{target}.framework/{relative}'
+                rewritten = io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(zips[target])) as src, zipfile.ZipFile(rewritten, 'w') as dst:
+                    self.assertIn(member, src.namelist())
+                    for info in src.infolist():
+                        if info.filename != member:
+                            dst.writestr(info, src.read(info))
+                zips[target] = rewritten.getvalue()
             if bluray_header_mismatch:
                 subtitle_zip_variants['Libbluray'] = subtitle_zip_with_header(
                     subtitle_zip_variants['Libbluray'],
-                    subtitle_library_specs[-1][-1].replace(b'"1.5.0"', b'"1.4.0"'),
+                    next(spec[-1] for spec in subtitle_library_specs if spec[0] == 'Libbluray')
+                    .replace(b'"1.5.0"', b'"1.4.0"'),
                     'libbluray/bluray-version.h')
             if subtitle_header_mismatch:
                 target = 'Libunibreak'
@@ -2337,8 +2748,8 @@ objcpp_link_args = [{ldflags}]
                                    '            path: "artifacts/%s.xcframework"\n        )\n' %
                                    (target, target))
                     continue
-                if base in crypto_zip_bodies:
-                    originals[base + '.xcframework.zip'] = crypto_zip_bodies[base]
+                if base in original_library_zips:
+                    originals[base + '.xcframework.zip'] = original_library_zips[base]
                     package.append('.binaryTarget(\n            name: "%s",\n'
                                    '            path: "artifacts/%s.xcframework"\n        )\n' %
                                    (target, target))
@@ -2374,7 +2785,7 @@ objcpp_link_args = [{ldflags}]
                     package.append('.binaryTarget(\n            name: "%s",\n'
                                    '            path: "artifacts/%s.xcframework"\n        )\n' %
                                    (target, target))
-            for base, body in crypto_zip_bodies.items():
+            for base, body in original_library_zips.items():
                 target = targets[base]
                 with zipfile.ZipFile(io.BytesIO(body)) as library:
                     root = base + '.xcframework/'
@@ -2409,6 +2820,9 @@ objcpp_link_args = [{ldflags}]
             package_body = candidate['MPVKit-DVFEL/Package.swift']
             result = io.BytesIO()
             with zipfile.ZipFile(result, 'w') as archive:
+                archive.writestr('native-sources-v2.tar.gz', dovi_native)
+                archive.writestr('apple-dovi-builds.json', dovi_receipt)
+                archive.writestr('apple-dovi-vendor-crates.tar', b'other' if wrong_vendor else dovi_vendor)
                 archive.writestr('apple-original-library-zips.tar', synthetic_tar(originals, False))
                 archive.writestr('apple-candidate.tar.gz', synthetic_tar(candidate, True, candidate_links))
                 archive.writestr('apple-artifact-gate.txt', '\n'.join(
@@ -2485,11 +2899,20 @@ objcpp_link_args = [{ldflags}]
                                                 if validate_subtitle_sources else
                                                 {'profile': consumer.SUBTITLE_SOURCE_PROFILE})
                 consumer.apple(archive, {}, captured, recipe, archive_sources,
-                               subtitle_sources_for_archive)
+                               subtitle_sources_for_archive, [dovi_group])
 
         with candidate_archive() as fixture, zipfile.ZipFile(fixture) as archive:
             check_apple(archive)
         for change, rejection in (
+                ({'missing_macos': ('gmp', 'Versions/A/gmp')}, 'Crypto packaged regular file missing'),
+                ({'missing_macos': ('Libdovi', 'Versions/A/Libdovi')}, 'ZIP member missing'),
+                ({'missing_macos': ('Libplacebo', 'Versions/A/Libplacebo')}, 'ZIP member missing'),
+                ({'missing_macos': ('Libplacebo', 'Versions/A/Resources/Info.plist')},
+                 'Crypto packaged regular file missing'),
+                ({'missing_macos': ('Libfreetype', 'Versions/A/Libfreetype')},
+                 'Crypto packaged regular file missing'),
+                ({'missing_macos': ('Libdovi', 'Versions/Current')}, 'Crypto exact macOS framework link set'),
+                ({'wrong_vendor': True}, 'libdovi: actual vendor capture identity'),
                 ({'missing_lcms': True}, 'Apple original ZIP set'),
                 ({'include_receipt': False}, 'artifact gates'),
                 ({'local_lcms': False}, 'Apple package/source correspondence'),
@@ -2591,6 +3014,14 @@ objcpp_link_args = [{ldflags}]
             MODULE._subtitle_record_contract(fri_record, Path('/fixture/work'), 'libfribidi',
                                              row['platform'], row['arch'], [0])
 
+            ft_build = row['builds']['libfreetype']
+            ft_record = json.loads(base64.b64decode(ft_build['record']['bodyBase64']))
+            MODULE._subtitle_record_contract(ft_record, Path('/fixture/work'), 'libfreetype',
+                                             row['platform'], row['arch'], [0])
+            MODULE._freetype_dependency_inputs(
+                ft_build['dependencyInputs'], ft_record, Path('/fixture/work'), row['platform'], row['arch'],
+                crypto_tool_rows['platforms'][row['platform']]['sdkRoot'], [0])
+
         def subtitle_body_with_record_mutation(mutate):
             value = deepcopy(subtitle_build_value)
             row = value['rows'][0]['builds']['libunibreak']
@@ -2672,7 +3103,7 @@ objcpp_link_args = [{ldflags}]
                 build['record'] = crypto_inline(build['record']['path'], record_body)
             return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
 
-        self.assertEqual(sum(len(row['builds']) for row in subtitle_build_value['rows']), 36)
+        self.assertEqual(sum(len(row['builds']) for row in subtitle_build_value['rows']), 45)
         def unibreak_optimization_mutation(record, key, change):
             old = record['environment'].get(key)
             new = change(record['environment']['CPPFLAGS'])
@@ -2863,6 +3294,12 @@ objcpp_link_args = [{ldflags}]
                                                      'ios', 'arm64', dependency_sdk, [0])
 
         for name, mutate in (
+                ('missing-fifth-build', lambda value: value['rows'][0]['builds'].pop('libfreetype')),
+                ('missing-ft-sdk', lambda value: value['rows'][0]['builds']['libfreetype']
+                 ['dependencyInputs'].pop('sdkSettings')),
+                ('wrong-ft-archive', lambda value: value['rows'][0]['builds']['libfreetype']
+                 ['dependencyInputs']['freetypeArchive'].update(sha256='0' * 64)),
+                ('missing-ft-provenance', lambda value: value.pop('sourceFreetypeAuthentication')),
                 ('missing-fourth-build', lambda value: value['rows'][0]['builds'].pop('libbluray')),
                 ('missing-ninth-slice', lambda value: value['rows'].pop()),
                 ('missing-dependency-family', lambda value: value['rows'][0]['builds']['libbluray'].pop('dependencyInputs')),
@@ -2968,7 +3405,7 @@ objcpp_link_args = [{ldflags}]
                 MODULE._subtitle_record_contract(record, Path('/fixture/work'),
                                                  'libfribidi', 'ios', 'arm64', [0])
 
-        fri_root = '../../../../libfribidi-1.0.17-6949dcde/'
+        fri_root = '../../../../libfribidi-1.0.18-1de5e807/'
         fri_negative = (
             ('missing-native', lambda rows: rows.pop(0)),
             ('duplicate-native', lambda rows: rows.__setitem__(1, deepcopy(rows[0]))),
@@ -3301,7 +3738,7 @@ objcpp_link_args = [{ldflags}]
 
     def test_apple_ffmpeg_tls_cannot_autodetect_new_openssl(self):
         carrier = (ROOT / "scripts/mpvkit-dvfel.patch").read_text()
-        self.assertIn('arguments += ["--disable-gnutls", "--disable-openssl", "--enable-securetransport"]', carrier)
+        self.assertIn('arguments += ["--disable-libcurl", "--disable-gnutls", "--disable-openssl", "--enable-securetransport"]', carrier)
         gate = (ROOT / "scripts/verify-mpvkit-dvfel-apple-tls.sh").read_text()
         self.assertIn("grep -Eq '^#define CONFIG_OPENSSL 0$'", gate)
         self.assertIn("grep -Eq '^#define CONFIG_GNUTLS 0$'", gate)

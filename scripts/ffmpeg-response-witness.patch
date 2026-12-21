@@ -1,14 +1,15 @@
+diff --git a/libavformat/http.c b/libavformat/http.c
 --- a/libavformat/http.c
 +++ b/libavformat/http.c
-@@ -61,6 +61,7 @@
+@@ -60,6 +60,7 @@
+ #define MAX_CACHED_REDIRECTS 32
  #define HTTP_SINGLE   1
  #define HTTP_MUTLI    2
- #define MAX_DATE_LEN  19
 +#define RESPONSE_ETAG_LIMIT 1024
  #define WHITESPACES " \n\t\r"
  typedef enum {
      LOWER_PROTO,
-@@ -87,6 +88,12 @@
+@@ -81,6 +82,12 @@
      char *headers;
      char *mime_type;
      char *http_version;
@@ -21,7 +22,7 @@
      char *user_agent;
      char *referer;
      char *content_type;
-@@ -179,6 +186,8 @@
+@@ -204,6 +211,8 @@
      { "post_data", "set custom HTTP post data", OFFSET(post_data), AV_OPT_TYPE_BINARY, .flags = D | E },
      { "mime_type", "export the MIME type", OFFSET(mime_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
      { "http_version", "export the http response version", OFFSET(http_version), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
@@ -30,7 +31,7 @@
      { "cookies", "set cookies to be sent in applicable future requests, use newline delimited Set-Cookie HTTP field value syntax", OFFSET(cookies), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
      { "icy", "request ICY metadata", OFFSET(icy), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, D },
      { "icy_metadata_headers", "return ICY metadata headers", OFFSET(icy_metadata_headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT },
-@@ -209,6 +218,130 @@
+@@ -234,6 +243,130 @@
      { NULL }
  };
  
@@ -161,15 +162,15 @@
  static int http_connect(URLContext *h, const char *path, const char *local_path,
                          const char *hoststr, const char *auth,
                          const char *proxyauth);
-@@ -412,6 +545,7 @@
- 
- redo:
+@@ -470,6 +603,7 @@
+     /* every attempt starts with the complete size known before the call */
+     s->oc_filesize = oc_filesize;
  
 +    http_response_etag_reset(s);
      cached = redirect_cache_get(s);
      if (cached) {
-         if (redirects++ >= s->max_redirects)
-@@ -532,6 +666,7 @@
+         if (redirects++ >= s->max_redirects) {
+@@ -598,6 +732,7 @@
      char hostname1[1024], hostname2[1024], proto1[10], proto2[10];
      int port1, port2;
  
@@ -177,7 +178,7 @@
      if (!h->prot ||
          !(!strcmp(h->prot->name, "http") ||
            !strcmp(h->prot->name, "https")))
-@@ -862,9 +997,9 @@
+@@ -922,9 +1057,9 @@
      return *s->buf_ptr++;
  }
  
@@ -190,7 +191,7 @@
      char *q;
  
      q = line;
-@@ -872,6 +1007,10 @@
+@@ -932,6 +1067,10 @@
          ch = http_getc(s);
          if (ch < 0)
              return ch;
@@ -201,7 +202,7 @@
          if (ch == '\n') {
              /* process line */
              if (q > line && q[-1] == '\r')
-@@ -882,6 +1021,8 @@
+@@ -942,6 +1081,8 @@
          } else {
              if ((q - line) < line_size - 1)
                  *q++ = ch;
@@ -210,15 +211,15 @@
          }
      }
  }
-@@ -1177,6 +1318,7 @@
+@@ -1257,6 +1398,7 @@
      HTTPContext *s = h->priv_data;
      const char *auto_method =  h->flags & AVIO_FLAG_READ ? "POST" : "GET";
-     char *tag, *p, *end, *method, *resource, *version;
+     char *tag, *p, *method, *resource, *version;
 +    const char *field_value;
      int ret;
  
      /* end of header */
-@@ -1187,6 +1329,8 @@
+@@ -1267,6 +1409,8 @@
  
      p = line;
      if (line_count == 0) {
@@ -227,7 +228,7 @@
          if (s->is_connected_server) {
              // HTTP method
              method = p;
-@@ -1264,15 +1408,28 @@
+@@ -1343,15 +1487,28 @@
      } else {
          while (*p != '\0' && *p != ':')
              p++;
@@ -259,7 +260,7 @@
              if ((ret = parse_location(s, p)) < 0)
                  return ret;
          } else if (!av_strcasecmp(tag, "Content-Length") &&
-@@ -1444,20 +1601,23 @@
+@@ -1522,6 +1679,7 @@
      char line[MAX_URL_SIZE];
      int err = 0, http_err = 0;
  
@@ -267,7 +268,8 @@
      av_freep(&s->new_location);
      s->expires = 0;
      s->chunksize = UINT64_MAX;
-     s->filesize_from_content_range = UINT64_MAX;
+@@ -1529,14 +1687,16 @@
+     s->content_range_unknown_size = 0;
  
      for (;;) {
 -        int parsed_http_code = 0;
@@ -286,7 +288,7 @@
          av_log(h, AV_LOG_TRACE, "header='%s'\n", line);
  
          err = process_line(h, line, s->line_count, &parsed_http_code);
-@@ -1493,6 +1653,7 @@
+@@ -1580,6 +1740,7 @@
      cookie_string(s->cookie_dict, &s->cookies);
      av_dict_free(&s->cookie_dict);
  
@@ -294,7 +296,7 @@
      return err;
  }
  
-@@ -1709,6 +1870,8 @@
+@@ -1812,6 +1973,8 @@
  
      err = 0;
  done:
@@ -303,7 +305,7 @@
      av_freep(&authstr);
      av_freep(&proxyauthstr);
      return err;
-@@ -1731,7 +1894,7 @@
+@@ -1839,7 +2002,7 @@
              int err;
  
              do {
@@ -312,16 +314,16 @@
                      return err;
              } while (!*line);    /* skip CR LF from last chunk */
  
-@@ -1742,7 +1905,7 @@
-                     s->chunksize);
- 
-             if (!s->chunksize && s->multiple_requests) {
--                http_get_line(s, line, sizeof(line)); // read empty chunk
-+                http_get_line(s, line, sizeof(line), NULL); // read empty chunk
-                 s->chunkend = 1;
-                 return 0;
-             }
-@@ -1993,13 +2156,18 @@
+@@ -1855,7 +2018,7 @@
+                            s->range_end < requested_end(s);
+                 if (s->multiple_requests) {
+                     do {
+-                        if ((err = http_get_line(s, line, sizeof(line))) < 0)
++                        if ((err = http_get_line(s, line, sizeof(line), NULL)) < 0)
+                             return err;
+                     } while (*line);
+                     s->chunkend = !more;
+@@ -2107,13 +2270,18 @@
  
      if (s->icy_metaint > 0) {
          size = store_icy(h, size);

@@ -10,7 +10,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  #include "http.h"
  #include "httpauth.h"
  #include "internal.h"
-@@ -93,6 +95,13 @@
+@@ -87,6 +89,13 @@
      char *response_etag;
      char *response_location; // same completed response, never the mutable routing option
      int64_t response_generation; // completed header observation, never body/request authority
@@ -24,7 +24,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      char response_etag_pending[RESPONSE_ETAG_LIMIT + 1];
      int response_etag_seen;
      int response_etag_invalid;
-@@ -250,11 +259,30 @@
+@@ -275,11 +284,30 @@
  /* These helpers expose metadata, not a generic resource-identity guarantee.
   * NULL means unavailable, including malformed, weak, duplicate or oversized
   * validators. Allocation failure disables only this optional observation. */
@@ -55,7 +55,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      s->response_etag_pending[0] = 0;
      s->response_etag_seen = 0;
      s->response_etag_invalid = 0;
-@@ -270,6 +298,18 @@
+@@ -295,6 +323,18 @@
              return 0;
      }
      return line[12] == ' ';
@@ -74,7 +74,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  }
  
  static void http_response_etag_header(HTTPContext *s, const char *value)
-@@ -344,6 +384,119 @@
+@@ -369,6 +409,119 @@
              return 0;
      }
      return 1;
@@ -194,7 +194,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  }
  
  static void http_response_etag_publish(URLContext *h)
-@@ -373,6 +526,7 @@
+@@ -398,6 +551,7 @@
          }
      }
      s->response_etag_pending[0] = 0;
@@ -202,16 +202,16 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  }
  
  static int http_connect(URLContext *h, const char *path, const char *local_path,
-@@ -578,7 +732,7 @@
- 
- redo:
+@@ -636,7 +790,7 @@
+     /* every attempt starts with the complete size known before the call */
+     s->oc_filesize = oc_filesize;
  
 -    http_response_etag_reset(s);
 +    http_response_etag_reset_request(s);
      cached = redirect_cache_get(s);
      if (cached) {
-         if (redirects++ >= s->max_redirects)
-@@ -699,7 +853,7 @@
+         if (redirects++ >= s->max_redirects) {
+@@ -765,7 +919,7 @@
      char hostname1[1024], hostname2[1024], proto1[10], proto2[10];
      int port1, port2;
  
@@ -220,7 +220,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      if (!h->prot ||
          !(!strcmp(h->prot->name, "http") ||
            !strcmp(h->prot->name, "https")))
-@@ -1634,6 +1788,7 @@
+@@ -1712,6 +1866,7 @@
      char line[MAX_URL_SIZE];
      int err = 0, http_err = 0;
  
@@ -228,7 +228,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      http_response_etag_reset(s);
      av_freep(&s->new_location);
      s->expires = 0;
-@@ -1646,23 +1801,24 @@
+@@ -1725,23 +1880,24 @@
          if ((err = http_get_line(s, line, sizeof(line), &invalid_line)) < 0) {
              av_log(h, AV_LOG_ERROR, "Error reading HTTP response: %s\n",
                     av_err2str(err));
@@ -258,7 +258,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
              }
          }
          if (err == 0)
-@@ -1670,7 +1826,7 @@
+@@ -1749,7 +1905,7 @@
          s->line_count++;
      }
      if (http_err)
@@ -267,7 +267,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  
      // filesize from Content-Range can always be used, even if using chunked Transfer-Encoding
      if (s->filesize_from_content_range != UINT64_MAX)
-@@ -1734,6 +1890,7 @@
+@@ -1829,6 +1985,7 @@
      int send_expect_100 = 0;
      int keep_alive = 1;
  
@@ -275,7 +275,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      av_bprint_init_for_buffer(&request, s->buffer, sizeof(s->buffer));
  
      /* send http header */
-@@ -1841,7 +1998,9 @@
+@@ -1940,7 +2097,9 @@
          av_bprintf(&request, "Proxy-%s", proxyauthstr);
      av_bprintf(&request, "\r\n");
  
@@ -286,7 +286,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  
      if (!av_bprint_is_complete(&request)) {
          av_log(h, AV_LOG_ERROR, "overlong headers\n");
-@@ -1851,6 +2010,9 @@
+@@ -1950,6 +2109,9 @@
  
      if ((err = ffurl_write(s->hd, request.str, request.len)) < 0)
          goto done;
@@ -296,7 +296,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  
      if (s->post_data)
          if ((err = ffurl_write(s->hd, s->post_data, s->post_datalen)) < 0)
-@@ -1904,7 +2066,7 @@
+@@ -2007,7 +2169,7 @@
      err = 0;
  done:
      if (err < 0)
@@ -305,7 +305,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      av_freep(&authstr);
      av_freep(&proxyauthstr);
      return err;
-@@ -2191,7 +2353,7 @@
+@@ -2305,7 +2467,7 @@
          size = store_icy(h, size);
          if (size < 0) {
              if (size != AVERROR_EOF)
@@ -314,7 +314,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
              return size;
          }
      }
-@@ -2200,7 +2362,7 @@
+@@ -2314,7 +2476,7 @@
      if (size > 0)
          s->icy_data_read += size;
      else if (size < 0 && size != AVERROR_EOF)
@@ -323,7 +323,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
      return size;
  }
  
-@@ -2264,6 +2426,8 @@
+@@ -2378,6 +2540,8 @@
  {
      int ret = 0;
      HTTPContext *s = h->priv_data;
@@ -332,7 +332,7 @@ diff --git a/libavformat/http.c b/libavformat/http.c
  
  #if CONFIG_ZLIB
      inflateEnd(&s->inflate_stream);
-@@ -2472,6 +2636,67 @@
+@@ -2605,6 +2769,67 @@
  };
  #endif /* CONFIG_HTTPS_PROTOCOL */
  

@@ -1,24 +1,23 @@
 diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
-index 2a728f0..35689a5 100644
 --- a/gradle/libs.versions.toml
 +++ b/gradle/libs.versions.toml
 @@ -1,5 +1,5 @@
  [versions]
 -android-plugin = "9.1.0"
-+android-plugin = "9.4.1"
- maven-publish = "0.36.0"
+-maven-publish = "0.36.0"
++android-plugin = "9.5.3"
++maven-publish = "0.37.0"
  
  [plugins]
 diff --git a/gradle/wrapper/gradle-wrapper.properties b/gradle/wrapper/gradle-wrapper.properties
-index 5b59ea8..3174e00 100644
 --- a/gradle/wrapper/gradle-wrapper.properties
 +++ b/gradle/wrapper/gradle-wrapper.properties
 @@ -1,6 +1,7 @@
  distributionBase=GRADLE_USER_HOME
  distributionPath=wrapper/dists
 -distributionUrl=https\://services.gradle.org/distributions/gradle-9.4.1-bin.zip
-+distributionUrl=https\://services.gradle.org/distributions/gradle-9.7.0-bin.zip
-+distributionSha256Sum=84fbba45c7f4c64abc77460e1c00f541e9f960e3c7ed2538f1ede19eacd873ae
++distributionUrl=https\://services.gradle.org/distributions/gradle-9.9.4-bin.zip
++distributionSha256Sum=b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b
  networkTimeout=10000
  zipStoreBase=GRADLE_USER_HOME
  zipStorePath=wrapper/dists
@@ -50,10 +49,19 @@ diff --git a/libmpv/build.gradle.kts b/libmpv/build.gradle.kts
          externalNativeBuild {
              cmake {
                  arguments += listOf(
+@@ -30,6 +39,6 @@
+     externalNativeBuild {
+         cmake {
+             path = file("src/main/cpp/CMakeLists.txt")
+-            version = "4.1.2"
++            version = "4.4.5"
+         }
+     }
+
 diff --git a/buildscripts/scripts/mpv.sh b/buildscripts/scripts/mpv.sh
 --- a/buildscripts/scripts/mpv.sh
 +++ b/buildscripts/scripts/mpv.sh
-@@ -17,6 +17,9 @@
+@@ -17,9 +17,12 @@
  unset CC CXX # meson wants these unset
  
 +# Retain one hidden native observation helper without exporting a public ABI.
@@ -64,3 +72,7 @@ diff --git a/buildscripts/scripts/mpv.sh b/buildscripts/scripts/mpv.sh
  	-Diconv=disabled -Dlua=enabled \
 -	-Dlibmpv=true -Dcplayer=false \
 +	-Dlibmpv=true -Dcplayer=false -Dstrip=false \
+-	-Dmanpage-build=disabled
++	-Dmanpage-build=disabled -Dlibcurl=disabled
+
+ ninja -C $build -j$cores

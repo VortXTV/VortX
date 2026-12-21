@@ -4,7 +4,7 @@ set -euo pipefail
 # Run inside buildscripts/deps. Values come from the reviewed depinfo.sh, not a network index.
 version=${1:?libunibreak version is required}
 expected=${2:?Official archive SHA-256 is required}
-[[ "$version" =~ ^[0-9]+_[0-9]+$ ]] || exit 1
+[[ "$version" =~ ^[0-9]+_[0-9]+(_[0-9]+)?$ ]] || exit 1
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || exit 1
 if [ -e libunibreak ] || [ -L libunibreak ]; then
     echo 'Refusing existing libunibreak source: use a fresh build directory; no source is overwritten.' >&2

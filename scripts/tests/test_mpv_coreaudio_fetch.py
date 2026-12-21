@@ -71,11 +71,11 @@ class FetchTests(unittest.TestCase):
             return result
 
     def test_production_pin_and_three_hashes_unchanged(self):
-        self.assertEqual(lifecycle.PIN, "8c67647b50059406c5c0444903597281b81516cf")
+        self.assertEqual(lifecycle.PIN, "b0841e8c4d156b8403dc1876c4cbd9011eb583f3")
         self.assertEqual(lifecycle.HASHES, {
-            "ao_coreaudio.c": "ea11a0cf81cd479479faf4534e63f01d4d49c89b9f8b388e5732f4417d2a4b27",
+            "ao_coreaudio.c": "cef78a42c26d4f4b9fd56198eb0d675592148baadc8fc8e433746b67b15649bc",
             "ao.c": "5fd091c800dbeb0d6f2c236ce9b1d88852266994c652f0c5317346ddc1d344e3",
-            "buffer.c": "e053296cdfe58a07b6bd2aa5554774ff5c54ca57c622a56636fb6fe8f0fed105",
+            "buffer.c": "d0f2d8c1cc991d558d1a7667e0ca98c7d915e07a137766ad775e8548d40a7531",
         })
 
     def test_fixed_https_success_with_and_without_length(self):

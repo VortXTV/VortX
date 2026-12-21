@@ -40,7 +40,7 @@ jobs:
       - name: Verify reviewed recipes
         run: |
           set -euo pipefail
-          printf '%s  %s\n' fe0b596c43ff600dbd138bdc6b20779f5476c64866a68593fb130cb4b9e924ee scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
+          printf '%s  %s\n' 2fdd7c0c4b185a25b0828837e6636b70318a60abe054965690120875ff5d14d4 scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
           shasum -a 256 -c scripts/native-media-hosted/inputs.sha256
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +95,7 @@ jobs:
       - name: Verify reviewed recipes
         run: |
           set -euo pipefail
-          printf '%s  %s\n' fe0b596c43ff600dbd138bdc6b20779f5476c64866a68593fb130cb4b9e924ee scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
+          printf '%s  %s\n' 2fdd7c0c4b185a25b0828837e6636b70318a60abe054965690120875ff5d14d4 scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
           shasum -a 256 -c scripts/native-media-hosted/inputs.sha256
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y autoconf automake pkgconf libtool ninja-build meson python3-jinja2 gperf nasm cmake python3-venv
-          # Fontconfig 2.18.3 requires Meson >=1.11; keep distro Python/packages untouched.
+          # Fontconfig 2.18.4 requires Meson >=1.11; keep distro Python/packages untouched.
           tools="$RUNNER_TEMP/vortx-native-media-tools"
           [[ ! -e "$tools" && ! -L "$tools" ]] || exit 1
           # Bind the wheel ABI to Ubuntu 24.04's system CPython, not a moving PATH interpreter.

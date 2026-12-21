@@ -39,47 +39,48 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
      try BuildFribidi().buildALL()
      try BuildHarfbuzz().buildALL()
      try BuildASS().buildALL()
-@@ -45,48 +47,89 @@
+@@ -45,48 +47,90 @@
  
  enum Library: String, CaseIterable {
      case libmpv, FFmpeg, libshaderc, vulkan, lcms2, libdovi, openssl, libunibreak, libfreetype, libfribidi, libharfbuzz, libass, libsmbclient, libplacebo, libdav1d, gmp, nettle, gnutls, libuchardet, libbluray, libluajit, libuavs3d
 +
 +    // SPIKE PINS (Dolby Vision Profile 7 BL+EL). Exact SHAs so the build is reproducible
 +    // rather than tracking a moving master.
-+    //   mpv        8c67647b5005 (master, 2026-07-24) - carries 998c20af6 dovi_split,
++    //   mpv        b0841e8c4d15 (v0.42.0) - carries 998c20af6 dovi_split,
 +    //              f53e8f3fe demux_mkv EL+BL grouping, 6c4480cbf mp_image.enhancement_layer,
 +    //              0480011ac vf=format=enhancement-layer, 81037dae3 no_enhancement_layer.
 +    //   libplacebo v7.387.0 (stable), exact 275f7dea2792, PL_API_VER 387.
 +    //              Descends from the prior 4c426e466814 FEL pin (141 ahead, 0 behind).
 +    //              Keep the paired library headers/code for API 375/387 type/unit changes.
-+    //   LittleCMS  lcms2.20rc1, exact 131543411356: PRERELEASE TEST CANDIDATE.
-+    //              Built from official source; this is not a stable or shipped upgrade.
-+    //   FFmpeg     946fcce07b6d (n9.0.2 maintenance) - libavcodec 63.1.102 retains
++    //   LittleCMS  lcms2.20 stable release at 7717fce0d854.
++    //              Build from pinned source and verify the release label in each slice.
++    //   FFmpeg     74e4393595cf (n9.1 release) - libavcodec 63.24.100 retains
 +    //              6026988b75 the `dovi_split` bitstream filter and 5f6dff5e7d hvcE ->
 +    //              AV_PKT_DATA_HEVC_CONF, which is what mpv's single-track interleaved
-+    //              Profile 7 splitter needs. libavformat 63.1.100 clears the >= 62.19.100
++    //              Profile 7 splitter needs. libavformat 63.16.100 clears the >= 62.19.100
 +    //              gate on demux_lavf's dual-track Dolby Vision grouping. release/9.0 is a
 +    //              descendant of original 6e851934; pin the released tag and exact commit.
-+    static let mpvPinnedSHA = "8c67647b50059406c5c0444903597281b81516cf"
++    static let mpvPinnedBranch = "v0.42.0"
++    static let mpvPinnedSHA = "b0841e8c4d156b8403dc1876c4cbd9011eb583f3"
 +    static let placeboPinnedSHA = "275f7dea27924cdd34ab2e6c20e448b6bc4fab65"
 +    static let placeboPinnedBranch = "v7.387.0"
-+    static let lcmsPinnedSHA = "1315434113566bcf3eb46c2485fcc1c0a56ab806"
-+    static let lcmsPinnedBranch = "lcms2.20rc1"
-+    static let ffmpegPinnedSHA = "946fcce07b6dcd0331c8cc609192aeff5e1924f8"
-+    static let ffmpegPinnedBranch = "n9.0.2"
-+    static let opensslPinnedSHA = "2f4e3a5fec05394068cfa7379890ab552483a8a6"
-+    static let opensslPinnedBranch = "openssl-4.1.0"
-+    static let dav1dPinnedSHA = "54706fc6bc0cdecab7e9593974a4039cc038fca7"
-+    static let dav1dPinnedBranch = "1.5.4"
++    static let lcmsPinnedSHA = "7717fce0d85447ef3b2df0cca2e99207c15eeecd"
++    static let lcmsPinnedBranch = "lcms2.20"
++    static let ffmpegPinnedSHA = "74e4393595cf2b5857f0da925c4e0dd74ea306e5"
++    static let ffmpegPinnedBranch = "n9.1"
++    static let opensslPinnedSHA = "e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"
++    static let opensslPinnedBranch = "openssl-4.1.1"
++    static let dav1dPinnedSHA = "6c7bee685677fd997a431302be4fea8ea4017606"
++    static let dav1dPinnedBranch = "1.5.5"
 +
      var version: String {
          switch self {
          case .libmpv:
 -            return "v0.41.0"
-+            // SPIKE: mpv master pinned to a SHA carrying the Dolby Vision Profile 7
++            // mpv 0.42.0 pinned to the release commit carrying the Dolby Vision Profile 7
 +            // BL+EL work (dovi_split, demux_mkv EL/BL grouping, mp_image.enhancement_layer,
 +            // vf=format=enhancement-layer). Cloned by BuildMPV.beforeBuild, not by --branch.
-+            return "master-\(Library.mpvPinnedSHA.prefix(8))"
++            return "0.42.0-\(Library.mpvPinnedSHA.prefix(8))"
          case .FFmpeg:
 -            return "n8.1.2"
 +            // SPIKE: FFmpeg release/9.0 pinned to a SHA. n8.1.2 shipped libavcodec 62.28.102,
@@ -87,14 +88,14 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +            // returned NULL and single-track interleaved DV rendered base layer only.
 +            // Cloned by BuildFFMPEG.beforeBuild, not by --branch: `git clone --branch` cannot
 +            // take a bare SHA, and this SHA is not reachable from master.
-+            return "9.0.2-\(Library.ffmpegPinnedSHA.prefix(8))"
++            return "9.1-\(Library.ffmpegPinnedSHA.prefix(8))"
          case .openssl:
 -            return "3.3.5"
 +            // Latest stable source candidate; compatibility and artifact gates remain open.
-+            return "4.1.0-\(Library.opensslPinnedSHA.prefix(8))"
++            return "4.1.1-\(Library.opensslPinnedSHA.prefix(8))"
          case .gnutls:
 -            return "3.8.11"
-+            return "3.8.13-ffed8ec1"
++            return "3.8.14-7e2d2580"
          case .nettle:
 -            return "3.8.11"
 +            return "4.0-3addbc00"
@@ -105,25 +106,25 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
              return "0.17.5"
          case .libunibreak:
 -            return "0.17.5"
-+            return "8.0-9c4fad6e"
++            return "8.0.1-ac0dcc96"
          case .libfreetype:
              return "0.17.5"
          case .libfribidi:
 -            return "0.17.5"
-+            return "1.0.17-6949dcde"
++            return "1.0.18-1de5e807"
          case .libharfbuzz:
 -            return "0.17.5"
-+            return "15.0.0-968536e9"
++            return "15.2.0-e2ec4909"
          case .libsmbclient:
              return "4.15.13-2512"
 -        case .libdav1d:    // AV1 decoding
 -            return "1.5.3"
 +        case .libdav1d:    // AV1 decoding, exact official source candidate
-+            return "1.5.4-\(Library.dav1dPinnedSHA.prefix(8))"
++            return "1.5.5-\(Library.dav1dPinnedSHA.prefix(8))"
          case .lcms2:
 -            return "2.17.0"
-+            // Explicit prerelease candidate: never infer stable status from LCMS_VERSION 2200.
-+            return "2.20rc1-\(Library.lcmsPinnedSHA.prefix(8))"
++            // The stable tag and RC share LCMS_VERSION 2200. Check the release label too.
++            return "2.20-\(Library.lcmsPinnedSHA.prefix(8))"
          case .libplacebo:
 -            return "7.360.1"
 +            // Stable upstream release, built from exact source rather than an unverified wrapper.
@@ -145,7 +146,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          case .libluajit:
              return "2.1.0-fix"
          case .libuavs3d:
-@@ -101,33 +144,34 @@
+@@ -101,33 +145,34 @@
          case .FFmpeg:
              return "https://github.com/FFmpeg/FFmpeg"
          case .openssl:
@@ -153,7 +154,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +            return "https://github.com/openssl/openssl.git"
          case .gnutls:
 -            return "https://github.com/mpvkit/gnutls-build/releases/download/\(self.version)/gnutls-all.zip"
-+            return "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz"
++            return "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz"
          case .nettle:
 -            return "https://github.com/mpvkit/gnutls-build/releases/download/\(self.version)/nettle-all.zip"
 +            return "https://ftp.gnu.org/gnu/nettle/nettle-4.0.tar.gz"
@@ -164,15 +165,15 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
              return "https://github.com/mpvkit/libass-build/releases/download/\(self.version)/libass-all.zip"
          case .libunibreak:
 -            return "https://github.com/mpvkit/libass-build/releases/download/\(self.version)/libunibreak-all.zip"
-+            return "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz"
++            return "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz"
          case .libfreetype:
              return "https://github.com/mpvkit/libass-build/releases/download/\(self.version)/libfreetype-all.zip"
          case .libfribidi:
 -            return "https://github.com/mpvkit/libass-build/releases/download/\(self.version)/libfribidi-all.zip"
-+            return "https://github.com/fribidi/fribidi/releases/download/v1.0.17/fribidi-1.0.17.tar.xz"
++            return "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz"
          case .libharfbuzz:
 -            return "https://github.com/mpvkit/libass-build/releases/download/\(self.version)/libharfbuzz-all.zip"
-+            return "https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz"
++            return "https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz"
          case .libsmbclient:
              return "https://github.com/mpvkit/libsmbclient-build/releases/download/\(self.version)/libsmbclient-all.zip"
          case .lcms2:
@@ -191,7 +192,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          case .vulkan:
              return "https://github.com/mpvkit/moltenvk-build/releases/download/\(self.version)/MoltenVK-all.zip"
          case .libshaderc:
-@@ -135,7 +179,7 @@
+@@ -135,7 +180,7 @@
          case .libuchardet:
              return "https://github.com/mpvkit/libuchardet-build/releases/download/\(self.version)/libuchardet-all.zip"
          case .libbluray:
@@ -200,7 +201,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          case .libluajit:
              return "https://github.com/mpvkit/libluajit-build/releases/download/\(self.version)/libluajit-all.zip"
          case .libuavs3d:
-@@ -307,13 +351,8 @@
+@@ -307,13 +352,8 @@
                  ),
              ]
          case .libdovi:
@@ -216,7 +217,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          case .vulkan:
              return  [
                  .target(
-@@ -339,13 +378,9 @@
+@@ -339,13 +379,9 @@
                  ),
              ]
          case .libbluray:
@@ -233,25 +234,26 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          case .libluajit:
              return  [
                  .target(
-@@ -370,6 +405,17 @@
+@@ -370,6 +406,18 @@
  private class BuildMPV: BaseBuild {
      init() {
          super.init(library: .libmpv)
 +    }
 +
-+    // SPIKE: pinned master SHA rather than the v0.41.0 tag. All three MPVKit patches
++    // Check the release tag and its exact commit. All three MPVKit patches
 +    // (moltenvk context, swift-frontend revert, tvOS avfoundation AO) were verified to
 +    // apply cleanly at this commit.
 +    override func beforeBuild() throws {
 +        try SpikeGit.clonePinned(url: library.url,
 +                                 sha: Library.mpvPinnedSHA,
++                                 branch: Library.mpvPinnedBranch,
 +                                 library: .libmpv,
 +                                 into: directoryURL)
 +        try SpikeGit.applyPatches(for: library, in: directoryURL)
      }
  
      override func flagsDependencelibrarys() -> [Library] {
-@@ -396,6 +442,14 @@
+@@ -396,6 +444,14 @@
              "-Djpeg=disabled",
              "-Dvapoursynth=disabled",
              "-Drubberband=disabled",
@@ -266,7 +268,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          ]
          if BaseBuild.options.enableGPL {
              array.append("-Dgpl=true")
-@@ -450,7 +504,16 @@
+@@ -450,7 +506,16 @@
      }
  
      override func beforeBuild() throws {
@@ -284,7 +286,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
  
          if Utility.shell("which nasm") == nil {
              Utility.shell("brew install nasm")
-@@ -609,7 +672,18 @@
+@@ -609,7 +674,18 @@
          //        if platform == .isimulator || platform == .tvsimulator {
          //            arguments.append("--assert-level=1")
          //        }
@@ -299,12 +301,12 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +        // (see the loop below). Shaderc remains built and shipped for libplacebo.
 +        // Apple FFmpeg uses SecureTransport for TLS. GnuTLS remains built for libsmbclient,
 +        // but FFmpeg must not select its unavailable tvOS system-trust implementation.
-+        arguments += ["--disable-gnutls", "--disable-openssl", "--enable-securetransport"]
++        arguments += ["--disable-libcurl", "--disable-gnutls", "--disable-openssl", "--enable-securetransport"]
 +        var dependencyLibrary = [Library.gmp, .libfreetype, .libharfbuzz, .libfribidi, .libass, .vulkan, .lcms2, .libplacebo, .libdav1d, .libuavs3d]
          if BaseBuild.options.enableGPL {
              dependencyLibrary += [.libsmbclient]
          }
-@@ -681,6 +755,22 @@
+@@ -681,6 +757,22 @@
          "--enable-encoder=aac", "--enable-encoder=alac", "--enable-encoder=flac", "--enable-encoder=pcm*",
          "--enable-encoder=movtext", "--enable-encoder=mpeg4", "--enable-encoder=h264_videotoolbox",
          "--enable-encoder=hevc_videotoolbox", "--enable-encoder=prores", "--enable-encoder=prores_videotoolbox",
@@ -327,7 +329,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
          // ./configure --list-protocols
          "--enable-protocols",
          // ./configure --list-demuxers
-@@ -759,9 +849,21 @@
+@@ -759,9 +851,21 @@
  
  
  
@@ -352,7 +354,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
      }
  }
  
-@@ -778,33 +880,550 @@
+@@ -778,33 +882,550 @@
  }
  
  
@@ -633,7 +635,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +    }
 +}
 +
-+// Build latest-stable OpenSSL 4.1.0 from an exact official source commit.
++// Build latest-stable OpenSSL 4.1.1 from an exact official source commit.
 +// Existing public trust/hostname/proxy policy and FFmpeg SecureTransport stay intact.
 +private class BuildOpenSSL: BaseBuild {
      init() {
@@ -741,7 +743,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +        let effective = try JSONSerialization.jsonObject(with: Data(effectiveOutput.utf8))
 +        let configHash = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
 +        let record: [String: Any] = [
-+            "schema": 1, "version": "4.1.0", "sourceSHA": Library.opensslPinnedSHA,
++            "schema": 1, "version": "4.1.1", "sourceSHA": Library.opensslPinnedSHA,
 +            "sourceTag": Library.opensslPinnedBranch, "platform": platform.rawValue,
 +            "arch": arch.rawValue, "configureTarget": target(platform: platform, arch: arch),
 +            "configureArguments": configureArguments, "sdkRoot": platform.isysroot,
@@ -773,7 +775,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +        switch library {
 +        case .gmp: expected = "gmp-6.3.0-a3c2b802"
 +        case .nettle: expected = "nettle-4.0-3addbc00"
-+        case .gnutls: expected = "gnutls-3.8.13-ffed8ec1"
++        case .gnutls: expected = "gnutls-3.8.14-7e2d2580"
 +        default: throw NSError(domain: "VortXCryptoSource", code: 1,
 +                               userInfo: [NSLocalizedDescriptionKey: "Unsupported release-source library"])
 +        }
@@ -924,7 +926,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
      }
  }
  
-@@ -814,9 +1433,197 @@
+@@ -814,9 +1435,197 @@
      }
  }
  
@@ -957,8 +959,8 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +
 +    override func beforeBuild() throws {
 +        try verifySources()
-+        let roots: [Library: String] = [.libunibreak: "libunibreak-8.0-9c4fad6e",
-+            .libfribidi: "libfribidi-1.0.17-6949dcde", .libharfbuzz: "libharfbuzz-15.0.0-968536e9",
++        let roots: [Library: String] = [.libunibreak: "libunibreak-8.0.1-ac0dcc96",
++            .libfribidi: "libfribidi-1.0.18-1de5e807", .libharfbuzz: "libharfbuzz-15.2.0-e2ec4909",
 +            .libbluray: "libbluray-1.5.0-f676408e",
 +            .libfreetype: "libfreetype-2.15.0-37515cf5"]
 +        guard roots[library] == directoryURL.lastPathComponent else {
@@ -1125,7 +1127,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
      }
  }
  
-@@ -824,31 +1631,385 @@
+@@ -824,31 +1633,385 @@
      init() {
          super.init(library: .libfreetype)
      }
@@ -1522,19 +1524,19 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
 +    }
 +
 +    override func generatesPackageManagerFile() -> Bool {
-+        // No published MPVKit 1.5.4 wrapper was observed. Local assembly and the
++        // The pinned dav1d release uses source builds. Local assembly and the
 +        // fixed candidate profile bind the actual source-built framework.
 +        false
      }
  
      override func buildALL() throws {
-@@ -861,9 +2022,32 @@
+@@ -861,9 +2024,32 @@
      }
  }
  
 -private class BuildLittleCms: ZipBaseBuild {
-+// lcms2.20rc1 is an explicit prerelease test candidate, built from official source.
-+// The source version/header says 2.20/2200, so retain the rc1 label in our exact pin.
++// Build Little CMS from the pinned 2.20 source release.
++// The exact release tag distinguishes it from the earlier release candidate.
 +private class BuildLittleCms: BaseBuild {
      init() {
          super.init(library: .lcms2)
@@ -1562,7 +1564,7 @@ diff --git a/Sources/BuildScripts/XCFrameworkBuild/main.swift b/Sources/BuildScr
      }
  }
  
-@@ -873,15 +2057,102 @@
+@@ -873,15 +2059,102 @@
      }
  }
  
@@ -2010,7 +2012,7 @@ diff --git a/Sources/BuildScripts/crypto-release-sources.py b/Sources/BuildScrip
 new file mode 100644
 --- /dev/null
 +++ b/Sources/BuildScripts/crypto-release-sources.py
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,627 @@
 +#!/usr/bin/env python3
 +"""Fixed release-source input boundary for the proposed Apple crypto chain.
 +
@@ -2039,7 +2041,7 @@ new file mode 100644
 +MAX_RECEIPT = 64 * 1024 * 1024
 +MAX_PATH = 4096
 +MAX_MTIME = 4102444800
-+PROFILE = "gmp630-nettle400-gnutls3813-release-sources-v1"
++PROFILE = "gmp630-nettle400-gnutls3814-release-sources-v2"
 +PINS = (
 +    {
 +        "id": "gmp", "version": "6.3.0", "archiveRoot": "gmp-6.3.0",
@@ -2056,11 +2058,11 @@ new file mode 100644
 +        "url": "https://ftp.gnu.org/gnu/nettle/nettle-4.0.tar.gz",
 +    },
 +    {
-+        "id": "gnutls", "version": "3.8.13", "archiveRoot": "gnutls-3.8.13",
-+        "filename": "gnutls-3.8.13.tar.xz", "compression": "xz", "bytes": 7275324,
-+        "sha256": "ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e",
-+        "sourceRoot": "gnutls-3.8.13-ffed8ec1",
-+        "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz",
++        "id": "gnutls", "version": "3.8.14", "archiveRoot": "gnutls-3.8.14",
++        "filename": "gnutls-3.8.14.tar.xz", "compression": "xz", "bytes": 7375044,
++        "sha256": "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a",
++        "sourceRoot": "gnutls-3.8.14-7e2d2580",
++        "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz",
 +    },
 +)
 +
@@ -2439,13 +2441,13 @@ new file mode 100644
 +    if not dist.exists():
 +        dist.mkdir(mode=0o755)
 +    directory(dist)
-+    destinations = [dist / pin["sourceRoot"] for pin in PINS] + [dist / "crypto-sources"]
++    destinations = [dist / pin["sourceRoot"] for pin in PINS] + [dist / "crypto-sources-v2"]
 +    if any(path.exists() or path.is_symlink() for path in destinations):
 +        raise ValueError("crypto source preparation requires fresh exact destinations")
 +    verified = read_inputs(inputs)
 +    stage = dist / (".crypto-sources-stage-" + uuid.uuid4().hex)
 +    stage.mkdir(mode=0o755)
-+    state = stage / "crypto-sources"
++    state = stage / "crypto-sources-v2"
 +    state.mkdir(mode=0o755)
 +    (state / "archives").mkdir(mode=0o755)
 +    for pin, blob, rows in verified:
@@ -2455,7 +2457,7 @@ new file mode 100644
 +    # No replacement or automatic recovery: an interrupted publication is retained.
 +    for pin in PINS:
 +        os.rename(stage / pin["sourceRoot"], dist / pin["sourceRoot"])
-+    os.rename(state, dist / "crypto-sources")
++    os.rename(state, dist / "crypto-sources-v2")
 +    stage.rmdir()
 +    verify(work)
 +
@@ -2473,7 +2475,7 @@ new file mode 100644
 +
 +def verify(work):
 +    directory(work)
-+    state = directory(work / "dist" / "crypto-sources")
++    state = directory(work / "dist" / "crypto-sources-v2")
 +    if {path.name for path in state.iterdir()} != {"archives", "receipt.json"}:
 +        raise ValueError("unexpected crypto source state input")
 +    archive_dir = directory(state / "archives")
@@ -2512,7 +2514,8 @@ new file mode 100644
 +def capture(work, output):
 +    verified = verify(work)
 +    for protected in [work / "dist" / pin["sourceRoot"] for pin in PINS] + [
-+            work / "dist" / "crypto-sources"]:
++            work / "dist" / "gnutls-3.8.13-ffed8ec1",
++            work / "dist" / "crypto-sources", work / "dist" / "crypto-sources-v2"]:
 +        try:
 +            output.relative_to(protected)
 +        except ValueError:
@@ -2664,7 +2667,7 @@ new file mode 100644
 +import tempfile
 +
 +
-+PROFILE = 'native-upgrades-crypto-chain-v1'
++PROFILE = 'native-upgrades-crypto-chain-v2'
 +SCHEMA = 2
 +PACKAGE_POLICY = 'assembled-mpvkit-relative-artifact-closure-v1'
 +MAX_ARCHIVE = 512 * 1024**2
@@ -2700,20 +2703,20 @@ new file mode 100644
 +    ('Libsmbclient', 'libsmbclient', 'libsmbclient.a', 'Libsmbclient'),
 +)
 +VERSIONS = {'gmp': '6.3.0', 'nettle': '4.0', 'hogweed': '4.0',
-+            'gnutls': '3.8.13', 'Libsmbclient': '4.15.13-2512'}
++            'gnutls': '3.8.14', 'Libsmbclient': '4.15.13-2512'}
 +SOURCES = {
 +    'gmp': {'archive': 'gmp-6.3.0.tar.xz',
 +            'sha256': 'a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898'},
-+    'gnutls': {'tag': '3.8.13',
-+               'commit': 'b390d80208ed60f1b33ad899475951a8efb40ccd',
-+               'archive': 'gnutls-3.8.13.tar.xz',
-+               'sha256': 'ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e'},
++    'gnutls': {'tag': '3.8.14',
++               'commit': '6542d6fc9e05a7fd5370da0832dbbc6bbd7a54db',
++               'archive': 'gnutls-3.8.14.tar.xz',
++               'sha256': '7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a'},
 +    'nettle': {'tag': 'nettle_4.0_release_20260205',
 +               'commit': 'bf13ee9e5024014cfa6d2fc097923afe087e63ba',
 +               'archive': 'nettle-4.0.tar.gz',
 +               'sha256': '3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094'},
 +}
-+SELECTORS = {'gmp': '6.3.0-a3c2b802', 'nettle': '4.0-3addbc00', 'gnutls': '3.8.13-ffed8ec1'}
++SELECTORS = {'gmp': '6.3.0-a3c2b802', 'nettle': '4.0-3addbc00', 'gnutls': '3.8.14-7e2d2580'}
 +PKG_LIBRARIES = ('libmpv', 'FFmpeg', 'libshaderc', 'vulkan', 'lcms2', 'libdovi',
 +                 'openssl', 'libunibreak', 'libfreetype', 'libfribidi', 'libharfbuzz',
 +                 'libass', 'libsmbclient', 'libplacebo', 'libdav1d', 'gmp', 'nettle',
@@ -2994,9 +2997,9 @@ new file mode 100644
 +        return [row]
 +    if target == 'gnutls':
 +        row, content = text_file(headers / 'gnutls.h', root)
-+        if tuple(macro(content, key) for key in ('GNUTLS_VERSION_MAJOR', 'GNUTLS_VERSION_MINOR', 'GNUTLS_VERSION_PATCH')) != (3, 8, 13):
++        if tuple(macro(content, key) for key in ('GNUTLS_VERSION_MAJOR', 'GNUTLS_VERSION_MINOR', 'GNUTLS_VERSION_PATCH')) != (3, 8, 14):
 +            fail('mixed GnuTLS public header version')
-+        if not re.search(r'^\s*#\s*define\s+GNUTLS_VERSION\s+"3\.8\.13"\s*$', content, re.M):
++        if not re.search(r'^\s*#\s*define\s+GNUTLS_VERSION\s+"3\.8\.14"\s*$', content, re.M):
 +            fail('GnuTLS release string differs')
 +        return [row]
 +    if target == 'Libsmbclient':
@@ -3384,7 +3387,7 @@ new file mode 100644
 +    manifest = local_manifest(package)
 +    containers = {target: xcframework_identity(package, target, binary_name)
 +                  for target, _, _, binary_name in LIBRARIES}
-+    source_boundary = regular(work / 'dist/crypto-sources/receipt.json', work, MAX_RECEIPT)
++    source_boundary = regular(work / 'dist/crypto-sources-v2/receipt.json', work, MAX_RECEIPT)
 +    rows = []
 +    reader_budget = len(json.dumps(tools['toolchainVersion'], ensure_ascii=True).encode('ascii'))
 +    inline_budget = InlineBudget()
@@ -3573,7 +3576,7 @@ diff --git a/Sources/BuildScripts/subtitle-release-sources.py b/Sources/BuildScr
 new file mode 100644
 --- /dev/null
 +++ b/Sources/BuildScripts/subtitle-release-sources.py
-@@ -0,0 +1,931 @@
+@@ -0,0 +1,978 @@
 +#!/usr/bin/env python3
 +"""Fixed release-source input boundary for the proposed Apple subtitle libraries.
 +
@@ -3605,10 +3608,12 @@ new file mode 100644
 +MAX_MTIME = 4102444800
 +MAX_MTIME_NS = MAX_MTIME * 1000000000
 +PREVIOUS_PROFILE = "unibreak800-fribidi1017-harfbuzz1500-bluray150-release-sources-v3-pax-ns"
-+PROFILE = "unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns"
++V4_PROFILE = "unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns"
++PROFILE = "unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns"
 +LEGACY_PROFILE = "unibreak800-fribidi1017-harfbuzz1500-release-sources-v2-pax-ns"
 +PREVIOUS_STATE_NAME = "subtitle-sources-v3"
-+STATE_NAME = "subtitle-sources-v4"
++V4_STATE_NAME = "subtitle-sources-v4"
++STATE_NAME = "subtitle-sources-v5"
 +LEGACY_STATE_NAME = "subtitle-sources"
 +LEGACY_RECEIPT_SHA256 = "35c60d79d9d0ab3311c33ea8752490f7e191c1582f50aeedd131f56620fb4215"
 +LEGACY_IDENTITY_BASIS = "fixed-sha256-from-upstream-release-metadata-or-maintained-android-pin"
@@ -3653,6 +3658,35 @@ new file mode 100644
 +PREVIOUS_PINS = PINS[:4]
 +FREETYPE_PIN = PINS[4]
 +LEGACY_PINS = PINS[:3]
++V4_PINS = PINS
++
++# Keep the prior archive and receipt identities for explicit historical checks.
++PINS = (
++    {
++        "id": "libunibreak", "version": "8.0.1", "archiveRoot": "libunibreak-8.0.1",
++        "filename": "libunibreak-8.0.1.tar.gz", "compression": "gz", "bytes": 1110719,
++        "maximumBytes": 8 * 1024 * 1024, "entryPoint": "configure",
++        "sha256": "ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b",
++        "sourceRoot": "libunibreak-8.0.1-ac0dcc96",
++        "url": "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz",
++    },
++    {
++        "id": "libfribidi", "version": "1.0.18", "archiveRoot": "fribidi-1.0.18",
++        "filename": "fribidi-1.0.18.tar.xz", "compression": "xz", "bytes": 1222656,
++        "maximumBytes": 8 * 1024 * 1024, "entryPoint": "meson.build",
++        "sha256": "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f",
++        "sourceRoot": "libfribidi-1.0.18-1de5e807",
++        "url": "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz",
++    },
++    {
++        "id": "libharfbuzz", "version": "15.2.0", "archiveRoot": "harfbuzz-15.2.0",
++        "filename": "harfbuzz-15.2.0.tar.xz", "compression": "xz", "bytes": 20761992,
++        "maximumBytes": 32 * 1024 * 1024, "entryPoint": "meson.build",
++        "sha256": "e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb",
++        "sourceRoot": "libharfbuzz-15.2.0-e2ec4909",
++        "url": "https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz",
++    },
++) + V4_PINS[3:]
 +# Official immutable FreeType 2.15.0 Git membership, retained without decoding a source archive.
 +FREETYPE_SOURCE_COMMIT = '37515cf56ba3349656049edbed89ffc6f6466f2d'
 +FREETYPE_SOURCE_TREE = '9ae032bd6c9a81300af54b4c9d92b975e1404a5c'
@@ -4110,6 +4144,14 @@ new file mode 100644
 +            "upstreamSignatureVerified": False, "roots": roots}
 +
 +
++def v4_receipt_for(verified):
++    if tuple(pin for pin, _, _ in verified) != V4_PINS:
++        raise ValueError("v4 subtitle source tuple differs")
++    value = receipt_for(verified)
++    value["profile"] = V4_PROFILE
++    return value
++
++
 +def previous_receipt_for(verified):
 +    if [pin["id"] for pin, _, _ in verified] != [pin["id"] for pin in PREVIOUS_PINS]:
 +        raise ValueError("previous subtitle source tuple differs")
@@ -4220,8 +4262,9 @@ new file mode 100644
 +    return verify_state(work, STATE_NAME, PINS, receipt_for)
 +
 +
-+def verify_freetype(work):
-+    verified = verify(work)
++def verify_freetype(work, *, v4=False):
++    verified = (verify_state(work, V4_STATE_NAME, V4_PINS, v4_receipt_for)
++                if v4 else verify(work))
 +    pin, _, rows = verified[-1]
 +    if pin != FREETYPE_PIN:
 +        raise ValueError("FreeType source selector differs")
@@ -4285,7 +4328,7 @@ new file mode 100644
 +    dist = directory(work / "dist")
 +    legacy = verify_previous(work)
 +    freetype_root = dist / FREETYPE_PIN["sourceRoot"]
-+    state_destination = dist / STATE_NAME
++    state_destination = dist / V4_STATE_NAME
 +    if (freetype_root.exists() or freetype_root.is_symlink()
 +            or state_destination.exists() or state_destination.is_symlink()):
 +        raise ValueError("FreeType extension requires fresh exact destinations")
@@ -4293,7 +4336,7 @@ new file mode 100644
 +    verified = legacy + freetype
 +    stage = dist / (".subtitle-freetype-extension-stage-" + uuid.uuid4().hex)
 +    stage.mkdir(mode=0o755)
-+    state = stage / STATE_NAME
++    state = stage / V4_STATE_NAME
 +    state.mkdir(mode=0o755)
 +    (state / "archives").mkdir(mode=0o755)
 +    for pin, blob, _ in verified:
@@ -4301,9 +4344,9 @@ new file mode 100644
 +    _, freetype_blob, freetype_rows = freetype[0]
 +    staged_root = stage / FREETYPE_PIN["sourceRoot"]
 +    extract_source(FREETYPE_PIN, freetype_blob, staged_root, freetype_rows)
-+    receipt_body = canonical(receipt_for(verified))
++    receipt_body = canonical(v4_receipt_for(verified))
 +    write_new(state / "receipt.json", receipt_body)
-+    if (read_inputs(state / "archives") != verified
++    if (read_inputs(state / "archives", V4_PINS) != verified
 +            or read_regular(state / "receipt.json", MAX_RECEIPT) != receipt_body
 +            or actual_index(staged_root) != freetype_rows
 +            or verify_previous(work) != legacy):
@@ -4315,7 +4358,7 @@ new file mode 100644
 +        published.append((freetype_root, staged_root))
 +        os.rename(state, state_destination)
 +        published.append((state_destination, state))
-+        if verify_previous(work) != legacy or verify_freetype(work) != verified:
++        if verify_previous(work) != legacy or verify_freetype(work, v4=True) != verified:
 +            raise ValueError("FreeType extension changed after publication")
 +    except Exception:
 +        for destination, staged in reversed(published):
@@ -4348,8 +4391,8 @@ new file mode 100644
 +
 +def capture(work, output):
 +    verified = verify(work)
-+    for protected in [work / "dist" / pin["sourceRoot"] for pin in PINS] + [
-+            work / "dist" / PREVIOUS_STATE_NAME,
++    for protected in [work / "dist" / pin["sourceRoot"] for pin in PINS + LEGACY_PINS] + [
++            work / "dist" / V4_STATE_NAME, work / "dist" / PREVIOUS_STATE_NAME,
 +            work / "dist" / STATE_NAME, work / "dist" / LEGACY_STATE_NAME]:
 +        try:
 +            output.relative_to(protected)
@@ -4469,6 +4512,8 @@ new file mode 100644
 +    item.add_argument("archive")
 +    item = commands.add_parser("verify-freetype")
 +    item.add_argument("work")
++    item = commands.add_parser("verify-v4")
++    item.add_argument("work")
 +    item = commands.add_parser("verify-v3")
 +    item.add_argument("work")
 +    item = commands.add_parser("capture")
@@ -4494,13 +4539,18 @@ new file mode 100644
 +        print("PASS FreeType official source: 775 Git blobs/modes, tree " + FREETYPE_SOURCE_TREE + "; dlg gitlink empty; no compilation")
 +    elif args.command == "verify-freetype":
 +        verify_freetype(checked_path(args.work))
++    elif args.command == "verify-v4":
++        verify_freetype(checked_path(args.work), v4=True)
 +    elif args.command == "verify-v3":
 +        verify_previous(checked_path(args.work))
 +    elif args.command == "capture":
 +        capture(checked_path(args.work), checked_path(args.output))
 +    else:
 +        verify_capture(checked_path(args.output))
-+    print("PASS " + PROFILE + " " + args.command)
++    label = {"prepare-v3": PREVIOUS_PROFILE, "extend-bluray": PREVIOUS_PROFILE,
++             "verify-v3": PREVIOUS_PROFILE, "extend-freetype": V4_PROFILE,
++             "verify-v4": V4_PROFILE}.get(args.command, PROFILE)
++    print("PASS " + label + " " + args.command)
 +
 +
 +if __name__ == "__main__":
@@ -4825,7 +4875,7 @@ new file mode 100644
 +DOVI_BOOTSTRAP_OPERATOR_SHA = 'fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906'
 +# These functions are embedded independently in the producer and consumer.
 +# Neither maintained reader imports or executes the native producer helper.
-+DOVI_PROFILE = 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7'
++DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
 +DOVI_SOURCE_PROFILE = 'native-upgrades-libdovi340-v1'
 +DOVI_SOURCE_VERSION = '3.4.0'
 +DOVI_SOURCE_COMMIT = 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2'

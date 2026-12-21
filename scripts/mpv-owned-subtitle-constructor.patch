@@ -1,9 +1,7 @@
 VortX bounded owned subtitle constructor and checked conversion/filter completion.
 
-Base: mpv 8c67647b50059406c5c0444903597281b81516cf, after retained platform,
-HTTP/audio/GPU, original-local-file witness and edition-title lifetime patches.
-All eight constructor preimages equal that exact upstream commit. Only these
-subtitle files are carried; unrelated custom native work is excluded.
+Base: mpv b0841e8c4d156b8403dc1876c4cbd9011eb583f3, after the retained
+platform patches, HTTP seek interruption and original local-file witness.
 
 Includes the four-line owned filter-cache root-mask correction: changing a
 filter group must retain its declared UPDATE_SUB_FILT root mask before native
@@ -11,13 +9,10 @@ filter reset and whole-corpus re-decode. Ordinary decoder entry points retain
 their existing behavior. A complete native rebuild is required after the
 sd_functions layout addition; old objects must never substitute for that rebuild.
 
-This source carrier is not a platform SDK, renderer/host integration, installed
-feature, device or release acceptance. The bounded 74-assertion native fixture
-passes with its intentional incomplete-gate exit2; open fault/bitmap/sanitizer
-and consumer lifetime gates remain separate. Existing upstream licensing applies.
+Native fault, bitmap, sanitiser and consumer lifetime gates remain separate.
+Existing upstream licensing applies.
 
 diff --git a/sub/dec_sub.c b/sub/dec_sub.c
-index 33b3878..4362878 100644
 --- a/sub/dec_sub.c
 +++ b/sub/dec_sub.c
 @@ -32,10 +32,13 @@
@@ -396,7 +391,6 @@ index 33b3878..4362878 100644
          qsort(res->entries, res->num_entries, sizeof(res->entries[0]),
                sub_line_cmp);
 diff --git a/sub/dec_sub.h b/sub/dec_sub.h
-index d8f1539..330a99d 100644
 --- a/sub/dec_sub.h
 +++ b/sub/dec_sub.h
 @@ -3,6 +3,7 @@
@@ -406,8 +400,8 @@ index d8f1539..330a99d 100644
 +#include <stddef.h>
  
  #include "player/core.h"
- #include "osd.h"
-@@ -13,6 +14,7 @@ struct demux_packet;
+ #include "stream/stream.h"
+@@ -14,6 +15,7 @@ struct demux_packet;
  struct mp_recorder_sink;
  struct dec_sub;
  struct sd;
@@ -415,7 +409,7 @@ index d8f1539..330a99d 100644
  
  enum sd_ctrl {
      SD_CTRL_SUB_STEP,
-@@ -54,6 +56,65 @@ struct dec_sub *sub_create(struct mpv_global *global, struct track *track,
+@@ -56,6 +58,65 @@ struct dec_sub *sub_create(struct mpv_global *global, struct track *track,
                             struct attachment_list *attachments, int order);
  void sub_destroy(struct dec_sub *sub);
  
@@ -482,7 +476,6 @@ index d8f1539..330a99d 100644
  void sub_preload(struct dec_sub *sub);
  void sub_redecode_cached_packets(struct dec_sub *sub);
 diff --git a/sub/filter_jsre.c b/sub/filter_jsre.c
-index fb71181..ca88a54 100644
 --- a/sub/filter_jsre.c
 +++ b/sub/filter_jsre.c
 @@ -107,8 +107,9 @@ static bool jsre_init(struct sd_filter *ft)
@@ -532,7 +525,6 @@ index fb71181..ca88a54 100644
 +    .filter_prepared = jsre_filter_prepared,
  };
 diff --git a/sub/filter_regex.c b/sub/filter_regex.c
-index 1d29ea1..8f264bb 100644
 --- a/sub/filter_regex.c
 +++ b/sub/filter_regex.c
 @@ -56,8 +56,9 @@ static void rf_uninit(struct sd_filter *ft)
@@ -583,10 +575,9 @@ index 1d29ea1..8f264bb 100644
 +    .filter_prepared = rf_filter_prepared,
  };
 diff --git a/sub/filter_sdh.c b/sub/filter_sdh.c
-index 0178124..07911f7 100644
 --- a/sub/filter_sdh.c
 +++ b/sub/filter_sdh.c
-@@ -454,20 +454,20 @@ static bool sdh_init(struct sd_filter *ft)
+@@ -453,17 +453,17 @@ static bool sdh_init(struct sd_filter *ft)
      return true;
  }
  
@@ -595,27 +586,23 @@ index 0178124..07911f7 100644
 +static struct sd_filter_result sdh_filter_prepared(struct sd_filter *ft,
 +                                                    struct demux_packet *pkt)
  {
-     bstr text = sd_ass_pkt_text(ft, pkt, sd_ass_fmt_offset(ft->event_format));
-     if (!text.start || !text.len || pkt->len >= INT_MAX)
+     struct priv *p = ft->priv;
+     bstr text = sd_ass_pkt_text(ft, pkt, p->offset);
+     if (!text.start || !text.len)
 -        return pkt;  // we don't touch it
 +        return (struct sd_filter_result){SD_FILTER_KEEP, pkt};
  
-     ptrdiff_t toff = text.start - pkt->buffer;
-     char *line = filter_SDH(ft, (char *)pkt->buffer, (int)pkt->len, toff);
-     if (!line)
--        return NULL;
+     bstr line = filter_SDH(ft, text);
+     if (!line.start)
+-        return NULL;  // all text removed by filtering
 +        return (struct sd_filter_result){SD_FILTER_DROP, NULL};
-     if (0 == bstrcmp0((bstr){(char *)pkt->buffer, pkt->len}, line)) {
-         talloc_free(line);
--        return pkt;  // unmodified, no need to allocate new packet
-+        return (struct sd_filter_result){SD_FILTER_KEEP, pkt};
-     }
- 
-     // Stupidly, this copies it again. One could possibly allocate the packet
+
+     struct demux_packet *npkt = pkt;  // unmodified, no need to allocate new packet
+     // the filter only removes bytes, so an unchanged length means an unchanged text
 @@ -478,10 +478,17 @@ static struct demux_packet *sdh_filter(struct sd_filter *ft,
-         demux_packet_copy_attribs(npkt, pkt);
- 
-     talloc_free(line);
+         }
+     }
+     talloc_free(line.start);
 -    return npkt;
 +    return (struct sd_filter_result){npkt ? SD_FILTER_KEEP : SD_FILTER_ERROR, npkt};
 +}
@@ -632,7 +619,6 @@ index 0178124..07911f7 100644
 +    .filter_prepared = sdh_filter_prepared,
  };
 diff --git a/sub/lavc_conv.c b/sub/lavc_conv.c
-index da21033..7dc508a 100644
 --- a/sub/lavc_conv.c
 +++ b/sub/lavc_conv.c
 @@ -227,13 +227,16 @@ static int parse_webvtt(AVPacket *in, AVPacket *pkt)
@@ -708,7 +694,6 @@ index da21033..7dc508a 100644
  {
      return priv->styled;
 diff --git a/sub/sd.h b/sub/sd.h
-index d7cea26..55643f0 100644
 --- a/sub/sd.h
 +++ b/sub/sd.h
 @@ -34,6 +34,8 @@ struct sd {
@@ -776,7 +761,6 @@ index d7cea26..55643f0 100644
  };
  
 diff --git a/sub/sd_ass.c b/sub/sd_ass.c
-index db4d67d..fcea67a 100644
 --- a/sub/sd_ass.c
 +++ b/sub/sd_ass.c
 @@ -283,7 +283,8 @@ static void assobjects_init(struct sd *sd)
@@ -831,15 +815,15 @@ index db4d67d..fcea67a 100644
      }
  
      ass_process_chunk(ctx->ass_track, pkt->buffer, pkt->len,
-@@ -419,6 +437,7 @@ static void filter_and_add(struct sd *sd, struct demux_packet *pkt)
- 
-     if (pkt != orig_pkt)
-         talloc_free(pkt);
+@@ -420,6 +438,7 @@ static void filter_and_add(struct sd *sd, struct demux_packet *pkt)
+             }
+         }
+     }
 +    return !checked || track->n_events > old_n_events;
  }
  
- // Test if the packet with the given file position and pts was already consumed.
-@@ -451,7 +470,7 @@ static bool check_packet_seen(struct sd *sd, struct demux_packet *packet)
+ // 64-bit FNV-1a
+@@ -464,7 +483,7 @@ static bool check_packet_seen(struct sd *sd, struct demux_packet *packet)
  
  #define UNKNOWN_DURATION (INT_MAX / 1000)
  
@@ -848,10 +832,10 @@ index db4d67d..fcea67a 100644
  {
      struct sd_ass_priv *ctx = sd->priv;
      ASS_Track *track = ctx->ass_track;
-@@ -461,14 +480,27 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+@@ -473,14 +492,27 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+
      if (ctx->converter) {
-         if (!sd->opts->sub_clear_on_seek && packet->pos >= 0 &&
-             check_packet_seen(sd, packet))
+         if (!sd->opts->sub_clear_on_seek && check_packet_seen(sd, packet))
 -            return;
 +            return !checked;
  
@@ -881,7 +865,7 @@ index db4d67d..fcea67a 100644
              MP_VERBOSE(sd, "Subtitle with unknown duration.\n");
              sub_duration = UNKNOWN_DURATION;
          }
-@@ -480,7 +512,8 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+@@ -492,7 +524,8 @@ static void decode(struct sd *sd, struct demux_packet *packet)
                  .buffer = r[n],
                  .len = strlen(r[n]),
              };
@@ -891,7 +875,7 @@ index db4d67d..fcea67a 100644
          }
          for (int n = track->n_events - 1; n >= 0; n--) {
              if (track->events[track->n_events - 1].Start == track->events[n].Start)
-@@ -501,8 +534,25 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+@@ -513,8 +546,25 @@ static void decode(struct sd *sd, struct demux_packet *packet)
          // for discarding duplicate (already seen) packets but we check this
          // anyways for our purposes for ASS subtitles.
          packet->seen = check_packet_seen(sd, packet);
@@ -918,7 +902,7 @@ index db4d67d..fcea67a 100644
  }
  
  // Calculate the height used for scaling subtitle text size so --sub-scale-with-window
-@@ -1106,6 +1156,7 @@ const struct sd_functions sd_ass = {
+@@ -1118,6 +1168,7 @@ const struct sd_functions sd_ass = {
      .accept_packets_in_advance = true,
      .init = init,
      .decode = decode,
