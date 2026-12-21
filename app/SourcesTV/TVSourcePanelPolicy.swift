@@ -2,6 +2,37 @@ import Foundation
 
 /// One Sources request belongs to a single playback, including a pending episode switch.
 enum TVSourcePanelPolicy {
+    enum FailureAction: String {
+        case sources, refind, retry, leave, back
+
+        var id: String { "failure." + rawValue }
+
+        static func primary(failedEpisode: Bool, exhausted: @autoclosure () -> Bool,
+                            hasGroups: @autoclosure () -> Bool) -> Self {
+            if failedEpisode { return .leave }
+            if exhausted() { return .refind }
+            return hasGroups() ? .sources : .retry
+        }
+
+        var options: [Self] {
+            switch self {
+            case .sources, .refind: [self, .retry, .back]
+            case .retry: [.retry, .back]
+            case .leave: [.leave, .retry]
+            case .back: [.back]
+            }
+        }
+    }
+
+    /// Only an explicit row can take over the pending episode's resolver. An unrelated
+    /// episode keeps its current task, generation and deadline when a panel is dismissed.
+    static func cancelSelection(_ selection: inout Task<Void, Never>?, episode: Task<Void, Never>?) -> Bool {
+        guard let task = selection else { return false }
+        selection = nil
+        task.cancel()
+        return task == episode
+    }
+
     struct Target: Equatable {
         let titleID: String
         let videoID: String

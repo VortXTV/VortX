@@ -902,6 +902,13 @@ enum IssuedPendingEpisodeReentryPolicy {
     static func shouldPreserve(issued: Bool, terminal: Bool) -> Bool {
         issued && !terminal
     }
+
+    /// A rejected replacement cannot turn an incoming file back into the outgoing episode.
+    /// Keep its identity for Retry without treating it as a live load.
+    static func canRetryMountedFile(issued: Bool, hasToken: Bool, pendingURL: URL?, mountedURL: URL?) -> Bool {
+        guard issued, hasToken, let pendingURL else { return false }
+        return pendingURL == mountedURL
+    }
 }
 
 enum EpisodicAssetSanityPolicy {

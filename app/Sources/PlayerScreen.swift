@@ -2510,13 +2510,14 @@ struct PlayerScreen: View {
             case .queue, .queueItem: "Playback Queue"
             }
         }
-        /// Panels where picking a row is an unambiguous one-shot choice (a track, quality, source, or
-        /// chapter): the panel closes after the tap so the user lands back on the video. Speed and aspect
-        /// stay open (people flip between values to compare), as do the adjustment panels (sync / size /
-        /// colour steppers, output mode, player settings, sleep) and the browse panels (info, episodes).
+        /// These panels can lead to a file picker before a replacement stream is ready.
+        var isSourcePicker: Bool {
+            self == .sources || self == .quality || self == .sourceAudio
+        }
+        /// A track, chapter or engine choice takes effect on the tap itself.
         var dismissesAfterPick: Bool {
             switch self {
-            case .subtitles, .secondarySubtitles, .subtitleLanguage, .audio, .quality, .sources, .chapters, .engine: true
+            case .subtitles, .secondarySubtitles, .subtitleLanguage, .audio, .chapters, .engine: true
             default: false
             }
         }
@@ -3991,9 +3992,13 @@ struct PlayerScreen: View {
             }
             #endif
 
-            if let panel { selectionSheet(panel) }
-
-            if loadFailed { loadErrorOverlay }
+            // Keep the failed player parked while browsing. Closing the picker
+            // returns to the error, and a failed Next never offers the old file.
+            if loadFailed && (failedEpisodeResolutionID != nil || panel?.isSourcePicker != true) {
+                loadErrorOverlay
+            } else if let panel {
+                selectionSheet(panel)
+            }
 
             if stillWatchingPrompt { stillWatchingOverlay }
 
@@ -6544,18 +6549,16 @@ struct PlayerScreen: View {
                 requestedResumeOrigin: requestedResumeOrigin
             )
         }
-        if pendingAdvance != nil {
+        if let issuedToken, pendingAdvance != nil {
             pendingAdvance?.loadToken = issuedToken
-            pendingAdvance?.issued = issuedToken != nil
-            if let issuedToken {
-                pendingAdvance?.terminal = false
-                pendingAdvance?.deferredDuration = nil
-                pendingAdvance?.deferredTrackList = false
-                pendingAdvance?.deferredSeekable = nil
-                supersededAdvance = nil
-                admitEpisodeResolutionIfCurrent(loadToken: issuedToken)
-                BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)
-            }
+            pendingAdvance?.issued = true
+            pendingAdvance?.terminal = false
+            pendingAdvance?.deferredDuration = nil
+            pendingAdvance?.deferredTrackList = false
+            pendingAdvance?.deferredSeekable = nil
+            supersededAdvance = nil
+            admitEpisodeResolutionIfCurrent(loadToken: issuedToken)
+            BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)
         } else if let issuedToken {
             committedLoadToken = issuedToken
         }
@@ -7178,14 +7181,16 @@ struct PlayerScreen: View {
         invalidateSubtitlePresentationForReplacement()
         subtitleLoadingURL = nil   // self-heal: a subtitle load stranded by the old engine must not gate the reload's picks
         srcProbeLoadStart = Date()   // [src-probe] a reload is a fresh attempt: re-anchor the elapsed clock
-        curURL = liveMountURL()   // self-heal a drifted embedded-server port before replaying the mount
+        let replacementURL = liveMountURL()
         guard loadRetryIntoPlayer(
-            curURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume,
+            replacementURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume,
             recoveryOwner: recoveryOwner, audioRecoveryOwner: recoveryOwner
         ) != nil else {
             presentTerminalLoadFailure()
             return
         }
+        curURL = replacementURL
+        pendingAdvance?.url = replacementURL
         startLoadTimeout()
     }
 
@@ -9795,10 +9800,7 @@ struct PlayerScreen: View {
         guard edition != .refuse else { return false }
         if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         if skipDBPreviewing, pendingAdvance == nil { stopSkipDBPreview() }
-        if userInitiated, loadFailed {
-            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
-        }
-        let preservingViewerPause = playbackDeadlineClock.isPaused
+        let preservingViewerPause = playbackDeadlineClock.isPaused && !(userInitiated && loadFailed)
         guard newURL != curURL else {
             if let pending = pendingAdvance, !pending.issued,
                pending.meta.videoId != curMeta?.videoId {
@@ -9886,6 +9888,16 @@ struct PlayerScreen: View {
                 episodeResolveGeneration = nil
                 pendingAdvance = nil
                 if restoreSupersededAdvance() { return false }
+                // curMeta still describes the outgoing episode until the first frame.
+                if var previous = priorPending, IssuedPendingEpisodeReentryPolicy.canRetryMountedFile(
+                    issued: previous.issued, hasToken: previous.loadToken != nil,
+                    pendingURL: previous.url, mountedURL: curURL
+                ) {
+                    previous.terminal = true
+                    pendingAdvance = previous
+                } else if let priorPending {
+                    failedEpisodeResolutionID = priorPending.meta.videoId
+                }
                 switchingEpisode = false
                 loadErrorMsg = "The player could not issue this episode."
                 presentTerminalLoadFailure()
@@ -9895,6 +9907,9 @@ struct PlayerScreen: View {
             pendingAdvance?.issued = true
         } else if issuedToken == nil {
             return false
+        }
+        if userInitiated, loadFailed {
+            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         }
         srcProbeLoadStart = Date()
         if priorPending?.issued == false {
@@ -11626,29 +11641,54 @@ struct PlayerScreen: View {
     }
 
     private var loadErrorOverlay: some View {
-        ZStack {
+        let message = VStack(spacing: 12) {
+            Text(failedEpisodeResolutionID != nil ? "This episode didn't load"
+                 : sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
+                .font(.title3.weight(.semibold)).foregroundStyle(.white)
+            Text(loadErrorHint).font(.callout.weight(.medium)).foregroundStyle(.white)
+                .frame(maxWidth: 480)
+        }
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        let actions = ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) { loadErrorActions }.fixedSize(horizontal: true, vertical: false)
+            VStack(spacing: 12) { loadErrorActions }
+        }
+        .buttonStyle(PrimaryActionStyle())
+        .fixedSize(horizontal: false, vertical: true)
+        let content = VStack(spacing: 18) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 46)).foregroundStyle(.yellow)
+            message
+            actions
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        return ZStack {
             VortXModalShield().background(Color.black.opacity(0.28)).ignoresSafeArea()
-            VStack(spacing: 18) {
-                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 46)).foregroundStyle(.yellow)
-                Text(failedEpisodeResolutionID != nil ? "This episode didn't load"
-                     : sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
-                    .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                Text(loadErrorHint).font(.callout.weight(.medium)).foregroundStyle(.white)
-                    .multilineTextAlignment(.center).frame(maxWidth: 480).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 16) {
-                    if failedEpisodeResolutionID == nil, hasAlternateSources {
-                        Button { openPanel(.sources) } label: { Label("Other sources", systemImage: "rectangle.stack").padding(6) }
-                    }
-                    Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
-                    Button { leavePlayback() } label: { Label("Back", systemImage: "chevron.left").padding(6) }
+            ViewThatFits(in: .vertical) {
+                content
+                // Keep recovery in reach even with a long provider error in landscape.
+                VStack(spacing: 12) {
+                    ScrollView { message }.frame(minHeight: 72, idealHeight: 112)
+                    actions
                 }
-                .buttonStyle(PrimaryActionStyle()).padding(.top, 6)
+                ScrollView { content }
             }
-            .padding(32)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 600)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
             .vortxPlaybackFailurePanel(radius: 24)
             .padding(8)
         }
         .transition(.opacity)
+    }
+
+    @ViewBuilder private var loadErrorActions: some View {
+        if failedEpisodeResolutionID == nil, hasAlternateSources {
+            Button { openPanel(.sources) } label: { Label("Other sources", systemImage: "rectangle.stack").padding(6) }
+        }
+        Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
+        Button { leavePlayback() } label: { Label("Back", systemImage: "chevron.left").padding(6) }
     }
 
     private var loadErrorHint: String {
@@ -15166,10 +15206,8 @@ struct PlayerScreen: View {
             Button {
                 row.apply()
                 refreshSoon()
-                // After a one-shot pick (a track, quality, source, chapter, speed, aspect) close the
-                // panel so the user lands back on the video. Otherwise recompute the open panel's rows
-                // in place so checkmarks + readouts stay honest. apply() may have navigated into a
-                // sub-panel via a "›" row, in which case `panel` is now that sub-panel and we refresh it.
+                // A source or quality may still need a movie file. Only switchStream
+                // can close that picker on success. An early close cancels the lookup.
                 if !row.detail.hasSuffix("›"), let open = panel, open.dismissesAfterPick {
                     close()
                 } else if let open = panel {
@@ -16191,6 +16229,7 @@ struct PlayerScreen: View {
     }
 
     private func openPanel(_ p: Panel) {
+        if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }
         hideTask?.cancel(); hideTask = nil
         refreshTracks()
         if p == .info { infoRows = coordinator.player?.playbackStats() ?? [] }

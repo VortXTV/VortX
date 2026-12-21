@@ -303,7 +303,49 @@ enum PanelProbe {
               "explicit D-pad or VoiceOver move wins")
     }
 
+    static func recovery() async {
+        typealias Action = TVSourcePanelPolicy.FailureAction
+        check(Action.primary(failedEpisode: true, exhausted: true, hasGroups: true).options == [.leave, .retry],
+              "a failed episode returns to its own source list or retries")
+        check(Action.primary(failedEpisode: false, exhausted: true, hasGroups: true).options == [.refind, .retry, .back],
+              "an exhausted list offers a new search")
+        check(Action.primary(failedEpisode: false, exhausted: false, hasGroups: true).options == [.sources, .retry, .back],
+              "a selectable replacement exposes the same choices to VoiceOver and the remote")
+        check(Action.primary(failedEpisode: false, exhausted: false, hasGroups: false).options == [.retry, .back],
+              "an empty list without re-find does not advertise a picker")
+        check(Action.back.options == [.back] && Action.sources.id != Action.refind.id,
+              "a search exposes only Back and an old source action cannot activate a new search")
+
+        // Simulate a resolver which finishes despite cancellation. Retire its exact task even
+        // when the user immediately reopens the same panel for the same title.
+        var mounted = [Int]()
+        let (starts, signal) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let first = Task { @MainActor in
+            await withCheckedContinuation { _ = signal.yield($0) }
+            if !Task.isCancelled { mounted.append(1) }
+        }
+        var iterator = starts.makeAsyncIterator()
+        guard let resolve = await iterator.next() else { check(false, "missing pending choice"); return }
+        signal.finish()
+        let episode = Task { @MainActor in await Task.yield() }
+        var pending: Task<Void, Never>? = first
+        check(!TVSourcePanelPolicy.cancelSelection(&pending, episode: episode)
+              && pending == nil && first.isCancelled && !episode.isCancelled,
+              "closing a choice leaves unrelated episode work alone")
+        pending = episode
+        check(TVSourcePanelPolicy.cancelSelection(&pending, episode: episode) && episode.isCancelled,
+              "cancelling the replacement that took over an episode must settle that exact pending advance")
+        check(!TVSourcePanelPolicy.cancelSelection(&pending, episode: episode),
+              "a repeated close cannot settle an episode twice")
+        let second = Task { @MainActor in mounted.append(2) }
+        resolve.resume()
+        await first.value
+        await second.value
+        check(mounted == [2], "only the successor can mount after a cancelled request returns")
+    }
+
     static func main() async {
+        await recovery()
         await replay()
         await edges()
         await lifecycle()

@@ -167,6 +167,15 @@ enum Issue240PlaybackFailureTests {
         check("rejected command does not drop the retained resolver target",
               rejectedCommand.contains("presentTerminalLoadFailure()")
                 && !rejectedCommand.contains("failedEpisodeResolutionID = nil"))
+        let refusedReplacement = section(rejectedCommand, from: "if restoreSupersededAdvance() { return false }",
+                                           to: "presentTerminalLoadFailure()")
+        check("refusing a replacement before the incoming episode's first frame restores its retry target",
+              refusedReplacement.contains("failedEpisodeResolutionID = priorPending.meta.videoId"))
+        let selection = section(player, from: "private func switchStream(to stream:", to: "srcProbeLoadStart = Date()")
+        check("a refused or identical manual choice leaves the failed clock parked",
+              !section(selection, from: "let edition =", to: "guard newURL != curURL").contains("setPaused(false")
+              && section(selection, from: "} else if issuedToken == nil {", to: "playbackDeadlineClock.setPaused(false")
+                    .contains("return false"))
         let retry = section(player, from: "private func retryPlaybackByUser()", to: "private func viewerToggle()")
         func retriesFailedEpisodeFirst(_ body: String) -> Bool {
             let beforeReload = section(body, from: "private func retryPlaybackByUser()", to: "retryLoad()")
@@ -193,6 +202,29 @@ enum Issue240PlaybackFailureTests {
         let overlay = section(player, from: "private var loadErrorOverlay:", to: "private var loadErrorHint:")
         check("resolver failures cannot offer the outgoing episode's source list",
               overlay.contains("if failedEpisodeResolutionID == nil, hasAlternateSources"))
+        check("failure actions can stack or scroll on a small screen",
+              overlay.contains("ViewThatFits(in: .horizontal)") && overlay.contains("VStack(spacing: 12) { loadErrorActions }")
+              && overlay.contains("ViewThatFits(in: .vertical)") && overlay.contains("ScrollView { content }"))
+        let sourcePicker = section(player, from: "var isSourcePicker: Bool", to: "var dismissesAfterPick: Bool")
+        let presentation = section(player, from: "if loadFailed && (failedEpisodeResolutionID", to: "if stillWatchingPrompt")
+        check("only recovery controls can replace an ordinary source failure",
+              sourcePicker.contains("self == .sources || self == .quality || self == .sourceAudio")
+              && presentation.contains("failedEpisodeResolutionID != nil || panel?.isSourcePicker != true")
+              && presentation.contains("loadErrorOverlay") && presentation.contains("else if let panel")
+              && presentation.contains("selectionSheet(panel)"))
+        let dismiss = section(player, from: "var dismissesAfterPick: Bool", to: "private struct Row:")
+        let pick = section(player, from: "private func pickSource(", to: "private func playableURL(")
+        let open = section(player, from: "private func openPanel(_ p:", to: "private func close()")
+        let close = section(player, from: "private func close()", to: "private func leavePlayback()")
+        let switching = section(player, from: "private func switchStream(", to: "let resume = edition == .restart")
+        let sourceChange = section(switching, from: "directAVNoFrameRecovery = nil", to: "let oldHash = currentTorrentHash")
+        check("source and quality wait for the chosen file before dismissing",
+              dismiss.contains("case .subtitles") && !dismiss.contains(".sources") && !dismiss.contains(".quality")
+              && pick.contains("await movieFiles.resolve") && pick.contains("switchStream(to: selected")
+              && sourceChange.contains("if userInitiated { close() }"))
+        check("leaving or replacing the picker still cancels a pending file choice",
+              open.contains("if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }")
+              && close.contains("movieFiles.cancel()") && close.contains("panel = nil"))
 
         let mpv = try source("Sources/Player/MPVMetalViewController.swift")
         let errorEvent = section(mpv, from: "let msg = String(cString: mpv_error_string(ef.error))",
