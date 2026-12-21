@@ -215,7 +215,7 @@ def verify_app(manifest: dict, app: Path, platform: str, link_map: Path) -> dict
     if transport == "in-process":
         required_symbols += ["vortx_server_start", "vortx_server_port", "vortx_server_base_url", "vortx_server_stop"]
         if manifest["engineSourceRevision"] in {
-                "8cf72118e88b1984ef0fb400b700fcec6a702b5b", "fcd724faaa237604e6309a83b09c471b0d847dc8"}:
+                "eb46da81ac295f726e068ef2d4bab89fa482ff9b", "fcd724faaa237604e6309a83b09c471b0d847dc8"}:
             verify_runtime_exports(symbols, run("xcrun", "dyld_info", "-exports", str(binary)))
     for symbol in required_symbols:
         if not re.search(rf"\b[Tt]\s+_{symbol}$", symbols, re.MULTILINE):

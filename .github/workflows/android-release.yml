@@ -142,7 +142,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: VortXTV/vortx-core
-          ref: 8cf72118e88b1984ef0fb400b700fcec6a702b5b
+          ref: eb46da81ac295f726e068ef2d4bab89fa482ff9b
           token: ${{ secrets.ENGINE_REPO_TOKEN }}
           path: _vortx_core_src
           persist-credentials: false
@@ -151,7 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           vortx_sha="$(git -C _vortx_core_src rev-parse HEAD^{commit})"
-          test "$vortx_sha" = "8cf72118e88b1984ef0fb400b700fcec6a702b5b" \
+          test "$vortx_sha" = "eb46da81ac295f726e068ef2d4bab89fa482ff9b" \
             || { echo "::error::vortx-core checkout does not match the reviewed private pin"; exit 1; }
           echo "VORTX_ENGINE_SOURCE_SHA=$vortx_sha" >> "$GITHUB_ENV"
           rm -rf vortx-core
@@ -170,7 +170,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.4.5"
 
       # The committed wrapper remains the Gradle version authority. This action supplies caching only.
       - name: Set up Gradle
@@ -214,7 +214,7 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          test "$VORTX_ENGINE_SOURCE_SHA" = 8cf72118e88b1984ef0fb400b700fcec6a702b5b
+          test "$VORTX_ENGINE_SOURCE_SHA" = eb46da81ac295f726e068ef2d4bab89fa482ff9b
           test "$(git rev-parse HEAD^{commit})" = "$SOURCE_COMMIT"
           target="$(mktemp -d "$RUNNER_TEMP/native-sync-host.XXXXXXXX")"
           proof="$GITHUB_WORKSPACE/android/app/build/reports/native-sync-host"
@@ -671,7 +671,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.4.5"
 
       - name: Set up Gradle without shared build caches
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0

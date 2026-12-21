@@ -185,7 +185,7 @@ class IncrementalEvidence(unittest.TestCase):
             verify.source_build(TAG, project.replace('"307"', '"308"'), gradle.replace("307", "308"))
         # The published tag keeps its original proof. Pin the development inputs independently.
         self.assertEqual(verify.ENGINE, "fcd724faaa237604e6309a83b09c471b0d847dc8")
-        development = "8cf72118e88b1984ef0fb400b700fcec6a702b5b"
+        development = "eb46da81ac295f726e068ef2d4bab89fa482ff9b"
         for path, marker in [
             (assets.WORKFLOWS["apple"], "NORMAL_NATIVE_REVISION: "),
             (assets.WORKFLOWS["android"], "ref: "),

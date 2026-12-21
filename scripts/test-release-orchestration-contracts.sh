@@ -66,7 +66,7 @@ require_grep "signed candidate APK and AAB both verify complete engine ABIs" \
     'verify-native-android-artifacts\.sh .*--native-only|--native-only --staged-dir android/app/src/main/jniLibs' \
     <(printf '%s\n' "$candidate_signing_step")
 native_pin="$(awk '/^      NORMAL_NATIVE_REVISION:/{print $2}' "$APPLE_RELEASE_WF")"
-[[ "$native_pin" = 8cf72118e88b1984ef0fb400b700fcec6a702b5b ]] || fail "Apple normal native pin differs from the reviewed revision"
+[[ "$native_pin" = eb46da81ac295f726e068ef2d4bab89fa482ff9b ]] || fail "Apple normal native pin differs from the reviewed revision"
 apple_native_ref="$(awk '/repository: VortXTV\/vortx-core/{active=1; next}
     active && /^[[:space:]]+ref:/{sub(/^[[:space:]]+ref: /, ""); print; exit}' "$APPLE_RELEASE_WF")"
 [[ "$apple_native_ref" = '${{ steps.native_source.outputs.revision }}' ]] || fail "Apple checkout must consume the authenticated source selection"
@@ -231,7 +231,7 @@ native_abi_step="$(awk '/name: Verify complete native engine ABI/{active=1; next
     active && /^[[:space:]]+- name:/{exit} active{print}' "$APPLE_RELEASE_WF")"
 for native_abi_literal in \
     'EXPECTED_NATIVE_REVISION: ${{ steps.native_source.outputs.revision }}' \
-    '8cf72118e88b1984ef0fb400b700fcec6a702b5b)' \
+    'eb46da81ac295f726e068ef2d4bab89fa482ff9b)' \
     './scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-recovery ;;' \
     '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac)' \
     '2ea2e0f27dd2e53b7b28228435ca35a70f92831f)' \
@@ -273,7 +273,7 @@ require_grep "native-only Android verifier invokes its source-selected extended 
     'verify-native-engine-abi\.sh.*android.*\$abi_mode' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 for native_abi_literal in \
     'fcd724faaa237604e6309a83b09c471b0d847dc8) abi_mode=protected-recovery ;;' \
-    '8cf72118e88b1984ef0fb400b700fcec6a702b5b) abi_mode=protected-recovery ;;' \
+    'eb46da81ac295f726e068ef2d4bab89fa482ff9b) abi_mode=protected-recovery ;;' \
     '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;' \
     '2ea2e0f27dd2e53b7b28228435ca35a70f92831f) abi_mode=owner-history ;;' \
     'd2ca37b89556c732da6edc1e5ca1f5908cf5d508) abi_mode=owner-history ;;' \
@@ -412,7 +412,7 @@ for wf in "$ANDROID_CI_WF" "$RELEASE_WF" "$VALIDATION_WF" "$CODEQL_WF"; do
     sdk_setup="$(awk '/uses: android-actions\/setup-android@/{active=1}
         active && /^[[:space:]]*-[[:space:]]/{exit} active{print}' "$wf")"
     require_grep "$(basename "$wf") installs supported explicit Android SDK packages" \
-        '^[[:space:]]+packages: "platform-tools platforms;android-37\.2 build-tools;37\.0\.0 cmake;4\.1\.2"$' \
+        '^[[:space:]]+packages: "platform-tools platforms;android-37\.2 build-tools;37\.0\.0 cmake;4\.4\.5"$' \
         <(printf '%s\n' "$sdk_setup")
 done
 
@@ -1233,9 +1233,9 @@ node --test "$REPO_ROOT/scripts/tests/release-source-recovery-contract.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/engine-cache-scope.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/pinned-ripgrep.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
-# Protected Aether pins: every release ref resolves its reviewed pins, the packaging lane holds every
-# linked package of the AetherEngine 7.82.0 graph to its commit with the trait-gated LibTrueHD absent or
-# exact, and any unlisted release, beta or candidate build fails before resolving.
+# Protected release refs keep their reviewed graphs. Packaging checks the selected
+# AetherEngine 7.84.0 and FFmpegBuild 4.2.2 pair, with LibTrueHD absent or exact.
+# Unlisted release, beta and candidate refs must fail before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
 # The hosted beta checker itself: every protected tag's gates, the raw transport capability probe and the
 # preflight receipts. The frozen release trees it reads must be present (source-contracts.yml fetches them).
@@ -1389,7 +1389,7 @@ assert '\n          echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"\n' in toolchai
 assert build.index("      - name: Show toolchain\n") < build.index(f"      - name: {SMOKE}\n")
 print("ok: tvOS launch smoke boots the runtime equal to the verified tvOS SDK, never the newest, above the 18.0 floor")
 PY
-# No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.82.0.
+# Hosted Apple builds use the arm64 Xcode 27 image selected for the current AetherEngine graph.
 # grep exits 1 only when it read every workflow and found no match; a match (0) or a read error (2) fails.
 intel_runner_status=0
 grep -rEq 'runs-on: *macos-[0-9]+-intel' "$REPO_ROOT/.github/workflows" || intel_runner_status=$?
