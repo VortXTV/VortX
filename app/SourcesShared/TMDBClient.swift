@@ -6,11 +6,12 @@ import Foundation
 enum TMDBClient {
     private static let host = "https://api.themoviedb.org/3"
 
-    /// IMDb ids recommended for the given IMDb id. `type` is the stremio type ("movie" or "series").
+    /// Verified previews recommended for the given IMDb id. `type` is the stremio type ("movie" or "series").
     /// Recommendations whose ORIGIN/language matches the source are surfaced first, so a Korean drama
     /// suggests Korean, a Bollywood film suggests Bollywood, not just same-genre Hollywood.
     static func recommendations(imdbID: String, type: String,
-                                current: @escaping @MainActor @Sendable () -> Bool) async -> [String] {
+                                current: @escaping @MainActor @Sendable () -> Bool,
+                                preview: @escaping @Sendable (String) async -> MetaPreview?) async -> [MetaPreview] {
         guard HomeProjection.identity(type: type, id: imdbID) != nil, !Task.isCancelled,
               await current() else { return [] }
         let key = ApiKeys.effectiveTMDBKey()
@@ -30,23 +31,50 @@ enum TMDBClient {
             let bm = ((b.element["original_language"] as? String) == srcLang) ? 0 : 1
             return am != bm ? am < bm : a.offset < b.offset
         }.map { $0.element }
+        var seen = Set<Int>()
         let ids = ranked.filter { $0["media_type"] == nil || $0["media_type"] as? String == media }
             .compactMap { HomeProjection.providerID($0["id"]) }.prefix(12)
-        // Map each TMDB id back to an IMDb id (concurrently, capped) so results play through the engine.
-        return await withTaskGroup(of: (Int, String)?.self) { group in
-            for (i, id) in ids.enumerated() {
+            .filter { seen.insert($0).inserted }
+        // Each verified ID can start its preview immediately. A later result may be an
+        // earlier-ranked alias of the same IMDb title, so retain its best slot.
+        enum Step: Sendable {
+            case resolved(Int, String)
+            case ready(MetaPreview)
+        }
+        return await withTaskGroup(of: Step?.self) { group in
+            for (slot, id) in ids.enumerated() {
                 group.addTask {
                     guard !Task.isCancelled, await current(),
                           let ext = await get("/\(media)/\(id)/external_ids?api_key=\(key)", current: current),
                           HomeProjection.providerID(ext["id"]) == id,
                           let imdb = ext["imdb_id"] as? String,
                           HomeProjection.identity(type: type, id: imdb) != nil else { return nil }
-                    return (i, imdb)
+                    return .resolved(slot, imdb)
                 }
             }
-            var out: [(Int, String)] = []
-            for await r in group { if let r { out.append(r) } }
-            return out.sorted { $0.0 < $1.0 }.map { $0.1 }   // preserve the language-boosted order
+            var slots: [String: Int] = [:]
+            var cards: [String: MetaPreview] = [:]
+            while let result = await group.next() {
+                guard !Task.isCancelled, await current() else { group.cancelAll(); return [] }
+                guard let result else { continue }
+                switch result {
+                case let .resolved(slot, imdb):
+                    if let earlier = slots[imdb] {
+                        slots[imdb] = min(earlier, slot)
+                        continue
+                    }
+                    slots[imdb] = slot
+                    group.addTask {
+                        guard !Task.isCancelled, await current(), let card = await preview(imdb),
+                              card.id == imdb, card.type == type else { return nil }
+                        return .ready(card)
+                    }
+                case .ready(let card):
+                    cards[card.id] = card
+                }
+            }
+            guard !Task.isCancelled, await current() else { return [] }
+            return slots.sorted { $0.value < $1.value }.compactMap { cards[$0.key] }
         }
     }
 
