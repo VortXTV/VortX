@@ -15,7 +15,8 @@ const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40)
 const normalNative = '8cf72118e88b1984ef0fb400b700fcec6a702b5b';
 const beta058FirstNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
 // Keep a separate desktop pin so a mobile change cannot advance the Tauri server implicitly.
-const desktopNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
+const desktopNative = '8cf72118e88b1984ef0fb400b700fcec6a702b5b';
+const priorDesktopServer = 'e398eb352b9396ae02e86557a9edd191d51065e9';
 const previousDesktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
 const historicalNative = '0c201563c6aa54eeb0545b55ad01582c0c3bcae3';
 const beta1RecordedNative = '7e3e68be5bf2b11c65d158c1823be94bd1608d1b';
@@ -352,6 +353,7 @@ test('Desktop engine source invariant rejects actual pure pin and lock mutations
   const mutations = [
     ['old manifest pin', manifest.replace(desktopNative, oldPin), lock],
     ['short manifest pin', manifest.replace(desktopNative, desktopNative.slice(0, 7)), lock],
+    ['previous desktop server', manifest.replaceAll(desktopNative, priorDesktopServer), lock.replaceAll(desktopNative, priorDesktopServer)],
     ['superseded desktop revision', manifest.replaceAll(desktopNative, previousDesktopNative), lock.replaceAll(desktopNative, previousDesktopNative)],
     ['wrong manifest repository', manifest.replace(repository, 'https://github.com/Other/vortx-core'), lock],
     ['duplicate manifest dependency', manifest + manifest.split('\n')[1] + '\n', lock],

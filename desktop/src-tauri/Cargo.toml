@@ -25,7 +25,7 @@ serde_json = "1"
 
 # The VortX streaming server from the private engine, pinned to the same reviewed revision the apps
 # build against, and run in process (src/server.rs). CI fetches it with the engine token.
-vortx-streaming-server = { git = "https://github.com/VortXTV/vortx-core", rev = "e398eb352b9396ae02e86557a9edd191d51065e9" }
+vortx-streaming-server = { git = "https://github.com/VortXTV/vortx-core", rev = "8cf72118e88b1984ef0fb400b700fcec6a702b5b" }
 once_cell = "1"
 http = "1"
 tempfile = "3"
