@@ -1073,7 +1073,7 @@ internal class NativeCatalogRepository(
             nativeContinueWatchingItem(item, saved)
         }, read)
     }
-    private fun playback(read: VortxNativeRead): JSONObject = session().resolve(
+    private fun playback(read: VortxNativeRead, captured: VortxNativeSession = session()): JSONObject = captured.resolve(
         JSONObject().put("kind", "profile_playback").put("profileId", read.owner.profileID), read.owner).also {
         check(it.getString("kind") == "profile_playback" && it.getString("profileId") == read.owner.profileID) { "Native playback projection unavailable" }
     }
@@ -2200,14 +2200,46 @@ internal class NativeCatalogRepository(
             types = (listOf("all") + all.map { it.type.id }.distinct()).map { LibraryTypeOption(it, it == type, wire(t = it)) },
             sorts = listOf("recent", "name").map { LibrarySortOption(it, it == sort, wire(s = it)) }), owner = owner(read.owner)) }
     }
-    override suspend fun libraryPortableItems(now: String): Result<List<LibraryPortability.Item>> = attempt {
-        val session = session(); val read = session.read()
-        session.owned(read.owner) { savedItems(read).map { item ->
-            val detail = decorate(MetaDetail(item.id, item.type, item.name), read)
-            val progress = requireNotNull(detail.libraryItem)
-            LibraryPortability.Item(item.id, item.type.id, item.name, item.poster, progress.videoId,
-                progress.timeOffsetMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), progress.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), now, detail.watchedVideoIds.toList())
-        } }
+    internal class LibraryTransferOwner(val identity: ContinueWatchingOwner, private val retained: () -> Boolean) {
+        fun current(): Boolean = runCatching(retained).getOrDefault(false)
+    }
+
+    /** IO only. Capture the full parental policy and exact native revision before the chooser.
+     * Keep the owner alone, never the full read. Ordinary library adds retain this revision. */
+    internal fun libraryTransferOwner(): LibraryTransferOwner {
+        val captured = session()
+        return captured.withCurrentRead { read ->
+            check(!parental(read))
+            val expected = read.owner
+            LibraryTransferOwner(owner(expected)) {
+                sessionProvider() === captured && captured.retainsPlaybackOwner(expected)
+            }
+        }
+    }
+
+    override suspend fun libraryPortableItems(now: String) = libraryPortableItems(now, null)
+
+    internal suspend fun libraryPortableItems(
+        now: String, expected: ContinueWatchingOwner?,
+    ): Result<List<LibraryPortability.Item>> = attempt {
+        val captured = session()
+        captured.withCurrentRead { read ->
+            check(!parental(read) && (expected == null || owner(read.owner) == expected))
+            val saved = savedItems(read)
+            if (saved.isEmpty()) return@withCurrentRead emptyList()
+            // One playback projection per export. Preserve the first resume and the order of
+            // unique watched episodes used by the detail projection, without re-reading each row.
+            val progress = playback(read, captured)
+            val watched = progress.getJSONObject("watchedVideoIdsByTitle")
+            val resumes = progress.getJSONArray("continueWatching").objects().asReversed().associateBy { it.getString("metaId") }
+            saved.map { item ->
+                val resume = resumes[item.id]
+                LibraryPortability.Item(item.id, item.type.id, item.name, item.poster, resume?.optStringOrNull("videoId"),
+                    (resume?.getLong("offsetMs") ?: 0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                    (resume?.getLong("durationMs") ?: 0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                    now, watched.optJSONArray(item.id)?.strings()?.distinct().orEmpty())
+            }.also { check(sessionProvider() === captured) }
+        }
     }
     private fun addAction(item: MetaItem, read: VortxNativeRead): JSONObject {
         val cached = synchronized(this) { detailCache[item.type to item.id]?.takeIf { it.first == read.owner }?.second }
@@ -2215,6 +2247,19 @@ internal class NativeCatalogRepository(
             .put("item", nativeLibraryItemPayload(item, cached))
     }
     override suspend fun addToLibrary(item: MetaItem) = attempt { val session = session(); val read = session.read(); session.dispatch(listOf(addAction(item, read)), read.owner); Unit }
+    /** A file picker may outlive its viewer. Recheck both the original native owner after the
+     * IO hop and the host's access immediately before this candidate can be committed. */
+    internal suspend fun addToLibrary(item: MetaItem, expected: ContinueWatchingOwner, current: () -> Boolean) = attempt {
+        val caller = currentCoroutineContext()
+        val session = session()
+        val read = session.read()
+        check(owner(read.owner) == expected && !parental(read) && current())
+        session.dispatch(listOf(addAction(item, read)), read.owner, beforeCommit = {
+            caller.ensureActive()
+            check(current() && sessionProvider() === session)
+        })
+        Unit
+    }
     override suspend fun saveToLibrary(item: MetaItem) = attempt {
         val session = session()
         val read = session.read()

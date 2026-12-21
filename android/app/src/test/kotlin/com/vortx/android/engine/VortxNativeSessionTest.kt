@@ -83,6 +83,8 @@ class VortxNativeSessionTest {
         }
         override fun hydrate(snapshot: String): Long = (++next).also { values[it] = JSONObject(snapshot).toString() }
         var stateReads = 0
+        var playbackReads = 0
+        var playbackSnapshot: JSONObject? = null
         override fun state(handle: Long) = values[handle].also { stateReads++ }
         override fun delta(handle: Long): String? = error("Session must checkpoint full state, not drain deltas")
         override fun resolve(handle: Long, request: String): String {
@@ -92,9 +94,12 @@ class VortxNativeSessionTest {
                 return JSONObject().put("kind", "resume_point").put("resume", if (query.getString("id") == state.optString("fixtureVideoId"))
                     JSONObject().put("offsetMs", state.getLong("fixtureProgress")) else JSONObject.NULL).toString()
             }
-            if (query.getString("kind") == "profile_playback") return JSONObject().put("kind", "profile_playback")
-                .put("profileId", query.getString("profileId")).put("continueWatching", JSONArray()).put("history", JSONArray())
-                .put("watchedVideoIdsByTitle", JSONObject()).put("watchedTitles", JSONObject()).toString()
+            if (query.getString("kind") == "profile_playback") {
+                playbackReads++
+                return (playbackSnapshot ?: JSONObject().put("kind", "profile_playback")
+                    .put("profileId", query.getString("profileId")).put("continueWatching", JSONArray()).put("history", JSONArray())
+                    .put("watchedVideoIdsByTitle", JSONObject()).put("watchedTitles", JSONObject())).toString()
+            }
             if (query.getString("kind") != "installed_addons") return "{\"kind\":\"error\"}"
             val id = query.getString("profileId")
             val records = JSONObject(values[handle]!!).getJSONObject("nativeSync").getJSONObject("addons").optJSONObject(id)?.optJSONObject("records") ?: JSONObject()
@@ -574,6 +579,125 @@ class VortxNativeSessionTest {
             assertEquals(listOf("first", "last"), repo.discoverNextPage().getOrThrow().items.map { it.id })
             assertFalse(repo.discoverNextPage().getOrThrow().filters.hasNextPage)
             assertEquals(listOf("1", "1", "3", "4"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun libraryFileImportCannotAdoptAReplacementSessionOnTheIoHop() = runBlocking {
+        open().use { original ->
+            open().use { replacement ->
+                val active = java.util.concurrent.atomic.AtomicReference(original)
+                val entering = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val source = NativeCatalogRepository { original }.libraryTransferOwner()
+                val expected = source.identity
+                val repo = NativeCatalogRepository {
+                    entering.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    active.get()
+                }
+                val item = MetaItem("tt123", MediaType.MOVIE, "Synthetic")
+                val pending = async(Dispatchers.Default) { repo.addToLibrary(item, expected) { true } }
+                try {
+                    assertTrue(entering.await(5, TimeUnit.SECONDS))
+                    active.set(replacement)
+                } finally {
+                    release.countDown()
+                }
+                assertTrue(pending.await().isFailure)
+                assertTrue(repo.libraryPortableItems("fixture", expected).isFailure)
+                for (session in listOf(original, replacement)) {
+                    assertEquals(0, session.read().state.getJSONObject("libraries")
+                        .getJSONObject("owner").getJSONArray("items").length())
+                }
+            }
+        }
+    }
+
+    @Test fun libraryFileImportRechecksAccessAfterCandidateDispatchBeforeCheckpoint() = runBlocking {
+        val runtime = Runtime()
+        val store = Store()
+        open(runtime, store).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val selection = repo.libraryTransferOwner()
+            val expected = selection.identity
+            val prior = store.value
+            val before = runtime.dispatched
+            val title = MetaItem("tt123", MediaType.MOVIE, "Synthetic")
+            val refused = repo.addToLibrary(title, expected) { runtime.dispatched == before }
+            assertTrue(runtime.dispatched > before)
+            assertTrue(refused.isFailure)
+            assertEquals(prior, store.value)
+            assertEquals(0, session.read().state.getJSONObject("libraries")
+                .getJSONObject("owner").getJSONArray("items").length())
+
+            val rows = listOf("tt123", "kitsu:1", "tmdb:123").map {
+                com.vortx.android.model.LibraryPortability.Item(it, "series", "Synthetic", lastWatched = "")
+            }
+            val result = com.vortx.android.library.LibraryTransfer.importLibraryItems(repo, null, rows, selection) { true }
+            assertTrue(selection.current())
+            fun resume(id: String) = JSONObject().put("metaId", "tt123").put("videoId", id)
+                .put("offsetMs", 42_000).put("durationMs", 60_000)
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("continueWatching", JSONArray().put(resume("tt123:1:3")).put(resume("tt123:1:2")))
+                .put("watchedVideoIdsByTitle", JSONObject().put("tt123", JSONArray(listOf("tt123:1:1", "tt123:1:1"))))
+                .put("watchedTitles", JSONObject())
+            val beforeExport = runtime.playbackReads
+            val exported = repo.libraryPortableItems("fixture", expected).getOrThrow()
+            assertEquals(beforeExport + 1, runtime.playbackReads)
+            val resumed = exported.single { it.metaId == "tt123" }
+            assertEquals("tt123:1:3", resumed.videoId)
+            assertEquals(42_000, resumed.timeOffsetMs)
+            assertEquals(60_000, resumed.durationMs)
+            assertEquals(listOf("tt123:1:1"), resumed.watchedVideoIds)
+            assertEquals(setOf("tt123", "tmdb:123"), exported.map { it.metaId }.toSet())
+            assertEquals(2, result.applied)
+            assertEquals(1, result.skipped)
+            assertEquals(2, session.read().state.getJSONObject("libraries")
+                .getJSONObject("owner").getJSONArray("items").length())
+        }
+    }
+
+    @Test fun libraryFilesRejectProfilesWithAMaturityCeilingEvenWithKidsModeOff() = runBlocking {
+        val runtime = Runtime()
+        val store = Store()
+        open(runtime, store).close()
+        val state = JSONObject(checkNotNull(store.value))
+        state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
+            .getJSONObject("parental").put("kids", false).put("maturityCeiling", 12)
+        store.value = state.toString()
+        open(runtime, store).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val owner = repo.continueWatchingOwner()
+            val before = store.value
+            assertTrue(runCatching { repo.libraryTransferOwner() }.isFailure)
+            assertTrue(repo.libraryPortableItems("fixture", owner).isFailure)
+            val title = MetaItem("tt123", MediaType.MOVIE, "Synthetic")
+            assertTrue(repo.addToLibrary(title, owner) { true }.isFailure)
+            assertEquals(before, store.value)
+        }
+    }
+
+    @Test fun libraryExportWritesNothingIfOnlyTheNativeRevisionChangesDuringOpen() {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val admitted = repo.libraryTransferOwner()
+            val reads = runtime.stateReads
+            repeat(4) { assertTrue(admitted.current()) }
+            assertEquals(reads, runtime.stateReads)
+            val output = java.io.ByteArrayOutputStream()
+            val write = runCatching {
+                com.vortx.android.library.LibraryTransfer.writeExport(byteArrayOf(1), admitted::current) {
+                    session.dispatch(listOf(JSONObject().put("type", "reorder_addons")))
+                    output
+                }
+            }
+            val after = repo.libraryTransferOwner().identity
+            assertNotEquals(admitted.identity.revision, after.revision)
+            assertEquals(admitted.identity.copy(revision = after.revision), after)
+            assertFalse(admitted.current())
+            assertTrue(write.isFailure)
+            assertEquals(0, output.size())
         }
     }
 

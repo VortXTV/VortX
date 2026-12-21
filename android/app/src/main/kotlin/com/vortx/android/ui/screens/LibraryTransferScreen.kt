@@ -1,7 +1,10 @@
 package com.vortx.android.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import android.content.ContentResolver
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,14 +36,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import com.vortx.android.VortXApplication
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.library.LibraryTransfer
 import com.vortx.android.model.LibraryPortability
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.CheckedCreateDocument
+import com.vortx.android.ui.CheckedOpenDocument
+import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -70,70 +83,110 @@ fun LibraryTransferScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val app = context.applicationContext as? VortXApplication
+    val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
     val scope = rememberCoroutineScope()
-    // Read once per composition rather than held: ProfileStore is a process singleton and Android surfaces no
-    // profile picker yet, so the active profile cannot change while this screen is open.
-    val profiles = ProfileStore.sharedOrNull()
-
-    // The last outcome, shown inline. Apple raises an alert; this codebase has no alert/snackbar helper in
-    // settings, and an inline line is the smaller surface that says the same thing, with one advantage: the
-    // import result (how many titles landed, how many did not) stays readable instead of being dismissed.
     var status by remember { mutableStateOf<String?>(null) }
-    // Serialized payload waiting for the picker to hand back a destination. This is Apple's `libraryDocument`
-    // @State, for the same reason: the file is encoded BEFORE the picker opens, so the empty-library case is
-    // caught first and the write itself cannot fail on a missing library read.
-    var pending by remember { mutableStateOf<String?>(null) }
-    // Guards both actions while an export read or an import merge is in flight, so a double tap cannot start
-    // a second engine read or run the same import twice.
     var busy by remember { mutableStateOf(false) }
     var historyBusy by remember { mutableStateOf(false) }
 
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri ->
-        val payload = pending
-        pending = null
-        // A null uri is the viewer backing out of the picker. Deliberately silent: they know they cancelled,
-        // and Apple's exporter reports nothing on cancellation either.
-        if (uri == null || payload == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            status = runCatching {
-                withContext(Dispatchers.IO) {
-                    // "wt" (truncate), not the default "w": overwriting an EXISTING longer export with "w"
-                    // leaves the old file's trailing bytes past the new content on many providers, which
-                    // yields trailing garbage after the JSON and an import that fails to parse. The truncate
-                    // mode is what makes re-exporting over yesterday's file safe.
-                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        out.write(payload.toByteArray(Charsets.UTF_8))
-                    } ?: error("Could not open that location for writing.")
-                }
-                "Library exported. Import it on another device or profile to bring these titles across."
-            }.getOrElse { "Export failed: ${it.message ?: "the file could not be written."}" }
+    fun transfer(exporting: Boolean) {
+        if (busy || historyBusy) return
+        val profiles = ProfileStore.sharedOrNull()
+        val roster = profiles?.pickerRoster?.value
+        val profile = profiles?.active
+        val access = profiles?.preparedPlaybackAccess
+        val manager = app?.syncManager
+        val admit = manager?.captureLocalLibraryMutationAdmission()
+        if (app == null || manager == null || admit == null || profiles == null || profile == null ||
+            access == null || roster == null || roster.needsSelection || roster.activeID != profile.id ||
+            profile.isKids || repo !is NativeCatalogRepository) {
+            status = "Library files require an active, unrestricted profile."
+            return
         }
-    }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult   // cancelled, see above
+        // Capture the selected profile and account before any dispatcher hop. Returning to the
+        // same profile after a switch must not revive an outstanding picker or provider write.
+        fun selected() = profiles.preparedPlaybackAccess === access && profiles.active === profile &&
+            app.isPickerRosterCurrent(manager, roster) && admit { true }
         busy = true
+        status = null
         scope.launch {
-            status = runCatching {
-                val text = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)
-                        ?.use { it.readText() } ?: error("Could not open that file for reading.")
+            val changed = "The profile changed. Reopen Library to start again."
+            val caller = currentCoroutineContext()
+            fun current() = caller.isActive && selected()
+            try {
+                val authority = withContext(Dispatchers.IO) {
+                    check(current())
+                    try { repo.libraryTransferOwner().takeIf { it.current() } } catch (_: IllegalStateException) { null }
                 }
-                // decode() throws NotALibraryException on anything that is not a VortX export, which is the
-                // real gate on the file's content (see the mime note at the launch site below).
-                val items = LibraryPortability.decode(text)
-                val target = profiles?.active?.name ?: "this profile"
-                importMessage(LibraryTransfer.importLibraryItems(repo, profiles, items), target)
-            }.getOrElse { error ->
-                // NotALibraryException already carries the viewer-facing sentence; anything else is an IO
-                // failure whose message is not, hence the fallback.
-                "Import failed: ${error.message ?: "the file could not be read."}"
+                if (authority == null || authority.identity.profileId != profile.id || !current()) {
+                    status = if (current()) "Library files require an active, unrestricted profile." else changed
+                    return@launch
+                }
+                fun ownerCurrent() = current() && authority.current()
+                // Prepare before CREATE_DOCUMENT. Never leave a misleading empty export.
+                val payload = if (exporting) withContext(Dispatchers.IO) {
+                    check(ownerCurrent())
+                    val items = LibraryTransfer.exportActiveLibraryItems(repo, profiles, authority.identity)
+                    check(ownerCurrent())
+                    if (items.isEmpty()) null
+                    else LibraryTransfer.encodeExport(items, profile.name).also { check(ownerCurrent()) }
+                } else null
+                if (!current()) {
+                    status = changed
+                    return@launch
+                }
+                if (exporting && payload == null) {
+                    status = "Nothing to export. This profile has no saved titles yet."
+                    return@launch
+                }
+                val filename = if (exporting) LibraryPortability.defaultFilename(profile.name) + ".json" else null
+                val uri = try {
+                    chooseLibraryDocument(registry, filename, ::current)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: RuntimeException) {
+                    status = if (current()) "No compatible file picker is available. " +
+                        "Enable a file manager or use another device." else changed
+                    return@launch
+                } ?: return@launch // Cancelled or retired. Never resolve a successor's URI.
+                if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+                    status = "Choose a file with the system document picker."
+                    return@launch
+                }
+                val message = withContext(Dispatchers.IO) {
+                    check(ownerCurrent())
+                    if (payload != null) {
+                        LibraryTransfer.writeExport(payload, ::ownerCurrent) {
+                            // Truncate an existing longer export and recheck after a slow open.
+                            context.contentResolver.openOutputStream(uri, "wt")
+                        }
+                        "Library exported. Import it on another device or profile to bring these titles across."
+                    } else {
+                        val items = checkNotNull(context.contentResolver.openInputStream(uri)).use {
+                            LibraryTransfer.readImport(it, ::ownerCurrent)
+                        }
+                        check(ownerCurrent())
+                        val result = LibraryTransfer.importLibraryItems(repo, profiles, items, authority, ::current)
+                        importMessage(result, profile.name)
+                    }
+                }
+                status = if (current()) message else changed
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: LibraryTransfer.FileLimit) {
+                status = if (current()) "Library files cannot exceed 16 MiB." else changed
+            } catch (_: LibraryPortability.NotALibraryException) {
+                status = if (current()) "This file is not a VortX library export." else changed
+            } catch (_: Exception) {
+                status = when {
+                    !current() -> changed
+                    exporting -> "Could not export the library. Check the profile and destination."
+                    else -> "Could not import the library. Check the profile and file."
+                }
+            } finally {
+                busy = false
             }
-            busy = false
         }
     }
 
@@ -161,63 +214,21 @@ fun LibraryTransferScreen(
 
             SettingsSection(
                 title = "Transfer",
-                footer = "Export carries this profile's saved titles and watch progress to a file, no " +
-                    "account needed. Import merges a file like that back in. Your account library is not " +
-                    "changed by exporting.",
+                footer = "Export saves this profile's titles and progress in a file up to 16 MiB. " +
+                    "Import adds supported titles without replacing your watch progress. " +
+                    "No tracking service needed.",
             ) {
                 LibraryActionRow(
                     label = "Export library",
                     detail = "Save this profile's titles and progress to a file.",
                     enabled = !busy && !historyBusy,
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            // Serialize first, exactly as Apple's `exportActiveLibrary` does, so an empty
-                            // library never reaches the picker.
-                            val items = LibraryTransfer.exportActiveLibraryItems(repo, profiles)
-                            if (items.isEmpty()) {
-                                status = "Nothing to export. This profile has no saved titles or watch " +
-                                    "history yet."
-                                busy = false
-                                return@launch
-                            }
-                            // Apple's two fallbacks differ ("Profile" in the envelope, "Library" in the
-                            // filename) and are mirrored rather than unified: the envelope value is data a
-                            // future importer may key on, so it must match the Apple file byte for byte.
-                            status = runCatching {
-                                pending = LibraryPortability.encode(
-                                    items = items,
-                                    profile = profiles?.active?.name ?: "Profile",
-                                )
-                                null
-                            }.getOrElse { "Export failed: ${it.message ?: "the library could not be read."}" }
-                            busy = false
-                            if (pending != null) {
-                                // defaultFilename documents that the caller appends the extension.
-                                val base = LibraryPortability.defaultFilename(
-                                    profile = profiles?.active?.name ?: "Library",
-                                )
-                                exportLauncher.launch("$base.json")
-                            }
-                        }
-                    },
+                    onClick = { transfer(exporting = true) },
                 )
                 LibraryActionRow(
                     label = "Import library",
                     detail = "Merge a library file from another device or profile.",
                     enabled = !busy && !historyBusy,
-                    onClick = {
-                        status = null
-                        // Not filtered to application/json alone. An export that has been round-tripped
-                        // through Drive, a messenger or Downloads commonly comes back typed
-                        // application/octet-stream or text/plain, and a strict json-only filter greys out
-                        // the very file this screen just wrote. The content check is the real gate here:
-                        // LibraryPortability.decode rejects anything without the VortX format tag, so a
-                        // broader picker filter costs nothing and a narrower one loses real files.
-                        importLauncher.launch(
-                            arrayOf("application/json", "application/octet-stream", "text/plain"),
-                        )
-                    },
+                    onClick = { transfer(exporting = false) },
                 )
             }
 
@@ -230,6 +241,30 @@ fun LibraryTransferScreen(
             }
         }
     }
+}
+
+/** A fresh registration per tap. A recreated screen cannot inherit an old URI or payload. */
+internal suspend fun chooseLibraryDocument(
+    registry: ActivityResultRegistry?,
+    filename: String?,
+    current: () -> Boolean,
+): Uri? {
+    suspend fun <I> pick(contract: ActivityResultContract<I, Uri?>, input: I): Uri? {
+        val answer = CompletableDeferred<Uri?>()
+        val launcher = checkNotNull(registry).register("library-" + UUID.randomUUID(), contract) {
+            answer.complete(it)
+        }
+        try {
+            if (!current()) return null
+            launcher.launch(input)
+            return answer.await()?.takeIf { current() }
+        } finally {
+            launcher.unregister()
+            answer.cancel()
+        }
+    }
+    return if (filename != null) pick(CheckedCreateDocument("application/json"), filename)
+    else pick(CheckedOpenDocument(), arrayOf("application/json", "application/octet-stream", "text/plain"))
 }
 
 @Composable
