@@ -1,0 +1,61 @@
+{
+  "format": "vortx.watch-history",
+  "version": 1,
+  "entries": [
+    {
+      "type": "series",
+      "metaId": "kitsu:42",
+      "videoId": "kitsu:42:1",
+      "title": "  Tea, \"hot\"  ",
+      "watchedAt": "2024-02-29T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 31536000000,
+      "timesWatched": 1
+    },
+    {
+      "type": "series",
+      "metaId": "kitsu:42",
+      "videoId": "kitsu:42:2",
+      "title": "Magnet: A Story",
+      "watchedAt": "2024-02-28T02:03:04Z",
+      "watched": false,
+      "offsetMs": 500,
+      "durationMs": 0,
+      "timesWatched": 0
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "series",
+      "metaId": "tt8",
+      "videoId": "tt8:0:1",
+      "title": "'Quoted\r\n巴士 🪐",
+      "watchedAt": "2024-02-26T02:03:04Z",
+      "watched": false,
+      "offsetMs": 12345,
+      "durationMs": 54321,
+      "timesWatched": 0
+    },
+    {
+      "type": "movie",
+      "metaId": "tt9",
+      "videoId": "tt9",
+      "title": "  Data:  42  ",
+      "watchedAt": "2024-02-25T02:03:04Z",
+      "watched": true,
+      "offsetMs": 1,
+      "durationMs": 2,
+      "timesWatched": 1000000
+    }
+  ]
+}

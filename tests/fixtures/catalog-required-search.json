@@ -1,0 +1,21 @@
+{
+  "catalogs": [
+    { "type": "movie", "id": "required-only", "extraRequired": ["search"] },
+    { "type": "movie", "id": "required-paged", "extraRequired": ["search"], "extraSupported": ["skip"] },
+    { "type": "movie", "id": "optional-genre", "extraRequired": ["search"], "extra": [{"name": "genre", "options": ["Drama"]}] },
+    { "type": "movie", "id": "modern", "extra": [{"name": "search", "isRequired": true}] },
+    { "type": "movie", "id": "optional", "extraSupported": ["search"] },
+    { "type": "movie", "id": "needs-genre", "extraRequired": ["search", "genre"] },
+    { "type": "movie", "id": "needs-filter", "extraRequired": ["search"], "extra": [{"name": "genre", "isRequired": true, "options": ["Drama"]}] },
+    { "type": "movie", "id": "needs-language", "extraSupported": ["search"], "extraRequired": ["language"] },
+    { "type": "movie", "id": "needs-offset", "extraRequired": ["search", "skip"], "extraSupported": ["search", "skip"] },
+    { "type": "movie", "id": "wrong-query", "extraRequired": ["search"], "extra": [{"name": "search", "options": ["owl"]}] },
+    { "type": "movie", "id": "empty-query-options", "extraSupported": ["search"], "extra": [{"name": "search", "options": []}] },
+    { "type": "movie", "id": "bounded", "name": "Bounded", "extra": [{"name": "search", "options": ["bird"]}, {"name": "skip", "options": ["2"]}] },
+    { "type": "movie", "id": "wrong-offset", "extraRequired": ["search"], "extraSupported": ["skip"], "extra": [{"name": "skip", "options": ["3"]}] },
+    { "type": "movie", "id": "empty-offset-options", "extraRequired": ["search"], "extra": [{"name": "skip", "options": []}] },
+    { "type": "movie", "id": "browse" }
+  ],
+  "search": ["required-only", "required-paged", "optional-genre", "modern", "optional", "bounded", "wrong-offset", "empty-offset-options"],
+  "pageable": ["required-paged", "bounded"]
+}
