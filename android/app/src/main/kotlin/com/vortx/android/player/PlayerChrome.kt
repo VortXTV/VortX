@@ -3116,9 +3116,7 @@ private fun PlayerLevelSlider(
             colors = SliderDefaults.colors(thumbColor = emberAccent, activeTrackColor = emberAccent),
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 48.dp)
-                .padding(horizontal = 12.dp)
-                .semantics {
+                .semantics(mergeDescendants = true) {
                     contentDescription = label
                     stateDescription = if (muted) "Muted, $percentage" else percentage
                     customActions = buildList {
@@ -3132,6 +3130,8 @@ private fun PlayerLevelSlider(
                         })
                     }
                 }
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp)
                 .onPreviewKeyEvent { event ->
                     if (!isTvPlayer || (event.key != Key.DirectionLeft && event.key != Key.DirectionRight)) {
                         return@onPreviewKeyEvent false
