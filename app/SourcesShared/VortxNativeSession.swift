@@ -3704,6 +3704,11 @@ actor VortxNativeSession {
                   case .string(let title) = meta["name"], !title.isEmpty else { continue }
             return meta
         }
+        // A remaining source may never have been reached before the overall deadline.
+        // Advertise an incomplete lookup only after checking all the usable matches.
+        if result.groups.contains(where: { $0.status == .error && $0.error?.code == "unavailable" }) {
+            throw VortxNativeError.unavailable
+        }
         throw VortxNativeError.invalidResponse
     }
     func loadSubtitles(request: VortxResourceRequest, addons: [VortxResourceAddon]) async throws -> VortxJSON {

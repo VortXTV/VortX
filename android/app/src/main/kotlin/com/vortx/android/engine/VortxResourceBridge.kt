@@ -82,6 +82,7 @@ internal fun List<VortxResourceGroup>.resourceFailureMessage(fallback: String = 
             else -> "Add-on returned HTTP $code."
         }
         "network" -> "Add-on network request failed."
+        "unavailable" -> "Add-on unavailable for this request. Try again."
         "malformed" -> "Could not read the add-on response."
         "body_too_large", "response_budget_exceeded" -> "Reached the data limit for add-on results."
         "invalid_request", "invalid_source" -> "Add-on configuration could not be used."

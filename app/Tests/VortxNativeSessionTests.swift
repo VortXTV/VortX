@@ -712,7 +712,55 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     /// Slow first open: a stream window of eight under a ten-leg cap. A provider that recently answered 5xx/522
     /// waits behind healthy peers with a short budget; one that only timed out waits behind them with its full
     /// budget (slow add-ons routinely answer in 25 to 35 s). Rows keep install order.
+    static func libraryProviderResultTests() async throws {
+        struct Transport: VortxResourceTransport {
+            func makeCancellation() throws -> any VortxResourceCancellation { SessionTransport.Token() }
+            func load(_ requestJSON: String, cancellation: any VortxResourceCancellation) throws -> String {
+                let input = try JSONDecoder().decode(VortxJSON.self, from: Data(requestJSON.utf8))
+                let path = input["request"]!, addons = input["addons"]!.array!
+                let groups = addons.map { source -> VortxJSON in
+                    let id = source["id"]!
+                    if id == .string("valid") {
+                        let meta = VortxJSON.object(["id": .string("tt1"), "type": .string("movie"), "name": .string("Verified")])
+                        return .object(["addonId": id, "status": .string("ready"), "content": .object(["meta": meta])])
+                    }
+                    return .object(["addonId": id, "status": .string(id == .string("timeout") ? "timeout" : "error"),
+                                    "error": .object(["code": id])])
+                }
+                let result = VortxJSON.object(["kind": .string("resource_result"), "requestId": input["requestId"]!,
+                    "generation": input["generation"]!, "request": path, "groups": .array(groups), "cancelled": .bool(false)])
+                return String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+            }
+        }
+        func addon(_ id: String) -> VortxResourceAddon {
+            .init(id: id, transportUrl: "https://\(id).invalid/manifest.json",
+                  manifest: .object(["resources": .array([.string("meta"), .string("subtitles")])]))
+        }
+        let session = try VortxNativeSession(scope: .init(account: "provider-results", ownerProfileID: "owner"),
+            ownerName: "Owner", abi: SessionABI(), store: SessionStore(), transport: Transport(), allowNewAccount: true)
+        func lookup(_ ids: [String]) async throws -> VortxJSON {
+            try await session.libraryMetadata(id: "tt1", type: "movie", profileID: "owner", addons: ids.map(addon))
+        }
+        let match = try await lookup(["unavailable", "valid", "timeout"])
+        check(match["name"] == .string("Verified"))
+        do {
+            _ = try await lookup(["malformed"])
+            check(false)
+        } catch VortxNativeError.invalidResponse {}
+        do {
+            _ = try await lookup(["timeout", "unavailable"])
+            check(false)
+        } catch VortxNativeError.unavailable {}
+        let request = VortxResourceRequest(resource: .subtitles, type: "movie", id: "tt1")
+        let sources = ["timeout", "unavailable"].map(addon)
+        let rows = try await session.loadSubtitles(request: request, addons: sources)
+        check(rows.array?.compactMap { $0["content"]?["content"]?["code"] } == [.string("timeout"), .string("unavailable")])
+        check(VortxResourceGroup.Failure(code: "unavailable").userMessage == "Add-on unavailable for this request. Try again.")
+        await session.close()
+    }
+
     static func providerLegSchedulingTests() async throws {
+        try await libraryProviderResultTests()
         check(VortxProviderLegPolicy.metaWindow == 2 && VortxProviderLegPolicy.streamWindow == 8)
         check(VortxProviderLegPolicy.metaWindow + VortxProviderLegPolicy.streamWindow <= VortxProviderLegPolicy.maximumConcurrentLegs)
         check(VortxProviderLegPolicy.streamOrder(count: 5, degraded: [1, 3]) == [0, 2, 4, 1, 3])
