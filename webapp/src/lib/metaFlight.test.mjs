@@ -156,6 +156,19 @@ test("each caller retains its own ordered fallback and remaining episode provide
   assert.equal(calls.length,4);
 });
 
+for (const invalid of [{ id: "wrong" }, { type: "movie" }, { name: "  " }]) {
+  test("invalid shared metadata keeps each caller's fallback order for " + Object.keys(invalid)[0], async () => {
+    reply = url => Response.json({ meta: url.includes("/one/") ? { ...meta, ...invalid } : meta });
+    const tails = [];
+    const reads = [[a,b,c],[a,c,b]].map((list,i) => open(list, { remaining: rest => { tails[i] = rest; } }));
+    hold.resolve();
+    const resolved = (await Promise.all(reads)).map(({ id, type, name, videos }) => ({ id, type, name, videos }));
+    assert.deepEqual(resolved, [meta, meta]);
+    assert.deepEqual(tails, [[c],[b]]);
+    assert.equal(calls.length, 3);
+  });
+}
+
 test("a cancelled subscriber cannot abort its peer, trigger a fallback or receive metadata", async () => {
   const controller = new AbortController();
   const first = open([a,b], {signal: controller.signal}), second = open();

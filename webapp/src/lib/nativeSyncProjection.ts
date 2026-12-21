@@ -199,27 +199,41 @@ function contextKey(context: ObjectValue): string {
     durationMs: clock(context.durationMs), updatedAt: clock(context.updatedAt) });
 }
 function contextCompare(a: ObjectValue, b: ObjectValue): number { return clock(a.updatedAt) - clock(b.updatedAt) || nativeStringCompare(contextKey(a), contextKey(b)); }
+const identityNamespaces = new Map([["themoviedb", "tmdb"], ["thetvdb", "tvdb"], ["myanimelist", "mal"]]);
 function identityParts(raw: string): [string, string] {
   const token = raw.trim(), separator = token.indexOf(":");
   if (separator < 0) return [/^tt[0-9]+$/.test(token) ? "imdb" : "id", token];
   const namespace = token.slice(0, separator).toLowerCase();
-  const aliases: Record<string, string> = { themoviedb: "tmdb", thetvdb: "tvdb", myanimelist: "mal" };
-  return [aliases[namespace] ?? namespace, token.slice(separator + 1)];
+  return [identityNamespaces.get(namespace) ?? namespace, token.slice(separator + 1)];
 }
 function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<string, NativeMediaItem[]>, viewer?: NativeViewer): NativeMediaItem[] {
   const watch = map(raw), log = map(watch.log), contexts = map(watch.contexts);
   const aliases = new Map<string, string>();
   if (watch.identityLinks !== undefined && !Array.isArray(watch.identityLinks)) error();
-  const groups: Set<string>[] = [];
+  const byAlias = new Map<string, Set<string>>();
   for (const row of watch.identityLinks ?? []) {
     if (!Array.isArray(row) || row.some((value) => typeof value !== "string" || !value)) error();
     const group = new Set<string>(row.flatMap((raw: string) => { const [namespace, value] = identityParts(raw); return [raw, namespace === "imdb" || namespace === "id" ? value : `${namespace}:${value}`]; }));
-    for (let index = groups.length - 1; index >= 0; index--) if ([...group].some((value) => groups[index].has(value))) {
-      for (const value of groups.splice(index, 1)[0]) group.add(value);
+    // Merge into the largest linked set. Unrelated titles need no scan, and
+    // a late bridge between two groups redirects every alias of the smaller one.
+    const linked = new Set<Set<string>>();
+    let largest = group;
+    for (const key of group) {
+      const known = byAlias.get(key);
+      if (!known) continue;
+      linked.add(known);
+      if (known.size > largest.size) largest = known;
     }
-    groups.push(group);
+    linked.delete(largest);
+    linked.add(group);
+    for (const members of linked) {
+      for (const key of members) {
+        largest.add(key);
+        byAlias.set(key, largest);
+      }
+    }
   }
-  for (const group of groups) {
+  for (const group of new Set(byAlias.values())) {
     const values = [...group].sort(nativeStringCompare), namespaces = new Map<string, string>();
     for (const raw of values) { const [namespace, value] = identityParts(raw), prior = namespaces.get(namespace); if (prior === undefined || nativeStringCompare(value, prior) < 0) namespaces.set(namespace, value); }
     const namespace = ["imdb", "tmdb", "tvdb", "anilist", "kitsu", "mal", "trakt", "simkl"].find((key) => namespaces.has(key)) ?? [...namespaces.keys()].sort(nativeStringCompare)[0];

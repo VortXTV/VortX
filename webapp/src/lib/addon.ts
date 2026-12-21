@@ -280,7 +280,7 @@ export interface CatalogRef {
   def: AddonCatalogDef;
 }
 
-function acceptsValue(def: AddonCatalogDef, name: "search" | "skip", value?: string): boolean {
+function acceptsValue(def: AddonCatalogDef, name: "search" | "skip" | "genre", value?: string): boolean {
   const declared = def.extra?.find(extra => extra.name === name);
   if (declared) return !declared.options ||
     (value === undefined ? declared.options.length > 0 : declared.options.includes(value));
@@ -413,9 +413,7 @@ function genreSource(addons: Addon[], type: string, owner: (transport: string) =
     if (!supportsResource(addon, "catalog", type) || !owner(addon.transportUrl)) continue;
     for (const def of addon.manifest.catalogs ?? []) {
       if (def.type !== type || !def.id || def.id === "." || def.id === "..") continue;
-      const extra = def.extra?.find(e => e.name === "genre");
-      if (!extra && !def.extraSupported?.includes("genre")) continue;
-      if (genre && extra?.options?.length && !extra.options.includes(genre)) continue;
+      if (!acceptsValue(def, "genre", genre)) continue;
       if (def.extra?.some(e => e.isRequired && e.name !== "genre") ||
           def.extraRequired?.some(name => name !== "genre")) continue;
       return { addon, def };
@@ -672,7 +670,8 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       if (!data?.meta) continue;
       if (!detail) return data.meta;
       const meta = detailMeta(data.meta, type, id);
-      if (meta && type === "series") detail.remaining?.(candidates.slice(index + 1));
+      if (!meta) continue;
+      if (type === "series") detail.remaining?.(candidates.slice(index + 1));
       return meta;
     } catch {
       // Try the next add-on that claims to serve this meta.

@@ -64,6 +64,36 @@ test("aliased fallback metadata, direct context precedence and title tombstones 
   watch.contexts.tt123 = { metaId: "tt123", name: "Title", durationMs: 10 };
   assert.deepEqual(projectNativeSync(doc).continueByProfile[owner] ?? [], []);
 });
+test("unknown namespace names are data even if they match built-in object keys", () => {
+  for (const namespace of ["constructor", "__proto__"]) {
+    const { doc, owner, watch } = account();
+    watch.identityLinks = [[namespace + ":4", "zzz:2"]];
+    watch.log["zzz:2:1:1"] = { resume_ms: 7, resume_at: 9 };
+    const row = projectNativeSync(doc).continueByProfile[owner][0];
+    assert.equal(row.resumeId, namespace + ":4:1:1");
+  }
+});
+test("disjoint identities use a bounded number of probes and late bridges still merge every unit", () => {
+  const { doc, owner, watch } = account();
+  const groups = Array.from({ length: 512 }, (_, i) => ["tmdb:" + i, "tvdb:" + i]);
+  watch.identityLinks = [...groups, ["themoviedb:500", "thetvdb:1"], ["tt99", "tvdb:500"]];
+  watch.log["tmdb:1:1:1"] = { resume_ms: 7, resume_at: 9 };
+  watch.contexts["tt99:1:1"] = { metaId: "tt99", name: "Bridge", updatedAt: 4, durationMs: 10 };
+  const original = Set.prototype.has;
+  let probes = 0;
+  Set.prototype.has = function (value) {
+    if (typeof value === "string") probes++;
+    return original.call(this, value);
+  };
+  let projection;
+  try { projection = projectNativeSync(doc); } finally { Set.prototype.has = original; }
+  const row = projection.continueByProfile[owner][0];
+  assert.equal(row.name, "Bridge");
+  assert.equal(row.resumeId, "tt99:1:1");
+  assert.ok(probes < groups.length * 20, "unrelated groups must not be scanned for each new alias: " + probes);
+  watch.identityLinks.reverse();
+  assert.deepEqual(projectNativeSync(doc).continueByProfile[owner], [row]);
+});
 test("colon-heavy fallback identifiers cannot amplify prefix hashing beyond saved input", () => {
   for (const hasSavedTitle of [false, true]) {
     const { doc, owner, library, watch } = account();

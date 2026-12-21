@@ -26,6 +26,25 @@ export function matchesSeries(original: MetaItem, other: MetaItem): boolean {
   return year(first) > 0 && year(first) === year(second);
 }
 
+// Preserve uncertainty on the projected row without copying an arbitrary provider object
+// into display metadata or preventing a viewer from opening this episode explicitly.
+const invalidReleaseDates = new WeakSet<Video>();
+
+/** Missing dates remain compatible with older catalogues. A supplied date must be unambiguous. */
+export function episodeHasAired(video: Video, now = Date.now()): boolean {
+  if (invalidReleaseDates.has(video)) return false;
+  if (video.released == null) return true;
+  if (typeof video.released !== "string") return false;
+  const raw = video.released.trim();
+  if (!raw) return true;
+  if (raw.length > 48 || !/^\d{4}-\d\d-\d\d(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:(?:0\d|1[0-7]):[0-5]\d|18:00)))?$/.test(raw)) return false;
+  const day = raw.slice(0, 10);
+  const utc = Date.parse(day + "T00:00:00Z");
+  // Date.parse normalizes some impossible days into the following month.
+  if (!Number.isFinite(utc) || !new Date(utc).toISOString().startsWith(day)) return false;
+  return (raw.length === 10 ? utc : Date.parse(raw)) <= now;
+}
+
 /** Project just the episode identity and display fields. A second listing is never a source of streams. */
 export function seriesEpisodes(seriesId: string, videos: unknown, source: "original" | "alternate",
   liveEpisodes?: WeakSet<Video>): Video[] {
@@ -53,6 +72,7 @@ export function seriesEpisodes(seriesId: string, videos: unknown, source: "origi
       if (isSchedule(row) || (typeof row.released === "string" && Date.parse(row.released) > Date.now())) continue;
     }
     const video: Video = { id, season, episode };
+    if (row.released != null && typeof row.released !== "string") invalidReleaseDates.add(video);
     // Keep a live marker on this exact projected episode without adding fields to saved metadata.
     if (source === "original" && isSchedule(row)) liveEpisodes?.add(video);
     for (const key of ["title", "name", "released", "overview", "description"] as const) {

@@ -609,6 +609,42 @@ for (const change of ["account", "audio", "metered"]) {
   });
 }
 
+test("Next waits for the adjacent release in UTC without skipping it or blocking manual selection", async t => {
+  const now = Date.parse("2027-02-03T00:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  for (const released of ["2027-02-04", "2027-02-02T19:00:00.500-05:00", "2027-02-03T05:30:01+05:30",
+    "2026-02-29", "TBA", "2027-02-03T00:00:00", "2027-02-03T00:00:00Z trailing",
+    42, false, { date: "2020-01-01" }, ["2020-01-01"]]) {
+    const f = fixture(id => [addon("a", proved(id))]);
+    const [one, two, three] = series.videos;
+    f.meta = async () => ({ ...series, videos: [one, { ...two, released }, three] });
+    const host = newHost();
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 1920, 1080);
+    const options = f.played[0].options;
+    assert.equal(options.onPrepareNextEpisode, undefined, JSON.stringify(released));
+    assert.equal(options.onPreloadNextEpisode, undefined, JSON.stringify(released));
+    options.onNextEpisode();
+    await flush();
+    assert.equal(f.played.length, 1);
+    assert.equal(f.calls(two.id) + f.calls(three.id), 0);
+    await action("open-episode", { videoId: two.id }); await flush();
+    assert.equal(f.calls(two.id), 1);
+    closeDetail();
+  }
+  for (const released of [undefined, null, "", "2027-02-03", "2027-02-02T19:00:00-05:00", "2027-02-03T05:30:00+05:30"]) {
+    const f = fixture(id => [addon("a", proved(id))]);
+    const [one, two] = series.videos;
+    f.meta = async () => ({ ...series, videos: [one, { ...two, released }] });
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    f.played[0].options.onPrepareNextEpisode();
+    await flush();
+    assert.equal(f.calls(two.id), 1);
+    closeDetail();
+  }
+});
+
 for (const ambiguous of ["missing-season", "duplicate", "gap"]) {
   test("ambiguous episode metadata opens the episode list without a guessed play: " + ambiguous, async () => {
     const f = fixture(id => [addon("a", proved(id))]);

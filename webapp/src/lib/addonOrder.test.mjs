@@ -1177,6 +1177,36 @@ test("Search will not issue a partial request to a catalogue that also requires 
   assert.deepEqual(searchableRefs([primary, fallback], ["movie"]).map(ref => ref.addon), [fallback]);
 });
 
+test("an explicit empty genre list blocks reads and retires held recommendations", async () => {
+  const { fetchSimilar, fetchTopPicks } = await import("./addon.ts");
+  const provider = make("Alpha");
+  const extra = { name: "genre", options: [] };
+  provider.manifest.catalogs[0].extra = [extra];
+  provider.manifest.catalogs[0].extraSupported = ["genre"];
+  const meta = { id: "tt123", type: "movie", name: "Film", genres: ["Drama"] };
+  const read = () => fetchSimilar(meta, [provider], {
+    signal: new AbortController().signal, current: () => true, owner: url => url === provider.transportUrl,
+  });
+  assert.deepEqual(await read(), []);
+  assert.equal(requests.length, 0, "a legacy name does not override empty options");
+  await fetchTopPicks([provider], [meta], new Set(), () => true, () => {}, {
+    signal: new AbortController().signal, current: () => true, owner: url => url === provider.transportUrl,
+  });
+  assert.equal(requests.length, 0, "an ineligible seed must not start a metadata request");
+
+  extra.options = ["Drama"];
+  wait("alpha");
+  const held = read();
+  try {
+    await tick();
+    assert.equal(requests.length, 1);
+    extra.options = [];
+  } finally { await finish("alpha"); }
+  assert.deepEqual(await held, [], "options were withdrawn while the response was pending");
+  delete extra.options;
+  assert.equal((await read()).length, 2, "an omitted option list still accepts the genre");
+});
+
 test("Detail recommendations require the installed genre catalogue, and retire with its grant", async () => {
   const authorised = make("Alpha");
   authorised.manifest.catalogs[0].extra = [{ name: "genre", options: ["Drama"] }];

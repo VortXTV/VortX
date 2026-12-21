@@ -951,7 +951,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // Quality (hls levels). -1 == Auto. levels[].height gives the resolution.
     const levels = (hls?.levels ?? []) as Array<{ height?: number; bitrate?: number }>;
     if (levels.length > 1) {
-      const cur = hls ? hls.currentLevel : -1;
+      const cur = hls?.manualLevel ?? -1;
       const rows = [{ label: "Auto", value: "-1", active: cur === -1 }].concat(
         levels.map((l, i) => ({
           label: l.height ? `${l.height}p` : l.bitrate ? `${Math.round(l.bitrate / 1000)} kbps` : `Level ${i + 1}`,

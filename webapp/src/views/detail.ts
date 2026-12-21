@@ -47,7 +47,7 @@ import {
   sourceTools,
   type QuickMenu,
 } from "./sourceListControls";
-import { defaultSeason, episodesForSeason, isSchedule, isSeries, matchesSeries, seasonsOf, seriesEpisodes, sortedVideos } from "../lib/series";
+import { defaultSeason, episodeHasAired, episodesForSeason, isSchedule, isSeries, matchesSeries, seasonsOf, seriesEpisodes, sortedVideos } from "../lib/series";
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
@@ -2574,7 +2574,7 @@ function nextEpisode(current: Video): Video | "choose" | null {
     v.id === entry.id || (v.season === entry.season && v.episode === entry.episode)).length === 1;
   const adjacent = current.season === next.season ? next.episode === current.episode! + 1 :
     next.season === current.season! + 1 && next.episode === 1;
-  return adjacent && unique(current) && unique(next) ? next : "choose";
+  return adjacent && unique(current) && unique(next) && episodeHasAired(next) ? next : "choose";
 }
 
 /** Each source of a play's chain, as the player's stall hop judges it: its label and whether it is P2P. */
@@ -2591,7 +2591,7 @@ function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stre
  *  or anything added to a debrid account. Skipped while a fresh result or a lookup for it is in hand; a lookup that
  *  finds nothing is kept for no one, so the next ask tries again. Nothing on screen changes. */
 function prepareNextEpisode(owner: DetailState, next: Video, current: () => boolean, watched: () => WatchedSource | null): void {
-  if (state !== owner) return;
+  if (state !== owner || !owner.openEpisode || nextEpisode(owner.openEpisode) !== next) return;
   const ready = owner.prepared;
   if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) return;
   if (owner.preparing?.episodeId === next.id && owner.preparing.request.current()) return;
@@ -2810,7 +2810,7 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   watched: (() => WatchedSource | null) | null): Promise<void> {
   const current = () => state === owner && token === currentPlayToken() && admitted();
   if (!owner.meta || !current()) return;
-  if (episode === "choose") {
+  if (episode === "choose" || !owner.openEpisode || nextEpisode(owner.openEpisode) !== episode) {
     closePlayer();
     await closeEpisode();
     if (state === owner && hostEl) {
