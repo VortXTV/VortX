@@ -254,7 +254,7 @@ private val SOURCE_FACET_TOKENS = listOf(
     "avc|[xh][ ._-]?264", "av[ ._-]?1", "vp[ ._-]?9", "mpeg[ ._-]?2",
 ).associateWith { Regex("(?<![a-z0-9])(?:$it)(?![a-z0-9])") }
 private val SOURCE_FACET_NEGATION = Regex("(?:^|[^a-z0-9])(?:no|not|without|non)[ ._-]*$")
-private val SOURCE_FACET_TEMPLATE = Regex("\\{[^{}]*}")
+private val SOURCE_FACET_TEMPLATE = Regex("\\{[^{}]*\\}")
 private const val SOURCE_FACET_TEXT_LIMIT = 16_384
 
 private fun reported(text: String, pattern: String): Boolean =

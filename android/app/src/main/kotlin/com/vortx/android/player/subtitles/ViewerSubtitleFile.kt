@@ -209,7 +209,7 @@ internal object ViewerSubtitleFile {
     // A tag or block never spans another opener, so no start position scans past the next one: a long line of
     // unclosed openers in an untrusted file is read in linear time, never once per opener (as the web parser).
     private val MARKUP_TAG = Regex("<[^<>]*>")
-    private val OVERRIDE_BLOCK = Regex("\\{\\\\[^{}]*}")
+    private val OVERRIDE_BLOCK = Regex("\\{\\\\[^{}]*\\}")
     private val ENTITY = Regex("&(amp|lt|gt|quot|apos|#39|nbsp|lrm|rlm);")
     private val ENTITY_TEXT = mapOf(
         "amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "#39" to "'", "nbsp" to " ",
