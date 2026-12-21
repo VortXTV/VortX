@@ -32,6 +32,23 @@ val copyChangelogAsset = tasks.register<Copy>("copyChangelogAsset") {
     into(generatedChangelogAssets)
 }
 
+// Ship the Apple CommonJS libraries once per APK, outside the ABI-specific native libraries.
+// Android owns its host wrapper and QuickJS notice. Do not package the Apple preamble.
+val generatedProviderAssets = layout.buildDirectory.dir("generated/providerAssets")
+val syncProviderAssets = tasks.register<Sync>("syncProviderAssets") {
+    val resources = rootProject.file("../app/Resources")
+    val providerFiles = listOf(
+        "jsproviders/cheerio.bundle.js",
+        "jsproviders/crypto-js.min.js",
+        "licenses/jsproviders/cheerio-MIT.txt",
+        "licenses/jsproviders/cheerio-dependencies.txt",
+        "licenses/jsproviders/crypto-js-MIT.txt",
+    )
+    providerFiles.forEach { inputs.file(resources.resolve(it)) }
+    from(resources) { include(providerFiles) }
+    into(generatedProviderAssets)
+}
+
 // External sync provider credentials (Trakt device-code OAuth, SIMKL PIN flow). Injected into BuildConfig
 // from a GITIGNORED gradle property (local.properties) or a CI env var of the same name -- mirroring the
 // Apple release CI, which feeds $(TRAKT_CLIENT_ID)/$(TRAKT_CLIENT_SECRET)/$(SIMKL_CLIENT_ID) into the
@@ -136,7 +153,7 @@ val releaseStoreFile: File? = if (releaseSigningReady) {
 
 android {
     namespace = "com.vortx.android"
-    // Core 1.19.1 and Lifecycle 2.11 require API 37 / AGP >= 9.1 in AAR metadata.
+    // Core 1.20 and Lifecycle 2.11 require API 37 / AGP >= 9.1 in AAR metadata.
     // Compile against stable API 37.2 without opting into Android 17 target behaviour.
     // targetSdk remains 36 and minSdk remains 26 for phones and Android TV.
     compileSdk = 37
@@ -253,11 +270,13 @@ android {
 
     sourceSets.named("main") {
         assets.directories.add(generatedChangelogAssets.get().asFile.path)
+        assets.directories.add(generatedProviderAssets.get().asFile.path)
     }
 }
 
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
     dependsOn(copyChangelogAsset)
+    dependsOn(syncProviderAssets)
 }
 
 kotlin {
@@ -438,7 +457,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/community_js/CMakeLists.txt")
-            version = "4.1.2"
+            version = "4.4.5"
         }
     }
 
