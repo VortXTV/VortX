@@ -9,6 +9,14 @@ import org.junit.Test
 class DownloadManagerOwnerClaimContractTest {
 
     @Test
+    fun restoringTheQueueDoesNotOpenAnEncryptedKeyStoreJustToObserveTheOwner() {
+        val source = manager()
+        assertFalse(source.contains("DebridKeys("))
+        val reader = source.substringAfter("private fun currentDebridOwner()").substringBefore("\n    }")
+        assertInOrder(reader, "appContext == null", "DebridKeys.currentDownloadOwner()", "token.identity", "token.generation")
+    }
+
+    @Test
     fun freshlyReloadedRecordIsOwnerCheckedInsideClaimBeforePublication() {
         val claim = manager()
             .substringAfter("internal fun claimTransfer(")

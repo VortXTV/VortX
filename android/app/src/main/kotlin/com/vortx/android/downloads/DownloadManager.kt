@@ -97,8 +97,6 @@ object DownloadManager {
 
     @Volatile
     private var appContext: Context? = null
-    @Volatile
-    private var debridKeys: DebridKeys? = null
 
     /**
      * Most downloads we run at once. Beyond this, new downloads are created [DownloadState.QUEUED] and start
@@ -190,7 +188,6 @@ object DownloadManager {
      */
     fun init(context: Context) {
         appContext = context.applicationContext
-        if (debridKeys == null) debridKeys = DebridKeys(context.applicationContext)
         if (restored) return
         synchronized(lock) {
             if (restored) return
@@ -1161,7 +1158,8 @@ object DownloadManager {
         )
 
     private fun currentDebridOwner(): DownloadDebridOwnerPolicy.Owner? {
-        val token = debridKeys?.readDownloadOwner() ?: return null
+        if (appContext == null) return null
+        val token = DebridKeys.currentDownloadOwner() ?: return null
         return DownloadDebridOwnerPolicy.Owner(token.identity, token.generation)
     }
 
