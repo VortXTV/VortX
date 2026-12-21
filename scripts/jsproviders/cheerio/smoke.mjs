@@ -21,7 +21,17 @@ for (const name of ['load', 'html', 'text', 'xml', 'root', 'parseHTML', 'contain
 assert.equal(Object.keys(ctx).length, 0);
 assert.equal(parser.root().length, 0);
 assert.equal(parser('<em>x</em>').text(), 'x');
-assert.equal(parser.parseHTML('<b>yes</b><script>throw 1</script>').length, 1);
+// Provider pages often include inert JSON metadata. By default Cheerio must
+// drop the script element, while an explicit keepScripts request retains it.
+const page = '<b>yes</b><script type="application/ld+json">{"name":"Example"}</script>';
+const visible = parser.parseHTML(page);
+assert.equal(visible.length, 1);
+assert.equal(visible[0].name, 'b');
+assert.equal(visible[0].children[0].data, 'yes');
+const withMetadata = parser.parseHTML(page, true);
+assert.equal(withMetadata.length, 2);
+assert.equal(withMetadata[1].name, 'script');
+assert.equal(JSON.parse(withMetadata[1].children[0].data).name, 'Example');
 const $ = parser.load('<ol id="r"><li class="video" data-lang="EN"><a href="/one">Málaga &amp; ♥</a></li>' +
   '<li><span>x</span></li><li class="video"><a href="/two">B</a></li></ol>');
 assert.equal($('ol > li.video:first a').text(), 'Málaga & ♥');
