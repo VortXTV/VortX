@@ -23,9 +23,16 @@ class CommunityJsBrokerInstrumentationTest {
                 const crypto = require('crypto-js');
                 module.exports.getStreams = async (id, type) => {
                   await Promise.resolve();
-                  if (crypto.SHA256('x').toString() !== 'x') throw new Error('crypto contract');
+                  if (crypto.SHA256('abc').toString() !== 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+                    throw new Error('crypto contract');
+                  const parser = require('cheerio');
+                  if (parser !== require('cheerio-without-node-native') || parser !== require('react-native-cheerio'))
+                    throw new Error('parser aliases');
+                  const doc = parser.load('<section><a href="/one">M&aacute;laga</a><a>Other</a></section>');
+                  const links = doc('section').find('a');
+                  if (links.length !== 2 || links.first().attr('href') !== '/one') throw new Error('selector contract');
                   return [{
-                    name: 'Málaga', title: type + '-' + id,
+                    name: links.first().text(), title: type + '-' + id,
                     url: 'https://93.184.216.34/video.m3u8', quality: '1080p', size: '42',
                     headers: {Referer: 'https://93.184.216.34/'},
                     subtitles: [{url: 'https://93.184.216.34/sub.vtt', language: 'es'}]
@@ -43,6 +50,35 @@ class CommunityJsBrokerInstrumentationTest {
         assertEquals("movie-123", stream.title)
         assertEquals("1080p", stream.quality)
         assertEquals("es", stream.subtitles.single().language)
+    }
+
+    @Test
+    fun onlyBundledModulesResolveAndTheirStateIsPrivateToEachCall() = runBlocking {
+        val runtime = CommunityJsRuntime(InstrumentationRegistry.getInstrumentation().targetContext, timeoutMs = 5_000)
+        val provider = CommunityJsProviderStore.Provider(
+            id = "modules", name = "Modules", supportedTypes = setOf("movie"),
+            code = """
+                const crypto = require('crypto-js');
+                if (crypto !== require('crypto-js') || crypto.seen) throw new Error('module lifetime');
+                crypto.seen = true;
+                for (const name of ['crypto', 'fs', 'http', '../cheerio', 'cheerio\0bad', 'crypto-js/sha256',
+                                    'runtime-preamble', 'https://example.invalid/script.js', ['cheerio']]) {
+                  let rejected = false;
+                  try { require(name); } catch (_) { rejected = true; }
+                  if (!rejected) throw new Error('unknown module allowed');
+                }
+                module.exports.getStreams = () => [
+                  {url: 'https://127.0.0.1/private.mp4'},
+                  {url: 'https://93.184.216.34/video.mp4'}
+                ];
+            """.trimIndent(),
+            enabled = true,
+        )
+        repeat(2) {
+            val result = runtime.execute(CommunityJsRuntime.Invocation(provider, "123", "movie", null, null, admitted = { true }))
+            assertTrue(result is CommunityJsRuntime.Result.Success)
+            assertEquals("https://93.184.216.34/video.mp4", (result as CommunityJsRuntime.Result.Success).streams.single().url)
+        }
     }
 
     @Test

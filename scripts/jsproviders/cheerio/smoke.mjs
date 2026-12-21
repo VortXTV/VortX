@@ -1,0 +1,67 @@
+// Only bundled code, an optional local runtime preamble and fixed synthetic fixtures are evaluated.
+import { readFileSync } from 'node:fs';
+import { createContext, runInContext } from 'node:vm';
+import assert from 'node:assert/strict';
+
+const read = file => readFileSync(file, 'utf8');
+const code = read('dist/cheerio.bundle.js');
+const ctx = createContext(Object.create(null));
+function evaluate(source) {
+  return runInContext(source, ctx, { timeout: 3000, displayErrors: false });
+}
+// Match the native bridge. There are no browser or Node globals at capture time.
+const wrapper = '(function(){var m={exports:{}};(function(module,exports){\n' +
+  code + '\n})(m,m.exports);return m.exports;})();';
+const parser = evaluate(wrapper);
+assert.equal(typeof parser, 'function');
+assert.equal(parser.version, '1.2.0');
+for (const name of ['load', 'html', 'text', 'xml', 'root', 'parseHTML', 'contains', 'merge']) {
+  assert.equal(typeof parser[name], 'function', name);
+}
+assert.equal(Object.keys(ctx).length, 0);
+assert.equal(parser.root().length, 0);
+assert.equal(parser('<em>x</em>').text(), 'x');
+assert.equal(parser.parseHTML('<b>yes</b><script>throw 1</script>').length, 1);
+const $ = parser.load('<ol id="r"><li class="video" data-lang="EN"><a href="/one">Málaga &amp; ♥</a></li>' +
+  '<li><span>x</span></li><li class="video"><a href="/two">B</a></li></ol>');
+assert.equal($('ol > li.video:first a').text(), 'Málaga & ♥');
+assert.equal($("li[data-lang='en' i]").length, 1);
+assert.equal($('li + li:not(.video)').length, 1);
+assert.equal($('li:has(a[href^="/"])').length, 2);
+assert.equal($('li:nth-child(2)').text(), 'x');
+assert.equal($('li:contains("Málaga")').length, 1);
+assert.equal($('#r li.video a').map((i, el) => $(el).attr('href')).get().join('|'), '/one|/two');
+assert.equal($.contains($('#r')[0], $('a').first()[0]), true);
+assert.equal(parser.load('<div>one', {}, false).html(), '<div>one</div>');
+assert.equal(parser.load('<X attr="v"/>', { xmlMode: true })('X').attr('attr'), 'v');
+assert.equal(parser.load('<p>&euro; &amp; &#x1F600;</p>')('p').text(), '€ & 😀');
+assert.equal(parser.load('<p>&euro; &amp; &#x1F600;</p>', { _useHtmlParser2: true })('p').text(), '€ & 😀');
+for (const name of ['fromURL', 'loadBuffer', 'stringStream', 'decodeStream']) {
+  assert.equal(parser[name], undefined);
+}
+console.log('Bare CommonJS capture and local HTML, XML, selector and entity fixtures passed');
+
+if (process.argv[2]) {
+  ctx.__vortx_cheerio = parser;
+  evaluate(read(process.argv[2]));
+  const fixture = `
+    module.exports.getStreams = async function() {
+      const a = require('cheerio');
+      if (a !== require('cheerio-without-node-native') || a !== require('react-native-cheerio')) throw Error('alias');
+      let denied = false;
+      try { require('fs'); } catch { denied = true; }
+      if (!denied) throw Error('module gate');
+      const $ = a.load('<a class="v" href="/movie">A &amp; B</a>');
+      return [{name: $('a.v').text(), href: $('a.v').attr('href')}];
+    };
+  `;
+  const result = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('fixture timeout')), 3000);
+    ctx.__vortx_native_complete = json => { clearTimeout(timer); resolve(json); };
+    ctx.__vortx_native_fail = msg => { clearTimeout(timer); reject(Error(msg)); };
+    ctx.__vortx_native_fetch = () => { throw Error('unexpected network request'); };
+    ctx.__vortx_run(fixture, '{}', '{}', 'local-fixture');
+  });
+  assert.deepEqual(JSON.parse(result), [{name: 'A & B', href: '/movie'}]);
+  console.log('Runtime preamble aliases and module gate passed');
+}

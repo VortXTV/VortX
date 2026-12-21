@@ -1,0 +1,19 @@
+{
+  "name": "browser-parser-build",
+  "private": true,
+  "version": "1.0.0",
+  "packageManager": "npm@12.2.3",
+  "engines": {
+    "node": "22.24.0",
+    "npm": "12.2.3"
+  },
+  "dependencies": {
+    "cheerio": "1.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "overrides": {
+    "css-what": "8.1.0"
+  }
+}
