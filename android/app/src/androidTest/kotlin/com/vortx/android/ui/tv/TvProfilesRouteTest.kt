@@ -21,6 +21,7 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
@@ -96,6 +97,27 @@ class TvProfilesRouteTest {
         assertEquals(other.id, selected?.profile?.id)
         assertEquals(com.vortx.android.profile.ProfileStore.SwitchOutcome.SameAccount, selected?.outcome)
         assertEquals(other.id, gateway.active)
+    }
+
+    @Test fun remoteMovesThroughBothFieldsWithoutRefocusingOrLosingTheDraft() {
+        val gateway = FixtureGateway(listOf(owner, other))
+        compose.setContent { VortXTheme { TvProfilePicker(gateway, onDone = {}, accountControl = com.vortx.android.ui.profilepicker.ProfilePickerAccountControl("Sign in") {}) } }
+        enter("tv-picker-add")
+        val name = compose.onNodeWithTag("tv-profile-name")
+        val avatar = compose.onNodeWithTag("tv-profile-avatar")
+        name.assertIsFocused().performTextReplacement("Viewer")
+        name.performKeyInput { pressKey(Key.DirectionDown) }
+        avatar.assertIsFocused().performTextReplacement("z")
+        avatar.performKeyInput { pressKey(Key.DirectionDown) }
+        val firstAccent = compose.onNodeWithText(com.vortx.android.ui.theme.VortXAccents.curated.first().label)
+        firstAccent.assertIsFocused().performKeyInput { pressKey(Key.DirectionUp) }
+        avatar.assertIsFocused().performTextInput("q")
+        avatar.performKeyInput { pressKey(Key.DirectionUp) }
+        name.assertIsFocused()
+        enter("tv-profile-save")
+        val saved = gateway.reload().profiles.last()
+        assertEquals("Viewer", saved.name)
+        assertEquals("Q", saved.avatar)
     }
 
     @Test fun pickerAddPersistsReloadsAndBackReturnsFocusToAdd() {
