@@ -2,18 +2,20 @@ package com.vortx.android.metadata
 
 import android.content.Context
 import com.vortx.android.config.RemoteConfig
+import com.vortx.android.metadata.LocalizedMetadataCache.Viewer
+import com.vortx.android.metadata.LocalizedMetadataStore.LocalizedMeta
 import com.vortx.android.net.VortXEdgeAuth
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.prefs.AppLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +28,145 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+
+/** Positive public artwork belongs to a language and title. Outstanding work and retry
+ * decisions expire with the viewer that requested them. All mutations use the store's monitor. */
+internal class LocalizedMetadataCache(
+    private val viewer: () -> Viewer?,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
+    data class Viewer(val owner: PlaybackOwnerToken, val language: String, val revision: Long, val selection: Any) {
+        fun key(id: String) = "$language|$id"
+    }
+
+    class Batch(val viewer: Viewer, val ids: List<String>) {
+        var backfill: List<String>? = null
+    }
+
+    data class Result(val changed: Boolean, val backfill: List<String>)
+
+    private val stored = MutableStateFlow<Map<String, LocalizedMeta>>(emptyMap())
+    val entries = stored.asStateFlow()
+    private var active: Viewer? = null
+    private val pending = linkedSetOf<String>()
+    private val retryAfter = linkedMapOf<String, Long>()
+    private var reading: Batch? = null
+
+    fun current(expected: Viewer) = expected.owner.isActive && expected == viewer()
+
+    fun enqueue(expected: Viewer, ids: List<String>): Boolean {
+        if (!current(expected)) return false
+        if (active != expected) {
+            pending.clear()
+            retryAfter.clear()
+            reading = null
+            active = expected
+        }
+        val now = nowMs()
+        var added = false
+        for (id in ids) {
+            if (pending.size == CAP) break
+            if (expected.key(id) in stored.value || reading?.let { it.backfill == null && id in it.ids } == true ||
+                retryAfter[id]?.let { it > now } == true) continue
+            if (pending.add(id)) added = true
+        }
+        return added
+    }
+
+    fun take(): Batch? {
+        val owner = active ?: return null
+        if (!current(owner)) {
+            pending.clear()
+            return null
+        }
+        val ids = pending.take(60)
+        if (ids.isEmpty()) return null
+        pending.removeAll(ids.toSet())
+        return Batch(owner, ids).also { reading = it }
+    }
+
+    fun finish(batch: Batch): Boolean {
+        if (reading === batch) reading = null
+        return pending.isNotEmpty()
+    }
+
+    // Only an explicit null or a well-formed empty row is a confirmed miss. A partial reply
+    // may contain valid neighbours. Never use a malformed or absent row to authorize a backfill.
+    fun receive(batch: Batch, response: JSONObject?): Result? {
+        if (reading !== batch || batch.backfill != null || !current(batch.viewer)) return null
+        val items = response?.optJSONObject("items")
+        val hits = mutableMapOf<String, LocalizedMeta>()
+        val misses = mutableListOf<String>()
+        val now = nowMs()
+        for (id in batch.ids) {
+            val raw = items?.opt(id)
+            val row = parse(raw)
+            if (row != null && !row.isEmpty) {
+                hits[batch.viewer.key(id)] = row
+                retryAfter.remove(id)
+            } else {
+                val confirmed = raw === JSONObject.NULL || row != null
+                retryAfter[id] = now + if (confirmed) 3_600_000L else 30_000L
+                if (confirmed && misses.size < 8) misses.add(id)
+            }
+        }
+        while (retryAfter.size > CAP) retryAfter.remove(retryAfter.keys.first())
+        if (!current(batch.viewer)) return null
+        batch.backfill = misses
+        if (hits.isNotEmpty()) publish(hits)
+        return Result(hits.isNotEmpty(), misses)
+    }
+
+    fun backfill(batch: Batch, items: Map<String, LocalizedMeta>): Boolean {
+        val allowed = batch.backfill ?: return false
+        if (reading !== batch || !current(batch.viewer) || items.isEmpty() ||
+            items.any { (id, value) -> id !in allowed || value.isEmpty }) return false
+        batch.backfill = emptyList()
+        items.keys.forEach { retryAfter.remove(it) }
+        publish(items.mapKeys { batch.viewer.key(it.key) })
+        return true
+    }
+
+    private fun publish(updates: Map<String, LocalizedMeta>) {
+        val merged = LinkedHashMap(stored.value)
+        merged.putAll(updates)
+        while (merged.size > CAP) merged.remove(merged.keys.first())
+        stored.value = merged
+    }
+
+    private fun parse(raw: Any?): LocalizedMeta? {
+        val row = raw as? JSONObject ?: return null
+        if (fields.none(row::has) || fields.any { row.has(it) && row.opt(it) !is String }) return null
+        return LocalizedMeta(row.optString("title", ""), row.optString("posterPath", ""), row.optString("logoPath", ""))
+    }
+
+    fun restore(snapshot: JSONObject) {
+        val saved = mutableMapOf<String, LocalizedMeta>()
+        for (key in snapshot.keys().asSequence().take(CAP)) {
+            val row = parse(snapshot.opt(key)) ?: continue
+            if (!row.isEmpty) saved[key] = row
+        }
+        // A fresh response may have completed during disk hydration.
+        synchronized(this) {
+            saved.keys.removeAll(stored.value.keys)
+            saved.putAll(stored.value)
+            while (saved.size > CAP) saved.remove(saved.keys.first())
+            stored.value = saved
+        }
+    }
+
+    fun snapshot() = JSONObject().also { out ->
+        for ((key, row) in stored.value) {
+            if (!row.isEmpty) out.put(key, JSONObject().put("title", row.title)
+                .put("posterPath", row.posterPath).put("logoPath", row.logoPath))
+        }
+    }
+
+    private companion object {
+        const val CAP = 4_000
+        val fields = listOf("title", "posterPath", "logoPath")
+    }
+}
 
 /**
  * Discover pack, part 1 (Android side): localized TITLE + POSTER + LOGO in the user's language across every
@@ -56,23 +197,27 @@ object LocalizedMetadataStore {
     }
 
     private const val POOL_DEFAULT_BASE = "https://catalogs.vortx.tv"
-    private const val MAX_IDS_PER_READ = 60
-    private const val MAX_BACKFILL_PER_FLUSH = 8
-    private const val DISK_CACHE_CAP = 4000
     private const val DEBOUNCE_MS = 120L
     private const val TIMEOUT_MS = 12_000
 
     @Volatile private var appContext: Context? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** Resolved entries keyed by "<lang>|<id>" (a stored all-empty entry marks a remembered miss). */
-    private val _entries = MutableStateFlow<Map<String, LocalizedMeta>>(emptyMap())
-    val entries: StateFlow<Map<String, LocalizedMeta>> = _entries.asStateFlow()
+    private val cache = LocalizedMetadataCache(::captureViewer)
+    val entries: StateFlow<Map<String, LocalizedMeta>> = cache.entries
+    private var draining = false
 
-    private val lock = Mutex()
-    private val inFlight = HashSet<String>()
-    private val pending = LinkedHashSet<String>()
-    private var flushJob: Job? = null
+    private fun captureViewer(): Viewer? {
+        val owner = PlaybackOwnerEpoch.capture() ?: return null
+        // Reopening the picker, locking or changing Kids access can retire a selection
+        // without replacing the playback owner. Do not renew queued provider work.
+        val profiles = ProfileStore.sharedOrNull() ?: return null
+        val selection = profiles.preparedPlaybackAccess ?: return null
+        val language = LocalizedMetadataLanguage.current(appContext)
+        if (language.startsWith("en", ignoreCase = true) || !RemoteConfig.isFeatureOn("localizedMetadata", true)) return null
+        return Viewer(owner, language, MetadataProviderKeys.credentialRevision.value, selection)
+            .takeIf { owner.isActive && profiles.preparedPlaybackAccess === selection }
+    }
 
     /** Wire the process application context once and hydrate the disk cache. Idempotent. */
     fun init(context: Context) {
@@ -97,151 +242,81 @@ object LocalizedMetadataStore {
     fun logo(id: String): String? = read(id) { it.logoURL }
 
     private inline fun read(id: String, project: (LocalizedMeta) -> String?): String? {
-        if (!isEnabled || !isResolvableID(id)) return null
-        request(id)
-        return _entries.value[scopedKey(id)]?.let(project)
+        if (!isResolvableID(id)) return null
+        val viewer = captureViewer() ?: return null
+        val row = entries.value[viewer.key(id)]
+        if (row == null) request(viewer, listOf(id))
+        return row?.let(project)
     }
 
-    /** Enqueue a batch of ids for resolution (call when a rail / grid / hub page appears). Apple `resolve`. */
     fun resolve(ids: List<String>) {
-        if (!isEnabled) return
-        for (id in ids) if (isResolvableID(id)) request(id)
+        val viewer = captureViewer() ?: return
+        request(viewer, ids.filter(::isResolvableID))
     }
 
-    // MARK: batching
-
-    private fun request(id: String) {
-        val key = scopedKey(id)
-        if (_entries.value.containsKey(key)) return
-        scope.launch {
-            val schedule = lock.withLock {
-                if (_entries.value.containsKey(key) || inFlight.contains(key)) return@withLock false
-                pending.add(id)
-                if (flushJob == null) {
-                    flushJob = scope.launch { debouncedFlush() }
-                }
-                true
+    // A single draining worker bounds both the pool requests and the optional backfill.
+    // The monitor protects queue transitions only. No I/O or suspension occurs under it.
+    private fun request(viewer: Viewer, ids: List<String>) = synchronized(cache) {
+        if (cache.enqueue(viewer, ids) && !draining) {
+            draining = true
+            scope.launch {
+                delay(DEBOUNCE_MS)
+                flush()
             }
-            if (!schedule) return@launch
         }
-    }
-
-    private suspend fun debouncedFlush() {
-        delay(DEBOUNCE_MS)
-        flush()
     }
 
     private suspend fun flush() {
-        lock.withLock { flushJob = null }
-        if (!isEnabled) {
-            lock.withLock { pending.clear() }
-            return
+        val batch = synchronized(cache) {
+            cache.take() ?: run { draining = false; return }
         }
-        val lang = LocalizedMetadataLanguage.current(appContext)
-        val batch = lock.withLock {
-            val take = pending.take(MAX_IDS_PER_READ)
-            pending.removeAll(take.toSet())
-            for (id in take) inFlight.add(scopedKey(id, lang))
-            take
-        }
-        if (batch.isEmpty()) return
-
-        val fetched = fetchPool(batch, lang)
-        val updates = HashMap<String, LocalizedMeta>()
-        val misses = ArrayList<String>()
-        for (id in batch) {
-            val key = scopedKey(id, lang)
-            val hit = fetched[id]
-            if (hit != null && !hit.isEmpty) {
-                updates[key] = hit
-            } else {
-                misses.add(id)
-                // Record a negative so a miss is not re-fetched every layout (a user-key backfill can overwrite it).
-                updates[key] = LocalizedMeta("", "", "")
+        try {
+            val viewer = batch.viewer
+            val url = "$POOL_DEFAULT_BASE/meta/l10n?ids=" + enc(batch.ids.joinToString(",")) + "&lang=" + enc(viewer.language)
+            val response = getSigned(url, viewer)
+            val result = synchronized(cache) { cache.receive(batch, response) } ?: return
+            if (result.changed) saveDiskCache()
+            if (result.backfill.isNotEmpty()) backfillFromUserKey(batch, result.backfill)
+        } finally {
+            synchronized(cache) {
+                draining = cache.finish(batch)
+                if (draining) scope.launch { flush() }
             }
-        }
-        lock.withLock {
-            for (id in batch) inFlight.remove(scopedKey(id, lang))
-            if (updates.isNotEmpty()) {
-                // ONE mutation of the observable map, not one per id, so a 60-id flush re-renders once.
-                _entries.value = _entries.value + updates
-            }
-        }
-        if (updates.isNotEmpty()) saveDiskCache()
-
-        // Keep draining if there is still a backlog.
-        val hasBacklog = lock.withLock {
-            if (pending.isNotEmpty() && flushJob == null) {
-                flushJob = scope.launch { flush() }
-                true
-            } else {
-                false
-            }
-        }
-        if (hasBacklog) return
-
-        // For real misses, backfill from the user's own TMDB key (if any) and contribute back to seed the pool.
-        if (misses.isNotEmpty() && ArtworkPreferences.tmdbKey() != null) {
-            backfillFromUserKey(misses, lang)
         }
     }
 
-    // MARK: pool read
-
-    /** GET /meta/l10n?ids=<csv>&lang=<code> against the catalogs edge, signed via [VortXEdgeAuth]. */
-    private suspend fun fetchPool(ids: List<String>, lang: String): Map<String, LocalizedMeta> {
-        val base = poolBase() ?: return emptyMap()
-        val url = "$base/meta/l10n?ids=${enc(ids.joinToString(","))}&lang=${enc(lang)}"
-        val obj = getSigned(url) ?: return emptyMap()
-        val items = obj.optJSONObject("items") ?: return emptyMap()
-        val out = HashMap<String, LocalizedMeta>()
-        items.keys().forEach { id ->
-            val row = items.optJSONObject(id) ?: return@forEach   // null = miss; skip
-            out[id] = LocalizedMeta(
-                title = row.optString("title", ""),
-                posterPath = row.optString("posterPath", ""),
-                logoPath = row.optString("logoPath", ""),
-            )
-        }
-        return out
-    }
-
-    // MARK: user-key backfill + contribute (self-seed the pool)
-
-    private suspend fun backfillFromUserKey(ids: List<String>, lang: String) {
-        val capped = ids.take(MAX_BACKFILL_PER_FLUSH)
+    private suspend fun backfillFromUserKey(batch: LocalizedMetadataCache.Batch, ids: List<String>) {
+        val viewer = batch.viewer
+        if (!cache.current(viewer)) return
+        val key = ArtworkPreferences.tmdbKey() ?: return
+        if (!cache.current(viewer)) return
         val results = withContext(Dispatchers.IO) {
-            capped.map { id -> async { id to tmdbLocalized(id, lang) } }.awaitAll()
+            ids.map { id -> async { id to tmdbLocalized(id, viewer, key) } }.awaitAll()
         }
-        val backfilled = HashMap<String, LocalizedMeta>()
+        val hits = results.mapNotNull { (id, row) -> row?.let { id to it } }.toMap()
+        if (!synchronized(cache) { cache.backfill(batch, hits) }) return
+        saveDiskCache()
+        if (!cache.current(viewer)) return
         val contributions = JSONArray()
-        for ((id, meta) in results) {
-            if (meta == null || meta.isEmpty) continue
-            backfilled[scopedKey(id, lang)] = meta
-            contributions.put(
-                JSONObject()
-                    .put("id", id).put("title", meta.title)
-                    .put("posterPath", meta.posterPath).put("logoPath", meta.logoPath),
-            )
+        for ((id, meta) in hits) {
+            contributions.put(JSONObject().put("id", id).put("title", meta.title)
+                .put("posterPath", meta.posterPath).put("logoPath", meta.logoPath))
         }
-        if (backfilled.isNotEmpty()) {
-            lock.withLock { _entries.value = _entries.value + backfilled }
-            saveDiskCache()
-        }
-        if (contributions.length() > 0) contribute(contributions, lang)
+        val body = JSONObject().put("lang", viewer.language).put("items", contributions).toString().toByteArray(Charsets.UTF_8)
+        postSigned("$POOL_DEFAULT_BASE/meta/l10n", body, viewer)
     }
 
     /** Localized title + language-matched poster + logo for one id from TMDB with the user's key. */
-    private suspend fun tmdbLocalized(id: String, lang: String): LocalizedMeta? {
-        val key = ArtworkPreferences.tmdbKey() ?: return null
-        val base = LocalizedMetadataLanguage.baseCode(appContext)
-        val ref = tmdbRef(id, key) ?: return null
-        val tmdbLang = tmdbLangForm(lang)
+    private suspend fun tmdbLocalized(id: String, viewer: Viewer, key: String): LocalizedMeta? {
+        if (!cache.current(viewer)) return null
+        val base = viewer.language.substringBefore('-').lowercase(Locale.ROOT)
+        val ref = tmdbRef(id, key, viewer) ?: return null
+        val tmdbLang = tmdbLangForm(viewer.language)
         // SECURITY: this URL carries the user's TMDB key as api_key=. Never logged verbatim.
         val url = "https://api.themoviedb.org/3/${ref.first}/${ref.second}" +
             "?api_key=${enc(key)}&language=${enc(tmdbLang)}" +
             "&append_to_response=images&include_image_language=${enc("$base,null,en")}"
-        val obj = getJSON(url) ?: return null
+        val obj = getJSON(url, viewer) ?: return null
         val title = if (ref.first == "tv") {
             obj.optString("name").ifEmpty { obj.optString("original_name") }
         } else {
@@ -255,14 +330,14 @@ object LocalizedMetadataStore {
     }
 
     /** Resolve an app id (`tt...` / `tmdb:movie:123`) to a TMDB (kind, numeric id) with the user's key. */
-    private suspend fun tmdbRef(id: String, key: String): Pair<String, String>? {
+    private suspend fun tmdbRef(id: String, key: String, viewer: Viewer): Pair<String, String>? {
         if (id.startsWith("tmdb:")) {
             val parts = id.split(":")
             if (parts.size == 3) parts[2].toIntOrNull()?.let { return parts[1] to it.toString() }
             return null
         }
         if (!id.startsWith("tt")) return null
-        val obj = getJSON("https://api.themoviedb.org/3/find/$id?external_source=imdb_id&api_key=${enc(key)}")
+        val obj = getJSON("https://api.themoviedb.org/3/find/$id?external_source=imdb_id&api_key=${enc(key)}", viewer)
             ?: return null
         obj.optJSONArray("movie_results")?.optJSONObject(0)?.let {
             if (it.has("id")) return "movie" to it.optInt("id").toString()
@@ -273,17 +348,9 @@ object LocalizedMetadataStore {
         return null
     }
 
-    /** POST /meta/l10n batch contribute (body-signed). Fail-soft: a failed contribute never surfaces. */
-    private suspend fun contribute(items: JSONArray, lang: String) {
-        val base = poolBase() ?: return
-        val url = "$base/meta/l10n"
-        val body = JSONObject().put("lang", lang).put("items", items).toString().toByteArray(Charsets.UTF_8)
-        postSigned(url, body)
-    }
-
     // MARK: HTTP
 
-    private suspend fun getSigned(urlString: String): JSONObject? = withContext(Dispatchers.IO) {
+    private suspend fun getSigned(urlString: String, viewer: Viewer): JSONObject? = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
@@ -293,7 +360,7 @@ object LocalizedMetadataStore {
                 useCaches = false   // the pool edge caches; we cache on disk ourselves
             }
             VortXEdgeAuth.sign(connection)
-            if (connection.responseCode != 200) return@withContext null
+            if (!cache.current(viewer) || connection.responseCode != 200) return@withContext null
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             runCatching { JSONObject(text) }.getOrNull()
         } catch (_: IOException) {
@@ -303,7 +370,7 @@ object LocalizedMetadataStore {
         }
     }
 
-    private suspend fun postSigned(urlString: String, body: ByteArray) = withContext(Dispatchers.IO) {
+    private suspend fun postSigned(urlString: String, body: ByteArray, viewer: Viewer) = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             val url = URL(urlString)
@@ -322,6 +389,7 @@ object LocalizedMetadataStore {
                 connection.setRequestProperty(VortXEdgeAuth.bodyHeaderName(), h.bodyHash)
                 connection.setRequestProperty(VortXEdgeAuth.sigHeaderName(), h.sig)
             }
+            if (!cache.current(viewer)) return@withContext
             connection.outputStream.use { it.write(body) }
             connection.responseCode   // drain; result is ignored (fail-soft)
         } catch (_: IOException) {
@@ -332,7 +400,7 @@ object LocalizedMetadataStore {
         Unit
     }
 
-    private suspend fun getJSON(urlString: String): JSONObject? = withContext(Dispatchers.IO) {
+    private suspend fun getJSON(urlString: String, viewer: Viewer): JSONObject? = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
@@ -341,7 +409,7 @@ object LocalizedMetadataStore {
                 readTimeout = TIMEOUT_MS
                 useCaches = false
             }
-            if (connection.responseCode != 200) return@withContext null
+            if (!cache.current(viewer) || connection.responseCode != 200) return@withContext null
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             runCatching { JSONObject(text) }.getOrNull()
         } catch (_: IOException) {
@@ -353,14 +421,8 @@ object LocalizedMetadataStore {
 
     // MARK: helpers
 
-    /** The pool base: the catalogs edge WITHOUT the trailing `/3` TMDB namespace (l10n lives at /meta/l10n). */
-    private fun poolBase(): String = POOL_DEFAULT_BASE
-
     private fun isResolvableID(id: String): Boolean =
         id.startsWith("tt") || id.startsWith("tmdb:movie:") || id.startsWith("tmdb:tv:")
-
-    private fun scopedKey(id: String): String = scopedKey(id, LocalizedMetadataLanguage.current(appContext))
-    private fun scopedKey(id: String, lang: String): String = "$lang|$id"
 
     private fun enc(value: String): String =
         runCatching { URLEncoder.encode(value, "UTF-8").replace("+", "%20") }.getOrDefault(value)
@@ -414,33 +476,12 @@ object LocalizedMetadataStore {
         if (!file.exists()) return
         val raw = runCatching { file.readText() }.getOrNull() ?: return
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        val map = HashMap<String, LocalizedMeta>()
-        obj.keys().forEach { key ->
-            obj.optJSONObject(key)?.let { row ->
-                map[key] = LocalizedMeta(
-                    row.optString("title", ""), row.optString("posterPath", ""), row.optString("logoPath", ""),
-                )
-            }
-        }
-        if (map.isNotEmpty()) _entries.value = map
+        cache.restore(obj)
     }
 
     private fun saveDiskCache() {
         val file = cacheFile() ?: return
-        val snapshot = _entries.value
-        val capped = if (snapshot.size > DISK_CACHE_CAP) {
-            snapshot.entries.take(DISK_CACHE_CAP).associate { it.key to it.value }
-        } else {
-            snapshot
-        }
-        val obj = JSONObject()
-        for ((key, meta) in capped) {
-            obj.put(
-                key,
-                JSONObject()
-                    .put("title", meta.title).put("posterPath", meta.posterPath).put("logoPath", meta.logoPath),
-            )
-        }
+        val obj = cache.snapshot()
         runCatching { file.writeText(obj.toString()) }
     }
 }

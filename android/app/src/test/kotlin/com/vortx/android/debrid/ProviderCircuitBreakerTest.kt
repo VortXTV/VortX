@@ -104,6 +104,27 @@ class ProviderCircuitBreakerTest {
     }
 
     @Test
+    fun oversizedRetryAfterSecondsStayBoundedBeforeMultiplication() {
+        val limit = ProviderCircuitBreaker.MAX_COOLDOWN_MS
+        val seconds = limit / 1_000L
+        assertEquals(limit - 1_000L, ProviderCircuitBreaker.retryAfterMillis((seconds - 1).toString()))
+        for (value in listOf(seconds, seconds + 1, Long.MAX_VALUE / 1_000L + 1, Long.MAX_VALUE)) {
+            val retry = ProviderCircuitBreaker.retryAfterMillis(value.toString())
+            assertEquals(limit, retry)
+            val b = breaker()
+            b.recordFailure(
+                "fixture", "video", ProviderCircuitBreaker.Phase.RESOLVE,
+                ProviderCircuitBreaker.FailureReason.HttpStatus(503), retryAfterMs = retry,
+            )
+            nowMs += limit - 1
+            assertFalse(b.shouldAttempt("fixture", "video"))
+            nowMs++
+            assertTrue(b.shouldAttempt("fixture", "video"))
+            assertFalse(b.shouldAttempt("fixture", "video"))
+        }
+    }
+
+    @Test
     fun `retryAfterMillis parses seconds and rejects garbage`() {
         assertEquals(5_000L, ProviderCircuitBreaker.retryAfterMillis("5"))
         assertEquals(0L, ProviderCircuitBreaker.retryAfterMillis("0"))

@@ -61,14 +61,14 @@ internal class MediaServerHttp(
                 if (!signInCurrent()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
             }
             checkSignIn()
-            fun execute() = call.execute().use {
+            fun consume(it: okhttp3.Response): IntegrationsHttp.Response {
                 checkSignIn()
                 // Report at headers. Cancellation can discard the return from withContext.
                 if (it.code == 401 || it.code == 403) homeRefused?.invoke(it.code)
-                if (!it.isSuccessful) return@use IntegrationsHttp.Response(it.code, "")
+                if (!it.isSuccessful) return IntegrationsHttp.Response(it.code, "")
                 if (plexDiscoveryLimit != null &&
                     (it.request.url != request.url || it.body.source().request(plexDiscoveryLimit + 1))) {
-                    return@use IntegrationsHttp.Response(0, "")
+                    return IntegrationsHttp.Response(0, "")
                 }
                 if (discovery != null) {
                     caller.ensureActive()
@@ -77,14 +77,15 @@ internal class MediaServerHttp(
                     if (source.request(discovery.pageBytes + 1)) throw ServerSearch.LimitReached()
                     discovery.consume(source.buffer.size)
                 }
-                if (libraryCurrent != null) {
+                if (libraryCurrent != null || homeCurrent != null) {
                     caller.ensureActive()
-                    check(libraryCurrent()) { "Library changed" }
+                    check(libraryCurrent?.invoke() != false && homeCurrent?.invoke() != false) { "Library changed" }
                     // Limit the decoded body as well as the requested page, even without Content-Length.
                     check(!it.body.source().request(1_048_577L)) { "Library page too large" }
                 }
-                IntegrationsHttp.Response(it.code, it.body.string())
+                return IntegrationsHttp.Response(it.code, it.body.string())
             }
+            fun execute() = call.execute().use(::consume)
             if (discovery != null) {
                 discovery.checkOwner()
                 val existing = call.timeout().timeoutNanos().takeIf { it > 0 } ?: Long.MAX_VALUE
@@ -96,6 +97,12 @@ internal class MediaServerHttp(
             } else if (replay) {
                 call.timeout().timeout(8, TimeUnit.SECONDS)
                 replayRead(call::cancel, ::execute)
+            } else if (homeCurrent != null) {
+                // Record a refusal at headers even if the refresh is cancelled at the same time.
+                call.execute().use { response ->
+                    if (response.isSuccessful) replayRead(call::cancel) { consume(response) }
+                    else consume(response)
+                }
             } else execute()
         } catch (_: IllegalArgumentException) {
             // Invalid request text must never reach error messages with a token attached.
