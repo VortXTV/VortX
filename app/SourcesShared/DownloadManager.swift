@@ -658,7 +658,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     poster: meta.poster, season: meta.season, episode: meta.episode, sourceName: sourceName,
                     qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
                     localFilename: "", state: .failed,
-                    errorText: String(localized: "A different download already exists for this video. Check Downloads to manage it."))
+                    errorText: String(localized: "A download already exists for this video. Check Downloads to manage it."))
             }
             if existing.state == .paused { resume(id: existing.id) }
             return DownloadSchedulerCoordinator.postMutationValue(existing) { self.store.record(id: existing.id) }
@@ -870,8 +870,9 @@ final class DownloadManager: NSObject, ObservableObject {
             ownerUnknown: record.ownerUnknown == true, isFinished: record.state == .completed,
             isActive: record.state == .queued || record.state == .downloading,
             isHeld: record.heldForOwner == true,
-            holdsAddress: record.headers != nil
-                || !(record.remoteURL.isEmpty || record.remoteURL == Self.nativeSourceMarker))
+            holdsAddress: record.state == .completed
+                ? record.forLocalIndex != record
+                : record.headers != nil || !(record.remoteURL.isEmpty || record.remoteURL == Self.nativeSourceMarker))
     }
 
     /// Whether this record's transfer may start or resume while the device has the owner the last boundary
@@ -920,6 +921,10 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func forgetAddress(ids: [UUID]) {
         store.update(ids: ids) {
+            if $0.state == .completed {
+                $0 = $0.forLocalIndex
+                return
+            }
             $0.headers = nil
             if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }
         }

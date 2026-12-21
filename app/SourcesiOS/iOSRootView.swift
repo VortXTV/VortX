@@ -297,6 +297,11 @@ struct iOSRootView: View {
     /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
     private var shellPresentation: some View {
         controllerNavigationShell
+        .trailerAutoplayCovered(!launchReady || !shellVisible || controllerMenuOpen
+                                || quickViewPresenter.presentation != nil || updates.prompt != nil || showSeedingNag)
+        #if os(macOS)
+        .trailerAutoplayCovered(macSearchPresented || updateCheckFeedback != nil)
+        #endif
         .environment(\.cinemaQuickViewPresenter, quickViewPresenter)
         .vortxNativeNavigationAppearance()
         .allowsHitTesting(quickViewPresenter.presentation == nil)
@@ -371,7 +376,7 @@ struct iOSRootView: View {
             #if !os(tvOS)
             // Never route to a hidden tab (#117 x #120): with Library hidden the offline launch
             // falls through to Settings, which is unhideable.
-            if !hideLibraryTab, downloads.records.contains(where: { $0.state == .completed }) {
+            if !hideLibraryTab, downloads.permitsLibrary, downloads.records.contains(where: { $0.state == .completed }) {
                 // The Downloads screen lives INSIDE the Library tab's NavigationStack (the pill's
                 // value route), which the shell cannot reach directly: stage the push for the stack
                 // to consume when it mounts, then switch to Library.
@@ -1077,7 +1082,8 @@ struct iOSRootView: View {
     /// Number of downloads currently in flight (state == .downloading), driving the Library tab badge so
     /// the user can see work is running and where it lives. Excludes completed/failed/queued/paused.
     private var activeDownloadCount: Int {
-        downloads.records.reduce(0) { $0 + ($1.state == .downloading ? 1 : 0) }
+        guard downloads.permitsLibrary else { return 0 }
+        return downloads.records.reduce(0) { $0 + ($1.state == .downloading ? 1 : 0) }
     }
 
     /// A small accent notification badge carrying the active-download count, overlaid on the Library tab.
@@ -1680,6 +1686,8 @@ struct iOSHomeView: View {
     private var homeFeaturedHero: some View {
         FeaturedHeroView(model: hero, onOpen: { path.append($0) }, eyebrow: String(localized: "Featured"),
                          onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
+            .trailerAutoplayCovered(!isActive || !path.isEmpty || homeSurpriseRoute != nil || showSignIn
+                                    || showCustomizeHome || interestsPresentation != nil || unavailableContinueWatching != nil)
     }
 
     @ViewBuilder
@@ -3022,7 +3030,9 @@ struct iOSLibraryView: View {
     #if !os(tvOS)
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
     @ObservedObject private var serverDownloads = ServerOriginalStore.shared
-    private var savedCount: Int { downloads.records.count + serverDownloads.copies.count }
+    private var savedCount: Int {
+        downloads.permitsLibrary ? downloads.records.count + serverDownloads.copies.count : 0
+    }
     @State private var downloadPlayer: iOSPlayerLaunch? {
         didSet { if downloadPlayer?.id != oldValue?.id { continueWatchingRequestID = nil } }
     }
@@ -3065,7 +3075,7 @@ struct iOSLibraryView: View {
         #if os(tvOS)
         return false
         #else
-        return savedCount > 0
+        return savedCount > 0 || (downloads.permitsLibrary && (serverDownloads.transfer != nil || serverDownloads.interrupted != nil))
         #endif
     }
 
@@ -3195,6 +3205,8 @@ struct iOSLibraryView: View {
                     // child it scrolls with the content and its own controls stay hit-tested.
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                         FeaturedHeroView(model: hero, onOpen: { path.append($0) })
+                            .trailerAutoplayCovered(!isActive || !path.isEmpty || showAccountRecovery
+                                                    || randomLibraryPreview != nil || randomLibraryRoute != nil)
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             // Client-side type segment (Movies / TV / Anime) for BOTH owner and overlay
                             // profiles, replacing the engine's type chips; the engine's SORT chips stay
@@ -4059,7 +4071,7 @@ struct DownloadsView: View {
     /// Continue Watching record exactly as for a streamed source; `isTorrent: false` because a finished
     /// file plays directly (never back through the loopback torrent server).
     private func play(_ record: DownloadRecord) {
-        guard record.state == .completed else { return }
+        guard store.permitsLibrary, record.state == .completed else { return }
         guard store.fileExists(for: record) else {
             #if os(macOS)
             if record.macDownloadLocationID != nil {
@@ -4137,7 +4149,9 @@ struct iOSDownloadsScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                if readyViewer != nil {
+                if !DownloadStore.shared.permitsLibrary {
+                    Text("Choose an adult profile to view downloads on this device.")
+                } else if readyViewer != nil {
                     if readyViewerIsCurrent {
                         DownloadsView(onPlay: playDownload, readyOnly: true)
                     } else {
@@ -4793,6 +4807,7 @@ struct iOSDiscoverView: View {
                         mergedSearchResults
                     } else {
                     FeaturedHeroView(model: hero, onOpen: { path.append($0) })
+                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters)
                     // Below the hero: once this marker scrolls away the back-to-top button appears (#8).
                     // This marker lives only in the browse branch, so `active: isActive` suffices here.
                     Color.clear.frame(height: 0).backToTopMarker(key: TabScrollKeys.discover, active: isActive)
@@ -5670,9 +5685,9 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     } else {
         remembered = LastStreamStore.entry(for: item.id, profileID: pid)
     }
-    let rememberedURL = remembered.flatMap { URL(string: $0.url) }
+    let rememberedURL = remembered.flatMap { $0.url.isEmpty ? nil : URL(string: $0.url) }
     if expectedTraktSession == nil, ConnectivityMonitor.shared.hasConfirmedOfflinePath,
-       remembered == nil || rememberedURL?.isFileURL == false,
+       rememberedURL?.isFileURL != true,
        let target = item.offlineDownloadTarget, isCurrentLocalDownloadTarget(target) {
         guard let candidate = DownloadStore.shared.offlineContinueWatchingDownload(for: target) else { return nil }
         let prepared = await candidate.prepareForPlayback(
@@ -5692,10 +5707,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard let entry = remembered else {
         LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
     }
-    guard let url = rememberedURL else {
-        LastStreamStore.logResume("badURL", libraryId: item.id, profileID: pid); return nil
-    }
-    if url.isFileURL {
+    guard !entry.url.isEmpty || entry.canRenew else { return nil }
+    if let url = rememberedURL, url.isFileURL {
         let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
                                 name: entry.name, poster: entry.poster,
                                 season: entry.season, episode: entry.episode)
@@ -5754,9 +5767,9 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
-    guard !resolvedURL.isFileURL else { return nil }
-    let playURL = refreshed ? resolvedURL : url
-    guard !playURL.isFileURL else { return nil }
+    guard !resolvedURL.isFileURL, resolvedURL.scheme != nil,
+          startsPreparedUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
+    let playURL = resolvedURL
     if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
                                                        isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
         return nil
@@ -5784,7 +5797,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // this the server opens a peerless DHT-only engine that never sends data (the "sources didn't load" red
     // triangle on most CW torrent resumes). POST /{hash}/create with reachable trackers first; /create is
     // idempotent, so an already-warm engine is untouched. Only loopback torrents (debrid/direct skip it).
-    if entry.torrent == true, let hash = url.pathComponents.dropFirst().first, hash.count == 40 {
+    if entry.torrent == true, let hash = playURL.pathComponents.dropFirst().first, hash.count == 40 {
         StremioServer.primeTorrent(hash: hash.lowercased())
     }
     let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
@@ -5991,6 +6004,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             )
         }
     }
+    guard startsPreparedUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
@@ -6083,6 +6097,13 @@ private struct iOSOpenLinkView: View {
                 .font(Theme.Typography.body)
                 .disableAutocorrection(true)
                 .textFieldStyle(.roundedBorder)
+            if !working, let preview = LinkResolver.playLinkPreview(
+                input, torrentsDisabled: PlaybackSettings.torrentsDisabled, validMagnet: { OpenLinkMagnet.parse($0) != nil }
+            ) {
+                Text(preview)
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
             HStack(spacing: Theme.Space.md) {
                 Button(working ? "Working…" : "Play") { play() }
                     .buttonStyle(PrimaryActionStyle())
@@ -6170,7 +6191,7 @@ private struct iOSOpenLinkView: View {
     }
 
     private func play() {
-        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.lowercased().hasPrefix("magnet:") {
             guard !PlaybackSettings.torrentsDisabled else {
                 status = "Torrenting is disabled. Use a direct or debrid http(s) link."
@@ -6199,10 +6220,7 @@ private struct iOSOpenLinkView: View {
         case .direct:
             break
         }
-        // A bare host or path with no scheme is almost always meant as https.
-        if !text.contains("://"), text.contains(".") { text = "https://" + text }
-        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let url = LinkResolver.directURL(text) else {
             status = directLinksOnly
                 ? "Not a playable link. Paste a direct http(s) stream link (debrid and usenet links count)."
                 : "Not a playable link. Paste a direct http(s) stream link (debrid and usenet links count) or a magnet."

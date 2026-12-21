@@ -1009,6 +1009,7 @@ struct TVPlayerView: View {
     @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
     @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
+    @State private var autoSkipKinds = AutoSkipKinds()
     private var seekStepSeconds: Double { Double(seekStep) ?? 10 }
     @State private var apiSkipCandidates: [SegmentCandidate] = []   // crowd-sourced spans for the current title
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
@@ -1217,6 +1218,7 @@ struct TVPlayerView: View {
     @State private var curIsTorrent = false             // current stream is a torrent (switches/auto-next update it)
     @State private var curIsLive = false                // current stream is live HLS/IPTV (switches/auto-next update it)
     @State private var torrentStatus: TorrentWarmup.Status?
+    @State private var torrentReadSeek: (source: Int, episode: Int, time: ContinuousClock.Instant)?
     @State private var torrentWarmupsUsed = 0           // bounded warm-up rounds before the error overlay
     @State private var playSpeed = 1.0                  // mpv playback speed (sticky for the session)
     private let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -1376,8 +1378,15 @@ struct TVPlayerView: View {
             if buffering && !loadFailed {
                 VStack(spacing: Theme.Space.md) {
                     BigSpinner()
-                    if let torrentStatus {
-                        Text(torrentStatus.line)
+                    if let status = torrentStatus {
+                        Text(status.displayLine)
+                            .task(id: status.readWindow?.expires) {
+                                guard let expiry = status.readWindow?.expires else { return }
+                                try? await Task.sleep(until: expiry, clock: .continuous)
+                                guard !Task.isCancelled, torrentStatus?.id == status.id,
+                                      torrentStatus?.readWindow?.expires == expiry else { return }
+                                torrentStatus?.update(nil, issuedAt: status.seekRevision)
+                            }
                             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                             .multilineTextAlignment(.center).padding(.horizontal, Theme.Space.md)
                     } else if let pending = pendingAdvance {
@@ -2207,7 +2216,7 @@ struct TVPlayerView: View {
         if !isCurrentLiveStream, pendingAdvance == nil, let m = curMeta, let u = curURL {
             let ref = curDebridRef
             let rawTorrent = curIsTorrent ? curSourceStream : nil
-            LastStreamStore.record(libraryId: m.libraryId, entry: .init(
+            LastStreamStore.recordPresented(libraryId: m.libraryId, entry: .init(
                 videoId: m.videoId, url: u.absoluteString, title: curTitle,
                 season: m.season, episode: m.episode, name: m.name,
                 poster: m.poster, type: m.type, qualityText: curHint,
@@ -2225,7 +2234,7 @@ struct TVPlayerView: View {
                 debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
                 fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
                 linkSavedAt: ref != nil ? Date() : nil),
-                profileID: ProfileStore.shared.activeID)
+                profileID: ProfileStore.shared.activeID, source: curSourceStream)
             if let played = curSourceStream, played.isUsenet {
                 if UsenetReleaseMemory.shared.releaseOutcomes {
                     if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
@@ -5486,19 +5495,20 @@ struct TVPlayerView: View {
         // headers (it is either playing through our embedded /proxy/ on a loopback URL, or as a
         // bare CDN URL whose headers live on mpv); an external player gets neither and cannot
         // replay it, so it would just fail. Hide handoff in that case.
-        let handoffEligible = !isTorrentPlayback && (curHeaders?.isEmpty ?? true)
-        if handoffEligible, downloadedPlayback == nil, let url = curURL, url.user == nil, url.password == nil,
+        if !isTrailer, !isTorrentPlayback, audioSidecarURL == nil, downloadedPlayback == nil,
+           let url = curURL, url.user == nil, url.password == nil,
            SourcePlayerChoicePolicy.canHandOffExternally(url: url, isTorrent: false,
-               isUsenet: curDebridRef?.nativeUsenetLease != nil, requestHeaders: curHeaders) {
+               isUsenet: activeNativeLease != nil || curSourceStream?.isUsenet == true, requestHeaders: curHeaders) {
             let players = ExternalPlayers.menu()
             if !players.isEmpty {
                 rows.append(OptionRow(label: "Play in", isHeader: true))
-                if let caption = selectedInfuseCaption, players.contains(where: { $0.scheme == "infuse" }) {
+                if let caption = selectedInfuseCaption {
                     let site = caption.proof.url.host ?? "the public site"
-                    rows.append(OptionRow(label: "Only the separate send option shares the selected WebVTT address from \(site). Infuse fetches it independently.",
+                    rows.append(OptionRow(label: "Only the separate send option shares the selected subtitle address from \(site). The other player fetches it independently.",
                                           isHeader: true, isStatus: true))
-                } else if let notice = InfuseDeepLink.captionNotice(selected: captureSubtitleChoice() != .off) {
-                    rows.append(OptionRow(label: notice, isHeader: true, isStatus: true))
+                } else if captureSubtitleChoice() != .off {
+                    rows.append(OptionRow(label: "Only the video is shared. Local, embedded and provider subtitles stay private.",
+                                          isHeader: true, isStatus: true))
                 }
                 let viewer = playbackMutationTarget, load = coordinator.player?.activeLoadToken
                 let source = sourceSwitchGeneration, episode = episodeSwitchGeneration
@@ -5513,15 +5523,15 @@ struct TVPlayerView: View {
                         let route = UUID()
                         externalRouteGeneration = route
                         let stillSelected: @MainActor @Sendable () -> Bool = {
-                            current() && (caption == nil || (player.scheme == "infuse" && externalRouteGeneration == route
-                                && selectedInfuseCaption?.id == caption?.id))
+                            current() && externalRouteGeneration == route && (caption == nil ||
+                                (player.acceptsPublicSubtitles && selectedInfuseCaption?.id == caption?.id))
                         }
                         Task { @MainActor in
                             guard stillSelected() else { return }
                             let released = await caption?.release(consent: true, current: stillSelected)
                             guard stillSelected() else { return }
                             guard caption == nil || released != nil else {
-                                showEngineNote("The public subtitle changed or expired. Choose Infuse alone to send only the video.")
+                                showEngineNote("The public subtitle changed or expired. Choose \(player.name) alone to send only the video.")
                                 return
                             }
                             ExternalPlayers.open(url, in: player, metadata: curMeta, startSeconds: currentTime,
@@ -5539,16 +5549,16 @@ struct TVPlayerView: View {
                         withAnimation { showOptions = false }
                     }
                     rows.append(OptionRow(label: player.name, detail: "›") { open(nil) })
-                    if player.scheme == "infuse", infuseCaptionScope != nil {
-                        if let caption = selectedInfuseCaption {
-                            rows.append(OptionRow(label: "Send video and selected public subtitles to Infuse") { open(caption) })
-                        }
-                        rows.append(OptionRow(label: "Preview public WebVTT or SRT in VortX") {
-                            guard current() else { return }
-                            showOptions = false
-                            previewInfuseCaption()
-                        })
+                    if player.acceptsPublicSubtitles, let caption = selectedInfuseCaption {
+                        rows.append(OptionRow(label: "Send video and selected public subtitles to \(player.name)") { open(caption) })
                     }
+                }
+                if infuseCaptionScope != nil {
+                    rows.append(OptionRow(label: "Preview public WebVTT or SRT in VortX") {
+                        guard current() else { return }
+                        showOptions = false
+                        previewInfuseCaption()
+                    })
                 }
             }
         }
@@ -5676,16 +5686,30 @@ struct TVPlayerView: View {
     /// straight to it instead of the built-in player, mirroring iOS. Only direct/debrid remote streams
     /// are eligible: torrents and header-gated streams play through our embedded server, whose loopback
     /// URL an external app can't replay. Trailers also stay native so their resolver path retains the
-    /// in-app YouTube fallback. If the chosen app isn't actually installed the open() no-ops and the
-    /// built-in player just keeps playing, so a missing app never strands the user on a dead screen.
+    /// in-app YouTube fallback. Keep local playback available until the system confirms launch.
     private func maybeRouteToDefaultExternalPlayer() {
-        guard downloadedPlayback == nil, let player = ExternalPlayers.defaultPlayer(),
-              !isTrailer,
-              !isTorrentPlayback, (curHeaders?.isEmpty ?? true),
-              let u = curURL, let host = u.host, host != "127.0.0.1", host != "localhost", host != "::1"
-        else { return }
+        guard downloadedPlayback == nil, initialEnginePreference == nil, let player = ExternalPlayers.defaultPlayer(),
+              !isTrailer, !isTorrentPlayback, audioSidecarURL == nil,
+              let u = curURL, u.user == nil, u.password == nil,
+              SourcePlayerChoicePolicy.canHandOffExternally(url: u, isTorrent: false,
+                  isUsenet: activeNativeLease != nil || curSourceStream?.isUsenet == true,
+                  requestHeaders: curHeaders) else { return }
+        let viewer = playbackMutationTarget, route = externalRouteGeneration
+        let source = sourceSwitchGeneration, episode = episodeSwitchGeneration
+        let current: @MainActor @Sendable () -> Bool = {
+            !leftPlayback && curURL == u && externalRouteGeneration == route &&
+                sourceSwitchGeneration == source && episodeSwitchGeneration == episode &&
+                playbackMutationTarget == viewer && viewer.stillOwnsCurrentContext(core: core)
+        }
         ExternalPlayers.open(u, in: player, metadata: curMeta, startSeconds: resumeSeconds,
-                            durationSeconds: skipSubmissionFallbackRuntimeSeconds)
+                             durationSeconds: skipSubmissionFallbackRuntimeSeconds, isCurrent: current) { launched in
+            guard current() else { return }
+            guard launched else {
+                showEngineNote("Could not open the other player. Playback stays in VortX.")
+                return
+            }
+            viewerPause()
+        }
     }
 
     /// A concise one-line label for a source: the first line of its name, else its description.
@@ -9684,6 +9708,13 @@ struct TVPlayerView: View {
         return hash
     }
 
+    private func noteTorrentReadSeek() {
+        guard isTorrentPlayback else { return }
+        let time = ContinuousClock.now
+        torrentReadSeek = (sourceSwitchGeneration, episodeSwitchGeneration, time)
+        torrentStatus?.sought(at: time)
+    }
+
     /// What official Stremio does that a bare mpv open does not: wait for the
     /// torrent engine. A cold swarm needs tens of seconds before its first useful
     /// bytes (22s TTFB measured on a WELL-seeded torrent), and early reads come
@@ -9710,7 +9741,8 @@ struct TVPlayerView: View {
         let token = coordinator.player?.activeLoadToken
         buffering = true
         withAnimation { reconnecting = true }
-        torrentStatus = .init(id: round, line: "Starting torrent…")
+        let lastSeek = torrentReadSeek.flatMap { $0.source == source && $0.episode == episode ? $0.time : nil }
+        torrentStatus = .init(id: round, line: "Starting torrent…", lastSeek: lastSeek)
         loadTimeout?.cancel()
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
@@ -9731,8 +9763,10 @@ struct TVPlayerView: View {
                 !scrubbing && inFlightSeekTarget == nil && pendingLibmpvResumeSeek == nil
                     && pendingAetherSeekProgressOwner == nil && postFrameResumeSeekWatchdogTarget == nil
                     && recoveryResumeTarget() == 0
+            }, seekRevision: { torrentStatus?.seekRevision ?? 0 }, publishWindow: { window, revision in
+                torrentStatus?.update(window, issuedAt: revision)
             }, current: current) { line in
-                torrentStatus = .init(id: round, line: line)
+                torrentStatus?.line = line
             }
             guard current(), outcome != .retired else { return }
             torrentStatus = nil
@@ -11279,7 +11313,7 @@ struct TVPlayerView: View {
                 infuseCaption = selected
                 if let selected { infusePreviewTracks.remember(selected, on: player) }
                 let message = selectedInfuseCaption != nil
-                    ? "Public subtitles selected. Open Play in to send them to Infuse."
+                    ? "Public subtitles selected. Open Play in to send them to Infuse or Native Player."
                     : (selected == nil ? "Could not select those subtitles. Playback stays in VortX."
                                       : "Subtitles selected for local playback.")
                 showEngineNote(message)
@@ -11714,8 +11748,13 @@ struct TVPlayerView: View {
 
     private func refreshAutoSkipSettings() {
         let stored = AutoSkipSettings.delaySeconds()
-        guard stored != autoSkipDelaySeconds else { return }
+        let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
+        let kinds = AutoSkipKinds.read(profile: profile)
+        guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
+        let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)
+        autoSkipKinds = kinds
         autoSkipDelaySeconds = stored
+        guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
         skipPillFocusedCancel = false
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         // Off removes only the automatic countdown. The segment remains available for an immediate manual
@@ -11726,6 +11765,7 @@ struct TVPlayerView: View {
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
         guard !segment.manualOnly, !skipTimingPending || (segment.kind != .credits && segment.kind != .preview) else { return nil }
         guard watchPartyModel?.isFollowing != true, autoSkipDelaySeconds > 0,
+              autoSkipKinds.delay(for: segment, configured: autoSkipDelaySeconds) > 0,
               !autoSkipCountdown.isSuppressed(for: segment),
               autoSkipCountdown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
         return max(0, autoSkipDelaySeconds - autoSkipCountdown.accruedPlaybackSeconds)
@@ -11765,7 +11805,7 @@ struct TVPlayerView: View {
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
                 && (skip?.kind != .credits || !upNextSuppressed),
-            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipDelaySeconds
+            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipKinds.delay(for: skip, configured: autoSkipDelaySeconds)
         )
         if case .skip(_, let target, _) = decision, let skip {
             DiagnosticsLog.log(
@@ -14622,10 +14662,10 @@ struct TVPlayerView: View {
             do {
                 let status = try await TorrentCreateTransport.shared.create(url: url, jsonBody: data)
                 if status / 100 != 2 {
-                    DiagnosticsLog.log("torrent", "create HTTP \(status) for \(hash.prefix(8))")
+                    DiagnosticsLog.log("torrent", "create HTTP \(status)")
                 }
             } catch {
-                DiagnosticsLog.log("torrent", "create failed for \(hash.prefix(8)): \(error.localizedDescription)")
+                DiagnosticsLog.log("torrent", "create request failed")
             }
         }
     }
@@ -14638,7 +14678,7 @@ struct TVPlayerView: View {
     private func closeTorrent(hash: String) {
         let h = hash.lowercased()
         guard h.count == 40, let url = URL(string: "\(StremioServer.base)/\(h)/remove") else { return }
-        DiagnosticsLog.log("torrent", "remove engine \(h.prefix(8))")
+        DiagnosticsLog.log("torrent", "remove requested")
         URLSession.shared.dataTask(with: url).resume()
     }
 
@@ -14999,6 +15039,7 @@ struct TVPlayerView: View {
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         guard target.isFinite else { return }
+        noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
@@ -15040,6 +15081,7 @@ struct TVPlayerView: View {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         subtitleTiming.playbackSeeked()
         guard delta.isFinite, currentTime.isFinite else { return }
+        noteTorrentReadSeek()
         if handleDeferredResumeUserSeek(.relative(delta)) {
             pendingPlayerStep = nil
             shareWatchPartyControl("seek", at: currentTime)

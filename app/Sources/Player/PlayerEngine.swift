@@ -492,10 +492,20 @@ extension MPVMetalViewController: PlayerEngine {}
 /// unlocks the spatial / multichannel layout on routes that can take it (chiefly AirPods). Idempotent across
 /// engines because only one player is live at a time, so a libmpv -> AVPlayer hand-off is safe.
 enum AVPlayerAudioSession {
-    static func activateForMovie() {
+    static func activateForMovie(airPlayVideo: Bool = false) {
         let session = AVAudioSession.sharedInstance()
         do {
+            #if os(iOS)
+            do {
+                try session.setCategory(.playback, mode: .moviePlayback,
+                                        policy: airPlayVideo ? .longFormVideo : .default, options: [])
+            } catch {
+                // A route can change while the player is mounting. Keep local audio available.
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            }
+            #else
             try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            #endif
             try session.setActive(true)
             // iOS min is 16.0 and tvOS min is 26.x, both above the 15.0 floor of this API, so no #available
             // guard is needed. #78 Atmos passthrough + #88 AirPods Spatial.

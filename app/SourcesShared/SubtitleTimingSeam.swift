@@ -38,7 +38,8 @@ enum SubtitleTimingVerdict: Hashable, Sendable {
         switch outcome {
         case .aligned(let file, let facts):
             let summary = SubtitleTimingMath.observedCorrection(sent: sent, returned: file.cues,
-                                                                confidence: file.confidence)
+                                                                confidence: file.confidence,
+                                                                correctedCueCount: file.correctedCueCount)
             self = .corrected(summary, correctedSRT: file.srt, facts)
         case .rejected(let facts): self = .rejected(facts)
         case .invalidInput: self = .notEligible

@@ -1038,12 +1038,9 @@ final class MPVMetalViewController: PlatformViewController {
     var playAudioSidecarURL: URL?
     var onSingleTap: (() -> Void)?
     var hdrAvailable : Bool = false
-    /// Hero-preview only (#44): start muted with no audio output and loop the file forever. Set BEFORE
-    /// viewDidLoad / setupMpv so the options apply at init time. The in-hero trailer layer (tvOS
-    /// `TVInHeroTrailerView`) uses this for an ambient, soundless background clip; the main player never
-    /// sets it, so its audio + transport behaviour is unchanged. When muted, the route-aware audio-session
-    /// machinery is skipped entirely so this lightweight preview instance never claims `.playback` or
-    /// disturbs the main player's audio session.
+    /// All previews start muted and remain isolated from the full player's display,
+    /// route and transport policy. Audio is enabled separately for opted-in previews.
+    var previewAudio = false
     nonisolated var startMuted: Bool {
         get { native.read { $0.startMuted } }
         set { native.update { $0.startMuted = newValue } }
@@ -1663,9 +1660,7 @@ final class MPVMetalViewController: PlatformViewController {
     func setupMpv() {
         native.retireContributionLoad()
         sessionAudioPreset = PlayerSessionAudioPresetState()
-        // The in-hero trailer preview (#44) is silent, so it must NOT claim the `.playback` audio
-        // session: doing so would interrupt other audio and fight the main player's session. Only the
-        // real player configures the route-aware audio policy.
+        // Previews never claim the main player's route-aware .playback policy.
         if !startMuted { configureAudioSession() }
         mpv = mpv_create()
         if mpv == nil {
@@ -2011,17 +2006,42 @@ final class MPVMetalViewController: PlatformViewController {
 
         guard applyRequiredTLSPolicy() else { return }
 
-        // A decorative preview must never open an AO or claim the shared audio session. Apply this
-        // after custom options so a saved aid/ audio override cannot reactivate preview audio.
+        // Reassert the silent start after custom options. If a viewer muted mpv,
+        // or the ambient session cannot be established, leave audio disabled.
         if startMuted {
-            let disabledAudio = mpv_set_option_string(mpv, "aid", "no")
-            guard disabledAudio >= 0 else {
-                checkError(disabledAudio)
-                initializationFailure.fail("The silent preview could not disable audio.")
-                let failedContext = mpv
-                mpv = nil
-                mpv_terminate_destroy(failedContext)
-                return
+            if previewAudio {
+                let silenceRequested = PlaybackSettings.parsedCustomMpvOptions.contains { option in
+                    let key = option.key.lowercased(), value = option.value.lowercased()
+                    return (key == "mute" && !["no", "false", "0"].contains(value))
+                        || (key == "volume" && Double(value) == 0)
+                        || (["aid", "audio"].contains(key) && value == "no")
+                }
+                previewAudio = !silenceRequested && !FullscreenPlaybackGate.shared.playerActive
+                    && mpv_set_option_string(mpv, "mute", "yes") >= 0
+                #if canImport(UIKit)
+                if UIApplication.shared.applicationState != .active { previewAudio = false }
+                if previewAudio {
+                    do {
+                        let session = AVAudioSession.sharedInstance()
+                        try session.setCategory(.ambient, mode: .default)
+                        try session.setActive(true)
+                    } catch {
+                        previewAudio = false
+                    }
+                }
+                #endif
+            }
+            if !previewAudio {
+                playAudioSidecarURL = nil
+                let disabledAudio = mpv_set_option_string(mpv, "aid", "no")
+                guard disabledAudio >= 0 else {
+                    checkError(disabledAudio)
+                    initializationFailure.fail("The silent preview could not disable audio.")
+                    let failedContext = mpv
+                    mpv = nil
+                    mpv_terminate_destroy(failedContext)
+                    return
+                }
             }
         }
         let initializationStatus = mpv_initialize(mpv)
@@ -2135,7 +2155,7 @@ final class MPVMetalViewController: PlatformViewController {
         // out pauses so the app can suspend and save battery/data. On tvOS, leaving the app should always
         // stop playback (there is no screen-lock-keep-listening case).
         #if os(iOS)
-        if !PlaybackSettings.keepPlayingInBackground { pause() }
+        if startMuted || !PlaybackSettings.keepPlayingInBackground { pause() }
         #else
         pause()
         #endif
@@ -2855,7 +2875,7 @@ final class MPVMetalViewController: PlatformViewController {
         // `change-list append` hands the URL to mpv as ONE argument: setting the property as a string
         // would re-parse it against the path-list separator (":"), which every https URL contains.
         command("change-list", args: ["audio-files", "clr", ""])
-        if !startMuted, let sidecar {
+        if !startMuted || previewAudio, let sidecar {
             command("change-list", args: ["audio-files", "append", sidecar.absoluteString])
         }
 
@@ -6724,8 +6744,29 @@ final class MPVMetalViewController: PlatformViewController {
         setString("volume", String(format: "%.0f", v))
     }
 
+    #if canImport(UIKit)
+    /// The audio output can reselect .playback when it opens. Respect the silent
+    /// switch before revealing a preview and after an output reconfiguration.
+    private func restorePreviewSession() -> Bool {
+        guard mpv != nil, UIApplication.shared.applicationState == .active,
+              !FullscreenPlaybackGate.shared.playerActive else { return false }
+        let session = AVAudioSession.sharedInstance()
+        if session.category == .ambient { return true }
+        do {
+            try session.setCategory(.ambient, mode: .default)
+            return true
+        } catch {
+            return false
+        }
+    }
+    #endif
+
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
     func setMuted(_ muted: Bool) {
+        guard muted || !startMuted || previewAudio else { return }
+        #if canImport(UIKit)
+        if startMuted, !muted, !restorePreviewSession() { return }
+        #endif
         #if os(macOS)
         guard resetMacVolumeBoost() else { return }
         #endif
@@ -7991,6 +8032,13 @@ final class MPVMetalViewController: PlatformViewController {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.activeLoadToken == owner else { return }
                         self.resetMacVolumeBoost()
+                    }
+                #elseif canImport(UIKit)
+                case MPV_EVENT_AUDIO_RECONFIG:
+                    guard self.startMuted, let owner = self.callbackLoadToken() else { break }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.activeLoadToken == owner, self.previewAudio else { return }
+                        if !self.restorePreviewSession() { self.setMuted(true) }
                     }
                 #endif
                 case MPV_EVENT_VIDEO_RECONFIG:

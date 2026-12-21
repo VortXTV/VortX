@@ -15,6 +15,7 @@ extension ServerSavedOriginal {
     let copy: ServerSavedOriginal
     let owner: MediaServerOwner
     let server: UUID
+    let authorized: @MainActor @Sendable () -> Bool
     let selected: @MainActor () -> Bool
 
     init?(source: MediaServerSource, stream: CoreStream, target: SourceIndexIdentity.MediaServerTarget?,
@@ -38,10 +39,43 @@ extension ServerSavedOriginal {
             video: meta.videoId, title: String(title.prefix(500)), container: file.container, season: meta.season,
             episode: meta.episode, resolution: hit.resolution, version: group.streams.count > 1 ? index + 1 : nil,
             bytes: file.bytes, saved: Date())
-        self.selected = { [weak source] in
-            owner.allows(hit.serverId) && source?.originalHit(stream, for: target) == hit &&
-                MediaServerStore.shared.configs().filter { $0.id == hit.serverId } == [config]
+        // A saved token can change before the corresponding settings write settles.
+        // Check the live config at request and publication boundaries, never per chunk.
+        let authorized: @MainActor @Sendable () -> Bool = {
+            owner.allows(config.id) && MediaServerStore.shared.configs().filter { $0.id == config.id } == [config]
         }
+        self.authorized = authorized
+        self.selected = { [weak source] in
+            authorized() && source?.originalHit(stream, for: target) == hit
+        }
+    }
+}
+
+/// Keep display data only. The user must confirm a fresh offer for the same viewer and file.
+@MainActor struct ServerOriginalConfirmation {
+    let copy: ServerSavedOriginal
+    let previous: ServerOriginalPartial?
+    private let revision: UUID
+    private let server: UUID
+
+    init(_ offer: ServerOriginalOffer, previous: ServerOriginalPartial?) {
+        copy = offer.copy
+        self.previous = previous
+        revision = offer.owner.revision
+        server = offer.server
+    }
+
+    var isCurrent: Bool {
+        guard let owner = MediaServerOwner.current else { return false }
+        return revision == owner.revision && owner.allows(server) && ServerOriginalStore.viewer(for: owner) == copy.viewer
+    }
+
+    func matches(_ offer: ServerOriginalOffer) -> Bool {
+        let fresh = offer.copy
+        return isCurrent && server == offer.server && fresh.viewer == copy.viewer && fresh.edition == copy.edition &&
+            fresh.bytes == copy.bytes && fresh.library == copy.library && fresh.video == copy.video &&
+            fresh.season == copy.season && fresh.episode == copy.episode && fresh.container == copy.container &&
+            fresh.title == copy.title && fresh.quality == copy.quality
     }
 }
 
@@ -51,6 +85,7 @@ extension ServerSavedOriginal {
     private let archive: ServerOriginalArchive?
     private var task: Task<Void, Never>?
     @Published private var saved: [ServerSavedOriginal] = []
+    @Published private var abandoned: ServerOriginalArchive.Interrupted?
     @Published private var active: ServerSavedOriginal?
     @Published private(set) var received: Int64 = 0
     @Published private var outcome: (String, String, String)?
@@ -81,9 +116,25 @@ extension ServerSavedOriginal {
     var notice: String? { outcome?.0 == viewer ? outcome?.2 : nil }
     func notice(for edition: String?) -> String? { outcome?.1 == edition ? notice : nil }
 
+    var interrupted: ServerOriginalArchive.Interrupted? {
+        task == nil && abandoned?.viewer == viewer ? abandoned : nil
+    }
+
     func refresh() {
-        guard let viewer, let archive else { saved = []; return }
+        guard let viewer, let archive else { saved = []; abandoned = nil; return }
         saved = archive.copies(viewer: viewer)
+        abandoned = archive.interrupted(viewer: viewer)
+    }
+
+    func clearInterrupted(_ expected: ServerOriginalArchive.Interrupted) {
+        guard let viewer, expected.viewer == viewer, expected == interrupted, let archive else { return }
+        defer { refresh() }
+        do {
+            try archive.clear(expected, viewer: viewer)
+            outcome = nil
+        } catch {
+            outcome = (viewer, "", String(localized: "The interrupted downloads changed. Check Downloads again."))
+        }
     }
 
     func playback(id: UUID, expected: PlaybackMeta) -> AppleDownloadedPlayback? {
@@ -108,9 +159,16 @@ extension ServerSavedOriginal {
         task?.cancel()
     }
 
-    func save(_ offer: ServerOriginalOffer) {
+    func partial(for offer: ServerOriginalOffer) -> ServerOriginalPartial? {
+        guard offer.file.supportsResume, viewer == offer.copy.viewer, offer.selected() else { return nil }
+        return archive?.partial(for: offer.copy)
+    }
+
+    func save(_ offer: ServerOriginalOffer, previous: ServerOriginalPartial? = nil, resume: Bool = false) {
         let copy = offer.copy
-        guard let archive, viewer == copy.viewer, offer.selected() else {
+        guard let archive, viewer == copy.viewer, offer.selected(),
+              !resume || (previous != nil && offer.file.supportsResume),
+              archive.partial(for: copy) == previous, previous?.id != copy.id else {
             outcome = (copy.viewer, copy.edition, MediaServerSource.staleSelectionMessage)
             return
         }
@@ -124,9 +182,9 @@ extension ServerSavedOriginal {
             return
         }
         active = copy
-        received = 0
+        received = resume ? previous?.received ?? 0 : 0
         outcome = nil
-        let owner = offer.owner, server = offer.server, file = offer.file
+        let owner = offer.owner, server = offer.server, file = offer.file, authorized = offer.authorized
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
             self?.active?.id == copy.id && owner.allows(server)
         }
@@ -139,20 +197,29 @@ extension ServerSavedOriginal {
             }
             let message: String
             do {
-                guard current(), !Task.isCancelled else { throw CancellationError() }
+                guard current(), !Task.isCancelled, offer.selected() else { throw CancellationError() }
+                let input = resume ? try previous.map { try archive.resume($0, for: copy) } : nil
                 let path = try archive.staging(copy)
                 defer { try? FileManager.default.removeItem(at: path) }
-                try await file.transfer(to: path, current: current) { [weak self] done in
-                    guard let self, current(), done >= self.received else { return }
-                    self.received = done
+                do {
+                    let stamp = try await file.transfer(to: path, resume: input, authorize: authorized, current: current) { [weak self] done in
+                        guard let self, current(), done >= self.received else { return }
+                        self.received = done
+                    }
+                    guard current(), !Task.isCancelled, authorized() else { throw CancellationError() }
+                    guard archive.partial(for: copy) == previous else { throw ServerOriginalFailure.changed }
+                    _ = try archive.commit(copy, staging: path, expected: stamp)
+                    if let previous { archive.discard(previous, for: copy) }
+                    message = String(localized: "Saved in Downloads.")
+                } catch ServerOriginalFailure.interrupted(let proof) {
+                    guard current(), !Task.isCancelled, authorized(), file.supportsResume else { throw CancellationError() }
+                    try archive.park(copy, staging: path, proof: proof, replacing: previous)
+                    message = String(localized: "Download interrupted. Select this version in Sources to resume.")
                 }
-                guard current(), !Task.isCancelled else { throw CancellationError() }
-                _ = try archive.commit(copy, staging: path)
-                message = String(localized: "Saved in Downloads.")
             } catch is CancellationError {
-                message = String(localized: "Download stopped. Choose the version again to restart.")
+                message = String(localized: "Download stopped. Choose the version again in Sources.")
             } catch ServerOriginalFailure.expired {
-                owner.expired(server)
+                if authorized() { owner.expired(server) }
                 message = String(localized: "Sign in to this server again to save the file.")
             } catch ServerOriginalFailure.denied {
                 message = String(localized: "This server does not allow the download.")

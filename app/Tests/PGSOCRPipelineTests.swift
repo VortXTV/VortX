@@ -186,6 +186,12 @@ enum PGSOCRPipelineTests {
                 && queue.snapshot.outstandingBytes == 9)
         check("queue rejects an individually oversized item",
               !queue.enqueue(item(token: 5, bytes: 11)).accepted)
+        let impossible = queue.enqueue(item(token: 6, bytes: 7))
+        check("a bitmap too large beside active recognition preserves the waiting subtitle",
+              !impossible.accepted && impossible.droppedTokens.isEmpty
+                && queue.snapshot.queuedItems == 1 && queue.snapshot.queuedBytes == 5)
+        check("the original subtitle is still next after the rejected bitmap",
+              queue.completeInFlight(token: 1) && queue.beginNext()?.token == 4)
 
         let recognitionStarted = DispatchSemaphore(value: 0)
         let releaseRecognition = DispatchSemaphore(value: 0)

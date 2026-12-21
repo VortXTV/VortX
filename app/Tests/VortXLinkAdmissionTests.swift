@@ -190,11 +190,64 @@ private struct Page: Identifiable, Equatable {
     }
 }
 
+@MainActor private func runPlayLinkPreview() {
+    group("Play a link previews") {
+        let secret = "private_marker"
+        let magnet = "magnet:?xt=urn:btih:" + String(repeating: "a", count: 40) + "&dn=" + secret
+        var magnetReads = 0
+        func preview(_ raw: String, disabled: Bool = false) -> String? {
+            LinkResolver.playLinkPreview(raw, torrentsDisabled: disabled) { text in
+                magnetReads += 1
+                return text == magnet
+            }
+        }
+        check("blank input has no preview", preview(" \n ") == nil)
+        check("partial input does not invent a host", preview("partial") == nil)
+        check("a bare domain takes the HTTPS path", preview("media.invalid/movie.mp4") == "Direct link · HTTPS")
+        check("HTTP is distinct", preview("http://media.invalid/movie") == "Direct link · HTTP")
+        check("the query is not the file type", preview("https://media.invalid/\(secret)?file=movie.torrent") == "Direct link · HTTPS")
+        check("HLS without echoing the path", preview("media.invalid/\(secret).M3U8?token=x") == "Direct link · HLS")
+        check("a torrent URL is not a magnet", preview("https://media.invalid/file.TORRENT?token=x") ==
+              "Torrent file · Opens as a direct link · Cache unknown")
+        check("Twitch service", preview("twitch.tv/private_marker") == "Live channel · Twitch")
+        check("YouTube service", preview("youtu.be/AbCdEfGhI_1") == "Video · YouTube")
+        check("unsupported service links keep their refusal", preview("clips.twitch.tv/\(secret)") ==
+              "Twitch clips aren't supported yet, only live channels.")
+        for (host, service) in [("REAL-DEBRID.com", "Real-Debrid"), ("alldebrid.com", "AllDebrid"),
+                                ("cdn.premiumize.me", "Premiumize"), ("dl.torbox.app", "TorBox")] {
+            check("only a fixed service label is shown", preview("https://\(host)/\(secret)?ticket=\(secret)#\(secret)") ==
+                  "Direct link · \(service) · Cache unknown")
+        }
+        for host in ["eviltorbox.app", "torbox.app.example.org", "torbox.app@media.invalid"] {
+            check("misleading hosts are direct links", preview("https://\(host)/video") == "Direct link · HTTPS")
+        }
+        check("disabled transport wins before parsing", preview(magnet, disabled: true) == "Magnet link · Torrents are turned off" && magnetReads == 0)
+        check("magnet preview has no hash or name", preview(" \(magnet)\n") == "Magnet link · Torrent server · Cache unknown")
+        check("edits reclassify the same link", preview("magnet:?xt=no") == "Magnet link · Missing or invalid info hash" && magnetReads == 2)
+
+        for (path, parse) in [("app/SourcesTV/OpenLinkView.swift", "LinkOpener.parseMagnet"),
+                              ("app/SourcesiOS/iOSRootView.swift", "OpenLinkMagnet.parse")] {
+            let source = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            let form = source.components(separatedBy: "private var inputForm: some View {").last?
+                .components(separatedBy: "Button(working ? \"Working…\" : \"Play\") { play() }").first ?? ""
+            check("both forms preview the field using the live policy and their own parser",
+                  form.contains("LinkResolver.playLinkPreview(") && form.contains("input, torrentsDisabled: PlaybackSettings.torrentsDisabled") &&
+                  form.contains("validMagnet: { \(parse)($0) != nil }") && form.contains("Text(preview)"))
+            check("a preview does not submit, read the clipboard, or invoke a resolver",
+                  !["play()", "resolveTask", "Pasteboard", "warmUp(", "resolveTwitch(", "beginMagnet("].contains(where: { form.contains($0) }))
+            check("Play checks policy again and shares the direct URL rule",
+                  source.contains("guard !PlaybackSettings.torrentsDisabled else") &&
+                  source.contains("guard let url = LinkResolver.directURL(text)") && source.contains("switch LinkResolver.detect(text)"))
+        }
+    }
+}
+
 @main
 private enum VortXLinkAdmissionTests {
     @MainActor static func main() {
         runAdmission()
         runSheet()
+        runPlayLinkPreview()
         print("\n\(checks - failures)/\(checks) checks passed")
         if failures > 0 {
             print("FAILED: \(failures)")

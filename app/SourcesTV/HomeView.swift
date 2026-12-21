@@ -132,12 +132,12 @@ struct HomeView: View {
                 // detailsBottom = strip height + a breathing gap, so the synopsis can never
                 // run into the rail header regardless of tab-bar safe-area shifts.
                 BrowseHeroBackdrop(model: focusModel, detailsBottom: stripHeight + 50) {
-                    // #44: once focus SETTLES on a catalog item for ~3s, its muted FULL trailer fades in
+                    // #44: once focus SETTLES on a catalog item for ~3s, its trailer fades in
                     // over the still backdrop but UNDER the logo / meta / synopsis (and under the rails), so
                     // the hero details stay visible OVER the clip exactly as they read over the still art.
                     // (The clip used to be an `.overlay` here, which painted it above the details and blanked
                     // the hero of all its text while the clip played.) Gated on the same autoplay-trailers
-                    // setting + reduce-motion as the detail hero, and keyed on the resolved URL so a focus
+                    // setting + reduce-motion as the detail hero, and keyed on the settled title so a focus
                     // change (which clears it) tears the libmpv layer down. Non-focusable + no hit-testing
                     // inside the view, so the focus engine is untouched.
                     // Also gated by the RemoteConfig fleet kill-switch `features.trailers`: a remote
@@ -153,6 +153,7 @@ struct HomeView: View {
                                          enabled: isActive && homeContentVisible && scenePhase == .active
                                             && autoplayTrailers && !reduceMotion
                                             && RemoteConfig.snapshot.isFeatureOn("trailers", default: true))
+                        .trailerAutoplayCovered(interestsPresentation != nil)
                 }
                 // Leaves the hierarchy when a detail page is pushed over Home (or the tab is hidden).
                 .onAppear { homeContentVisible = true }
@@ -831,11 +832,11 @@ private struct TopShelfHandoff: ViewModifier {
     }
 }
 
-/// The HOME featured-hero trailer driver (#44): plays the focused catalog item's MUTED FULL trailer behind
+/// The HOME featured-hero trailer driver (#44): plays the focused catalog item's trailer behind
 /// the hero art, but only once focus has SETTLED on that item for ~3s. The 3s debounce is the whole point:
 /// scrolling catalog-to-catalog must never fire a ytdl request, so the timer is re-armed on every focus
 /// change and only the item the user actually lands on resolves a trailer. The trailer is torn down the
-/// instant focus moves (the URL clears, which unmounts `TVInHeroTrailerView`), so the embedded server is
+/// instant focus moves (the settled item clears), so the embedded server is
 /// hit at most once per settled item, never on every rotation.
 ///
 /// YouTube trailers resolve to the native `{serverBase}/yt/{id}` full-trailer resolver (the SAME path the
@@ -869,10 +870,12 @@ private struct HomeHeroTrailerLayer: View {
 
     var body: some View {
         ZStack {
-            if let presentation, let url = model.url(for: presentation) {
-                TVInHeroTrailerView(url: url)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
+            if let presentation, let hero = model.settledHero(for: presentation) {
+                TrailerAutoplayView(metaID: hero.id, type: hero.type, fetchDefault: {
+                    await model.fetchTrailer(for: hero, generation: presentation)
+                })
+                .id(presentation)
+                .ignoresSafeArea()
             }
         }
         .onChange(of: presentation, initial: true) { _, generation in
@@ -883,9 +886,8 @@ private struct HomeHeroTrailerLayer: View {
 }
 
 @MainActor final class HomeHeroTrailerModel: ObservableObject {
-    /// The settled item's resolved trailer URL, or nil while debouncing / when no trailer exists. Mounting
-    /// `TVInHeroTrailerView` on this means clearing it tears the libmpv layer down at once.
-    @Published private var url: URL?
+    /// The settled item owns the entire preview, including the metadata lookup.
+    @Published private var settled: FocusedHero?
 
     /// Seconds focus must rest on one item before its trailer loads, so flicking past catalogs never loads.
     private static let settleDelay: Duration = .seconds(3)
@@ -908,7 +910,7 @@ private struct HomeHeroTrailerLayer: View {
     /// settle timer; if focus moves again before it fires the timer is cancelled, so no request is made.
     /// `hero == nil` (focus left the rails) just tears down.
     func focusChanged(to hero: FocusedHero?) {
-        guard hero?.id != focusedHero?.id else { return }
+        guard hero?.id != focusedHero?.id || hero?.type != focusedHero?.type else { return }
         focusedHero = hero
         restartPreview()
     }
@@ -922,55 +924,33 @@ private struct HomeHeroTrailerLayer: View {
         restartPreview()
     }
 
-    func url(for generation: UUID) -> URL? {
-        presentationGeneration == generation ? url : nil
+    func settledHero(for generation: UUID) -> FocusedHero? {
+        presentationGeneration == generation ? settled : nil
     }
 
     private func restartPreview() {
         pending?.cancel()
         pending = nil
-        if url != nil { url = nil }
+        if settled != nil { settled = nil }
         guard let hero = focusedHero, let generation = presentationGeneration,
               mayResolve(hero, generation: generation) else { return }
         pending = Task { [weak self] in
             try? await Task.sleep(for: Self.settleDelay)
-            await self?.resolveTrailer(for: hero, generation: generation)
+            guard let self, self.mayResolve(hero, generation: generation) else { return }
+            self.settled = hero
         }
     }
 
     private func mayResolve(_ hero: FocusedHero, generation: UUID) -> Bool {
-        !Task.isCancelled && focusedHero?.id == hero.id && presentationGeneration == generation &&
+        !Task.isCancelled && focusedHero?.id == hero.id && focusedHero?.type == hero.type &&
+            presentationGeneration == generation &&
             presenter?.request == nil && presenter?.requestGeneration == generation
-    }
-
-    /// Settled for the full delay: resolve the focused item's trailer to a playable URL (preferring a direct
-    /// stream, else the embedded server's `/yt` redirect) and publish it. Only applies if focus is still on
-    /// this item, so a late network reply for a since-abandoned item never paints.
-    private func resolveTrailer(for hero: FocusedHero, generation: UUID) async {
-        guard mayResolve(hero, generation: generation),
-              let request = await fetchTrailer(for: hero, generation: generation),
-              mayResolve(hero, generation: generation), let playable = request.playableURL else { return }
-        // yt-direct: try the DEVICE-DIRECT stream first (resolved on the user's own IP). The hero clip is
-        // MUTED, so a video-only adaptive pick needs no audio sidecar; a miss keeps the /yt worker URL.
-        // A direct (non-YouTube) trailer stream already IS `playable`, so only YouTube ids resolve here.
-        var chosen = playable
-        if request.directURL == nil, let yt = request.youTubeID, !yt.isEmpty {
-            let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
-            guard mayResolve(hero, generation: generation) else { return }
-            if let resolved {
-                chosen = resolved.videoURL
-                NSLog("[yt-direct] tvOS home ambient: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-            } else {
-                NSLog("[yt-direct] tvOS home ambient: fallback-worker")
-            }
-        }
-        url = chosen
     }
 
     /// Walk Cinemeta (for tt ids) + every installed meta add-on for this item's meta, building a
     /// `TrailerRequest` from the first response that carries a trailer. Mirrors `FocusedItemModel`'s
     /// enrichment fetch (short timeout, cache-first), so it is cheap and never blocks.
-    private func fetchTrailer(for hero: FocusedHero, generation: UUID) async -> TrailerRequest? {
+    func fetchTrailer(for hero: FocusedHero, generation: UUID) async -> TrailerRequest? {
         var bases = metaSourceBases
         if hero.id.hasPrefix("tt") { bases.insert("https://v3-cinemeta.strem.io/", at: 0) }
         let candidates = bases.compactMap { URL(string: "\($0)meta/\(hero.type)/\(hero.id).json") }
@@ -1223,9 +1203,9 @@ struct CoreContinueWatchingRow: View {
         return {
             let profileID = profiles.activeID
             let remembered = LastStreamStore.entry(for: item.id, profileID: profileID)
-            let rememberedURL = remembered.flatMap { URL(string: $0.url) }
+            let rememberedURL = remembered.flatMap { $0.url.isEmpty ? nil : URL(string: $0.url) }
             if ConnectivityMonitor.shared.hasConfirmedOfflinePath,
-               remembered == nil || rememberedURL?.isFileURL == false {
+               rememberedURL?.isFileURL != true {
                 resumeOfflineDownload(item, target: target, profileID: profileID, remembered: remembered)
             } else if let resume = rememberedDirectResume(item) {
                 resume()
@@ -1287,10 +1267,8 @@ struct CoreContinueWatchingRow: View {
         guard let entry = LastStreamStore.entry(for: item.id, profileID: pid) else {
             LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
         }
-        guard let url = URL(string: entry.url) else {
-            LastStreamStore.logResume("badURL", libraryId: item.id, profileID: pid); return nil
-        }
-        if url.isFileURL {
+        guard !entry.url.isEmpty || entry.canRenew else { return nil }
+        if let url = URL(string: entry.url), url.isFileURL {
             return { resumeDownloaded(item, entry: entry, file: url, profileID: pid) }
         }
         if PlaybackSettings.torrentsDisabled && entry.torrent == true {
@@ -1393,6 +1371,10 @@ struct CoreContinueWatchingRow: View {
         )
         let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
         let startsUpNext = upNextLock != nil
+        // This action may have been captured while rendering a card long before the actual tap.
+        func ownsRememberedRequest() -> Bool {
+            startsUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry
+        }
         // The card's offset belongs to the finished episode; the next one starts at its own resume point.
         let startAt: Double? = startsUpNext ? nil : item.resumeSeconds
         guard isActive, detailTarget == nil, presenter.request == nil, upNextStartIsCurrent(upNextLock),
@@ -1442,14 +1424,23 @@ struct CoreContinueWatchingRow: View {
                   upNextStartIsCurrent(upNextLock),
                   intent?.isCurrent(core: core, profiles: profiles) != false,
                   traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
+            guard profiles.activeID == pid else { return }
+            guard ownsRememberedRequest() else {
+                openDetails(item)
+                return
+            }
             let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
             let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
             guard !Task.isCancelled, continueWatchingRequestID == requestID,
                   presenter.requestGeneration == presentation, presenter.request == nil,
-                  !resolvedURL.isFileURL, upNextStartIsCurrent(upNextLock),
+                  profiles.activeID == pid, upNextStartIsCurrent(upNextLock),
                   intent?.isCurrent(core: core, profiles: profiles) != false else { return }
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
+            guard ownsRememberedRequest(), !resolvedURL.isFileURL, resolvedURL.scheme != nil else {
+                openDetails(item)
+                return
+            }
             let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
             if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
                                                                isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
@@ -1480,6 +1471,7 @@ struct CoreContinueWatchingRow: View {
                       intent?.isCurrent(core: core, profiles: profiles) != false else { return }
                 guard traktSessionID == nil
                         || TraktAuth.storedSessionID == traktSessionID else { return }
+                guard profiles.activeID == pid, ownsRememberedRequest() else { return }
                 let groups = bridge.streamGroups(forStreamId: entry.videoId)
                 let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
                                           forceDirect: true)
@@ -1494,7 +1486,7 @@ struct CoreContinueWatchingRow: View {
                 presenter.request = PlaybackRequest(
                     url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
                     sourceHint: entry.qualityText, torrent: false,
-                    bingeGroup: entry.bingeGroup, headers: entry.headers,
+                    bingeGroup: entry.bingeGroup, headers: nil,
                     debridRef: ref, sourceStream: source,
                     enginePlayerVideoId: engineVideoID,
                     // A prepared Up next episode continues the binge's own choice; it is not a manual pick.
@@ -1526,6 +1518,7 @@ struct CoreContinueWatchingRow: View {
                   intent?.isCurrent(core: core, profiles: profiles) != false else { return }
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
+            guard profiles.activeID == pid, ownsRememberedRequest() else { return }
             var groups = bridge.streamGroups(forStreamId: entry.videoId)
             if startsUpNext {
                 guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }

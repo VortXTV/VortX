@@ -37,10 +37,83 @@ enum DownloadStorageAccountingTests {
             if !result { failures += 1 }
             print(result ? "PASS" : "FAIL", name)
         }
+        check(!DownloadLibraryAccess.permits(isKids: nil, needsPicker: false) &&
+              !DownloadLibraryAccess.permits(isKids: false, needsPicker: true) &&
+              !DownloadLibraryAccess.permits(isKids: true, needsPicker: false) &&
+              DownloadLibraryAccess.permits(isKids: false, needsPicker: false),
+              "only a selected adult can see the shared library")
+        var badgeRow = DownloadRecord(contentId: "series", videoId: "episode", type: "series",
+            name: "Fixture", poster: nil, season: 1, episode: 1, sourceName: nil, qualityText: "1080p",
+            isTorrent: false, headers: nil, remoteURL: "", localFilename: "copy.mkv", state: .completed)
+        var reads = 0
+        func badge(_ isKids: Bool?, picker: Bool = false, library: String = "series") -> DownloadLibraryAccess.Detail {
+            let permitted = DownloadLibraryAccess.permits(isKids: isKids, needsPicker: picker)
+            return DownloadLibraryAccess.detail(permitted: permitted, libraryID: library, videoID: "episode",
+                                                records: { reads += 1; return [badgeRow] })
+        }
+        check(badge(true) == .unavailable && badge(nil) == .unavailable &&
+              badge(false, picker: true) == .unavailable && reads == 0, "no index read or idle action without a viewer")
+        check(badge(false) == .done("1080p") && badge(true) == .unavailable && reads == 1,
+              "a Kids change immediately removes the downloaded quality")
+        check(badge(false, library: "other") == .none, "same episode identifier under a different title is unrelated")
+        badgeRow.state = .downloading
+        check(badge(false) == .inProgress && badge(true) == .unavailable, "progress is visible only to adults")
+        badgeRow.state = .failed
+        check(badge(false) == .none, "failed copies do not block a fresh choice")
+        badgeRow.state = .completed
+        badgeRow.remoteURL = "vortx-offline://server"
+        check(badge(false) == .none, "a detached server marker cannot publish a title badge")
+
+        var source = fixture("fixture.mkv")
+        source.remoteURL = "https://media.invalid/file.mkv?sample=private-request"
+        source.headers = ["Referer": "private-header"]
+        source.ownerAccountID = "fixture-owner"
+        source.macDownloadAttemptID = UUID()
+        source.macDownloadStagedFileID = 234
+        for state in [DownloadState.queued, .downloading, .paused, .failed] {
+            source.state = state
+            let wire = try JSONEncoder().encode(source.forLocalIndex)
+            let restored = try JSONDecoder().decode(DownloadRecord.self, from: wire)
+            check(restored == source, "unfinished requests remain resumable")
+        }
+        source.state = .completed
+        let oldIndex = try JSONEncoder().encode(source)
+        let migrated = try JSONDecoder().decode(DownloadRecord.self, from: oldIndex).forLocalIndex
+        let cleanIndex = try JSONEncoder().encode(migrated)
+        let restored = try JSONDecoder().decode(DownloadRecord.self, from: cleanIndex)
+        source.remoteURL = ""
+        source.headers = nil
+        check(!String(decoding: cleanIndex, as: UTF8.self).contains("private-") &&
+              restored == source && restored.forLocalIndex == restored,
+              "completed old and new downloads retain local identity without requests")
+        var package = fixture()
+        package.state = .completed
+        package.hlsRelativePath = "Library/fixture.movpkg"
+        package.remoteURL = "https://media.invalid/stream.m3u8"
+        check(package.forLocalIndex.isHLSOffline && package.forLocalIndex.remoteURL.isEmpty &&
+              package.forLocalIndex.hlsRelativePath == package.hlsRelativePath, "HLS packages keep their local route")
+        for marker in ["vortx-offline://server", "vortx-native-peer:reselect-required", "vortx-native-usenet:reselect-required"] {
+            source.remoteURL = marker
+            source.headers = ["Referer": "private-header"]
+            check(source.forLocalIndex.remoteURL == marker && source.forLocalIndex.headers == nil,
+                  "protected source markers survive without any headers")
+        }
+
         let manager = try String(contentsOfFile: "app/SourcesShared/DownloadManager.swift", encoding: .utf8)
         let store = try String(contentsOfFile: "app/SourcesShared/DownloadStore.swift", encoding: .utf8)
         let ios = try String(contentsOfFile: "app/SourcesiOS/iOSRootView.swift", encoding: .utf8)
         let tv = try String(contentsOfFile: "app/SourcesTV/TVDownloadsView.swift", encoding: .utf8)
+        let phoneDetail = try String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
+        let tvDetail = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
+        check(store.contains("DownloadLibraryAccess.detail(permitted: permitsLibrary") &&
+              [phoneDetail, tvDetail].allSatisfy { $0.contains("downloads.detailStatus(") &&
+                  !$0.contains("downloads.records.first(") }, "both detail screens use the guarded metadata lookup")
+        check(phoneDetail.contains("@EnvironmentObject private var profiles: ProfileStore") &&
+              tvDetail.contains("@ObservedObject var profiles: ProfileStore"),
+              "profile updates invalidate both detail screens")
+        check(phoneDetail.contains("case .unavailable: return nil") &&
+              phoneDetail.contains("if downloads.permitsLibrary {\n                    batchStatusLine"),
+              "a denied detail hides batch status and never falls through to a quality label")
         check(!manager.contains("hlsProgressScale") && manager.contains("setHLSProgress(fraction)"),
               "asset time never fills byte counters")
         check(store.contains("measureInstalledPackage(") && manager.contains("measureInstalledPackage("),
@@ -84,6 +157,31 @@ enum DownloadStorageAccountingTests {
         let library = home.appendingPathComponent("Library", isDirectory: true)
         try fm.createDirectory(at: library, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: home) }
+        var movie = fixture("ordinary.mkv")
+        movie.state = .completed
+        movie.bytesTotal = 4096
+        movie.bytesDone = 4096
+        let file = library.appendingPathComponent(movie.localFilename)
+        func canPlay(_ row: DownloadRecord) -> Bool {
+            DownloadRecord.playableCopy(of: row.playbackMeta, in: [row]) { copy in
+                guard let size = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.fileSizeKey]).fileSize
+                else { return false }
+                return copy.acceptsProgressivePlaybackSize(size)
+            } != nil
+        }
+        try Data(repeating: 7, count: 4096).write(to: file)
+        check(canPlay(movie), "play the complete progressive copy")
+        try Data(repeating: 7, count: 128).write(to: file)
+        check(!canPlay(movie), "a truncated completed movie cannot be played from Downloads")
+        try Data(repeating: 7, count: 4097).write(to: file)
+        check(!canPlay(movie), "a larger replacement cannot inherit completion")
+        movie.bytesTotal = 0
+        check(canPlay(movie), "legacy progress alone is not evidence of final length")
+        try Data().write(to: file)
+        check(!canPlay(movie), "even a legacy copy needs a nonempty file")
+        try fm.removeItem(at: file)
+        check(!canPlay(movie), "a purged copy cannot be offered")
+
         for i in 0..<10 {
             let dir = library.appendingPathComponent("\(i).movpkg", isDirectory: true)
             try fm.createDirectory(at: dir.appendingPathComponent("media/parts"), withIntermediateDirectories: true)
@@ -103,8 +201,8 @@ enum DownloadStorageAccountingTests {
         }
         var legacy = fixture("legacy.download")
         legacy.remoteURL = "https://media.invalid/file.m3u8?format=hls"
-        let migrated = legacy.fractionComplete
-        legacy.setHLSProgress(migrated)
+        let migratedProgress = legacy.fractionComplete
+        legacy.setHLSProgress(migratedProgress)
         check(legacy.fractionComplete == 0.25 && legacy.bytesTotal == 0 && legacy.bytesDone == 0,
               "a recovered HLS task retains coverage without a package filename")
         check(DownloadRetryAction.forTransfer(state: .paused, bytesDone: legacy.bytesDone, canResume: false,

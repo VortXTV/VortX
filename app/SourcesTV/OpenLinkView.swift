@@ -41,6 +41,13 @@ struct OpenLinkView: View {
             TextField(directLinksOnly ? "https://..." : "https://...  or  magnet:?xt=...", text: $input)
                 .font(Theme.Typography.body)
                 .disableAutocorrection(true)
+            if !working, let preview = LinkResolver.playLinkPreview(
+                input, torrentsDisabled: PlaybackSettings.torrentsDisabled, validMagnet: { LinkOpener.parseMagnet($0) != nil }
+            ) {
+                Text(preview)
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
             HStack(spacing: Theme.Space.md) {
                 Button(working ? "Working…" : "Play") { play() }
                     .buttonStyle(PrimaryActionStyle())
@@ -92,7 +99,7 @@ struct OpenLinkView: View {
     }
 
     private func play() {
-        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.lowercased().hasPrefix("magnet:") {
             guard !PlaybackSettings.torrentsDisabled else {
                 status = "Torrenting is disabled. Use a direct or debrid http(s) link."
@@ -121,10 +128,7 @@ struct OpenLinkView: View {
         case .direct:
             break
         }
-        // A bare host or path with no scheme is almost always meant as https.
-        if !text.contains("://"), text.contains(".") { text = "https://" + text }
-        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let url = LinkResolver.directURL(text) else {
             status = directLinksOnly
                 ? "Not a playable link. Paste a direct http(s) stream link (debrid and usenet links count)."
                 : "Not a playable link. Paste a direct http(s) stream link (debrid and usenet links count) or a magnet."

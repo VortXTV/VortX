@@ -188,6 +188,7 @@ enum SettingsBackup {
     static func reloadLiveStores() { fatalError("legacy stores were entered") }
 }
 enum AddonTombstones {
+    static func defersImport(includeAmbiguous: Bool = true) -> (String) -> Bool { { _ in false } }
     static func preservingLocalSyncStamps<T>(_ body: () throws -> T) rethrows -> T { try body() }
     static func all() -> Set<String> { [] } // Legacy carrier is absent; native removal clocks are tested.
     static func normalize(_ value: String) -> String { value }

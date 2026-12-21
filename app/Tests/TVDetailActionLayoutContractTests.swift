@@ -73,6 +73,11 @@ for (name, download) in [
     expect(rows.showsDownload, "\(name): an eligible VOD download remains visible")
 }
 
+let restricted = state(best: .ready, download: .unavailable)
+expectStableSecondary(restricted, "restricted viewer")
+expect(!TVDetailActionFocusPolicy.rows(for: restricted).showsDownload,
+       "restricted viewer sees neither download status nor an idle download button")
+
 let live = state(isLive: true, hasTrailer: false, best: .ready, download: .unavailable)
 expectStableSecondary(live, "live source ready")
 expect(!TVDetailActionFocusPolicy.rows(for: live).showsDownload,

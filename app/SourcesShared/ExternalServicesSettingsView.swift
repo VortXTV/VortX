@@ -15,25 +15,20 @@ private extension Binding where Value == Bool {
 /// (iPhone / iPad / Mac / Apple TV) because it is mounted inside `SyncSettingsView`, which both the iOS
 /// and tvOS settings screens host, so both surfaces get the feature by construction (settings parity).
 ///
-/// DORMANCY: each provider block renders ONLY when that provider's build credentials are present
-/// (`TraktAuth.isConfigured` / `SIMKLAuth.isConfigured`). With empty creds the whole section is invisible
-/// and nothing here ever hits the network, so the shipped beta shows no trace of the feature.
+/// Keep setup failures visible. A build without Trakt credentials cannot start a connection.
 struct ExternalServicesSettingsView: View {
     var body: some View {
-        // The entire section is hidden until at least one provider is configured.
-        if TraktAuth.isConfigured || SIMKLAuth.isConfigured {
-            VStack(alignment: .leading, spacing: Theme.Space.md) {
-                Text("External services")
-                    .font(Theme.Typography.cardTitle)
-                    .foregroundStyle(Theme.Palette.textPrimary)
-                Text("Sync what you watch and want to watch to your other accounts. This is separate from your VortX account and uses each service's own connection.")
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Palette.textSecondary)
-                if TraktAuth.isConfigured { TraktConnectCard() }
-                if SIMKLAuth.isConfigured { SIMKLConnectCard() }
-            }
-            .padding(.top, Theme.Space.lg)
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            Text("External services")
+                .font(Theme.Typography.cardTitle)
+                .foregroundStyle(Theme.Palette.textPrimary)
+            Text("Sync what you watch and want to watch to your other accounts. This is separate from your VortX account and uses each service's own connection.")
+                .font(Theme.Typography.body)
+                .foregroundStyle(Theme.Palette.textSecondary)
+            TraktConnectCard()
+            if SIMKLAuth.isConfigured { SIMKLConnectCard() }
         }
+        .padding(.top, Theme.Space.lg)
     }
 }
 
@@ -108,6 +103,10 @@ private struct TraktConnectCard: View {
     var body: some View {
         ProviderCard {
             Text("Trakt").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+            if let setup = TraktAuth.connectionSetupError {
+                Text(setup.localizedDescription)
+                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+            }
             if connected {
                 Text("Connected").font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 if let errorMessage {
@@ -163,7 +162,7 @@ private struct TraktConnectCard: View {
                     Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
                 }
                 Button("Cancel") { cancel() }.buttonStyle(ChipButtonStyle(selected: false))
-            } else {
+            } else if TraktAuth.connectionSetupError == nil {
                 Text("Connect Trakt to scrobble your progress and sync your watchlist.")
                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                 if let errorMessage {
@@ -174,11 +173,21 @@ private struct TraktConnectCard: View {
                     .disabled(working)
             }
         }
-        .task { connected = await TraktAuth.shared.isSignedIn }
+        .onAppear { reconcileConnection() }
+        .onReceive(NotificationCenter.default.publisher(for: TraktAuth.sessionDidSettle)) { _ in
+            reconcileConnection()
+        }
         .onDisappear {
             pollTask?.cancel()
             Task { await TraktAuth.shared.cancelLoginAttempt() }
         }
+    }
+
+    private func reconcileConnection() {
+        let signedIn = TraktAuth.isConfigured && TraktAuth.storedSessionID != nil
+        guard connected != signedIn else { return }
+        connected = signedIn
+        code = nil; qr = nil; status = ""; working = false; errorMessage = nil
     }
 
     private func connect() {
@@ -195,7 +204,9 @@ private struct TraktConnectCard: View {
                 await MainActor.run {
                     // This successful credential event is a NEW explicit owner entry, not an old
                     // provider completion trying to revive its retired read capability.
+                    guard !Task.isCancelled, TraktAuth.storedSessionID != nil else { return }
                     TraktPlaybackShadow.shared.refreshNow()
+                    TraktSyncEngine.shared.refreshIfStale()
                     connected = true; code = nil; qr = nil; status = ""
                 }
             } catch is CancellationError {

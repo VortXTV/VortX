@@ -366,7 +366,7 @@ actor TraktService {
         try Task.checkCancellation()
         guard await auth.sessionID == expectedSession else { throw TraktAuthError.sessionChanged }
         if result.1 == 401 {
-            await auth.signOut(ifCurrent: expectedSession)
+            await auth.signOut(ifCurrent: expectedSession, rejectedToken: token)
         }
         return result
     }
@@ -408,7 +408,7 @@ actor TraktService {
     ) async throws -> (Data, Int) {
         let transport = transport
         let viewer = try await TrackerViewer.traktWrite(path: path, method: method)
-        let result: (Data, Int) = try await auth.performSessionBoundWrite(
+        let result: (Data, Int, String?) = try await auth.performSessionBoundWrite(
             expectedSession: expectedSession
         ) { token in
             guard let url = URL(string: TraktAuth.apiBase + path) else {
@@ -432,15 +432,16 @@ actor TraktService {
                     allowedHosts: ["api.trakt.tv"],
                     maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit
                 )
-                return (response.data, response.statusCode)
+                return (response.data, response.statusCode, response.statusCode == 401 ? token : nil)
             } catch {
                 throw TraktServiceError.transport("Trakt request failed.")
             }
         }
-        if result.1 == 401 {
-            await auth.signOut(ifCurrent: expectedSession)
+        // Release the write lease before entering the credential boundary.
+        if let rejectedToken = result.2 {
+            await auth.signOut(ifCurrent: expectedSession, rejectedToken: rejectedToken)
         }
-        return result
+        return (result.0, result.1)
     }
 
     private func perform(
@@ -551,7 +552,7 @@ enum TraktServiceError: LocalizedError, Sendable, Equatable {
     var errorDescription: String? {
         switch self {
         case .badURL: return "The Trakt service URL is invalid."
-        case .unauthorized: return "Your Trakt session has expired. Please reconnect."
+        case .unauthorized: return "Trakt could not authorize this request. Try again, or reconnect if you're signed out."
         case .rateLimited: return "Trakt is rate limiting requests. Please try again shortly."
         case .ignored: return "Too little was watched to record on Trakt."
         // Deliberately time-less: the expiry reads as a wall-clock time only after formatting in the

@@ -1,31 +1,17 @@
 // Standalone executable for the decode-failure quarantine shared by the three profile-scoped source stores.
 // VortX has no Xcode test bundle, so compile the REAL production store files with minimal dependency stubs:
 //
-//   xcrun swiftc -o /tmp/store-decode-quarantine-test \
+//   xcrun swiftc -parse-as-library -o "$OUT/last-stream-tests" \
+//     app/SourcesShared/ReceiverURLPolicy.swift \
 //     app/SourcesShared/LastStreamStore.swift \
 //     app/SourcesShared/SourcePin.swift \
 //     app/SourcesShared/SavedLinksStore.swift \
 //     app/Tests/StoreDecodeQuarantineContractTests.swift && \
-//     /tmp/store-decode-quarantine-test
+//     "$OUT/last-stream-tests"
 //
-// WHAT IS AT STAKE. All three stores decode their persisted blob with `try?` and, on a decode FAILURE, used
-// to fall straight to an empty in-memory view. The very next write (`LastStreamStore.record`, any
-// `SourcePinStore` pin/unpin/clearAll -> persist, or any `SavedLinksStore` save/remove -> persist) then
-// ENCODED that empty view back over the primary key: one unreadable byte silently discarded every remembered
-// resume stream / every pinned source / every saved magnet, with nothing left to recover from. The persisted
-// shape differs per store - a `[String: Entry]` dict (LastStream), a `Blob` struct (SourcePin), and a bare
-// `[Entry]` array (SavedLinks) - but the quarantine wraps the outermost decode identically in all three. The
-// fix, ported from SeriesSourceSticky, distinguishes "empty store" from "did not decode": on a decode failure
-// it copies the raw bytes to a `<key>.undecodable` sidecar ONCE, before any write can land, emits one
-// identifier-free line, and runs the session on the empty view (fail-open).
-//
-// The contract proven here, against the real production code:
-//   1. a corrupt blob does NOT wipe: the sidecar is written and the ORIGINAL bytes are still present until a
-//      genuine record/pin write happens;
-//   2. that genuine write may overwrite the primary key, but the sidecar copy survives it (recoverable);
-//   3. the sidecar is written ONCE - a second decode failure does not overwrite the first, still-original
-//      copy with post-wipe bytes;
-//   4. a genuinely EMPTY store reads empty WITHOUT quarantining and without emitting a line.
+// Source pins and saved links preserve a one-time quarantine copy. Last-stream records may
+// contain obsolete authenticated playback requests, so they preserve only a diagnostic marker.
+// Empty stores do not quarantine. A later genuine write must still survive a restart.
 
 import Foundation
 import Combine
@@ -60,6 +46,8 @@ enum StreamRanking {
 /// `SourcePinStore.makePin` reads `stream.behaviorHints?.bingeGroup`; the quarantine test never builds one.
 struct CoreStream {
     struct BehaviorHints { var bingeGroup: String? }
+    struct Archive {}
+    var archive: Archive? = nil
     var behaviorHints: BehaviorHints?
 }
 
@@ -89,6 +77,140 @@ let corruptB = Data("a different unreadable blob ]]]".utf8)
 
 func defaults() -> UserDefaults { UserDefaults.standard }
 
+@MainActor
+func lastStreamPrivacy() {
+    let profile = UUID()
+    let key = LastStreamStore.keyPrefix + profile.uuidString
+    let sidecar = key + ".undecodable"
+    defer {
+        for name in [key, sidecar] { defaults().removeObject(forKey: name) }
+        LastStreamStore.invalidateCache()
+    }
+    let signed = "https://cdn.example.invalid/title.mp4?token=fixture-secret"
+    let hash = String(repeating: "a", count: 40)
+    let live = LastStreamStore.Entry(
+        videoId: "tt0001:2:3", url: signed, title: "S02E03", season: 2, episode: 3,
+        name: "Series", poster: signed, type: "series", qualityText: "English 1080p",
+        bingeGroup: "release-a", savedAt: Date(), headers: ["Authorization": "Bearer fixture-key"],
+        debridService: "torbox", infoHash: hash, debridFileId: 17, debridTorrentId: 8,
+        fileIdx: 3, linkSavedAt: Date()
+    )
+    func bytes(_ name: String) -> String {
+        String(decoding: defaults().data(forKey: name) ?? Data(), as: UTF8.self)
+    }
+    func coldRead() -> LastStreamStore.Entry? {
+        LastStreamStore.invalidateCache()
+        return LastStreamStore.entry(for: "tt0001", profileID: profile)
+    }
+    DiagnosticsLog.reset()
+    LastStreamStore.record(libraryId: "tt0001", entry: live, profileID: profile)
+    expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == live,
+           "A short pause can resume the same active release without another provider request")
+    expect(!bytes(key).contains("fixture-") && !bytes(key).contains("Authorization"),
+           "A live request and its artwork credentials stay out of defaults")
+    let cold = coldRead()
+    expect(cold?.url == "" && cold?.headers == nil && cold?.linkSavedAt == nil,
+           "A relaunch cannot replay a private request")
+    expect(cold?.videoId == live.videoId && cold?.season == 2 && cold?.episode == 3 &&
+           cold?.bingeGroup == "release-a" && cold?.qualityText == "English 1080p" &&
+           cold?.infoHash == hash && cold?.fileIdx == 3 && cold?.debridFileId == 17 &&
+           cold?.debridTorrentId == 8, "Relaunch retains episode, language and same-file renewal identity")
+
+    final class Provider {
+        var current = true
+    }
+    let provider = Provider()
+    LastStreamStore.record(libraryId: "tt0001", entry: live, profileID: profile) { provider.current }
+    expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == live,
+           "The verified installation can resume a recent private request in memory")
+    provider.current = false
+    expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == cold,
+           "Relinking retires hot request authority while preserving the same file reference")
+    provider.current = true
+    expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == cold,
+           "A later relink cannot revive a discarded request")
+
+    var direct = LastStreamStore.Entry(videoId: "tt0002", url: "https://cdn.example.com/movie.mp4",
+        title: "Movie", season: nil, episode: nil, name: "Movie", poster: nil, type: "movie",
+        qualityText: "720p", savedAt: Date())
+    direct.approvedPublicFile = true
+    LastStreamStore.record(libraryId: "tt0002", entry: direct, profileID: profile)
+    _ = coldRead()
+    expect(LastStreamStore.entry(for: "tt0002", profileID: profile)?.url == direct.url,
+           "A plain public media link still resumes after relaunch")
+    // A resumed movie can present its first frame before any background source rows arrive.
+    // Its new playback record has no row to vouch for the URL a second time.
+    func coldMovie(_ id: String = "tt0002", _ owner: UUID? = nil) -> LastStreamStore.Entry? {
+        LastStreamStore.invalidateCache()
+        return LastStreamStore.entry(for: id, profileID: owner ?? profile)
+    }
+    var resumed = direct
+    resumed.approvedPublicFile = nil
+    resumed.savedAt = direct.savedAt.addingTimeInterval(10)
+    resumed.torrent = false
+    resumed.qualityText = "English 720p"
+    LastStreamStore.record(libraryId: "tt0002", entry: resumed, profileID: profile)
+    let again = coldMovie()
+    expect(again?.approvedPublicFile == true && again?.url == direct.url && again?.qualityText == resumed.qualityText,
+           "A second cold movie launch keeps the exact approved file after a source-less first frame")
+    let other = UUID()
+    defer { defaults().removeObject(forKey: LastStreamStore.keyPrefix + other.uuidString) }
+    LastStreamStore.record(libraryId: "tt0002", entry: resumed, profileID: other)
+    LastStreamStore.record(libraryId: "tt0003", entry: resumed, profileID: profile)
+    expect(coldMovie("tt0002", other)?.url.isEmpty == true && coldMovie("tt0003")?.url.isEmpty == true,
+           "A different profile or library title cannot inherit another movie's approval")
+    func reject(_ reason: String, _ change: (inout LastStreamStore.Entry) -> Void) {
+        LastStreamStore.record(libraryId: "tt0002", entry: direct, profileID: profile)
+        _ = coldMovie()
+        var changed = resumed
+        change(&changed)
+        LastStreamStore.record(libraryId: "tt0002", entry: changed, profileID: profile)
+        let saved = coldMovie()
+        expect(saved?.url.isEmpty == true && saved?.approvedPublicFile != true, reason)
+    }
+    reject("A different public URL requires its own source proof") { $0.url = "https://cdn.example.com/other.mp4" }
+    reject("A changed video never inherits approval") { $0.videoId = "tt0003" }
+    reject("A changed episode never inherits approval") { $0.episode = 1 }
+    reject("A stale presentation cannot inherit a newer approval") { $0.savedAt = direct.savedAt.addingTimeInterval(-1) }
+    reject("An unapproved source row overrides an earlier approval") { $0.approvedPublicFile = false }
+    reject("New headers cancel prior approval") { $0.headers = ["Cookie": "fixture-key"] }
+    reject("A torrent selector cannot reuse approval") { $0.fileIdx = 3 }
+    reject("A new debrid selector cannot reuse approval") { $0.debridFileId = 2 }
+    reject("A freshly minted provider link cannot reuse approval") { $0.linkSavedAt = Date() }
+    LastStreamStore.record(libraryId: "tt0002", entry: resumed, profileID: profile)
+    expect(coldMovie()?.url.isEmpty == true, "A later identical URL cannot restore a superseded approval")
+
+    for address in [signed, "https://user:fixture-key@example.invalid/video.mp4",
+                    "http://127.0.0.1/fixture-key.mp4", "https://media.local/fixture-key.mp4",
+                    "https://cdn.example.invalid/token/fixture-key/video.mp4",
+                    "https://cdn.example.com/movie.mp4#fixture-key", "vortx-server://media/fixture-key"] {
+        direct.approvedPublicFile = true
+        direct.url = address
+        direct.savedAt = Date(timeIntervalSinceNow: -3600)
+        LastStreamStore.record(libraryId: "tt0001", entry: direct, profileID: profile)
+        expect(LastStreamStore.entry(for: "tt0001", profileID: profile)?.url.isEmpty == true,
+               "An expired private address cannot be revived from the warm cache")
+        expect(coldRead()?.url.isEmpty == true && !bytes(key).contains("fixture-"),
+               "A protected or private address is never a durable replay handle")
+    }
+
+    // Simulate a legacy record independently of the new persistence format.
+    let legacy: [String: Any] = [
+        "tt0001": ["videoId": "tt0001:2:3", "url": signed, "headers": ["Cookie": "fixture-key"],
+                   "title": "S02E03", "season": 2, "episode": 3, "name": "Series", "type": "series",
+                   "qualityText": "French 720p", "bingeGroup": "release-b", "savedAt": 1234],
+        "unreadable": ["url": signed]
+    ]
+    defaults().set(try! JSONSerialization.data(withJSONObject: legacy), forKey: key)
+    defaults().set(Data(signed.utf8), forKey: sidecar)
+    let migrated = coldRead()
+    expect(migrated?.url.isEmpty == true && migrated?.episode == 3 && migrated?.qualityText == "French 720p" &&
+           migrated?.bingeGroup == "release-b", "Migration salvages valid entries beside a malformed record")
+    expect(!bytes(key).contains("fixture-") && !bytes(sidecar).contains("fixture-") &&
+           !DiagnosticsLog.lines.joined().contains("fixture-"), "Migration scrubs the original and legacy quarantine")
+    expect(coldRead() == migrated, "Migration is stable across another restart")
+}
+
 // MARK: - LastStreamStore contract
 
 @MainActor
@@ -97,7 +219,7 @@ func lastStreamContract() {
     let primaryKey = "stremiox.lastStream.\(profileID.uuidString)"
     let sidecarKey = primaryKey + ".undecodable"
 
-    // (1) A corrupt blob must NOT be wiped by the mere act of reading it.
+    // Playback blobs may contain credentials. Only a failure marker can safely survive.
     defaults().set(corruptA, forKey: primaryKey)
     defaults().removeObject(forKey: sidecarKey)
     LastStreamStore.invalidateCache()
@@ -105,18 +227,19 @@ func lastStreamContract() {
 
     let read = LastStreamStore.entry(for: "any-library-id", profileID: profileID)
     expect(read == nil, "LSS-1a: a corrupt store reads as empty for the session (no crash, no entry)")
-    expect(defaults().data(forKey: sidecarKey) == corruptA,
-           "LSS-1b: the raw undecodable bytes are copied to the sidecar")
-    expect(defaults().data(forKey: primaryKey) == corruptA,
-           "LSS-1c: the ORIGINAL bytes are still at the primary key - a read never overwrote them")
+    let marker = defaults().data(forKey: sidecarKey)
+    expect(marker != nil && marker != corruptA,
+           "LSS-1b: the store marks the failure without copying unknown request material")
+    expect(defaults().data(forKey: primaryKey) != corruptA,
+           "LSS-1c: an undecodable request cannot survive a relaunch")
     expect(DiagnosticsLog.lines.count == 1, "LSS-1d: exactly one diagnostic line is emitted")
     let line = DiagnosticsLog.lines.first ?? ""
-    expect(line.contains("did not decode") && line.contains("raw bytes kept aside"),
-           "LSS-1e: the line says the store did not decode and bytes were kept aside")
+    expect(line.contains("did not decode") && !line.contains("valid store blob"),
+           "LSS-1e: the diagnostic reports the failure without the request")
     expect(!line.contains(profileID.uuidString),
            "LSS-1f: the line carries no profile id (identifier-free)")
 
-    // (2) A genuine record write may overwrite the primary key, but the sidecar copy survives.
+    // (2) A new recording still works after migration.
     let entry = LastStreamStore.Entry(videoId: "v", url: "u", title: "t", season: nil, episode: nil,
                                       name: "n", poster: nil, type: "movie", qualityText: nil, savedAt: Date())
     LastStreamStore.record(libraryId: "x", entry: entry, profileID: profileID)
@@ -124,16 +247,16 @@ func lastStreamContract() {
     let reDecoded = afterWrite.flatMap { try? JSONDecoder().decode([String: LastStreamStore.Entry].self, from: $0) }
     expect(reDecoded?["x"] != nil, "LSS-2a: a genuine record write persists a valid, decodable store")
     expect(afterWrite != corruptA, "LSS-2b: the corrupt bytes are gone from the primary key after a real write")
-    expect(defaults().data(forKey: sidecarKey) == corruptA,
-           "LSS-2c: the sidecar STILL holds the original bytes - the wipe left a recoverable copy")
+    expect(defaults().data(forKey: sidecarKey) == marker,
+           "LSS-2c: the diagnostic marker survives the next write")
 
-    // (3) One-time: a second decode failure must not overwrite the still-original sidecar copy.
+    // (3) Subsequent failures never replace the marker with raw bytes.
     defaults().set(corruptB, forKey: primaryKey)
     LastStreamStore.invalidateCache()
     DiagnosticsLog.reset()
     _ = LastStreamStore.entry(for: "any", profileID: profileID)
-    expect(defaults().data(forKey: sidecarKey) == corruptA,
-           "LSS-3a: the sidecar is one-time - the second failure did NOT overwrite the first copy")
+    expect(defaults().data(forKey: sidecarKey) == marker,
+           "LSS-3a: a second decode failure retains the same marker")
     expect(DiagnosticsLog.lines.isEmpty, "LSS-3b: the one-time guard also suppresses a duplicate line")
 
     // (4) A genuinely empty store reads empty WITHOUT quarantining.
@@ -299,6 +422,7 @@ struct StoreDecodeQuarantineContract {
     @MainActor
     static func main() {
         lastStreamContract()
+        lastStreamPrivacy()
         sourcePinContract()
         savedLinksContract()
         print("")

@@ -637,6 +637,24 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return values["native_playback"]
         }
     }
+    /// Keep the visible progress, per-episode clocks and local artwork at one revision.
+    /// Never give the file worker libraries belonging to other profiles.
+    struct HistoryFileSnapshot: Sendable, Equatable {
+        let playback: VortxJSON
+        let library: VortxJSON
+        let usesRetainedAccount: Bool
+    }
+    func historyFileSnapshot(expected: WatchlistBinding) -> HistoryFileSnapshot? {
+        lock.withLock {
+            guard !closed, !checkpointReopenRequired, pendingProfileTransitions == 0, expected.scope == session.scope,
+                  expected.accountGeneration == accountEpoch,
+                  expected.profileGeneration == watchlistProfileGeneration,
+                  let state = values["native_state"], state["activeProfileId"] == .string(expected.profileID),
+                  let playback = values["native_playback"], case .object(let libraries) = state["libraries"] else { return nil }
+            return HistoryFileSnapshot(playback: playback, library: libraries[expected.profileID] ?? .object([:]),
+                                       usesRetainedAccount: ownerHistoryActive)
+        }
+    }
     func profileSnapshot() -> (state: VortxJSON, host: VortxJSON, pending: VortxJSON, generation: UUID)? {
         lock.withLock {
             guard !closed, let state = values["native_state"], let host = values["native_host_preferences"] else { return nil }
@@ -1430,12 +1448,40 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     func applyServerWatch(_ action: VortxJSON, expected: WatchlistBinding,
                           source: any VortxMutationAuthority,
                           matches: @escaping @Sendable (VortxJSON) -> Bool) async -> Bool {
-        guard case .string(let type) = action["type"], type == "mark_watched" || type == "reset_watched",
-              let bytes = try? JSONEncoder().encode(action), !Task.isCancelled else { return false }
+        guard case .string(let type) = action["type"], type == "mark_watched" || type == "reset_watched" else { return false }
+        return await applyWatchImport(action, type: type, expected: expected, source: source, matches: matches)
+    }
+
+    /// Only the two projections built from validated entries may cross this boundary.
+    /// Supply the profile from the initiating view's binding even when the file came from another device.
+    func applyHistoryFile(_ document: VortxJSON, expected: WatchlistBinding,
+                          source: any VortxMutationAuthority,
+                          checkpointValidator: (any VortxProspectiveCheckpointValidator)?,
+                          matches: @escaping @Sendable (VortxJSON) -> Bool) async -> Bool {
+        guard case .object(let log) = document["log"], !log.isEmpty, log.count <= 50_000,
+              case .object(let contexts) = document["contexts"], contexts.keys == log.keys,
+              log.values.allSatisfy({ row in
+                  guard case .object(let fields) = row else { return false }
+                  return fields.count == 4 && fields["resume_ms"] != nil && fields["resume_at"] != nil
+                      && fields["watched_at"] != nil && fields["times_watched"] != nil
+              }) else { return false }
+        let type = "merge_watch_document"
+        let action: VortxJSON = .object(["type": .string(type), "profileId": .string(expected.profileID),
+                                         "log": .object(log), "contexts": .object(contexts)])
+        return await applyWatchImport(action, type: type, expected: expected, source: source,
+                                      checkpointValidator: checkpointValidator, matches: matches)
+    }
+
+    private func applyWatchImport(_ action: VortxJSON, type: String, expected: WatchlistBinding,
+                                  source: any VortxMutationAuthority,
+                                  checkpointValidator: (any VortxProspectiveCheckpointValidator)? = nil,
+                                  matches: @escaping @Sendable (VortxJSON) -> Bool) async -> Bool {
+        guard !Task.isCancelled, let bytes = try? JSONEncoder().encode(action) else { return false }
         let authority = ImportCommitAuthority(source: source)
         return await withTaskCancellationHandler(operation: {
             await withCheckedContinuation { continuation in
-                let accepted = enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self), admission: { [weak self] in
+                let accepted = enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self),
+                                                checkpointValidator: checkpointValidator, admission: { [weak self] in
                     guard let self, self.watchlistBinding == expected,
                           let state = self.playbackSnapshot(expected: expected) else { return false }
                     try authority.withActive {}
@@ -1596,6 +1642,26 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             guard !checkpointReopenRequired, resourceRegistryValid, registryBinding == expected,
                   let state = values["native_state"], let owner = addonOwner(for: state) else { return false }
             return installedAddonURLs(state: state, owner: owner) == urls
+        }
+    }
+
+    /// Inspect every live profile's unfiltered membership under one admitted generation.
+    /// The caller gets a verdict, never another profile's descriptors or account details.
+    func playlistInventoriesMatch(generation: UUID, _ accepts: (String) -> Bool) -> Bool {
+        lock.withLock {
+            guard !checkpointReopenRequired, resourceRegistryValid,
+                  let registry = registryBinding, registry.generation == generation,
+                  registry.profileID == registry.scope.ownerProfileID,
+                  let state = values["native_state"], case .object(let roster) = state["roster"]?["profiles"],
+                  addonOwner(for: state) == registry.profileID else { return false }
+            let active = roster.filter { $0.value["deleted"] != .bool(true) }
+            guard active[registry.profileID] != nil, Set(active.keys) == Set(addonInventories.keys) else { return false }
+            for (id, profile) in active {
+                guard profile["addons"] == .string("own") || profile["addons"] == .string("share_primary"),
+                      let urls = installedAddonURLs(state: state, owner: id),
+                      urls.allSatisfy(accepts) else { return false }
+            }
+            return true
         }
     }
 
@@ -2299,14 +2365,21 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         addon.manifest?["catalogs"]?.array?.first { $0["id"] == .string(request.id) && $0["type"] == .string(request.type) }
     }
     private func validCatalogRequest(_ request: VortxResourceRequest, addon: VortxResourceAddon) -> Bool {
-        guard request.resource == .catalog, let definition = catalogDefinition(request, addon: addon),
-              request.extra.allSatisfy({ $0.count == 2 }), Set(request.extra.map { $0[0] }).count == request.extra.count else { return false }
+        guard request.resource == .catalog, let definition = catalogDefinition(request, addon: addon) else { return false }
+        return validCatalogExtras(request.extra, definition: definition)
+    }
+    private func validCatalogExtras(_ values: [[String]], definition: VortxJSON) -> Bool {
+        guard values.allSatisfy({ $0.count == 2 }), Set(values.map { $0[0] }).count == values.count else { return false }
         let extras = definition["extra"]?.array ?? []
-        let supported = Set(extras.compactMap { string($0["name"]) } + (definition["extraSupported"]?.array ?? []).compactMap { string($0) })
-        guard request.extra.allSatisfy({ supported.contains($0[0]) }),
-              (definition["extraRequired"]?.array ?? []).allSatisfy({ name in request.extra.contains { .string($0[0]) == name } }),
-              extras.filter({ $0["isRequired"] == .bool(true) }).allSatisfy({ definition in request.extra.contains { .string($0[0]) == definition["name"] } }) else { return false }
-        for extra in request.extra {
+        let required = definition["extraRequired"]?.array ?? []
+        var supported = Set(extras.compactMap { string($0["name"]) } + (definition["extraSupported"]?.array ?? []).compactMap { string($0) })
+        // Some legacy manifests declare Search only as a requirement. Never infer a filter or offset.
+        if required.contains(.string("search")) { supported.insert("search") }
+        guard values.allSatisfy({ supported.contains($0[0]) }),
+              required.allSatisfy({ name in values.contains { .string($0[0]) == name } }),
+              extras.filter({ $0["isRequired"] == .bool(true) }).allSatisfy({ definition in values.contains { .string($0[0]) == definition["name"] } }) else { return false }
+        for extra in values {
+            if extra[0] == "search", extra[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
             if extra[0] == "skip", UInt64(extra[1]) == nil { return false }
             if let options = extras.first(where: { $0["name"] == .string(extra[0]) })?["options"]?.array,
                !options.contains(.string(extra[1])) { return false }
@@ -2419,12 +2492,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         registrySnapshot.flatMap { addon in
             (addon.manifest?["catalogs"]?.array ?? []).compactMap { catalog in
                 guard let id = string(catalog["id"]), let kind = string(catalog["type"]), type == nil || type == kind else { return nil }
-                let supported = Set((catalog["extra"]?.array ?? []).compactMap { string($0["name"]) } + (catalog["extraSupported"]?.array ?? []).compactMap { string($0) })
-                guard extra.allSatisfy({ $0.count == 2 && supported.contains($0[0]) }) else { return nil }
-                let required = (catalog["extra"]?.array ?? []).filter { $0["isRequired"] == .bool(true) }.compactMap { string($0["name"]) }
-                guard required.allSatisfy({ name in extra.contains { $0.first == name } }),
-                      (catalog["extraRequired"]?.array ?? []).allSatisfy({ name in extra.contains { .string($0[0]) == name } })
-                else { return nil }
+                guard validCatalogExtras(extra, definition: catalog) else { return nil }
                 return (addon, VortxResourceRequest(resource: .catalog, type: kind, id: id, extra: extra))
             }
         }

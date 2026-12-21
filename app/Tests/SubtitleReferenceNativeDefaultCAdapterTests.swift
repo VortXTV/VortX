@@ -445,9 +445,8 @@ quoted \"words\" & second line
     }
 
     private static func requireCompleteOutsideWindowOutput() throws {
-        // Only the first 900 seconds determine the correction. All four additional dialogue
-        // cues are an hour into the file and overlap. Keep their input duration within
-        // the native query's two-minute budget; neither query nor presentation may drop them.
+        // All four overlapping cues are an hour into the file, outside the captured
+        // reference. The adapter must keep their exact original times, text and order.
         let tail = """
         25
         01:00:00,000 --> 01:01:50,000
@@ -466,39 +465,21 @@ quoted \"words\" & second line
         01:00:00,030 --> 01:01:53,000
         Long tail 3
         """ + "\n\n"
-        let expectedTail = """
-        25
-        01:00:02,750 --> 01:01:52,750
-        <b>Long tail 0</b>
-        第二行 & literal text
-
-        26
-        01:00:02,760 --> 01:01:53,750
-        <i>Long tail 1</i>
-
-        27
-        01:00:02,770 --> 01:01:54,750
-        Long tail 2
-
-        28
-        01:00:02,780 --> 01:01:55,750
-        Long tail 3
-        """ + "\n\n"
         guard let result = SubtitleReferenceNativeQuery.align(
             externalSRT: externalSRT + Data(tail.utf8), reference: reference, originalJob: job
         ).file else { throw Failure.check("outside-window full-file alignment returned nil") }
         try require(result.offsetMs == 2_750 && result.driftPpm == 0 && result.confidence == 1_000,
                     "outside-window cues changed scoring-window correction")
-        try require(result.srt == expectedRetimedSRT + Data(expectedTail.utf8),
+        try require(result.srt == expectedRetimedSRT + Data(tail.utf8),
                     "outside-window full-file golden mismatch")
         try require(result.cues.count == 28, "outside-window complete owned cue count mismatch")
         let expectedTexts = ["<b>Long tail 0</b>\n第二行 & literal text",
                              "<i>Long tail 1</i>", "Long tail 2", "Long tail 3"]
         for index in 0..<4 {
             let cue = result.cues[index + 24]
-            try require(cue.startMs == 3_602_750 + UInt64(index * 10),
+            try require(cue.startMs == 3_600_000 + UInt64(index * 10),
                         "outside-window owned start mismatch at \(index)")
-            try require(cue.endMs == 3_712_750 + UInt64(index * 1_000),
+            try require(cue.endMs == 3_710_000 + UInt64(index * 1_000),
                         "outside-window owned end mismatch at \(index)")
             try require(cue.text == expectedTexts[index],
                         "outside-window markup/multiline text mismatch at \(index)")
@@ -511,7 +492,7 @@ quoted \"words\" & second line
         let text: String
     }
 
-    /// Fixture writer only: independent expected fields below use the authored +2750 ms shift.
+    /// Fixture writer for the original and independently authored expected cues.
     /// The production adapter still crosses the genuine current C ABI with no resolver substitute.
     private static func fixtureSRT(_ cues: [ContractCue]) -> Data {
         func timestamp(_ value: UInt64) -> String {
@@ -521,6 +502,54 @@ quoted \"words\" & second line
         return Data(cues.enumerated().map { index, cue in
             "\(index + 1)\n\(timestamp(cue.start)) --> \(timestamp(cue.end))\n\(cue.text)\n\n"
         }.joined().utf8)
+    }
+
+    private static func requireLaterEvidenceDefaultC() throws {
+        typealias Timing = SubtitleReferenceNativeQuery.Timing
+        let later: [UInt64] = [915_000, 921_230, 928_980, 944_710, 951_430, 965_520, 978_670, 989_540]
+        let opening = reference.map { ContractCue(start: $0.startMs - 2_750, end: $0.endMs - 2_750, text: "Opening") }
+        let tail = later.map { ContractCue(start: $0, end: $0 + 1_200, text: "After the cut") }
+        let source = fixtureSRT(opening + tail)
+        for shift: UInt64 in [2_750, 8_750] {
+            let timings = later.map { Timing(startMs: $0 + shift, endMs: $0 + shift + 1_000) }
+            guard let result = SubtitleReferenceNativeQuery.align(
+                externalSRT: source, reference: reference + timings, originalJob: job
+            ).file else { throw Failure.check("opening correction was lost") }
+            let expectedShift: UInt64 = shift == 2_750 ? 2_750 : 0
+            try require(result.cues.count == opening.count + tail.count, "later output lost cues")
+            try require(result.cues.first?.startMs == reference.first?.startMs, "opening changed")
+            for (before, after) in zip(tail, result.cues.dropFirst(opening.count)) {
+                try require(after.startMs == before.start + expectedShift && after.endMs == before.end + expectedShift
+                            && before.text == after.text, "later evidence was ignored")
+            }
+        }
+    }
+
+    private static func requireThinReferenceGuardDefaultC() throws {
+        let opening = reference.map { ContractCue(start: $0.startMs - 2_750, end: $0.endMs - 2_750, text: "Opening") }
+        let tail = (0..<30).map { index -> ContractCue in
+            let start = 3_600_000 + UInt64(index) * 5_000
+            return ContractCue(start: start, end: start + 1_000, text: "Untouched")
+        }
+        let source = opening + tail
+        let timings = opening.map { SubtitleReferenceNativeQuery.Timing(startMs: $0.start + 8_000, endMs: $0.end + 8_000) }
+        let outcome = SubtitleReferenceNativeQuery.align(
+            externalSRT: fixtureSRT(source), reference: timings, originalJob: job
+        )
+        let sent = source.map { SubtitleTimedCue(startMs: Int64($0.start), endMs: Int64($0.end), text: $0.text) }
+        let verdict = SubtitleTimingVerdict(outcome, sent: sent)
+        guard case .corrected(let summary, _, _) = verdict else { throw Failure.check("partial alignment failed") }
+        try require(summary.shiftMs == 8_000 && summary.ratePpm == 0 && !summary.foldable,
+                    "untouched tail diluted the measured opening correction")
+        var machine = SubtitleTimingMachine(context: SubtitleTimingContext(
+            settingOn: true, communityGate: true, playerCanCheck: true, delayAvailable: true, postsCommunity: false
+        ))
+        _ = machine.apply(.load)
+        _ = machine.apply(.mount(SubtitleTimingMount(subtitleKey: "addon:A", kind: .addon, eligible: true, record: nil)))
+        let effects = machine.apply(.verdict(attempt: 1, verdict.attemptResult))
+        try require(machine.state == .original(.noReference)
+                    && effects == [.reselect(SubtitleMountID(subtitleKey: "addon:A", base: .original))],
+                    "thin reference allowed an eight-second partial correction")
     }
 
     private static func requireEqualStartWholeCueContractDefaultC() throws {
@@ -549,10 +578,14 @@ quoted \"words\" & second line
         try require(result.cues.count == complete.count, "equal-start complete output lost occurrences")
         for (index, original) in complete.enumerated() {
             let cue = result.cues[index]
-            try require(cue.startMs == original.start + 2_750 && cue.endMs == original.end + 2_750
+            let shift: UInt64 = index < tiedReference.count ? 2_750 : 0
+            try require(cue.startMs == original.start + shift && cue.endMs == original.end + shift
                         && cue.text == original.text, "equal-start output changed cue/order/duration at \(index)")
         }
-        let expected = complete.map { ContractCue(start: $0.start + 2_750, end: $0.end + 2_750, text: $0.text) }
+        let expected = complete.enumerated().map { index, cue in
+            let shift: UInt64 = index < tiedReference.count ? 2_750 : 0
+            return ContractCue(start: cue.start + shift, end: cue.end + shift, text: cue.text)
+        }
         try require(result.srt == fixtureSRT(expected), "equal-start full serialized output mismatch")
         let presentation = try SubtitleReferencePresentation.prepare(result)
         var active: [Int] = []
@@ -605,6 +638,8 @@ quoted \"words\" & second line
                 try Self.requirePositiveDefaultC()
                 try Self.requireMismatchedPairProbeDefaultC()
                 try Self.requireCompleteOutsideWindowOutput()
+                try Self.requireLaterEvidenceDefaultC()
+                try Self.requireThinReferenceGuardDefaultC()
                 try Self.requireEqualStartWholeCueContractDefaultC()
                 try Self.requireUnknownKindRefusalOnDefaultC()
                 try SubtitleReferencePresentationTests.run()

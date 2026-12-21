@@ -1407,6 +1407,16 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
               keptAfter?.state == .completed && FileManager.default.fileExists(atPath: boundary.store.fileURL(for: kept).path))
         check("a finished download forgets its address and headers", keptAfter?.headers == nil && keptAfter?.remoteURL == "")
         check("a finished native download keeps only its reselect marker", boundary.store.record(id: nativeKept.id)?.remoteURL == DownloadManager.nativeSourceMarker)
+        for marker in ["vortx-native-peer:reselect-required", "vortx-offline://server"] {
+            boundary.store.update(id: nativeKept.id) {
+                $0.remoteURL = marker
+                $0.headers = ["Referer": "private-fixture"]
+            }
+            boundary.applyAccountBoundary(.signedOut)
+            let saved = boundary.store.record(id: nativeKept.id)
+            check("sign-out strips headers without reclassifying a protected copy",
+                  saved?.remoteURL == marker && saved?.headers == nil)
+        }
         check("nothing was running outside this process, so no reconnection is asked for", boundary.reconnections == 0)
         // While nobody is signed in, nothing of the account's starts again.
         for record in [running, waiting, viewerPaused] { boundary.resume(id: record.id) }

@@ -112,7 +112,8 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
                                 "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
-                                "trickplay", "autoplay trailers", "trailer language", "default volume",
+                                "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
+                                "trailer language", "default volume",
                                 "auto-add watched", "play in", "external player", "still watching", "idle"]
         case .downloads: return ["downloads", "auto-delete", "delete watched", "offline", "storage", "reclaim space"]
         case .notifications: return ["new episode alerts", "episode", "notification"]

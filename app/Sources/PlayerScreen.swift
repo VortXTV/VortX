@@ -2,8 +2,14 @@ import SwiftUI
 #if canImport(AppKit)
 import AppKit
 #endif
+#if os(macOS)
+import CoreAudio
+#endif
+#if os(iOS) || os(macOS)
+import AVKit
+import AVFoundation
+#endif
 #if os(iOS)
-import AVKit   // AVRoutePickerView (in-player AirPlay button)
 import UIKit
 #endif
 
@@ -3130,6 +3136,9 @@ struct PlayerScreen: View {
     /// switch) captures the OUTGOING load's token here; PlayerLoadToken is UUID-backed, so it can never collide
     /// with the load that follows. Untagged events keep the old swallow: unattributable means "assume stale".
     @State private var demotedEngineLoadToken: PlayerLoadToken?
+    /// Only the viewer's current AirPlay switch may redirect a startup timeout
+    /// back to the local player. A source swap, episode or retry retires it.
+    @State private var airPlayAttempt: (episode: Int, source: Int, retry: Int)?
     /// Transient engine notice ("Dolby Vision fallback…"), shown as a small capsule and auto-dismissed.
     @State private var engineNotice: String?
     @State private var engineNoticeTask: Task<Void, Never>?
@@ -3219,6 +3228,7 @@ struct PlayerScreen: View {
     @StateObject private var movieFiles = MovieFileChooser()
     @State private var torrentWarmupsUsed = 0          // bounded torrent peer-discovery warm-up rounds
     @State private var torrentStatus: TorrentWarmup.Status?
+    @State private var torrentReadSeek: (source: Int, episode: Int, time: ContinuousClock.Instant)?
     // Auto-failover: when a source spends its retry / stall budget, hop to the best-ranked UNTRIED
     // source instead of dropping the viewer at the error overlay (parity with tvOS).
     @State private var exhaustedURLs: Set<URL> = []
@@ -3338,6 +3348,7 @@ struct PlayerScreen: View {
         }
     }
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
+    @State private var autoSkipKinds = AutoSkipKinds()
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
     @State private var skipFetchAttempt: UUID?
     @State private var skipFetchTask: Task<Void, Never>?
@@ -3860,6 +3871,15 @@ struct PlayerScreen: View {
 
             firstFrameCoverLayer
 
+            #if os(iOS) || os(macOS)
+            if !controlsVisible, let native = coordinator.player as? AVPlayerEngineController,
+               let item = native.player.currentItem {
+                AirPlayVideoOverlay(player: native.player, item: item)
+                    .id(ObjectIdentifier(item))
+                    .foregroundStyle(.white).allowsHitTesting(false)
+            }
+            #endif
+
             // A dedicated transparent surface owns one-finger taps independently of pinch. Actual
             // buttons/panels remain above it; decorative buffering must not steal its hit tests.
             #if os(iOS)
@@ -4031,7 +4051,10 @@ struct PlayerScreen: View {
         #endif
         .tint(Theme.Palette.accent)
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        .overlay { GoogleCastPlaybackOverlay(manager: googleCast, close: leavePlayback) }
+        .overlay {
+            GoogleCastPlaybackOverlay(manager: googleCast, close: leavePlayback,
+                                      chooseSource: castSourceRecovery)
+        }
         .alert("Google Cast", isPresented: Binding(
             get: { googleCast.state.message != nil },
             set: { if !$0 { googleCast.dismissMessage() } }
@@ -5094,6 +5117,7 @@ struct PlayerScreen: View {
                     // then cleared here, not a real failure.
                     srcProbe("FIRST FRAME at pos=\(String(format: "%.1f", d))s (playback started, clearing overlays)")
                     hasStartedPlaying = true
+                    airPlayAttempt = nil
                     rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     directAVNoFrameRecovery = nil
@@ -5509,7 +5533,8 @@ struct PlayerScreen: View {
             // On libmpv chapters() is already synchronous at duration, so this is a cheap no-op re-run there.
             refreshSkipSegments()
             let firstAutomaticTrackPass = !appliedAutoTracks && (!audioTracks.isEmpty || !subtitleTracks.isEmpty)
-            if firstAutomaticTrackPass || pendingAudioReapply != nil {
+            // Audio and subtitles can arrive separately, including after a fallback to mpv.
+            if firstAutomaticTrackPass || pendingAudioReapply != nil || pendingSubtitleReapply != nil {
                 if firstAutomaticTrackPass { appliedAutoTracks = true }
                 autoSelectTracks(applyAutomaticSelections: firstAutomaticTrackPass)
             }
@@ -6264,7 +6289,7 @@ struct PlayerScreen: View {
         // A raw episode torrent has no native-debrid ref. Preserve the exact Stremio selector that made its
         // loopback URL safe so a later Continue-Watching resume does not degrade into ambiguous hash-only /0.
         let rawTorrent = curIsTorrent ? currentStream : nil
-        LastStreamStore.record(libraryId: m.libraryId, entry: .init(
+        LastStreamStore.recordPresented(libraryId: m.libraryId, entry: .init(
             videoId: m.videoId, url: (curURL ?? url).absoluteString, title: curTitle,
             season: m.season, episode: m.episode, name: m.name,
             poster: m.poster, type: m.type, qualityText: curHint ?? recordQualityText,
@@ -6276,7 +6301,7 @@ struct PlayerScreen: View {
             debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
             fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
             linkSavedAt: ref != nil ? Date() : nil),
-            profileID: ProfileStore.shared.activeID)
+            profileID: ProfileStore.shared.activeID, source: currentStream)
         if let played = currentStream, played.isUsenet {
             if UsenetReleaseMemory.shared.releaseOutcomes {
                 if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
@@ -7499,6 +7524,12 @@ struct PlayerScreen: View {
     ///    with the source list, rather than dropping to a 480p different source.
     ///  - Only the AUTO path (Watch Now / resume) hops to another source.
     private func handleStartTimeout() {
+        #if os(iOS) || os(macOS)
+        if startingAirPlayVideo {
+            demoteAVPlayerToMPV(silent: true)
+            return
+        }
+        #endif
         if let recovery = directAVNoFrameRecovery,
            recovery.url == (curURL ?? url),
            recovery.episodeGeneration == episodeSwitchGeneration,
@@ -7580,6 +7611,13 @@ struct PlayerScreen: View {
         presentTerminalLoadFailure()
     }
 
+    private func noteTorrentReadSeek() {
+        guard curIsTorrent else { return }
+        let time = ContinuousClock.now
+        torrentReadSeek = (sourceSwitchGeneration, episodeSwitchGeneration, time)
+        torrentStatus?.sought(at: time)
+    }
+
     /// Warm a cold torrent using verified bytes in this file. mpv with reconnect=1 buffers a peerless torrent forever instead of
     /// erroring, so without this a torrent movie hangs at "loading" with no recovery. Bounded to 2 rounds
     /// × 90s and capped by the overall recovery deadline, so a genuinely dead torrent still surfaces the
@@ -7607,7 +7645,8 @@ struct PlayerScreen: View {
         buffering = true
         reconnectMsg = "Starting torrent…"
         withAnimation { reconnecting = true }
-        torrentStatus = .init(id: round, line: "Starting torrent…")
+        let lastSeek = torrentReadSeek.flatMap { $0.source == source && $0.episode == episode ? $0.time : nil }
+        torrentStatus = .init(id: round, line: "Starting torrent…", lastSeek: lastSeek)
         loadTimeout?.cancel()
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
@@ -7627,8 +7666,10 @@ struct PlayerScreen: View {
             }, fromStart: {
                 !scrubbing && pendingLibmpvResumeSeek == nil && pendingAetherSeekProgressOwner == nil
                     && postFrameResumeSeekWatchdogTarget == nil && retryResumeTarget() == 0
+            }, seekRevision: { torrentStatus?.seekRevision ?? 0 }, publishWindow: { window, revision in
+                torrentStatus?.update(window, issuedAt: revision)
             }, current: current) { line in
-                torrentStatus = .init(id: round, line: line)
+                torrentStatus?.line = line
             }
             guard current(), outcome != .retired else { return }
             torrentStatus = nil
@@ -7654,7 +7695,7 @@ struct PlayerScreen: View {
     private func closeTorrent(hash: String) {
         let h = hash.lowercased()
         guard h.count == 40, let url = URL(string: "\(StremioServer.base)/\(h)/remove") else { return }
-        DiagnosticsLog.log("torrent", "remove engine \(h.prefix(8))")
+        DiagnosticsLog.log("torrent", "remove requested")
         URLSession.shared.dataTask(with: url).resume()
     }
 
@@ -7712,7 +7753,7 @@ struct PlayerScreen: View {
                     DiagnosticsLog.log("torrent", "create HTTP \(status) after player recovery")
                 }
             } catch {
-                DiagnosticsLog.log("torrent", "create failed after player recovery: \(error.localizedDescription)")
+                DiagnosticsLog.log("torrent", "create request failed after player recovery")
             }
         }
     }
@@ -8410,6 +8451,8 @@ struct PlayerScreen: View {
         demoteFollowedDeadInput = false
         srcProbe("demoteAVPlayerToMPV (AVPlayer -> libmpv, SAME url, silent=\(silent), NOT a hop)")
         guard let retiringAVPlayer = coordinator.player as? AVPlayerEngineController else { return }
+        let airPlayFailed = startingAirPlayVideo
+        airPlayAttempt = nil
         if let owner = retiringAVPlayer.activeLoadToken { adoptResumeSurfaceIfCurrent(loadToken: owner) }
         resumeRetryGeneration &+= 1
         if let owner = retiringAVPlayer.activeLoadToken {
@@ -8443,7 +8486,11 @@ struct PlayerScreen: View {
         coordinator.dolbyVisionFallbackInfo =
             retiringAVPlayer.dolbyVisionFallbackInfo
         pendingAudioReapply = captureSelectedAudioChoice()
-        pendingSubtitleReapply = userPickedSubtitle ? captureSubtitleChoice() : nil
+        // The new player can fail before it publishes tracks. Preserve a
+        // queued choice, including Off, until a player can actually apply it.
+        if !airPlayFailed || !userPickedSubtitle || pendingSubtitleReapply == nil {
+            pendingSubtitleReapply = userPickedSubtitle ? captureSubtitleChoice() : nil
+        }
         // Engine of origin for the `avDemotedAt` grace (W2-A item 3a; tvOS twin in TVPlayerView). Captured
         // BEFORE stop() clears the engine's active token: this is the exact load the grace exists to swallow.
         demotedEngineLoadToken = retiringAVPlayer.activeLoadToken
@@ -8503,7 +8550,9 @@ struct PlayerScreen: View {
             RecentPlayback.shared.record(.load, screen: playbackGateToken)
             avEngineFailed = true
             avDemotedAt = Date()
-            if !silent, StreamRanking.isDolbyVision(curHint ?? "") {
+            if airPlayFailed {
+                showEngineNotice(String(localized: "AirPlay video could not start. Continuing in VortX Player."))
+            } else if !silent, StreamRanking.isDolbyVision(curHint ?? "") {
                 showEngineNotice("Source tagged Dolby Vision. Switching to VortX Player.")
             }
             let mounted = await awaitReplacementMPVMount(for: handoff)
@@ -8703,7 +8752,8 @@ struct PlayerScreen: View {
     private func switchPlayerEngine(
         toAVPlayer: Bool,
         preservingNativeDebridRecoveryGeneration: Bool = false,
-        toAether: Bool = false
+        toAether: Bool = false,
+        forAirPlay: Bool = false
     ) {
         guard avToMPVHandoff == nil, !avToMPVHandoffBlocked else { close(); return }
         if toAether {
@@ -8810,7 +8860,10 @@ struct PlayerScreen: View {
         if pendingResumeSurfaceTransfer == nil, retiredResumePersistenceFloor == nil { suppressedResumeFloor = nil }
         // Remux and Aether targets consume the origin before their initial load. Native AVPlayer and
         // libmpv still need their ordinary post-mount seek.
-        if resume > 5, !targetIsRemux, !toAether { nudgeResume(to: resume) }
+        if forAirPlay {
+            airPlayAttempt = (episodeSwitchGeneration, sourceSwitchGeneration, resumeRetryGeneration)
+            if !isLive, resume > 0 { nudgeResume(to: resume, allowShortResume: true) }
+        } else if resume > 5, !targetIsRemux, !toAether { nudgeResume(to: resume) }
         // Ordinary replacements already mount the active tuple. Only a pending episode needs an explicit
         // issued load to rebind its pending-token transaction to the newly constructed controller.
         if let cu = curURL, pendingAdvance?.issued == true {
@@ -11532,7 +11585,15 @@ struct PlayerScreen: View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large).tint(Theme.Palette.accent)
             if let status = torrentStatus {   // live peer/byte progress during torrent warm-up
-                Text(status.line).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+                Text(status.displayLine)
+                    .task(id: status.readWindow?.expires) {
+                        guard let expiry = status.readWindow?.expires else { return }
+                        try? await Task.sleep(until: expiry, clock: .continuous)
+                        guard !Task.isCancelled, torrentStatus?.id == status.id,
+                              torrentStatus?.readWindow?.expires == expiry else { return }
+                        torrentStatus?.update(nil, issuedAt: status.seekRevision)
+                    }
+                    .font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
                     .multilineTextAlignment(.center).padding(.horizontal, 16)
             } else if reconnecting {
                 Text(reconnectMsg).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
@@ -11636,6 +11697,127 @@ struct PlayerScreen: View {
         #endif
     }
 
+    #if os(iOS) || os(macOS)
+    private var startingAirPlayVideo: Bool {
+        guard let attempt = airPlayAttempt else { return false }
+        return !hasStartedPlaying && !playbackExited && !avEngineFailed && avToMPVHandoff == nil
+            && coordinator.player is AVPlayerEngineController
+            && attempt.episode == episodeSwitchGeneration && attempt.source == sourceSwitchGeneration
+            && attempt.retry == resumeRetryGeneration
+    }
+
+    private var canControlAirPlay: Bool {
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        if googleCast.state.connecting || googleCast.state.suspended || googleCast.state.owned { return false }
+        #endif
+        return !loadFailed && !playbackExited && !switchingEpisode && pendingAdvance == nil
+            && supersededAdvance == nil && !hasUncommittedIssuedMedia && !persistenceBlockedForExit
+            && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            && !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+    }
+
+    private var airPlayCanSwitch: Bool {
+        #if os(iOS) && VORTX_AETHER_ENGINE
+        if let pip = (coordinator.player as? AetherEngineController)?.pictureInPicture,
+           pip.isPictureInPictureActive || pip.isPictureInPictureTransitioning { return false }
+        #endif
+        guard let owner = coordinator.player?.activeLoadToken, hasStartedPlaying,
+              assetSanityAttempt.isAccepted(owner: owner), !scrubbing, !reconnecting,
+              autoRetryTask == nil, !nativeDebridFreshLinkRecovery.freshLinkInFlight,
+              engineSurfaceTransfer == nil, avToMPVHandoff == nil, !avToMPVHandoffBlocked,
+              pendingLibmpvResumeSeek == nil, postFrameResumeSeekWatchdogTarget == nil,
+              suppressedResumeFloor == nil, watchPartyPanelModel == nil, !skipEditActive else { return false }
+        return true
+    }
+
+    private var airPlayVideoAction: AirPlayVideoPolicy.Action {
+        let source = curURL ?? url
+        let native = coordinator.player as? AVPlayerEngineController
+        let eligible = !curIsTorrent && audioSidecarURL == nil && downloadedPlayback == nil
+            && curDebridRef?.nativeUsenetLease == nil && native?.isRemuxMounted != true
+            && AirPlayVideoPolicy.permits(source, headers: curURL == nil ? headers : curHeaders)
+        let ready = native?.player.allowsExternalPlayback == true && native?.player.currentItem?.status == .readyToPlay
+        var canPrepare = false
+        if eligible, !ready, let owner = coordinator.player?.activeLoadToken, airPlayCanSwitch {
+            if let native {
+                canPrepare = native.canPrepareBufferedAirPlayVideo(source, owner: owner)
+            } else {
+                canPrepare = canUseAVPlayerEngine && !useAVPlayerEngine
+            }
+        }
+        return AirPlayVideoPolicy.action(eligible: eligible, nativeReady: ready, canPrepare: canPrepare,
+                                        externalVideo: native?.player.isExternalPlaybackActive == true)
+    }
+
+    /// Preparing is an explicit engine switch, never a side effect of opening
+    /// the picker or choosing a speaker. AVPlayer keeps the clock on return.
+    private func prepareAirPlayVideo(owner: PlayerLoadToken) {
+        guard canControlAirPlay, coordinator.player?.activeLoadToken == owner,
+              airPlayVideoAction == .prepare else { return }
+        if let native = coordinator.player as? AVPlayerEngineController {
+            guard native.prepareBufferedAirPlayVideo(curURL ?? url, owner: owner) else {
+                showEngineNotice(String(localized: "This video is no longer available for AirPlay."))
+                return
+            }
+        } else {
+            switchPlayerEngine(toAVPlayer: true, forAirPlay: true)
+        }
+        controlsVisible = true
+        scheduleHide()
+    }
+
+    @ViewBuilder private var airPlayOptions: some View {
+        let action = airPlayVideoAction
+        VStack(alignment: .leading, spacing: 6) {
+            if canControlAirPlay {
+                AirPlayOutputStatus(player: (coordinator.player as? AVPlayerEngineController)?.player)
+            }
+            if !canControlAirPlay {
+                Text("Finish the current playback change or stop casting to use AirPlay.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if (action == .picker || action == .playing), let native = coordinator.player as? AVPlayerEngineController {
+                HStack(spacing: 8) {
+                    #if os(iOS)
+                    AirPlayRoutePickerButton()
+                    #else
+                    MacAirPlayRoutePicker(player: native.player)
+                        .frame(width: 44, height: 44)
+                        .accessibilityLabel("AirPlay video and audio")
+                    #endif
+                    Text("AirPlay video and audio").font(.subheadline)
+                }
+                Text("Choose a TV for video and audio. Choose this device to bring the picture back. Only built-in subtitles can appear on the TV.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                if action == .prepare, let owner = coordinator.player?.activeLoadToken {
+                    Button { prepareAirPlayVideo(owner: owner) } label: {
+                        Label("Prepare AirPlay video", systemImage: "airplayvideo")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Text("Switch to AVPlayer at your current position, then choose a TV.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if action == .waiting {
+                    Text("AirPlay video will be available when playback is ready.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("For AirPlay video, choose a public HTTPS MP4, M4V, MOV or HLS source without sign-in or custom headers.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                #if os(iOS)
+                if (coordinator.player as? AVPlayerEngineController)?.player.allowsExternalPlayback != true {
+                    HStack(spacing: 8) {
+                        AirPlayRoutePickerButton(video: false)
+                        Text("AirPlay audio").font(.subheadline)
+                    }
+                }
+                #endif
+            }
+        }
+    }
+    #endif
+
     private func liveChannelButton(previous: Bool) -> PlayerTouchIconButton? {
         guard let navigation = liveNavigation, navigation.isCurrent, !castOwnsPlayback, watchPartyPanelModel == nil,
               let station = previous ? navigation.steps.previous : navigation.steps.next else { return nil }
@@ -11729,13 +11911,7 @@ struct PlayerScreen: View {
     private var touchOptionsPanel: PlayerTouchOptionsPanel {
         PlayerTouchOptionsPanel(actions: touchOptionsActions,
             volume: { AnyView(volumeControl) },
-            routePicker: {
-                AnyView(HStack(spacing: 8) {
-                    AirPlayRoutePickerButton()
-                    Text("AirPlay").font(.subheadline)
-                    Spacer()
-                })
-            },
+            routePicker: { AnyView(airPlayOptions) },
             dismiss: { touchOptionsVisible = false })
     }
 
@@ -11764,9 +11940,28 @@ struct PlayerScreen: View {
         return .primary(id: track.id, revision: revision, language: track.lang, title: track.title)
     }
 
+    private var castSourceRecovery: (() -> Void)? {
+        guard googleCast.state.owned, hasAlternateSources else { return nil }
+        let session = playbackSessionID, load = coordinator.player?.activeLoadToken
+        return {
+            guard googleCast.state.owned, playbackSessionID == session, let load,
+                  coordinator.player?.activeLoadToken == load, hasAlternateSources,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core), !playbackExited else { return }
+            googleCast.stopCasting()
+            openPanel(.sources)
+        }
+    }
+
     /// Capture the exact accepted physical source, episode and account before any asynchronous preflight.
     private func beginGoogleCast() {
         touchOptionsVisible = false
+        let airPlayActive: @MainActor @Sendable () -> Bool = {
+            (coordinator.player as? AVPlayerEngineController)?.player.isExternalPlaybackActive == true
+        }
+        guard !airPlayActive() else {
+            showEngineNotice("Stop AirPlay video before sending this video to Google Cast.")
+            return
+        }
         guard let loadToken = coordinator.player?.activeLoadToken,
               hasStartedPlaying, assetSanityAttempt.isAccepted(owner: loadToken),
               !hasUncommittedIssuedMedia, !persistenceBlockedForExit, !playbackExited,
@@ -11779,7 +11974,7 @@ struct PlayerScreen: View {
             return
         }
         let facts = coordinator.player?.playbackMetadataFacts() ?? PlaybackMetadataFacts()
-        if let reason = GoogleCastFormatPolicy.unsupportedReason(dynamicRange: facts.dynamicRange, audioCodec: facts.audioCodec) {
+        if let reason = GoogleCastFormatPolicy.unsupportedAudioReason(facts.audioCodec) {
             showEngineNotice(reason); return
         }
         let sourceURL = curURL ?? url
@@ -11816,11 +12011,14 @@ struct PlayerScreen: View {
         externalRouteGeneration = route
         googleCast.cast(.init(owner: UUID(), url: sourceURL, title: castTitle, episode: episode,
             transport: {
-                guard isCurrent(), !scrubbing, pendingLibmpvResumeSeek == nil,
+                guard isCurrent(), !airPlayActive(), !scrubbing, pendingLibmpvResumeSeek == nil,
                       postFrameResumeSeekWatchdogTarget == nil, suppressedResumeFloor == nil else { return nil }
                 return (currentTime, duration, isPaused || playbackDeadlineClock.isPaused)
             }, torrent: curIsTorrent,
-            selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent,
+            needsHDRSupport: GoogleCastFormatPolicy.needsHDRSupport(facts.dynamicRange),
+            observedVideo: (facts.width > 0 && facts.height > 0) ||
+                (coordinator.player as? AVPlayerEngineController)?.playbackStartEvidence.renderedVideoFrame == true,
+            selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent, airPlayActive: airPlayActive,
             caption: castCaptionSelection, currentCaption: { castCaptionSelection }, preview: preview,
             takeOver: {
                 guard isCurrent() else { return }
@@ -12130,7 +12328,15 @@ struct PlayerScreen: View {
             // chip is used, so nothing can accidentally seek/pause. iOS-only affordance (a pointer/remote
             // can't pocket-tap); the state machinery compiles everywhere harmlessly.
             iconButton("lock.open", label: PlayerTimeChrome.control("Lock player controls")) { engageLock() }
-            AirPlayRoutePickerButton()   // start AirPlay from the player overlay (AVPlayer/HLS mirrors video, libmpv routes audio)
+            #elseif os(macOS)
+            iconButton("airplayvideo", label: PlayerTimeChrome.control("AirPlay")) {
+                hideTask?.cancel()
+                hideTask = nil
+                touchOptionsVisible = true
+            }
+            .popover(isPresented: $touchOptionsVisible, arrowEdge: .bottom) {
+                airPlayOptions.padding(16).frame(width: 290).preferredColorScheme(.dark)
+            }
             #endif
             volumeControl   // D5: in-player volume slider + mute (libmpv `volume` / AVPlayer.volume), persisted
             iconButton("gearshape", label: PlayerTimeChrome.control("Player settings")) { openPanel(.playerSettings) }   // decoder toggle + playback info (tvOS parity #22)
@@ -12258,6 +12464,7 @@ struct PlayerScreen: View {
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         guard target.isFinite else { return }
+        noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
         let handled = handleDeferredResumeUserSeek(.absolute(target))
@@ -12303,6 +12510,7 @@ struct PlayerScreen: View {
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            noteTorrentReadSeek()
             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
             pendingPlayerStep = nil
             publishWatchPartyControl("seek", position: currentTime)
@@ -12952,8 +13160,13 @@ struct PlayerScreen: View {
 
     private func refreshAutoSkipSettings() {
         let stored = AutoSkipSettings.delaySeconds()
-        guard stored != autoSkipDelaySeconds else { return }
+        let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
+        let kinds = AutoSkipKinds.read(profile: profile)
+        guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
+        let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)
+        autoSkipKinds = kinds
         autoSkipDelaySeconds = stored
+        guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         // Re-evaluate the visible segment immediately. Off keeps the manual Skip affordance while removing
         // the countdown; a newly selected delay starts from the current position, never from stale telemetry.
@@ -12963,6 +13176,7 @@ struct PlayerScreen: View {
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
         guard !segment.manualOnly, !skipTimingPending || (segment.kind != .credits && segment.kind != .preview) else { return nil }
         guard watchPartyPanelModel?.isFollowing != true, autoSkipDelaySeconds > 0,
+              autoSkipKinds.delay(for: segment, configured: autoSkipDelaySeconds) > 0,
               !autoSkipCountdownShown.isSuppressed(for: segment),
               autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
         return max(0, autoSkipDelaySeconds - autoSkipCountdownShown.accruedPlaybackSeconds)
@@ -13086,7 +13300,7 @@ struct PlayerScreen: View {
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
                 && (skip?.kind != .credits || !upNextSuppressed),
-            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipDelaySeconds
+            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipKinds.delay(for: skip, configured: autoSkipDelaySeconds)
         )
         if case .skip(_, let target, _) = decision, let skip {
             DiagnosticsLog.log(
@@ -16812,31 +17026,172 @@ private extension View {
 }
 #endif
 
-#if os(iOS)
-/// AirPlay route picker styled to match the player's circular icon buttons. iOS only (macOS handles AirPlay
-/// at the system level; there is no AVRoutePickerView there). Lets the user start AirPlay from the player
-/// overlay instead of only Control Center; the AVPlayer/HLS path mirrors video, libmpv routes audio.
-struct AirPlayRoutePickerButton: View {
+#if os(iOS) || os(macOS)
+private extension AirPlayVideoPolicy.Output {
+    var label: LocalizedStringKey {
+        switch self {
+        case .local: "Video on this device"
+        case .audioOnly: "AirPlay audio only"
+        case .mirrored: "Screen mirroring"
+        case .captured: "Screen recording or mirroring"
+        case .externalVideo: "Video on external display"
+        case .restricted: "This display can’t show protected video. Choose another display or play on this device."
+        }
+    }
+
+    @MainActor static func current(_ player: AVPlayer?, mirrored: Bool = false,
+                                   audio: Bool = false, captured: Bool = false) -> Self {
+        AirPlayVideoPolicy.output(
+            videoReady: player?.allowsExternalPlayback == true && player?.currentItem?.status == .readyToPlay,
+            externalPlayback: player?.isExternalPlaybackActive == true,
+            protectionBlocked: player?.currentItem != nil && player?.isOutputObscuredDueToInsufficientExternalProtection == true,
+            mirrored: mirrored, airPlayAudio: audio, captured: captured)
+    }
+}
+
+/// Read display and sound routing only while the options panel is visible, on all engines.
+/// A route change must never start a new player, move the clock or send a media address.
+private struct AirPlayOutputStatus: View {
+    let player: AVPlayer?
+
     var body: some View {
-        AirPlayPickerRepresentable()
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let display = displayState
+            let output = AirPlayVideoPolicy.Output.current(player, mirrored: display.mirrored,
+                                                           audio: airPlayAudio, captured: display.captured)
+            Text(output.label).font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Playback output")
+                .accessibilityValue(Text(output.label))
+        }
+    }
+
+    #if os(iOS)
+    private var airPlayAudio: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
+    private var displayState: (mirrored: Bool, captured: Bool) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive && $0.keyWindow != nil }
+        guard scenes.count == 1, let local = scenes.first else { return (false, false) }
+        // With no second scene, capture can mean either recording or a passive mirror.
+        let mirror = UIApplication.shared.openSessions.contains {
+            ($0.scene as? UIWindowScene)?.screen.mirrored === local.screen
+        }
+        if #available(iOS 17, *) {
+            return (mirror, local.traitCollection.sceneCaptureState == .active)
+        }
+        return (mirror, local.screen.isCaptured)
+    }
+    #else
+    private var displayState: (mirrored: Bool, captured: Bool) {
+        guard let screen = NSApp.mainWindow?.screen ?? NSApp.keyWindow?.screen,
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return (false, false) }
+        return (CGDisplayIsInMirrorSet(id.uint32Value) != 0, false)
+    }
+
+    private var airPlayAudio: Bool {
+        func read(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                  uid: UnsafeRawPointer? = nil) -> UInt32? {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let count = uid == nil ? 0 : UInt32(MemoryLayout<CFString>.size)
+            guard AudioObjectGetPropertyData(object, &address, count, uid, &size, &value) == noErr else { return nil }
+            return value
+        }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let device: AudioDeviceID?
+        if let selected = player?.audioOutputDeviceUniqueID {
+            var uid = selected as CFString
+            device = withUnsafePointer(to: &uid) { read(system, kAudioHardwarePropertyTranslateUIDToDevice, uid: $0) }
+        } else {
+            device = read(system, kAudioHardwarePropertyDefaultOutputDevice)
+        }
+        guard let device, device != kAudioObjectUnknown else { return false }
+        return read(device, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeAirPlay
+    }
+    #endif
+}
+
+/// Never obscure a local or mirrored picture with the full-screen external-video message.
+private struct AirPlayVideoOverlay: View {
+    let player: AVPlayer
+    let item: AVPlayerItem
+    @State private var output: AirPlayVideoPolicy.Output = .local
+
+    var body: some View {
+        let visible = output == .externalVideo || output == .restricted
+        VStack(spacing: 8) {
+            Image(systemName: output == .restricted ? "exclamationmark.triangle" : "airplayvideo")
+                .font(.largeTitle).accessibilityHidden(true)
+            Text(output.label).font(.headline).multilineTextAlignment(.center)
+        }
+        .padding()
+        .opacity(visible ? 1 : 0)
+        .accessibilityHidden(!visible)
+        .onReceive(player.publisher(for: \.isExternalPlaybackActive)
+            .combineLatest(player.publisher(for: \.allowsExternalPlayback),
+                           player.publisher(for: \.isOutputObscuredDueToInsufficientExternalProtection),
+                           item.publisher(for: \.status))
+            .receive(on: DispatchQueue.main)) { _ in
+                output = player.currentItem === item ? .current(player) : .local
+            }
+    }
+}
+#endif
+
+#if os(macOS)
+private struct MacAirPlayRoutePicker: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.isRoutePickerButtonBordered = false
+        picker.player = player
+        return picker
+    }
+
+    func updateNSView(_ picker: AVRoutePickerView, context: Context) {
+        if picker.player !== player { picker.player = player }
+    }
+
+    static func dismantleNSView(_ picker: AVRoutePickerView, coordinator: ()) {
+        picker.player = nil
+    }
+}
+#endif
+
+#if os(iOS)
+struct AirPlayRoutePickerButton: View {
+    var video = true
+
+    var body: some View {
+        AirPlayPickerRepresentable(video: video)
             .frame(width: 44, height: 44)
             // Keep AVRoutePickerView as the native interaction surface, but give its clear wrapper the
             // same player-owned glass face as sibling controls. The material is clipped to the Circle;
             // the route picker behavior and VoiceOver label remain native.
             .playerControlSurface(in: Circle())
-            .accessibilityLabel("AirPlay")
+            .accessibilityLabel(video ? "AirPlay video and audio" : "AirPlay audio")
     }
 }
 
 private struct AirPlayPickerRepresentable: UIViewRepresentable {
+    let video: Bool
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
         v.tintColor = .white
-        v.prioritizesVideoDevices = true
+        v.prioritizesVideoDevices = video
         v.backgroundColor = .clear
         return v
     }
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.prioritizesVideoDevices = video
+    }
 }
 #endif
 

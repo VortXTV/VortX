@@ -38,7 +38,7 @@ private final class CredentialScopeRegistry {
     var lastPollPullAt: Date?
     var wsCapture: CredentialScopeRegistry.Capture?
     var ws: URLSessionWebSocketTask?
-    var wsBackoff: Double = 1
+    /* PRODUCTION_RECONNECT_STATE */
     var wsReconnect: Task<Void, Never>?
     var wsKeepAlive: Task<Void, Never>?
     var pollTask: Task<Void, Never>?

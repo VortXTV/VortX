@@ -283,6 +283,7 @@ struct RootView: View {
                     }
                 }
             RootTabView(launchReady: shellVisible)
+                .trailerAutoplayCovered(!shellVisible || presentedShellCover != nil || shellCoverDismissing)
                 .environment(\.ambientShowing, ambient.phase == .showing)
                 // Keep profile/account boundary invalidation mounted while the player covers the shell.
                 .modifier(PlaybackTitleQueueBoundaryObserver())
@@ -849,6 +850,7 @@ struct RootTabView: View {
         // entire tab above the notices so Home retains its full scrolling viewport.
         VStack(spacing: 0) {
             browsingTabs
+                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)
             offlineBanner
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {

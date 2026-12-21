@@ -72,7 +72,7 @@ enum TVDetailActionFocusPolicy {
             secondaryAnchor: .secondary,
             showsLibrary: true,
             showsTrailer: state.hasTrailer,
-            showsDownload: !state.isLive && state.best != .absent
+            showsDownload: !state.isLive && state.best != .absent && state.download != .unavailable
         )
     }
 

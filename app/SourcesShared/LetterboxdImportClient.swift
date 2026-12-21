@@ -418,11 +418,14 @@ enum TraktListImportClient {
         req.setValue("2", forHTTPHeaderField: "trakt-api-version")
         req.setValue(TraktAuth.clientID, forHTTPHeaderField: "trakt-api-key")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var sentToken: String?
         if authorized {
             guard let expectedSession,
-                  let token = try? await TraktAuth.shared.validToken(for: expectedSession) else {
+                  let token = try? await TraktAuth.shared.validToken(for: expectedSession),
+                  !Task.isCancelled, TraktAuth.storedSessionID == expectedSession else {
                 return RawList(title: nil, entries: [])
             }
+            sentToken = token
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -431,8 +434,13 @@ enum TraktListImportClient {
                   allowedHosts: ["api.trakt.tv"],
                   maxResponseBytes: AuthenticatedHTTPTransport.snapshotResponseLimit
               ),
-              response.statusCode == 200,
-              !authorized || TraktAuth.storedSessionID == expectedSession,
+              !authorized || (!Task.isCancelled && TraktAuth.storedSessionID == expectedSession) else {
+            return RawList(title: nil, entries: [])
+        }
+        if response.statusCode == 401, let expectedSession, let sentToken {
+            await TraktAuth.shared.signOut(ifCurrent: expectedSession, rejectedToken: sentToken)
+        }
+        guard response.statusCode == 200,
               let array = (try? AuthenticatedHTTPTransport.jsonObject(from: response.data)) as? [[String: Any]] else {
             return RawList(title: nil, entries: [])
         }

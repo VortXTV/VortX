@@ -111,6 +111,7 @@ private enum Fixture {
     }
 
     static let captionPrefix = "vortx.preferAddonSDH."
+    static let skipPrefixes = ["vortx.autoSkipIntro.", "vortx.autoSkipRecap."]
     static func captionKey(_ profile: UUID) -> String { captionPrefix + profile.uuidString }
 
     static func soundKey(_ profile: UUID) -> String { DeviceAudioPresetSlot.audioPresetPrefix + profile.uuidString }
@@ -123,7 +124,7 @@ private enum Fixture {
 
     /// The Live TV memory's key families, `<base>.<profile id>`: favourite channels, recent channels, reminders.
     static let livePrefixes = [LiveTVPreferences.favouritesKey, LiveTVPreferences.recentsKey,
-                               LiveTVPreferences.remindersKey].map { $0 + "." }
+                               LiveTVPreferences.remindersKey, LiveTVPreferences.numbersKey].map { $0 + "." }
     /// A reminder for a programme a day ahead, on whole seconds as the store saves it.
     static let liveReminder: LiveReminder = {
         let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 86_400).rounded())
@@ -136,6 +137,9 @@ private enum Fixture {
     static func useLiveTV(profile: UUID) {
         let live = LiveTVPreferences.shared
         live.bind(profileID: profile.uuidString)
+        let channel = LiveGuideChannel(id: "news", type: "tv", name: "News", logo: nil,
+                                       addonBase: "https://example.invalid/manifest.json", providerNumbers: [701])
+        _ = live.numbering(for: [channel], binding: live.binding)
         if !live.isFavourite("tv|news") { live.toggleFavourite("tv|news") }
         live.recordOpened("tv|sport")
         live.recordOpened("tv|news")
@@ -189,6 +193,14 @@ private enum Fixture {
             fileIdx: 3, linkSavedAt: preparedAt)
     }
 
+    static func savedEntry(_ title: String) -> LastStreamStore.Entry {
+        var saved = entry(title)
+        saved.url = ""
+        saved.headers = nil
+        saved.linkSavedAt = nil
+        return saved
+    }
+
     static func pick(_ seriesID: String) -> PreparedEpisodePick {
         PreparedEpisodePick(
             seriesID: seriesID, originVideoID: "\(seriesID):2:10", videoID: "\(seriesID):2:11",
@@ -221,10 +233,11 @@ private enum Fixture {
             defaults.set(chips, forKey: chipsKey(profile))
             defaults.set("night", forKey: soundKey(profile))
             defaults.set(true, forKey: captionKey(profile))
+            for prefix in skipPrefixes { defaults.set(false, forKey: prefix + profile.uuidString) }
         }
         defaults.set(Data("not a store blob {{{".utf8), forKey: lastStreamKey(corrupt))
         LastStreamStore.invalidateCache()
-        _ = LastStreamStore.entry(for: "tt0001", profileID: corrupt)   // keeps the raw bytes aside
+        _ = LastStreamStore.entry(for: "tt0001", profileID: corrupt)   // stores a diagnostic marker
         defaults.set(handoffs, forKey: InfuseReturnPolicy.storeKey)
         UsenetReleaseMemory.shared.recordDead(nzbURLs: [releaseLink], postHash: nil)
         VerifiedTrackFactsStore.shared.record(verifiedReading, for: verifiedFile)
@@ -273,7 +286,7 @@ private enum Fixture {
 
     /// True when the owner profile still reads everything `populate()` wrote.
     static func isIntact() -> Bool {
-        LastStreamStore.entry(for: "tt0001", profileID: owner) == entry("first")
+        LastStreamStore.entry(for: "tt0001", profileID: owner) == savedEntry("first")
             && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) == pick("tt0001")
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
             && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
@@ -289,7 +302,7 @@ private enum Fixture {
 
     static func removeEverything() {
         let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix,
-                        SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix, captionPrefix] + livePrefixes
+                        SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix, captionPrefix] + skipPrefixes + livePrefixes
         for key in savedKeys(ofClass: prefixes) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: InfuseReturnPolicy.storeKey)
         UsenetReleaseMemory.shared.forgetAll()
@@ -328,7 +341,7 @@ struct DevicePlaybackMemoryTests {
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
-        ] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
@@ -345,7 +358,7 @@ struct DevicePlaybackMemoryTests {
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
                 == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey],
                "the device-wide family is the pending external player handoffs, the remembered usenet releases and the verified track facts")
@@ -418,6 +431,8 @@ struct DevicePlaybackMemoryTests {
                    "the account purge forgets the per-series subtitle choice of \(name), saved and in memory")
             expect(defaults.object(forKey: Fixture.soundKey(profile)) == nil,
                    "the account purge forgets the saved audio preset")
+            expect(Fixture.skipPrefixes.allSatisfy { defaults.object(forKey: $0 + profile.uuidString) == nil },
+                   "the account purge forgets the viewer's intro and recap choices")
             expect(defaults.object(forKey: Fixture.captionKey(profile)) == nil,
                    "the account purge forgets this profile’s add-on caption preference")
             expect(defaults.object(forKey: Fixture.chipsKey(profile)) == nil,
@@ -477,11 +492,15 @@ struct DevicePlaybackMemoryTests {
                 && Fixture.subtitleChoice(second) == nil
                 && Fixture.savedKeys(ofClass: classPrefixes).allSatisfy { !$0.contains(second.uuidString) },
                "a deleted profile's last streams, prepared pick, per-series subtitle choices and Live TV memory are forgotten")
+        expect(Fixture.skipPrefixes.allSatisfy {
+            defaults.object(forKey: $0 + owner.uuidString) as? Bool == false &&
+                defaults.object(forKey: $0 + second.uuidString) == nil
+        }, "deleting a profile removes only that viewer's intro and recap choices")
         expect(Fixture.liveIntact
                 && Fixture.livePrefixes.allSatisfy { defaults.data(forKey: $0 + owner.uuidString) != nil },
                "deleting one profile keeps every other profile's Live TV memory")
-        expect(LastStreamStore.entry(for: "tt0001", profileID: owner) == Fixture.entry("first")
-                && LastStreamStore.entry(for: "tt0002", profileID: owner) == Fixture.entry("second")
+        expect(LastStreamStore.entry(for: "tt0001", profileID: owner) == Fixture.savedEntry("first")
+                && LastStreamStore.entry(for: "tt0002", profileID: owner) == Fixture.savedEntry("second")
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults)
                     == Fixture.pick("tt0001")
                 && Fixture.subtitleChoice(owner)?.enabled == false

@@ -216,6 +216,10 @@ final class TraktSyncEngine: Sendable {
 
     private func reset(to sessionID: TraktSessionID?) {
         cache.withLock { state in
+            // The previous flight can outlive sign-in and block the new account's first pull.
+            if state.refreshing, let sessionID, sessionID != state.stateSessionID {
+                state.refreshAgain = true
+            }
             state.watchedIDs = []
             state.watchedEpisodeKeys = []
             state.pendingPushes = []

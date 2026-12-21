@@ -11,7 +11,10 @@ import Foundation
 enum IPTVConverterClient {
 
     /// A user-facing error from a register / revoke attempt.
-    enum ClientError: LocalizedError {
+    enum ClientError: LocalizedError, CustomStringConvertible, CustomDebugStringConvertible {
+        var description: String { errorDescription ?? "IPTV error" }
+        var debugDescription: String { description }
+
         case badResponse
         case xtreamAuthFailed
         case server(String)
@@ -21,14 +24,17 @@ enum IPTVConverterClient {
             switch self {
             case .badResponse: return String(localized: "The IPTV service returned an unexpected response.")
             case .xtreamAuthFailed: return String(localized: "Those Xtream details did not sign in. Check the server, username, and password.")
-            case .server(let code): return String(localized: "The IPTV service could not add this playlist (\(code)).")
-            case .network(let msg): return msg
+            case .server: return String(localized: "The IPTV service could not add this playlist. Check the details and try again.")
+            case .network: return String(localized: "Could not reach the IPTV service. Check your connection and try again.")
             }
         }
     }
 
     /// A successful registration: the worker slug and the manifest URL to install.
-    struct Registration {
+    struct Registration: CustomStringConvertible, CustomDebugStringConvertible {
+        var description: String { "IPTV registration" }
+        var debugDescription: String { description }
+
         let slug: String
         let manifestURL: String
     }
@@ -83,12 +89,11 @@ enum IPTVConverterClient {
                 }
                 return .success(Registration(slug: slug, manifestURL: manifestURL))
             }
-            // Non-2xx: surface the worker's error code, mapping the known auth failure to a friendly message.
-            let code = (obj?["error"] as? String) ?? String(http.statusCode)
-            if code == "xtream_auth_failed" { return .failure(.xtreamAuthFailed) }
-            return .failure(.server(code))
+            // Response text can echo the submitted playlist or login details.
+            if obj?["error"] as? String == "xtream_auth_failed" { return .failure(.xtreamAuthFailed) }
+            return .failure(.server(String(http.statusCode)))
         } catch {
-            return .failure(.network(error.localizedDescription))
+            return .failure(.network(String((error as NSError).code)))
         }
     }
 

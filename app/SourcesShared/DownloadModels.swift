@@ -8,6 +8,28 @@ import Foundation
 /// engine progress path (via `PlaybackMeta`), so per-profile watch history / Continue Watching keep
 /// working exactly as for a streamed source.
 
+// Ordinary copies are shared between adults. A download has no rating or source
+// evidence with which to apply the Kids stream filters.
+enum DownloadLibraryAccess {
+    static func permits(isKids: Bool?, needsPicker: Bool) -> Bool {
+        isKids == false && !needsPicker
+    }
+
+    enum Detail: Equatable {
+        case unavailable, none, inProgress, done(String?)
+    }
+
+    static func detail(permitted: Bool, libraryID: String, videoID: String,
+                       records: () -> [DownloadRecord]) -> Detail {
+        guard permitted else { return .unavailable }
+        guard let row = records().first(where: {
+            $0.contentId == libraryID && $0.videoId == videoID &&
+                $0.state != .failed && $0.remoteURL != "vortx-offline://server"
+        }) else { return .none }
+        return row.state == .completed ? .done(row.qualityText) : .inProgress
+    }
+}
+
 /// Lifecycle of one download. `queued` exists for a future concurrency-limited queue (P2); the v1
 /// manager starts a task immediately, so a record normally moves queued -> downloading on creation.
 enum DownloadState: String, Codable, Sendable {
@@ -309,13 +331,25 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
 
     /// `behaviorHints.proxyHeaders.request` the source declared, applied to the download request, since
     /// some CDNs 403 without a specific Referer / User-Agent (the player applies the same headers).
-    /// Forgotten at the next account boundary once the download is finished.
+    /// Forgotten when the local copy finishes.
     var headers: [String: String]?
 
     /// The resolved remote URL the download fetched (debrid/direct https, or the loopback torrent URL).
-    /// Playback never uses it once `state == .completed`, so a finished download forgets it at the next
-    /// account boundary (see `DownloadAccountBoundary`).
+    /// Only unfinished jobs need a transport. Playback uses the local filename or HLS package.
     var remoteURL: String
+
+    var forLocalIndex: Self {
+        guard state == .completed else { return self }
+        var row = self
+        row.headers = nil
+        switch remoteURL {
+        case "vortx-offline://server", "vortx-native-usenet:reselect-required", "vortx-native-peer:reselect-required":
+            break
+        default:
+            row.remoteURL = ""
+        }
+        return row
+    }
 
     /// The account that queued this download: an unfinished transfer does not outlive that account's
     /// ownership of the device. Nil when no account was signed in (then `queuedSignedOut` is set), and for
@@ -464,6 +498,12 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         let episodeA = a.episode ?? Int.max, episodeB = b.episode ?? Int.max
         if episodeA != episodeB { return episodeA < episodeB }
         return a.addedAt < b.addedAt
+    }
+
+    /// Completed progressive transfers record their final length. Legacy rows can have only
+    /// a progress estimate. External Mac files have their own staged size and file identity.
+    func acceptsProgressivePlaybackSize(_ size: Int) -> Bool {
+        size > 0 && (macDownloadLocationID != nil || bytesTotal <= 0 || Int64(size) == bytesTotal)
     }
 
     static func isManagedProgressiveFilename(_ filename: String, id: UUID) -> Bool {

@@ -21,8 +21,15 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
 "$recovery_test_dir/startup"
 bash scripts/test-native-dv-preflight.sh
 bash scripts/test-avplayer-subtitle-clock.sh
+# Exercise the actual gate with split AVPlayer inventories and a replacement mpv track ID.
+{
+  echo 'extension AirPlayTrackOrder { mutating func publish() {'
+  sed -n '/^            let firstAutomaticTrackPass = /,/^            }$/p' app/Sources/PlayerScreen.swift
+  echo '} }'
+} > "$recovery_test_dir/track-publication.swift"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   "${shared_sources[@]}" \
+  "$recovery_test_dir/track-publication.swift" \
   app/Tests/NodeListenerRebindAndTVAudioRecoveryTests.swift -o "$recovery_test_dir/tracks"
 "$recovery_test_dir/tracks"
 # Local article-stream buffering and repeated-starvation recovery use the same Apple source gate.

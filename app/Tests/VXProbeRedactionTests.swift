@@ -193,6 +193,14 @@ struct VXProbeRedactionTests {
     /// Each of these was VERIFIED to walk an identifier through the previous revision. They are written as
     /// the reader's question ("does the value come back out?") rather than as a claim about the rule text.
     static func sinkGaps(hash: String) {
+        for value in ["https://iptv.vortx.tv/c/Hosted_Feed-42/revoke",
+                      "https://IPTV.VORTX.TV/c/Hosted_Feed-42/manifest.json",
+                      "https://iptv.vortx.tv/c/Hosted_Feed-42",
+                      "vortx.iptv.cred.Hosted_Feed-42"] {
+            let line = VXProbeRedaction.durableLine(timestamp: "12:00", category: "live", message: "Source \(value)")
+            expect(!line.contains("Hosted_Feed-42"), "Live TV diagnostics omit the playlist management identifier")
+        }
+
         // GAP 1: the rule demanded seven digits while our own producers accept six.
         // SourceIndexContract.canonicalContentID is tt[0-9]{6,10}; CommunityTrickplay.ttPrefix is ^tt\d{6,}.
         let six = VXProbeRedaction.scrub("resume key=tt123456:1:2")

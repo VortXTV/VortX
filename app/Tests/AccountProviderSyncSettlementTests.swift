@@ -150,6 +150,63 @@ enum Keychain {
     @MainActor static func check(_ value: Bool, _ message: String) { precondition(value, message); print("PASS: " + message) }
     static func settled(_ result: MediaServerStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
     static func settled(_ result: IPTVPlaylistStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
+
+    @MainActor static func playlistRegistrationReceipts() throws {
+        let owner = Data("original".utf8), other = Data("replacement".utf8)
+        let item = IPTVPlaylist(id: "synthetic-playlist", name: "Channels", kind: .m3u,
+                                transportUrl: "https://iptv.vortx.tv/c/synthetic-playlist/manifest.json",
+                                createdAt: Date(timeIntervalSince1970: 10))
+        let credentials = IPTVCredentials(m3uURL: "https://synthetic.invalid/example")
+        let pending = IPTVPlaylist.Registration(slug: item.id, owner: owner)!
+        let reused = IPTVPlaylist.Registration(slug: item.id, owner: other)!
+        let world = World()
+        let store = IPTVPlaylistStore(settlementFixtureIO: world.iptvIO())
+        check(store.stageRegistration(pending) && world.list == nil && store.syncBlob() == nil,
+              "Staging writes only a local secure cleanup receipt, never an installed or synced row")
+        let slot = world.secure.values.keys.first { !$0.hasSuffix(".invalid") }!
+        let raw = world.secure.values[slot]!
+        check(!raw.contains("original") && !raw.contains("synthetic.invalid") && !slot.contains(item.id),
+              "Registration receipts exclude raw owners, source URLs and display metadata")
+        let reloaded = IPTVPlaylistStore(settlementFixtureIO: world.iptvIO())
+        let owns = { world.active }
+        check(reloaded.pendingRegistrations(owner: owner) == [pending] && reloaded.pendingRegistrations(owner: other) == []
+              && !reloaded.stageRegistration(reused)
+              && !reloaded.finishRegistration(pending, owner: other, isCurrent: owns),
+              "A restart retains only the initiating owner's retry and refuses a reused slug")
+        world.active = false
+        check(!reloaded.finishRegistration(pending, owner: owner, isCurrent: owns), "An expired viewer cannot clear a receipt")
+        world.active = true
+        world.secure.readFailure = true
+        check(reloaded.pendingRegistrations(owner: owner) == nil && !reloaded.registrationSlotAvailable(item.id),
+              "An unavailable secure store never implies an empty playlist slot")
+        world.secure.readFailure = false
+        world.secure.values[slot] = "damaged"
+        check(reloaded.pendingRegistrations(owner: owner) == nil && !reloaded.stageRegistration(reused)
+              && world.secure.values[slot] == "damaged", "A damaged journal cannot be overwritten")
+        world.secure.values[slot] = raw
+        world.secure.values[iptvSlot] = "held"
+        check(!reloaded.registrationSlotAvailable(item.id) &&
+              !reloaded.saveRegistration(pending, playlist: item, credentials: credentials, owner: owner, isCurrent: owns)
+              && world.secure.values[iptvSlot] == "held", "Do not replace an existing credential")
+        world.secure.values[iptvSlot] = nil
+        world.list = try JSONEncoder().encode([item])
+        check(!reloaded.registrationSlotAvailable(item.id), "An unpublished restore blocks registration cleanup")
+        world.list = nil
+        check(reloaded.saveRegistration(pending, playlist: item, credentials: credentials, owner: owner, isCurrent: owns)
+              && reloaded.pendingRegistrations(owner: owner) == [] && reloaded.playlists == [item]
+              && reloaded.syncBlob()?.contains("synthetic.invalid") == true, "A confirmed local commit retires exactly its own receipt")
+        let failed = World()
+        let denied = IPTVPlaylistStore(settlementFixtureIO: failed.iptvIO())
+        failed.secure.failWrite = true
+        check(!denied.stageRegistration(pending) && failed.list == nil, "Secure write failure blocks installation")
+        let partial = World()
+        let unsaved = IPTVPlaylistStore(settlementFixtureIO: partial.iptvIO())
+        partial.persistOK = false
+        check(unsaved.stageRegistration(pending) &&
+              !unsaved.saveRegistration(pending, playlist: item, credentials: credentials, owner: owner, isCurrent: { true })
+              && unsaved.pendingRegistrations(owner: owner) == [pending] && unsaved.playlists.isEmpty,
+              "A failed metadata commit retains the local receipt and cannot publish success")
+    }
     @MainActor static func playlistRemovalReceipts() throws {
         let owner = Data("fixture-owner".utf8)
         let item = IPTVPlaylist(id: "synthetic-playlist", name: "Channels", kind: .m3u,
@@ -232,6 +289,7 @@ enum Keychain {
     }
 
     @MainActor static func main() async throws {
+        try playlistRegistrationReceipts()
         try playlistRemovalReceipts()
         do {
             let world = World(), profile = UUID()

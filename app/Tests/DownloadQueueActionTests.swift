@@ -26,6 +26,7 @@ struct DownloadGroup {
 }
 struct Inventory {
     let records: [DownloadRecord]
+    var permitsLibrary = true
     func validatedPlaybackURL(for record: DownloadRecord) -> URL? {
         record.name == "missing" ? nil : URL(fileURLWithPath: "/" + record.name)
     }
@@ -210,11 +211,22 @@ enum DownloadQueueActionTests {
             .init(groupingKey: "other", name: "missing", state: .completed),
             .init(groupingKey: "series", name: "02", state: .completed),
         ])
+        var hidden = inventory
+        hidden.permitsLibrary = false
+        precondition(hidden.groupedDownloads().isEmpty)
+        let hiddenReady = await hidden.readyDownloads()
+        precondition(hiddenReady.isEmpty)
         precondition(inventory.groupedDownloads().count == 2)
         let ready = await inventory.readyDownloads()
         precondition(ready.count == 1 && ready[0].records.map(\.name) == ["02", "03"])
         let empty = await Inventory(records: []).readyDownloads()
         precondition(empty.isEmpty)
+        var misplaced = DownloadRecord(groupingKey: "server", name: "Restricted", state: .completed)
+        misplaced.remoteURL = "vortx-offline://server"
+        let detached = Inventory(records: [misplaced])
+        let detachedReady = await detached.readyDownloads()
+        precondition(detached.groupedDownloads().isEmpty && detachedReady.isEmpty,
+                     "only the owner-checked archive can display a server copy")
         let packages = ["empty.movpkg", "purged.movpkg", "saved.movpkg"].map { name in
             DownloadRecord(hlsRelativePath: name, groupingKey: "hls", name: name, state: .completed)
         }

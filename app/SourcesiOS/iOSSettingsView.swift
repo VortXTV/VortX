@@ -176,6 +176,9 @@ struct iOSSettingsView: View {
     @AppStorage(SourceIndexClient.serveKey) private var singularityServe = true
     @AppStorage(SkipTimestampService.providerKey) private var skipProvider = "both"
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
+    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = false
+    @AppStorage("stremiox.trailerAutoplayOrder") private var trailerAutoplayOrder = "any"
+    @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var trailerAutoplayTeasersOnly = false
     /// Trailer language (D11): the ISO-639-1 code the trailer picker prefers when choosing the YouTube id.
     /// Empty = follow the app UI language (the default; `TMDBClient.trailerLanguageOverride` treats empty as
     /// unset). Read by TMDBClient.preferredTrailerLanguages / trailerLanguageBaseCode.
@@ -952,11 +955,14 @@ struct iOSSettingsView: View {
                 }
             )) {
                 ForEach(AutoSkipSettings.choices, id: \.self) { value in
-                    Text(AutoSkipSettings.choiceLabels[value] ?? "\(value)s").tag(value)
+                    Text(AutoSkipSettings.choiceLabels[value] ?? "\(value)s").tag(Double(value))
                 }
             }
-            Text("Waits for active playback before skipping each detected intro, recap, preview, or credits segment. Pause and buffering do not spend the countdown; Off keeps the manual Skip button.")
+            Text("The countdown runs only during playback. Off keeps the manual Skip button. Intro and recap choices apply to this profile on this device.")
                 .font(.caption).foregroundStyle(.secondary)
+            if autoSkipDelaySeconds > 0, let choices = AutoSkipKindToggles(core: core) {
+                choices.id(profiles.activeID).tint(Theme.Palette.accent)
+            }
             Picker("Skip timestamps source", selection: $skipProvider) {
                 Text("TheIntroDB").tag("theintrodb")
                 Text("SkipDB").tag("skipdb")
@@ -971,6 +977,19 @@ struct iOSSettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Autoplay trailers", isOn: $autoplayTrailers)
                 .tint(Theme.Palette.accent)
+            if autoplayTrailers {
+                Toggle("Autoplay trailer sound", isOn: $trailerAutoplaySound)
+                    .tint(Theme.Palette.accent)
+                Picker("Which trailer to play", selection: $trailerAutoplayOrder) {
+                    Text("Any").tag("any")
+                    Text("Oldest").tag("oldest")
+                    Text("Latest").tag("latest")
+                }
+                Toggle("Teasers only", isOn: $trailerAutoplayTeasersOnly)
+                    .tint(Theme.Palette.accent)
+                Text("Oldest and Latest use the trailer's publication date. If no trailer matches, the artwork stays visible. You can still play trailers manually.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             // Trailer language (D11): the language the trailer picker prefers when choosing the YouTube id.
             // "App language" (the default) leaves the key empty so it follows the app UI language; a set
             // value becomes the highest-priority trailer language in TMDBClient.preferredTrailerLanguages.
@@ -2343,6 +2362,13 @@ struct iOSSettingsView: View {
             } label: {
                 Label("Import Library", systemImage: "square.and.arrow.down.on.square")
             }
+            if profiles.active != nil && !ProfileStore.activeIsKids() {
+                PushLink {
+                    WatchHistoryTransferView()
+                } label: {
+                    Label("Watch History", systemImage: "clock.arrow.circlepath")
+                }
+            }
         } header: {
             Text("Backup & Restore")
         } footer: {
@@ -2501,7 +2527,8 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
                                 "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
-                                "trickplay", "autoplay trailers", "trailer language", "default volume",
+                                "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
+                                "trailer language", "default volume",
                                 "auto-add watched", "automatically retry failed sources", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",
                                 "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
@@ -2536,7 +2563,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                      "subtitles", "forced", "match audio to subtitle", "SDH", "CC", "captions"]
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
-        case .backup: return ["backup", "restore", "export library", "import library"]
+        case .backup: return ["backup", "restore", "export library", "import library", "watch history", "csv", "json"]
         case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit"]
         case .engine: return ["data engine", "vortx core", "engine", "home rows", "diagnostics"]
         }

@@ -59,6 +59,30 @@ struct SkipSegment: Equatable, Identifiable {
     static let cancelHint = String(localized: "Hides this prompt and will not auto-skip this segment again")
 }
 
+/// Profile choices can only turn a countdown into a manual button. The existing delay remains authoritative.
+struct AutoSkipKinds: Equatable {
+    var intro = true
+    var recap = true
+
+    static func introKey(_ profile: UUID) -> String { "vortx.autoSkipIntro." + profile.uuidString }
+    static func recapKey(_ profile: UUID) -> String { "vortx.autoSkipRecap." + profile.uuidString }
+
+    static func read(profile: UUID?, in defaults: UserDefaults = .standard) -> Self {
+        guard let profile else { return Self() }
+        return Self(intro: defaults.object(forKey: introKey(profile)) as? Bool ?? true,
+                    recap: defaults.object(forKey: recapKey(profile)) as? Bool ?? true)
+    }
+
+    func delay(for segment: SkipSegment?, configured: Double) -> Double {
+        guard let segment, !segment.manualOnly else { return 0 }
+        switch segment.kind {
+        case .intro: return intro ? configured : 0
+        case .recap: return recap ? configured : 0
+        case .credits, .preview: return configured
+        }
+    }
+}
+
 /// The persisted automatic-skip delay. The old `stremiox.autoSkip` Bool predates the countdown and
 /// defaulted to false, so it cannot be read with a typed default without changing the meaning of an
 /// existing user's explicit Off choice. Keep the migration here, beside the shared segment model, so

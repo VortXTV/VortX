@@ -134,14 +134,14 @@ enum TraktMyListsClient {
     /// Personal then liked, de-duplicated by row id (a user can like their own list; it should appear once,
     /// and the personal entry wins because that is the more accurate description of it). Both legs run
     /// concurrently; a failing leg contributes nothing rather than failing the whole screen.
-    static func allLists() async -> [MyList] {
+    static func allLists(expectedSession sessionID: TraktSessionID) async -> [MyList] {
         guard TraktAuth.isConfigured,
-              let sessionID = TraktAuth.storedSessionID,
-              await TraktAuth.shared.sessionID == sessionID else { return [] }
+              await TraktAuth.shared.sessionID == sessionID,
+              !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return [] }
         async let personal = personalLists(expectedSession: sessionID)
         async let liked = likedLists(expectedSession: sessionID)
         let ordered = await personal + (await liked)
-        guard TraktAuth.storedSessionID == sessionID else { return [] }
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return [] }
         var seen = Set<String>()
         return ordered.filter { seen.insert($0.id).inserted }
     }
@@ -151,9 +151,9 @@ enum TraktMyListsClient {
     /// Fetch + resolve one list into an un-persisted `ImportedListCatalog`, reusing the exact fetch/resolve
     /// path the public paste-URL import uses (`TraktListImportClient` -> `ListImport.resolve`), so a My-Lists
     /// row and a pasted-URL row are the same kind of object built the same way. The caller registers it.
-    static func importList(_ list: MyList) async -> Result<ImportedListCatalog, ImportedListError> {
+    static func importList(_ list: MyList, expectedSession sessionID: TraktSessionID) async -> Result<ImportedListCatalog, ImportedListError> {
         guard TraktAuth.isConfigured else { return .failure(.notConfigured(.trakt)) }
-        guard let sessionID = TraktAuth.storedSessionID else { return .failure(.network) }
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
 
         let raw = await TraktListImportClient.fetchRawList(
             user: list.owner,
@@ -161,10 +161,10 @@ enum TraktMyListsClient {
             authorized: true,
             expectedSession: sessionID
         )
-        guard TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
         guard !raw.entries.isEmpty else { return .failure(.empty) }
         let items = await ListImport.resolve(Array(raw.entries.prefix(ListImport.maxItems)))
-        guard TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
         guard !items.isEmpty else { return .failure(.empty) }
 
         let catalog = ImportedListCatalog(
@@ -189,6 +189,7 @@ enum TraktMyListsClient {
         expectedSession: TraktSessionID
     ) async -> Data? {
         guard let token = try? await TraktAuth.shared.validToken(for: expectedSession),
+              !Task.isCancelled, TraktAuth.storedSessionID == expectedSession,
               let url = URL(string: TraktAuth.apiBase + path) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -201,9 +202,11 @@ enum TraktMyListsClient {
                   allowedHosts: ["api.trakt.tv"],
                   maxResponseBytes: AuthenticatedHTTPTransport.snapshotResponseLimit
               ),
-              response.statusCode == 200,
-              TraktAuth.storedSessionID == expectedSession else { return nil }
-        return response.data
+              !Task.isCancelled, TraktAuth.storedSessionID == expectedSession else { return nil }
+        if response.statusCode == 401 {
+            await TraktAuth.shared.signOut(ifCurrent: expectedSession, rejectedToken: token)
+        }
+        return response.statusCode == 200 ? response.data : nil
     }
 
     /// Authenticated GET decoding a JSON array, or nil on any failure (including a bad shape).

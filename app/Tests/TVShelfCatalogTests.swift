@@ -99,6 +99,12 @@ final class CoreBridge {
         let enabled = enabledContext([.init(id: "public", transportUrl: base, manifest: manifest)])
         let addons = try enabled.decode(CoreCtx.self).profile.addons
         let managed = try installed.decode(CoreDescriptor.self)
+        let hostedLink = "https://iptv.vortx.tv/c/Hosted_Feed-42/manifest.json"
+        let hosted = try VortxJSON.object(["transportUrl": .string(hostedLink), "manifest": manifest]).decode(CoreDescriptor.self)
+        expect(hosted.id == hostedLink && hosted.transportUrl == hostedLink,
+               "hosted add-ons retain their exact management identity")
+        expect(!String(reflecting: hosted).contains("Hosted_Feed-42") && !String(describing: hosted).contains("Hosted_Feed-42"),
+               "hosted add-on diagnostics omit the playlist capability")
         expect(addons.first?.isProtected == false && managed.isProtected,
                "only the accepted management descriptor carries protection")
         let movie = try JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"tt11","type":"movie","name":"Film"}"#.utf8))

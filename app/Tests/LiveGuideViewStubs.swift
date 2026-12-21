@@ -24,6 +24,7 @@ struct CoreMeta: Identifiable {
     let name: String
     let poster: String?
     let logo: String?
+    var providerNumbers: Set<Int> = []
 }
 
 struct CoreBoardRow: Identifiable {

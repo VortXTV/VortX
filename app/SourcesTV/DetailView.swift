@@ -104,18 +104,14 @@ struct DetailView: View {
     @State private var langChipsKey = ""
     @State private var langChipsDebounce: Task<Void, Never>? = nil
     private static let langChipsDebounceMs = 400   // settle window before the off-main name/regex parse, mirrors coalesceMs intent
-    private struct HeroTrailerTarget: Equatable {
-        let metaID: String
-        let fallbackURL: URL
+    private struct HeroTrailerTarget {
+        let fallbackURL: URL?
         let youTubeID: String?
         let presentation: UUID
     }
-    /// A completed resolution for this exact title, trailer and player generation. A nil direct URL
-    /// uses the fallback. The layer waits for the attempt before mounting a clip.
     @State private var trailerActionID = UUID()
     @State private var trailerActionTask: Task<Void, Never>?
     @State private var trailerUnavailable = false
-    @State private var heroDirectTrailer: (target: HeroTrailerTarget, url: URL?)?
     /// Dynamic dominant-color backdrop: the page art's average color (PosterImageLoader.averageColor),
     /// washed into the page background below the hero so the detail page carries the title's palette
     /// instead of flat canvas. nil (no art / not computed) keeps today's canvas exactly.
@@ -703,12 +699,16 @@ struct DetailView: View {
     /// imdb id so meta arriving after the tt-only first load doesn't refetch. Works with meta=nil (a
     /// hub-seeded tt not yet in Cinemeta). Fail-soft: a miss leaves the meta-cast fallback rail.
     private func loadCredits() {
-        guard !LiveTypes.contains(type), let imdb = ratingsImdbID, creditsKey != imdb else { return }
-        creditsKey = imdb
+        guard !LiveTypes.contains(effectiveType), let imdb = ratingsImdbID else { return }
+        let requestedType = effectiveType
+        let key = requestedType + ":" + imdb
+        guard creditsKey != key else { return }
+        creditsKey = key
+        castMembers = []
         Task {
-            guard let result = await TMDBClient.credits(imdbID: imdb, type: effectiveType) else { return }
+            guard let result = await TMDBClient.credits(imdbID: imdb, type: requestedType) else { return }
             await MainActor.run {
-                guard creditsKey == imdb else { return }   // title switched mid-fetch
+                guard creditsKey == key, effectiveType == requestedType, ratingsImdbID == imdb else { return }
                 if !result.cast.isEmpty { castMembers = result.cast }
             }
         }
@@ -863,15 +863,14 @@ struct DetailView: View {
         core.loadMeta(type: effectiveType, id: metaRequestID, streamType: effectiveType, streamId: streamId)
     }
 
-    /// H16 tvOS cast rail: a focusable horizontal rail of every cast member (photo circle + actor + character),
-    /// placed JUST ABOVE More Like This. TMDB credits when they resolved, else the meta's plain cast names
-    /// (no photos/roles) so the rail never blanks without TMDB. Negative synthetic ids keep the fallback
-    /// Identifiable without colliding with real TMDB person ids. Same focus pattern as the other rails.
+    /// Keep the selected page's roles together. Negative IDs never route add-on names to a TMDB person.
     private var railCastMembers: [TMDBClient.CastMember] {
-        if !castMembers.isEmpty { return castMembers }
-        let names = fencedMeta?.cast ?? []
-        return names.enumerated().map {
-            TMDBClient.CastMember(id: -1 - $0.offset, name: $0.element, character: nil, profileURL: nil)
+        let people = fencedMeta?.castCredits ?? []
+        if !castMembers.isEmpty, let imdb = ratingsImdbID, creditsKey == effectiveType + ":" + imdb,
+           !people.contains(where: { $0.character != nil }) { return castMembers }
+        return people.enumerated().map {
+            TMDBClient.CastMember(id: -1 - $0.offset, name: $0.element.name,
+                                  character: $0.element.character, profileURL: nil)
         }
     }
 
@@ -890,6 +889,20 @@ struct DetailView: View {
                 }
             }
         }
+        if !LiveTypes.contains(type), let directors = fencedMeta?.directors, !directors.isEmpty {
+            creditLine("Director", directors)
+        }
+        if !LiveTypes.contains(type), let writers = fencedMeta?.writers, !writers.isEmpty {
+            creditLine("Writer", writers)
+        }
+    }
+
+    private func creditLine(_ title: LocalizedStringKey, _ names: [String]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+            Text(title).foregroundStyle(.secondary)
+            Text(names.prefix(3).joined(separator: ", ")).lineLimit(2)
+        }
+        .padding(.horizontal, Theme.Space.screenEdge)
     }
 
     /// The "Part of the … Collection" rail: every entry in this movie's TMDB collection in release order,
@@ -1863,65 +1876,23 @@ struct DetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// #44 in-hero trailer layer: a muted, looping libmpv trailer ({serverBase}/yt/{id}) painted OVER the
-    /// still backdrop on the cinematic detail header, the tvOS twin of the iOS `InHeroTrailerView`. Mounted
-    /// only when ALL hold: the "Autoplay trailers" setting is on, motion is allowed, this is a VOD title
-    /// (live channels carry no trailers), and `TrailerRequest` resolved a PLAYABLE url. `playableURL` now
-    /// yields the SAME native `/yt` full trailer the Trailer button plays (the retired R2 `/clip` snippet is
-    /// gone, owner directive); it is nil for a YouTube-only trailer with no resolvable id, so the layer never
-    /// mounts there and the still backdrop stays, the same auto-hide the Trailer chip uses. The trailer itself
-    /// only reveals once it actually starts decoding and the server is confirmed online (see
-    /// `TVInHeroTrailerView`), so a missing / slow / blocked trailer never blanks the band.
+    /// The shared layer can fetch a filtered TMDB trailer even when the add-on
+    /// supplied no trailer. A new full-screen presentation retires the whole attempt.
     @ViewBuilder private func heroTrailerLayer(_ m: CoreMetaItem) -> some View {
-        // `presenter.request == nil`: the player presents OVER this page, which stays mounted (only
-        // opacity-hidden + disabled) - so without this gate the hero clip's libmpv instance kept decoding
-        // its looping 1080p trailer underneath the whole movie: micro stutter and audio crackle on every
-        // stream started from this page. Unmounting tears the clip down the moment the player presents;
-        // it remounts fresh when playback closes.
         if let target = heroTrailerTarget(m) {
-            // Owner directive: play the WHOLE trailer muted + looping (window nil), the same full `/yt` trailer
-            // as the Trailer button, not a 10s snippet (that only suited the retired short `/clip` mp4). For a
-            // SERIES this `m` is the series meta, so a series-episode hero shows the SERIES trailer.
-            // yt-direct: try the DEVICE-DIRECT stream first (resolved on the user's own IP; the hero is muted,
-            // so a video-only adaptive pick needs no audio sidecar). The layer mounts only after the attempt
-            // lands so a late resolve never remounts a clip mid-play; a miss mounts the /yt worker URL.
-            // The clear base keeps this container non-empty before the attempt lands: SwiftUI never starts a
-            // `.task` on an empty view, so with only the conditional clip inside, the attempt never ran.
-            ZStack {
-                Color.clear
-                if let attempt = heroDirectTrailer, attempt.target == target {
-                    TVInHeroTrailerView(url: attempt.url ?? target.fallbackURL, window: nil)
-                }
-            }
-            .allowsHitTesting(false)
-            .task(id: target) { await resolveHeroDirectTrailer(target) }
+            TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: target.fallbackURL,
+                                defaultYouTubeID: target.youTubeID)
+                .id(target.presentation)
         }
     }
 
     private func heroTrailerTarget(_ m: CoreMetaItem) -> HeroTrailerTarget? {
         guard autoplayTrailers, !reduceMotion, !LiveTypes.contains(type), presenter.request == nil,
-              let trailer = TrailerRequest.from(meta: m), let fallbackURL = trailer.playableURL else { return nil }
-        return HeroTrailerTarget(metaID: m.id, fallbackURL: fallbackURL,
-                                 youTubeID: trailer.directURL == nil ? trailer.youTubeID : nil,
+              m.behaviorHints?.hasScheduledVideos != true else { return nil }
+        let trailer = TrailerRequest.from(meta: m)
+        return HeroTrailerTarget(fallbackURL: trailer?.playableURL,
+                                 youTubeID: trailer?.directURL == nil ? trailer?.youTubeID : nil,
                                  presentation: presenter.requestGeneration)
-    }
-
-    /// An attempt under a previous playback or metadata generation cannot replace the current hero.
-    private func resolveHeroDirectTrailer(_ target: HeroTrailerTarget) async {
-        guard !Task.isCancelled, fencedMeta.flatMap(heroTrailerTarget) == target,
-              heroDirectTrailer?.target != target else { return }
-        let resolved: YouTubeDirectResolver.Resolved?
-        if let yt = target.youTubeID {
-            resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
-        } else {
-            resolved = nil
-        }
-        guard !Task.isCancelled, fencedMeta.flatMap(heroTrailerTarget) == target else { return }
-        if target.youTubeID != nil {
-            NSLog("[yt-direct] tvOS detail ambient: %@",
-                  resolved.map { $0.isMuxed ? "direct-muxed" : "direct-pair" } ?? "fallback-worker")
-        }
-        heroDirectTrailer = (target, resolved?.videoURL)
     }
 
     private var titleShareURL: URL? {
@@ -4398,10 +4369,14 @@ struct CoreStreamList: View {
     /// `downloadChipState`: no record -> offer a download, an active record -> "Downloading", a completed
     /// record -> "Downloaded". Returns `.none` when there is no `meta` (e.g. a bare Search call site).
     private func downloadChipState() -> TVDetailDownloadState {
-        guard !isLive else { return .unavailable }
-        guard let videoId = meta?.videoId,
-              let record = downloads.records.first(where: { $0.videoId == videoId && $0.state != .failed }) else { return .none }
-        return record.state == .completed ? .done : .inProgress
+        guard !isLive, downloads.permitsLibrary else { return .unavailable }
+        guard let meta else { return .none }
+        switch downloads.detailStatus(libraryID: meta.libraryId, videoID: meta.videoId) {
+        case .unavailable: return .unavailable
+        case .none: return .none
+        case .inProgress: return .inProgress
+        case .done: return .done
+        }
     }
 
     /// A focus-driven Download chip with state feedback (#30), the tvOS twin of the iOS `downloadChip`. The
@@ -4443,7 +4418,7 @@ struct CoreStreamList: View {
     /// `playableURL`) and hands the SAME `PlaybackMeta` this list carries to `DownloadManager`. Device-local
     /// only; writes nothing to the account / libraryItem docs. No-op without a `meta` or a playable URL.
     @MainActor private func downloadBest(_ best: CoreStream, owner: NativeDownloadOwner) async {
-        guard owner.allows(best) else { return }
+        guard downloads.permitsLibrary, owner.allows(best) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
@@ -5474,11 +5449,20 @@ struct CoreStreamList: View {
                requestHeaders: stream.requestHeaders,
                selectedServerURL: StremioServer.isCustom ? URL(string: StremioServer.base) : nil
            ) {
-            ForEach(ExternalPlayers.detected()) { player in
+            let players = ExternalPlayers.detected().filter {
+                $0.scheme != "nativeplayer" || (!stream.isTorrent && !stream.isYouTubeTrailer &&
+                    url.user == nil && url.password == nil)
+            }
+            ForEach(players) { player in
                 Button("Play in \(player.name)") {
-                    if initialTraktNextEpisodeOffer != nil,
-                       !targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) { return }
-                    ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds)
+                    guard targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration),
+                          liveChoiceIsCurrent(stream, origin: origin) else { return }
+                    ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds,
+                                         completion: { launched in
+                        guard !launched, presenter.request == nil,
+                              targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) else { return }
+                        sourcePlaybackMessage = "Could not open \(player.name). Check that it is installed or choose VortX Player."
+                    })
                 }
             }
         }

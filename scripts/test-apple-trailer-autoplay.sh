@@ -1,0 +1,72 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p app/build
+dir=$(mktemp -d app/build/trailer-autoplay.XXXXXX)
+trap 'rm -rf "$dir"' EXIT
+
+# Exercise the production TMDB decoder and trailer ID validator without network or a player.
+python3 - "$dir/Inputs.swift" <<'SWIFT_INPUTS'
+from pathlib import Path
+import sys
+tmdb = Path('app/SourcesShared/TMDBClient.swift').read_text()
+trailer = Path('app/SourcesShared/TrailerRequest.swift').read_text()
+def member(source, marker):
+    start = source.index(marker)
+    return source[start:source.index('\n    }', start) + 6]
+text = 'import Foundation\nenum TMDBClient {\n'
+text += member(tmdb, 'struct TitleVideo:') + '\n'
+text += tmdb[tmdb.index('private static let videoKindRank:'):tmdb.index('    ]\n', tmdb.index('private static let videoKindRank:')) + 6]
+text += member(tmdb, 'static func rankTitleVideos(') + '\n}\nenum TrailerRequest {\n'
+text += member(trailer, 'static func videoID(') + '\n}\n'
+Path(sys.argv[1]).write_text(text)
+SWIFT_INPUTS
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Inputs.swift" \
+    app/SourcesShared/TrailerAutoplay.swift app/Tests/TrailerAutoplayTests.swift -o "$dir/fixture"
+"$dir/fixture"
+
+python3 - <<'WIRING'
+from pathlib import Path
+root = Path('app')
+def source(path):
+    return (root / path).read_text()
+layer = source('SourcesShared/TrailerAutoplayView.swift')
+settings = source('SourcesiOS/iOSSettingsView.swift') + source('SourcesTV/SettingsView.swift')
+carrier = source('SourcesShared/VortxNativeHostPreferences.swift')
+for field in ['trailerAutoplaySound', 'trailerAutoplayOrder', 'trailerAutoplayTeasersOnly']:
+    key = 'stremiox.' + field
+    assert key in layer and key in carrier and settings.count(key) >= 2, field
+for path in ['SourcesiOS/FeaturedHeroView.swift', 'SourcesiOS/iOSDetailView.swift',
+             'SourcesTV/HomeView.swift', 'SourcesTV/DetailView.swift']:
+    assert 'TrailerAutoplayView(' in source(path), path
+for part in ['.active', 'ambientShowing', 'onDisappear', 'onGeometryChange', 'Task.isCancelled',
+             'TMDBClient.titleVideos(', 'limit: .max', 'resolved?.audioURL', 'stremiox.playerVolume']:
+    assert part in layer, part
+# A live change to player mute changes the keyed request, retires the audible
+# instance and prevents a late metadata result from restoring its sidecar.
+assert '@AppStorage("stremiox.playerMuted")' in layer
+assert 'muted: playerMuted' in layer and '.id(request)' in layer
+assert 'request.volume == nil ? nil : resolved?.audioURL' in layer
+# A mounted but covered shell keeps receiving engine events. Retire only its preview.
+assert r'@Environment(\.isEnabled)' in layer and r'@Environment(\.trailerAutoplayCovered)' in layer
+assert 'guard appeared, onScreen, isEnabled, !covered' in layer
+assert r'transformEnvironment(\.trailerAutoplayCovered)' in layer and '$0 = $0 || covered' in layer
+mobile = source('SourcesiOS/iOSRootView.swift')
+shell = mobile[mobile.index('private var shellPresentation:'):mobile.index('.overlay { CinemaQuickViewOverlay')]
+for part in ['.trailerAutoplayCovered(', '!launchReady', '!shellVisible', 'controllerMenuOpen',
+             'quickViewPresenter.presentation != nil', 'updates.prompt != nil', 'showSeedingNag', 'macSearchPresented']:
+    assert part in shell, part
+assert mobile.count('.trailerAutoplayCovered(!isActive || !path.isEmpty') == 3
+tv = source('SourcesTV/RootTabView.swift')
+shell = tv[tv.index('RootTabView(launchReady: shellVisible)'):tv.index('.fullScreenCover(item: shellCoverBinding')]
+assert '.trailerAutoplayCovered(!shellVisible || presentedShellCover != nil || shellCoverDismissing)' in shell
+assert '.trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)' in tv
+assert '.trailerAutoplayCovered(interestsPresentation != nil)' in source('SourcesTV/HomeView.swift')
+for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerView.swift']:
+    view = source(path)
+    assert 'audioSidecar:' in view and 'previewAudio:' in view
+    assert 'setMuted(true)' in view and 'setMuted(false)' in view
+controller = source('Sources/Player/MPVMetalViewController.swift')
+assert 'setCategory(.ambient' in controller and 'previewAudio' in controller
+print('Apple autoplay settings, all four preview surfaces, visibility and audio routing verified')
+WIRING

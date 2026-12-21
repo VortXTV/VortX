@@ -770,11 +770,6 @@ struct iOSDetailView: View {
     @State private var metaWatchdogExpired = false
     @State private var metaAttempt = 0
     private static let metaWatchdogSeconds = 12
-    /// yt-direct: the detail hero's ambient clip ATTEMPTED device-direct resolve, keyed by the YouTube id it
-    /// resolved so a language-pick upgrade re-resolves. `url == nil` = attempted, no direct stream (mount the
-    /// /yt worker URL). The clip waits for the attempt so it never remounts mid-loop on a late resolve.
-    @State private var detailAmbientDirect: (ytID: String, url: URL?)?
-
     /// "Also available in" language chips (P1, community-subtitle system): the union of the languages
     /// PARSED from this title's loaded stream names and the crowd-sourced language index, so a user can
     /// tell at a glance whether e.g. a K-drama is available in English before opening a source. Codes only;
@@ -1531,40 +1526,39 @@ struct iOSDetailView: View {
     }
 
     #if !os(tvOS)
-    /// The offline-download state for one video id, derived from `DownloadStore.shared`. Drives the
-    /// download chip's three affordances so a tap gives visible feedback: no record → offer a download,
-    /// an active (queued/downloading/paused) record → an in-progress "Downloading" state, a completed
-    /// record → a "Downloaded" check. Reuses the same store lookups that already prevent double-queueing.
-    private enum DownloadChipState { case none, inProgress, done }
-
-    private func downloadChipState(videoId: String) -> DownloadChipState {
-        guard let record = downloads.records.first(where: { $0.videoId == videoId && $0.state != .failed }) else { return .none }
-        return record.state == .completed ? .done : .inProgress
+    private func downloadChipState(videoId: String) -> DownloadLibraryAccess.Detail {
+        downloads.detailStatus(libraryID: meta?.id ?? id, videoID: videoId)
     }
 
-    /// A Download chip with state feedback (#30), shared by the movie action row and the series hero. The
-    /// idle state offers a download (enabled only when `ready`); while a record is active it shows a spinner
-    /// + "Downloading" and is disabled; once complete it shows a "Downloaded" check and is disabled. The
-    /// action runs only from the idle state, so a tap can't re-queue an in-flight or finished download.
     @ViewBuilder private func downloadChip(videoId: String, ready: Bool, action: @escaping () -> Void) -> some View {
         let state = downloadChipState(videoId: videoId)
-        Button {
-            if state == .none { action() }
-        } label: {
-            switch state {
-            case .done:
-                Label("Downloaded", systemImage: "checkmark.circle.fill")
-            case .inProgress:
-                HStack(spacing: Theme.Space.sm) {
-                    ProgressView().controlSize(.small)
-                    Text("Downloading")
+        if state != .unavailable {
+            Button {
+                if state == .none, downloads.permitsLibrary { action() }
+            } label: {
+                switch state {
+                case .done:
+                    Label("Downloaded", systemImage: "checkmark.circle.fill")
+                case .inProgress:
+                    HStack(spacing: Theme.Space.sm) {
+                        ProgressView().controlSize(.small)
+                        Text("Downloading")
+                    }
+                case .none:
+                    Label("Download", systemImage: "arrow.down.circle")
+                case .unavailable:
+                    EmptyView()
                 }
-            case .none:
-                Label("Download", systemImage: "arrow.down.circle")
             }
+            .buttonStyle(ChipButtonStyle())
+            .disabled(state != .none || !ready)
         }
-        .buttonStyle(ChipButtonStyle())
-        .disabled(state != .none || !ready)
+    }
+
+    private func clearDownloadSelection() {
+        downloadPicker = nil
+        selectingEpisodes = false
+        selectedEpisodeIds.removeAll()
     }
     #endif
 
@@ -1761,7 +1755,11 @@ struct iOSDetailView: View {
         // second `.sheet(item:)` on the SAME view shadows it (see the `presentation` note). heroBelow is the
         // shared host for both the movie (`watchNow`) and series (`seriesHeroActions`) Download chips on iOS
         // AND macOS, so one attachment here covers both entry points on both platforms.
-        .downloadQualityPicker($downloadPicker))
+        .downloadQualityPicker($downloadPicker)
+        .onValueChange(of: profiles.activeID) { _ in clearDownloadSelection() }
+        .onValueChange(of: downloads.permitsLibrary) { allowed in
+            if !allowed { clearDownloadSelection() }
+        })
     }
 
     /// The synopsis to render: the engine meta's description, else TMDB's overview (a hub-seeded tt id
@@ -2021,18 +2019,6 @@ struct iOSDetailView: View {
         }
     }
 
-    /// H3 / #44: the muted, looping in-hero trailer painted over the still backdrop. The owner wants the WHOLE
-    /// trailer muted here (not a 10s snippet), through the SAME native /yt path as the explicit Trailer button
-    /// (A6, owner FINAL architecture). Mounted only when ALL hold: motion is allowed, this is a VOD title (live
-    /// channels carry no trailers and run a stripped page), and a trailer resolved. Priority mirrors A6:
-    ///   1) the NATIVE full trailer (a direct stream, else the `/yt` resolver URL) muted + looping in libmpv -
-    ///      the primary path on every server-capable build (the same route the Trailer button plays),
-    ///   2) iOS/Mac ONLY: the keyless IFrame embed (`InHeroYouTubeTrailerView`) when no native URL is available
-    ///      (Lite / no server) but a YouTube id exists,
-    ///   3) a last-resort native `/yt` trailer built straight from the raw meta trailer (via `playableURL`),
-    ///      muted + looping, for the rare case branch 1's language-preferred resolution has not populated yet.
-    /// The clip fades in a beat after the backdrop shows; the still art underneath is the permanent fallback, so
-    /// a missing / slow / blocked trailer never blanks the band, and no error is ever surfaced.
     /// Re-logged when the title or its trailer resolution changes, never per render.
     private var detailTrailerGateKey: String {
         "\(id)|\(detailNativeTrailerURL != nil)|\(detailTrailerYouTubeID != nil)|\(detailTrailerClipURL != nil)|\(detailTrailerBlockReason ?? "allowed")"
@@ -2057,37 +2043,9 @@ struct iOSDetailView: View {
     }
 
     @ViewBuilder private func heroTrailerClip(height: CGFloat) -> some View {
-        if detailTrailerBlockReason == nil {
-            if let native = detailNativeTrailerURL {
-                // FULL trailer (direct stream OR the /yt resolver) muted + looping in libmpv (window nil = whole
-                // trailer, looped). This is the owner's FINAL detail-hero path - same native route as the button.
-                // yt-direct: try the DEVICE-DIRECT stream first (resolved on the user's own IP; the clip is
-                // muted, so a video-only adaptive pick needs no audio sidecar). The clip mounts only after the
-                // attempt lands so a late resolve never remounts it; a miss mounts the /yt worker URL. A meta
-                // with a real direct (non-YouTube) trailer stream has no ambientYouTubeID and mounts at once.
-                // The clear base keeps this container non-empty before the attempt lands: SwiftUI never starts a
-                // `.task` on an empty view, so a YouTube trailer's attempt never ran and its clip never mounted.
-                ZStack {
-                    Color.clear
-                    if let yt = detailAmbientYouTubeID {
-                        if let attempt = detailAmbientDirect, attempt.ytID == yt {
-                            InHeroTrailerView(url: attempt.url ?? native, height: height, window: nil)
-                        }
-                    } else {
-                        InHeroTrailerView(url: native, height: height, window: nil)
-                    }
-                }
-                .allowsHitTesting(false)
-                .task(id: detailAmbientYouTubeID) { await resolveDetailAmbientDirect() }
-            } else if let yt = detailTrailerYouTubeID {
-                // Fallback (iOS/Mac only, no server): the FULL YouTube trailer muted + looping via the keyless
-                // IFrame embed. The native /yt path above is preferred; this only fires on the Lite build.
-                InHeroYouTubeTrailerView(youTubeID: yt, height: height)
-            } else if let clip = detailTrailerClipURL {
-                // Last resort: the meta's own trailer via the native /yt resolver (owner directive: the retired
-                // R2 /clip snippet is gone), muted + looping the whole trailer, when branch 1 has not resolved.
-                InHeroTrailerView(url: clip, height: height, window: nil)
-            }
+        if detailTrailerBlockReason == nil, let m = meta, m.behaviorHints?.hasScheduledVideos != true {
+            TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL ?? detailTrailerClipURL,
+                                defaultYouTubeID: detailAmbientYouTubeID, height: height)
         }
     }
 
@@ -2115,18 +2073,6 @@ struct iOSDetailView: View {
         guard let m = meta, TrailerRequest.from(meta: m)?.directURL == nil else { return nil }
         return (resolvedPreferredTrailerID?.isEmpty == false ? resolvedPreferredTrailerID : nil)
             ?? detailTrailerYouTubeID
-    }
-
-    /// yt-direct: one attempt per ambient YouTube id at resolving the detail-hero clip on the user's own IP.
-    /// Fail-soft: any miss records `url = nil`, which mounts the existing /yt worker URL unchanged.
-    private func resolveDetailAmbientDirect() async {
-        guard !Task.isCancelled, detailTrailerBlockReason == nil,
-              let yt = detailAmbientYouTubeID, detailAmbientDirect?.ytID != yt else { return }
-        let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
-        guard !Task.isCancelled, detailTrailerBlockReason == nil, detailAmbientYouTubeID == yt else { return }
-        NSLog("[yt-direct] detail ambient: %@",
-              resolved.map { $0.isMuxed ? "direct-muxed" : "direct-pair" } ?? "fallback-worker")
-        detailAmbientDirect = (yt, resolved?.videoURL)
     }
 
     /// The detail hero's last-resort ambient trailer URL. `playableURL` now yields the meta's own trailer via
@@ -2326,13 +2272,14 @@ struct iOSDetailView: View {
         }
     }
 
-    /// The rail's member list: TMDB credits (full cast, characters, headshots) when they resolved, else
-    /// the meta's plain cast names (no photos/roles) so the rail never blanks without TMDB. Negative
-    /// synthetic ids keep the fallback Identifiable without colliding with TMDB person ids.
+    /// Keep the selected page's roles together. Negative IDs never route add-on names to a TMDB person.
     private var railCastMembers: [TMDBClient.CastMember] {
-        if !castMembers.isEmpty { return castMembers }
-        return (meta?.cast ?? []).enumerated().map {
-            TMDBClient.CastMember(id: -1 - $0.offset, name: $0.element, character: nil, profileURL: nil)
+        let people = meta?.castCredits ?? []
+        if !castMembers.isEmpty, let imdb = ratingsImdbID, creditsKey == effectiveType + ":" + imdb,
+           !people.contains(where: { $0.character != nil }) { return castMembers }
+        return people.enumerated().map {
+            TMDBClient.CastMember(id: -1 - $0.offset, name: $0.element.name,
+                                  character: $0.element.character, profileURL: nil)
         }
     }
 
@@ -3447,12 +3394,17 @@ struct iOSDetailView: View {
     /// refetch; works with meta=nil (hub-seeded tt not yet in Cinemeta). Fail-soft: a miss leaves the
     /// meta-cast fallback rail + empty overview.
     private func loadCredits() {
-        guard !LiveTypes.contains(type), let imdb = ratingsImdbID, creditsKey != imdb else { return }
-        creditsKey = imdb
+        guard !LiveTypes.contains(effectiveType), let imdb = ratingsImdbID else { return }
+        let requestedType = effectiveType
+        let key = requestedType + ":" + imdb
+        guard creditsKey != key else { return }
+        creditsKey = key
+        castMembers = []
+        fallbackOverview = nil
         Task {
-            guard let result = await TMDBClient.credits(imdbID: imdb, type: effectiveType) else { return }
+            guard let result = await TMDBClient.credits(imdbID: imdb, type: requestedType) else { return }
             await MainActor.run {
-                guard creditsKey == imdb else { return }   // title switched mid-fetch
+                guard creditsKey == key, effectiveType == requestedType, ratingsImdbID == imdb else { return }
                 if !result.cast.isEmpty { castMembers = result.cast }
                 if fallbackOverview == nil { fallbackOverview = result.overview }
             }
@@ -4397,7 +4349,7 @@ struct iOSDetailView: View {
     /// resolves to the right episode. No-op if meta is missing or nothing settles. The picker's coordinator
     /// starts only the chosen source.
     private func presentSeriesDownloadPicker(_ video: CoreVideo) async {
-        guard let m = meta else { return }
+        guard downloads.permitsLibrary, let m = meta else { return }
         // The episode sources requested below are resolved for the owner of the device now.
         let owner = NativeDownloadOwner()
         let settlementStartedAt = Date()
@@ -4412,7 +4364,7 @@ struct iOSDetailView: View {
             if elapsed >= StreamRanking.completeSetDeadline { break }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        guard !groups.isEmpty else { return }
+        guard downloads.permitsLibrary, owner.isCurrent, !groups.isEmpty else { return }
         let ep = video.season.flatMap { season in
             video.episode.flatMap { episode in
                 season >= 0 && episode > 0 ? DebridEpisode(season: season, episode: episode) : nil
@@ -4664,7 +4616,7 @@ struct iOSDetailView: View {
             }
             .buttonStyle(ChipButtonStyle())
             #if !os(tvOS)
-            episodeDownloadMenu(videos)
+            if downloads.permitsLibrary { episodeDownloadMenu(videos) }
             #endif
         }
         return ViewThatFits(in: .horizontal) {
@@ -4710,7 +4662,7 @@ struct iOSDetailView: View {
                         // #119: persistent running count while multi-selecting, pinned OUTSIDE the
                         // scrolling chips (it must not scroll away on a long season row) so a pick
                         // made on another season stays visible after switching.
-                        if selectingEpisodes, !selectedEpisodeIds.isEmpty {
+                        if downloads.permitsLibrary, selectingEpisodes, !selectedEpisodeIds.isEmpty {
                             Text(selectionCountLabel(videos))
                                 .font(Theme.Typography.label)
                                 .foregroundStyle(Theme.Palette.accent)
@@ -4731,8 +4683,10 @@ struct iOSDetailView: View {
                 #if !os(tvOS)
                 // #119: live batch progress / end-of-batch summary for THIS series, and the
                 // multi-select action bar while picking episodes.
-                batchStatusLine
-                if selectingEpisodes { episodeSelectionBar(videos) }
+                if downloads.permitsLibrary {
+                    batchStatusLine
+                    if selectingEpisodes { episodeSelectionBar(videos) }
+                }
                 #endif
 
                 if manualWatchedAction.isRunning {
@@ -5019,9 +4973,11 @@ struct iOSDetailView: View {
         seasonWatchedMenu(s)
         #if !os(tvOS)
         // #119: download ANY season straight from its selector, without first switching the visible season.
-        Divider()
-        Button { startBatchDownload(episodesInSeason(s)) } label: {
-            Label("Download \(seasonLabel(s))", systemImage: "arrow.down.circle")
+        if downloads.permitsLibrary {
+            Divider()
+            Button { startBatchDownload(episodesInSeason(s)) } label: {
+                Label("Download \(seasonLabel(s))", systemImage: "arrow.down.circle")
+            }
         }
         #endif
     }
@@ -5268,10 +5224,11 @@ struct iOSDetailView: View {
     private func episodeQualityLabel(_ video: CoreVideo) -> String? {
         guard let m = meta else { return nil }
         #if !os(tvOS)
-        if let record = downloads.records.first(where: {
-            $0.contentId == m.id && $0.videoId == video.id && $0.state == .completed
-        }), let quality = record.qualityText, !quality.isEmpty {
-            return "\(String(localized: "Downloaded")) · \(quality)"
+        switch downloadChipState(videoId: video.id) {
+        case .unavailable: return nil
+        case .done(let quality):
+            if let quality, !quality.isEmpty { return "\(String(localized: "Downloaded")) · \(quality)" }
+        case .none, .inProgress: break
         }
         #endif
         if let entry = LastStreamStore.entry(for: m.id, profileID: profiles.activeID),
@@ -5302,7 +5259,7 @@ struct iOSDetailView: View {
         case .inProgress:
             ProgressView().controlSize(.small)
                 .accessibilityLabel("Downloading")
-        case .none:
+        case .none, .unavailable:
             EmptyView()
         }
     }
@@ -5430,7 +5387,7 @@ struct iOSDetailView: View {
     /// the show's imdb id so the coordinator can refresh the TorBox-search / Singularity contributors
     /// exactly as the episode page would), so every episode's auto-pick matches a by-hand best-download.
     private func startBatchDownload(_ vids: [CoreVideo]) {
-        guard let m = meta, !vids.isEmpty else { return }
+        guard downloads.permitsLibrary, let m = meta, !vids.isEmpty else { return }
         BatchDownloadCoordinator.shared.enqueue(
             seriesId: m.id, seriesName: m.name,
             // ROLES, not `ratingsImdbID`. That value is the show's tt-only ratings id: it is nil for a

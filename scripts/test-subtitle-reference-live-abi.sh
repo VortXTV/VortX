@@ -14,6 +14,10 @@ inputs=(
     app/SourcesShared/VortxNativeRuntime.swift
     app/Sources/Player/AutomaticCaptionChoice.swift
     app/SourcesShared/SubtitleReferenceNativeQuery.swift
+    app/SourcesShared/SubtitleTimingContract.swift
+    app/SourcesShared/SubtitleTimingMath.swift
+    app/SourcesShared/SubtitleTimingState.swift
+    app/SourcesShared/SubtitleTimingSeam.swift
     app/SourcesShared/SubtitleReferencePresentation.swift
     app/Tests/SubtitleReferenceNativeDefaultCAdapterTests.swift
     app/Tests/SubtitleReferencePresentationTests.swift
@@ -31,6 +35,10 @@ nice -n 15 xcrun swiftc -parse-as-library -swift-version 6 \
     app/SourcesShared/VortxNativeRuntime.swift \
     app/Sources/Player/AutomaticCaptionChoice.swift \
     app/SourcesShared/SubtitleReferenceNativeQuery.swift \
+    app/SourcesShared/SubtitleTimingContract.swift \
+    app/SourcesShared/SubtitleTimingMath.swift \
+    app/SourcesShared/SubtitleTimingState.swift \
+    app/SourcesShared/SubtitleTimingSeam.swift \
     app/SourcesShared/SubtitleReferencePresentation.swift \
     app/Tests/SubtitleReferenceNativeDefaultCAdapterTests.swift \
     app/Tests/SubtitleReferencePresentationTests.swift \

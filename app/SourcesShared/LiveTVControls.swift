@@ -59,8 +59,8 @@ private struct LiveChannelMenu: ViewModifier {
         let access = LiveStationAccess()
         let key = live.favouriteKey(for: channel)
         let favourite = live.isFavourite(key)
-        let programme = remindable
-        let reminded = programme.map { live.hasReminder(channelKey: live.reminderKey(for: channel, start: $0.start), start: $0.start) } ?? false
+        let candidate = remindable.flatMap { LiveReminderPolicy.reminder(for: channel, programme: $0, in: live.reminders) }
+        let reminded = candidate.map { LiveReminderPolicy.slot($0, in: live.reminders) == .set } ?? false
         return content
             .contextMenu {
                 if let onWatch {
@@ -69,8 +69,8 @@ private struct LiveChannelMenu: ViewModifier {
                 if let onPreview {
                     Button { if access.accepts(channel) { onPreview() } } label: { Label("Programme details", systemImage: "info.circle") }
                 }
-                if let programme {
-                    Button { if access.accepts(channel) { toggleReminder(programme) } } label: {
+                if let candidate {
+                    Button { if access.accepts(channel) { toggleReminder(candidate, wasSet: reminded) } } label: {
                         reminded ? Label("Cancel reminder", systemImage: "bell.slash") : Label("Remind me", systemImage: "bell")
                     }
                 }
@@ -85,8 +85,8 @@ private struct LiveChannelMenu: ViewModifier {
                 if let onPreview {
                     Button { if access.accepts(channel) { onPreview() } } label: { Text("Programme details") }
                 }
-                if let programme {
-                    Button { if access.accepts(channel) { toggleReminder(programme) } } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
+                if let candidate {
+                    Button { if access.accepts(channel) { toggleReminder(candidate, wasSet: reminded) } } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
                 }
                 Button {
                     if access.accepts(channel) { live.toggleFavourite(channel.key, legacy: channel.legacyKey) }
@@ -96,9 +96,10 @@ private struct LiveChannelMenu: ViewModifier {
             }
     }
 
-    private func toggleReminder(_ programme: LiveGuideProgramme) {
-        live.toggleReminder(LiveReminder(channelKey: live.reminderKey(for: channel, start: programme.start), channelName: channel.name, title: programme.title,
-                                         start: programme.start, end: programme.end))
+    private func toggleReminder(_ candidate: LiveReminder, wasSet: Bool) {
+        guard candidate.start > Date(),
+              LiveReminderPolicy.slot(candidate, in: live.reminders) == (wasSet ? .set : .free) else { return }
+        live.toggleReminder(candidate)
     }
 }
 
@@ -118,7 +119,7 @@ struct LiveReminderBanner: View {
 
     var body: some View {
         Group {
-            if let reminder = live.dueReminders(now: now).first {
+            if LiveStationAccess().isCurrent, let reminder = live.dueReminders(now: now).first {
                 banner(reminder)
             }
         }
@@ -155,7 +156,7 @@ struct LiveReminderBanner: View {
         }
         .padding(Theme.Space.sm)
         .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .onAppear { announce(reminder, started: started) }
+        .onAppear { if access.isCurrent && live.reminders.contains(reminder) { announce(reminder, started: started) } }
     }
 
     private func announce(_ reminder: LiveReminder, started: Bool) {
@@ -175,7 +176,7 @@ final class LiveChannelNumberModel: ObservableObject {
     @Published private(set) var entry = LiveChannelNumberEntry()
     @Published private(set) var missing: Int?
 
-    private var channels: [LiveGuideChannel] = []
+    private var numbers = LiveChannelNumbers.Lineup()
     private var open: ((LiveGuideChannel) -> Void)?
     private var waiting: Task<Void, Never>?
     private var clearing: Task<Void, Never>?
@@ -183,13 +184,13 @@ final class LiveChannelNumberModel: ObservableObject {
     var isShowing: Bool { entry.isActive || missing != nil }
 
     /// The channel the digits typed so far would open, for the on-screen preview.
-    var preview: LiveGuideChannel? { entry.number.flatMap { LiveChannelNumbers.channel(number: $0, in: channels) } }
+    var preview: LiveGuideChannel? { entry.number.flatMap { numbers.byNumber[$0] } }
 
-    func type(_ digit: Int, channels: [LiveGuideChannel], open: @escaping (LiveGuideChannel) -> Void) {
-        self.channels = channels
+    func type(_ digit: Int, numbers: LiveChannelNumbers.Lineup, open: @escaping (LiveGuideChannel) -> Void) {
+        self.numbers = numbers
         self.open = open
         missing = nil
-        switch entry.type(digit, now: Date(), channelCount: channels.count) {
+        switch entry.type(digit, now: Date(), channelCount: numbers.byKey.count, prefixes: numbers.prefixes) {
         case .ready: commit()
         case .waiting: wait()
         }
@@ -204,13 +205,15 @@ final class LiveChannelNumberModel: ObservableObject {
         waiting?.cancel()
         clearing?.cancel()
         entry.clear()
+        numbers = .init()
+        open = nil
         missing = nil
     }
 
     func commit() {
         waiting?.cancel()
         guard let number = entry.take() else { return }
-        if let channel = LiveChannelNumbers.channel(number: number, in: channels) {
+        if let channel = numbers.byNumber[number] {
             open?(channel)
         } else {
             missing = number
@@ -265,7 +268,7 @@ struct LiveChannelNumberOverlay: View {
 /// takes back a digit and Escape clears the number (and is left alone when nothing is being typed).
 struct LiveChannelNumberKeys: ViewModifier {
     @ObservedObject var model: LiveChannelNumberModel
-    let channels: [LiveGuideChannel]
+    let numbers: LiveChannelNumbers.Lineup
     let open: (LiveGuideChannel) -> Void
     @FocusState private var focused: Bool
 
@@ -276,7 +279,7 @@ struct LiveChannelNumberKeys: ViewModifier {
             .focused($focused)
             .onKeyPress(characters: .decimalDigits, phases: .down) { press in
                 guard let digit = press.characters.first?.wholeNumberValue else { return .ignored }
-                model.type(digit, channels: channels, open: open)
+                model.type(digit, numbers: numbers, open: open)
                 return .handled
             }
             .onKeyPress(.return) {

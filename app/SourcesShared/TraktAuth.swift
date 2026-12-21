@@ -189,6 +189,17 @@ actor TraktAuth {
     /// validated at request time, so this remains an offline-safe local dormancy predicate.
     static var isConfigured: Bool { !clientID.isEmpty }
 
+    /// Local preflight only. Existing sessions still use the ordinary data and refresh gates.
+    static var connectionSetupError: TraktAuthError? {
+        guard isConfigured else { return .notConfigured }
+        guard VortXEdgeAuth.canSignOAuthV2 else { return .configuration(.signingUnavailable) }
+        return nil
+    }
+
+    /// Wake mounted controls after the credential turnstile drains. The earlier synchronous
+    /// boundary invalidates private caches while passive credential reads are still blocked.
+    static let sessionDidSettle = Notification.Name("vortx.trakt.sessionDidSettle")
+
     // MARK: - Keychain accounts (token set lives here, nowhere else)
 
     private static let accessAccount = TraktTokenSlots.legacyAccess
@@ -597,6 +608,29 @@ actor TraktAuth {
         return await signOut(ifCurrent: expectedSession, ownerCapture: capture)
     }
 
+    /// A bearer can rotate or expire while a request is in flight. Preserve the refresh
+    /// token in either case, and recheck hard expiry inside the final, serialised clear.
+    @discardableResult
+    func signOut(ifCurrent expectedSession: TraktSessionID, rejectedToken: String) async -> Bool {
+        let capture = ownerCapture()
+        guard !rejectedToken.isEmpty, CredentialScopeRegistry.shared.isCurrent(capture),
+              currentSessionID(ownerNamespace: capture.namespace) == expectedSession,
+              let token = currentToken(ownerNamespace: capture.namespace),
+              token.accessToken == rejectedToken, !token.isExpired(leeway: 0) else { return false }
+        let generation = nativeCredentialGeneration
+        return await performCredentialBoundary {
+            guard ownerCapture() == capture else { return false }
+            return await clearCredentialsAndPublishBoundary(ownerCapture: capture, mutationGuard: { mutate in
+                guard self.nativeCredentialGeneration == generation,
+                      self.currentSessionID(ownerNamespace: capture.namespace) == expectedSession,
+                      let token = self.currentToken(ownerNamespace: capture.namespace),
+                      token.accessToken == rejectedToken, !token.isExpired(leeway: 0) else { return false }
+                self.loginAttempts.invalidate()
+                return mutate()
+            })
+        }
+    }
+
     @discardableResult
     private func signOut(
         ifCurrent expectedSession: TraktSessionID,
@@ -852,10 +886,15 @@ actor TraktAuth {
         }
         DiagnosticsLog.log("trakt-auth", "broker device/start -> HTTP \(status)")
         guard status == 200 else { throw Self.brokerFault(status: status, upstream: Self.upstreamStatus(in: data)) }
+        // A broker can also report an upstream refusal in an HTTP 200 envelope.
+        if let upstream = Self.upstreamStatus(in: data), upstream == 401 || upstream == 403 {
+            throw Self.brokerFault(status: status, upstream: upstream)
+        }
         let code = try decode(TraktDeviceCode.self, from: data)
-        guard !code.session.isEmpty, !code.userCode.isEmpty,
+        guard !code.session.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !code.userCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Self.validateVerificationURL(code.verificationURL),
-              code.expiresIn > 0, code.interval > 0 else { throw TraktAuthError.decoding }
+              code.interval > 0, code.interval < code.expiresIn else { throw TraktAuthError.decoding }
         guard loginAttempts.isCurrent(generation: loginGeneration) else {
             throw TraktAuthError.sessionChanged
         }
@@ -976,7 +1015,8 @@ actor TraktAuth {
             throw TraktAuthError.denied
         default:
             DiagnosticsLog.log("trakt-auth", "broker device/poll -> \(response.status == "unavailable" ? "unavailable" : "unknown status")")
-            throw Self.brokerFault(status: 200, upstream: Self.upstreamStatus(in: data))
+            throw Self.brokerFault(status: 200, upstream: Self.upstreamStatus(in: data),
+                                   pollUnavailable: response.status == "unavailable")
         }
     }
 
@@ -999,8 +1039,10 @@ actor TraktAuth {
                   loginAttempts.owns(code: session, generation: loginGeneration) else {
                 throw TraktAuthError.sessionChanged
             }
+            guard TimeInterval(waitSeconds) < deadline.timeIntervalSinceNow else { break }
             try await sleep(seconds: waitSeconds)
             try Task.checkCancellation()
+            guard Date() < deadline else { break }
             let result: PollResult
             do {
                 result = try await poll(
@@ -1014,6 +1056,7 @@ actor TraktAuth {
                       loginAttempts.owns(code: session, generation: loginGeneration) else {
                     throw TraktAuthError.sessionChanged
                 }
+                guard error.canRetryDevicePoll else { throw error }
                 lastTransient = error
                 waitSeconds = min(waitSeconds + 1, baseInterval + 10)
                 continue
@@ -1782,7 +1825,14 @@ actor TraktAuth {
         _ mutation: () async -> Bool
     ) async -> Bool {
         pendingCredentialBoundaries += 1
-        defer { pendingCredentialBoundaries -= 1 }
+        defer {
+            pendingCredentialBoundaries -= 1
+            if pendingCredentialBoundaries == 0 {
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: Self.sessionDidSettle, object: nil)
+                }
+            }
+        }
         await acquireCredentialBoundary()
         defer { releaseCredentialBoundary() }
         await waitForSessionWrites()
@@ -1923,10 +1973,14 @@ actor TraktAuth {
         return .configuration(reason)
     }
 
-    private static func brokerFault(status: Int, upstream: Int? = nil) -> TraktAuthError {
-        let error = TraktAuthError.brokerUnavailable(status: status)
+    private static func brokerFault(status: Int, upstream: Int? = nil, pollUnavailable: Bool = false) -> TraktAuthError {
+        // Only a recognized unavailable poll envelope can turn HTTP 200 into a retryable outage.
+        let error = TraktAuthError.brokerUnavailable(status: pollUnavailable ? (upstream ?? status) : status)
         let upstreamField = upstream.map { " upstream_status=\($0)" } ?? ""
         DiagnosticsLog.log("trakt-auth", "event=broker_failure stage=http reason=\(error.brokerDiagnosticReason) status=\(status)\(upstreamField)")
+        if let upstream, upstream == 401 || upstream == 403 {
+            return .providerRefused(status: upstream)
+        }
         return error
     }
 
@@ -1999,7 +2053,9 @@ actor TraktAuth {
     }
 
     private func sleep(seconds: Int) async throws {
-        try await Task.sleep(nanoseconds: UInt64(max(seconds, 0)) * 1_000_000_000)
+        let (duration, overflow) = UInt64(max(seconds, 0)).multipliedReportingOverflow(by: 1_000_000_000)
+        guard !overflow else { throw TraktAuthError.decoding }
+        try await Task.sleep(nanoseconds: duration)
     }
 }
 
@@ -2054,16 +2110,28 @@ enum TraktAuthError: LocalizedError, Sendable, Equatable {
     case denied
     case configuration(TraktAuthConfigurationFailure)
     case brokerUnavailable(status: Int)
+    case providerRefused(status: Int)
     case persistenceFailure
     case server(status: Int)
     case transport(String)
     case decoding
+
+    /// A refusal ends this login attempt. It does not invalidate an existing account or
+    /// prevent the use of its still-valid access token during an early refresh.
+    var canRetryDevicePoll: Bool {
+        switch self {
+        case .providerRefused, .configuration: return false
+        case .brokerUnavailable(let status): return status == 429 || (500...599).contains(status)
+        default: return isTransient
+        }
+    }
 
     var isTransient: Bool {
         switch self {
         // Configuration replaces the old status-0 broker fault without changing polling backoff
         // or the existing unexpired-token refresh fallback. It is never an auth-loss verdict.
         case .configuration, .brokerUnavailable, .transport: return true
+        case .providerRefused: return true
         case .server(let status): return status >= 500
         default: return false
         }
@@ -2090,7 +2158,7 @@ enum TraktAuthError: LocalizedError, Sendable, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .notConfigured: return "Trakt is not configured in this build."
+        case .notConfigured: return "This build cannot connect to Trakt. Use a VortX build with Trakt enabled."
         case .notSignedIn: return "You are not connected to Trakt."
         case .sessionChanged: return "The Trakt account changed before this operation could finish."
         case .badURL: return "The Trakt service URL is invalid."
@@ -2099,6 +2167,8 @@ enum TraktAuthError: LocalizedError, Sendable, Equatable {
         case .expired: return "The Trakt sign-in code expired. Please try again."
         case .denied: return "Trakt access was denied."
         case .configuration(let reason): return reason.userMessage
+        case .providerRefused(let status):
+            return "Trakt refused this connection (HTTP \(status)). Check for a VortX update or contact support."
         case .brokerUnavailable(let status):
             switch status {
             case 200:

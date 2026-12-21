@@ -30,6 +30,9 @@ function method(name) {
   return source.slice(start, end + 6);
 }
 const extracted = members.map(method).join('\n');
+// Reuse the timer state from the same revision as startRealtime, including numeric baselines.
+const reconnectState = source.match(/^    private (var wsBackoff\b.*)$/m);
+assert(reconnectState, 'Production reconnect state missing');
 const fallbackStart = source.indexOf('                    let selectedRecord = state["roster"]?');
 const fallbackEnd = source.indexOf('\n                    if state["activeProfileId"]', fallbackStart);
 assert(fallbackStart > 0 && fallbackEnd > fallbackStart, 'Restore fallback boundary');
@@ -46,6 +49,7 @@ const conditionalCheck = pullGuard.includes('var conditionalVersion:')
   ? '\n        precondition(conditionalVersion == nil)' : '';
 const template = await readFile(resolve(root, 'app/Tests/NativeSyncStartupHarness.swift.in'), 'utf8');
 const generated = template.replace('/* PRODUCTION_METHODS */', extracted)
+  .replace('/* PRODUCTION_RECONNECT_STATE */', reconnectState[1])
   .replace('/* PRODUCTION_RESTORE_FALLBACK */', fallback)
   .replace('/* PRODUCTION_PULL_GUARD */', outcomeFixture + pullGuard + conditionalCheck);
 assert(!generated.includes('/* PRODUCTION_'), 'Every production injection must be resolved');

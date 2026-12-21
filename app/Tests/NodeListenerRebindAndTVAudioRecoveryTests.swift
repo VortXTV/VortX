@@ -24,6 +24,30 @@ private func sourceContainsInOrder(_ source: String, _ needles: [String]) -> Boo
     return true
 }
 
+/// The recovery runner supplies publish() from the production PlayerScreen track-list callback.
+struct AirPlayTrackOrder {
+    var appliedAutoTracks = false
+    var pendingAudioReapply: PlayerRecoveryAudioChoice?
+    var pendingSubtitleReapply: SubtitleChoice? = .embedded(lang: "en", title: "English")
+    var audioTracks: [MPVTrack] = []
+    var subtitleTracks: [MPVTrack] = []
+    var automaticPasses = 0
+    var selected: [Int] = []
+
+    mutating func autoSelectTracks(applyAutomaticSelections: Bool) {
+        if applyAutomaticSelections { automaticPasses += 1 }
+        if let pendingAudioReapply, case .reapply = AppleTrackRecoveryPolicy.audioAction(
+            choice: pendingAudioReapply, tracks: audioTracks, automaticID: nil) {
+            self.pendingAudioReapply = nil
+        }
+        if let pendingSubtitleReapply, case let .selectEmbedded(id) = AppleTrackRecoveryPolicy.subtitleAction(
+            choice: pendingSubtitleReapply, tracks: subtitleTracks, pooledChoiceAvailable: false) {
+            self.pendingSubtitleReapply = nil
+            selected.append(id)
+        }
+    }
+}
+
 @main
 private enum NativeServerAndTVAudioRecoveryTests {
     @MainActor
@@ -71,6 +95,25 @@ private enum NativeServerAndTVAudioRecoveryTests {
         let manualAudio = PlayerRecoveryAudioChoice(language: " EN ", title: "Main Mix")
         let audioTracks = [MPVTrack(id: 8, type: "audio", title: "main mix", lang: "en", selected: false)]
         let subtitleTracks = [MPVTrack(id: 17, type: "sub", title: "English", lang: "en", selected: false)]
+        var split = AirPlayTrackOrder(pendingAudioReapply: manualAudio, audioTracks: audioTracks)
+        split.publish()
+        check("audio-first publication consumes only audio", split.pendingAudioReapply == nil &&
+            split.pendingSubtitleReapply != nil && split.automaticPasses == 1)
+        var fallback = split
+        split.subtitleTracks = subtitleTracks
+        split.publish()
+        split.publish()
+        check("delayed AVPlayer subtitles restore once without replaying defaults",
+              split.selected == [17] && split.pendingSubtitleReapply == nil && split.automaticPasses == 1)
+        // On demotion the replacement inherits the completed first pass and only the queued caption.
+        fallback.audioTracks = []
+        fallback.publish()
+        fallback.subtitleTracks = [MPVTrack(id: 41, type: "sub", title: "English", lang: "en", selected: false)]
+        fallback.publish()
+        fallback.publish()
+        check("mpv fallback restores the queued subtitle with its new track ID and no audio retry",
+              fallback.selected == [41] && fallback.pendingAudioReapply == nil &&
+              fallback.pendingSubtitleReapply == nil && fallback.automaticPasses == 1)
         check("audio-first staged arrival retains pending embedded subtitle", AppleTrackRecoveryPolicy.subtitleAction(
             choice: .embedded(lang: "en", title: "English"), tracks: [], pooledChoiceAvailable: false) == .retain)
         check("audio-first staged arrival restores manual audio", AppleTrackRecoveryPolicy.audioAction(
@@ -176,7 +219,7 @@ private enum NativeServerAndTVAudioRecoveryTests {
                        "pendingAudioReapply = nil", "pendingAutomaticAudioLanguage = nil",
                        "coordinator.player?.setAudioTrack(id)", "rememberSeriesAudio(track.lang, explicit: true)"]))
             check("staged audio publication retries a retained choice on \(path)",
-                  code.contains("firstAutomaticTrackPass || pendingAudioReapply != nil"))
+                  code.contains("firstAutomaticTrackPass || pendingAudioReapply != nil || pendingSubtitleReapply != nil"))
         }
 
         let tvSourcePath = "app/SourcesTV/TVPlayerView.swift"

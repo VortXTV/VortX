@@ -136,6 +136,7 @@ enum ApplePlaybackStartPolicy {
         let renderedVideoFrame: Bool
         let settledNativeClockAdvanced: Bool
         var positionSettled = true
+        var outputObscured = false
     }
 
     /// Native audio-only/HLS playback may never expose video tracks or a player-layer frame. Preserve that
@@ -192,7 +193,7 @@ enum ApplePlaybackStartPolicy {
                            avPlayerEvidence: AVPlayerEvidence? = nil) -> Bool {
         guard positionSeconds.isFinite, positionSeconds >= 0, positionSettled else { return false }
         guard let avPlayerEvidence else { return positionSeconds > 0 }
-        guard avPlayerEvidence.positionSettled else { return false }
+        guard avPlayerEvidence.positionSettled, !avPlayerEvidence.outputObscured else { return false }
         return avPlayerEvidence.renderedVideoFrame
             || (!avPlayerEvidence.requiresVideoFrame && avPlayerEvidence.settledNativeClockAdvanced)
     }

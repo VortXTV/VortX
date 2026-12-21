@@ -32,6 +32,15 @@ private final class SubtitleFileFixture: URLProtocol, @unchecked Sendable {
         case "zip-as-srt.srt": (mime, bytes) = ("application/x-subrip", Data([0x50, 0x4b, 0x03, 0x04]))
         case "utf16.srt": (mime, bytes) = ("application/x-subrip", utf16LE("1\n00:00:01,000 --> 00:00:02,000\nCafé\n\n"))
         case "latin1.srt": (mime, bytes) = ("application/x-subrip", Data([0x31, 0x0a, 0x43, 0x61, 0x66, 0xe9, 0x0a]))
+        case "even-latin.php", "unmarked-le.php", "unmarked-be.php":
+            let cue = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nCafé\n"
+            let encoding: String.Encoding = name == "even-latin.php" ? .isoLatin1
+                : name == "unmarked-le.php" ? .utf16LittleEndian : .utf16BigEndian
+            var data = cue.data(using: encoding)!
+            if !data.count.isMultiple(of: 2) { data.append(0x0a) }
+            (mime, bytes) = ("text/plain", data)
+        case "truncated.srt": (mime, bytes) = ("text/plain", Data([0xff, 0xfe, 0x31, 0, 0x32]))
+        case "controls.srt": (mime, bytes) = ("text/plain", Data([1, 2, 3, 4, 5, 6]))
         case "opaque.php": (mime, bytes) = ("text/plain", Data("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOpaque\n".utf8))
         case "opaque.json": (mime, bytes) = ("application/x-subrip", Data("1\n00:00:01,000 --> 00:00:02,000\nOpaque\n".utf8))
         case "good.vtt": (mime, bytes) = ("text/vtt", Data("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n".utf8))
@@ -157,7 +166,27 @@ private final class SubtitleFileFixture: URLProtocol, @unchecked Sendable {
             _ = try await AddonSubtitleFileClient.fetch(archive, permit: .init(for: archive) { true }, testURLProtocolClasses: protocols)
             preconditionFailure("archive route is never extracted")
         } catch AddonSubtitleFileClient.Failure.invalidText {}
-        for path in ["empty.srt", "binary.srt", "zip-as-srt.srt"] {
+        for path in ["even-latin.php", "unmarked-le.php", "unmarked-be.php"] {
+            let item = row(path)
+            let file = try await AddonSubtitleFileClient.fetch(item,
+                permit: .init(for: item) { true }, testURLProtocolClasses: protocols)
+            precondition(file.textEncoding == (path == "even-latin.php" ? .isoLatin1 : .utf16), path)
+            precondition(file.format == .vtt, path)
+            guard let original = file.snapshotIfCurrent()?.bytes,
+                  let prepared = PlayerLocalSubtitleSource.installedAddon(file)?.preparedNativeSubtitle() else {
+                preconditionFailure("guarded legacy and unmarked text must reach the native renderer")
+            }
+            precondition(original.count.isMultiple(of: 2))
+            precondition(SubtitleCueRenderer.parse(data: original).map(\.text) == ["Café"], path)
+            precondition(SubtitleCueRenderer.parse(data: prepared.data).map(\.text) == ["Café"], path)
+        }
+        let quoted = "Dialogue: left --> right\n[Events]\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,quoted"
+        for prefix in ["", "WEBVTT\n\n"] {
+            let text = prefix + "1\n00:00:01.000 --> 00:00:02.000\n" + quoted
+            let cues = SubtitleCueRenderer.parse(data: Data(text.utf8))
+            precondition(cues.count == 1 && cues[0].start == 1 && cues[0].text == quoted)
+        }
+        for path in ["empty.srt", "binary.srt", "zip-as-srt.srt", "truncated.srt", "controls.srt"] {
             let item = row(path)
             do {
                 _ = try await AddonSubtitleFileClient.fetch(item, permit: .init(for: item) { true }, testURLProtocolClasses: protocols)

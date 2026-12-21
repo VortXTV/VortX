@@ -521,6 +521,67 @@ final class CoreBridge: ObservableObject {
     }
 
     @MainActor
+    func historyFileSnapshot(for reader: NativePlaybackReadCapability) -> VortxNativeCoreFacade.HistoryFileSnapshot? {
+        guard reader.isCurrent(), !ProfileStore.activeIsKids(),
+              let snapshot = reader.facade.historyFileSnapshot(expected: reader.facadeBinding),
+              reader.isCurrent(), !ProfileStore.activeIsKids() else { return nil }
+        return snapshot
+    }
+
+    /// An unchanged file needs no account fetch. A session with an authenticated
+    /// account base already checks the entire updated backup during local commit.
+    @MainActor
+    func importWatchHistory(_ history: PortableWatchHistory, for reader: NativePlaybackReadCapability) async throws
+        -> (imported: Int, unchanged: Int) {
+        typealias Failure = PortableWatchHistory.Failure
+        func prepare(_ revision: VortxNativeCoreFacade.HistoryFileSnapshot) async throws
+            -> (PortableWatchHistory.ImportPlan, VortxJSON?) {
+            try await Task.detached(priority: .userInitiated) {
+                let snapshot = try PortableWatchHistory.Snapshot(playback: JSONEncoder().encode(revision.playback),
+                                                                library: JSONEncoder().encode(revision.library))
+                let plan = try snapshot.plan(history)
+                let document = plan.count == 0 ? nil : try JSONDecoder().decode(VortxJSON.self, from: plan.document())
+                return (plan, document)
+            }.value
+        }
+        guard let initial = historyFileSnapshot(for: reader) else { throw Failure.unavailable }
+        let first = try await prepare(initial)
+        try Task.checkCancellation()
+        guard reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.unavailable }
+        if first.0.count == 0 { return (0, first.0.unchanged) }
+        let validator: XperiencePreparedExport?
+        if case .account = reader.binding.credential.scope, !initial.usesRetainedAccount {
+            validator = try await VortXSyncManager.shared.prepareXperienceExportBudget(
+                capture: reader.binding.credential,
+                sourceIsCurrent: { reader.isCurrent() && !ProfileStore.activeIsKids() })
+        } else {
+            validator = nil
+        }
+        try Task.checkCancellation()
+        guard let revision = historyFileSnapshot(for: reader),
+              revision.usesRetainedAccount == initial.usesRetainedAccount else { throw Failure.unavailable }
+        let (plan, document) = revision == initial ? first : try await prepare(revision)
+        try Task.checkCancellation()
+        guard reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.unavailable }
+        guard let document else { return (0, plan.unchanged) }
+        // Check only independent lifetime witnesses inside the final checkpoint authority.
+        let source = ServerWatchAuthority {
+            guard let selection = ProfileSelectionRead.snapshot(),
+                  selection.activeID == reader.binding.profileID,
+                  selection.activeProfile?.id == reader.binding.profileID else { return false }
+            return !ProfileStore.activeIsKids() && reader.originalInstallationIsCurrent()
+                && reader.originalEpochIsCurrent() && CredentialScopeRegistry.shared.isCurrent(reader.binding.credential)
+        }
+        let saved = await reader.facade.applyHistoryFile(document, expected: reader.facadeBinding, source: source,
+                                                         checkpointValidator: validator) { _ in
+            reader.isCurrent() && !ProfileStore.activeIsKids()
+                && reader.facade.historyFileSnapshot(expected: reader.facadeBinding) == revision
+        }
+        guard saved, reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.saveUnconfirmed }
+        return (plan.count, plan.unchanged)
+    }
+
+    @MainActor
     func applyJellyfinWatch(_ meta: PlaybackMeta, watched: Bool, target: PlaybackMutationTarget,
                             reviewed: JellyfinWatchMark, current: @escaping @Sendable () -> Bool) async -> Bool {
         guard current(), let (facade, profile) = nativePlaybackBinding(target),
@@ -626,6 +687,22 @@ final class CoreBridge: ObservableObject {
               let registry = nativeFacade?.registryBinding, registry.profileID == registry.scope.ownerProfileID,
               !registry.scope.account.isEmpty else { return nil }
         return registry.scope.authenticatedData
+    }
+
+    @MainActor func nativePlaylistInventoriesMatch(_ target: NativeAddonEditTarget,
+                                                   _ accepts: (String) -> Bool) -> Bool {
+        guard nativePlaylistRemovalOwner(target) != nil, nativeAddonEditTargetIsCurrent(target),
+              let facade = nativeFacadeLock.withLock({ () -> VortxNativeCoreFacade? in
+                  guard let capture = nativeCredentialCapture, CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+                  return nativeFacadeStorage
+              }) else { return false }
+        return facade.playlistInventoriesMatch(generation: target.generation, accepts)
+    }
+
+    @MainActor func nativePlaylistCleanupIsReady(_ target: NativeAddonEditTarget) async -> Bool {
+        guard let facade = nativeFacade, nativeAddonEditTargetIsCurrent(target) else { return false }
+        await facade.settleNativeMutations()
+        return nativeFacade === facade && nativeAddonEditTargetIsCurrent(target)
     }
 
     @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {

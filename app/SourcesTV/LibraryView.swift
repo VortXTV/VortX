@@ -148,7 +148,9 @@ struct LibraryView: View {
                         // Offline downloads (#30): a section ABOVE the saved-titles grid, shown only when at
                         // least one download exists. Plays from the local file with pause/resume/delete +
                         // total storage used, and carries the storage-eviction caption. Device-local only.
-                        if !downloads.records.isEmpty || !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil {
+                        if downloads.permitsLibrary &&
+                            (!downloads.records.isEmpty || !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil ||
+                             serverDownloads.interrupted != nil) {
                             TVDownloadsView()
                                 .padding(.bottom, Theme.Space.lg)
                         }

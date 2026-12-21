@@ -50,9 +50,9 @@ import Foundation
         var failures = 0
         func test(_ label: String, _ script: [ProtocolStub.Reply], _ expected: String?,
                   _ methods: [String], path: String = "/movie", target: String? = nil,
-                  retireAfter: Int? = nil) async {
+                  retireAfter: Int? = nil, observedVideo: Bool = false) async {
             ProtocolStub.reset(script)
-            let probe = CastMediaProbe(selectedServer: nil, torrent: false) {
+            let probe = CastMediaProbe(selectedServer: nil, torrent: false, observedVideo: observedVideo) {
                 let configuration = URLSessionConfiguration.ephemeral
                 configuration.protocolClasses = [ProtocolStub.self]
                 return configuration
@@ -75,6 +75,18 @@ import Foundation
         let head = ["HEAD"], fallback = ["HEAD", "GET"]
         await test("Direct MP4", [.init(200, "video/mp4")], "video/mp4", head, path: "/a.mp4")
         await test("Extensionless WebM", [.init(200, "video/webm")], "video/webm", head)
+        for legacy in ["audio/x-mpegurl", "Audio/MPEGURL; charset=utf-8"] {
+            await test("Video playlist with legacy type", [.init(200, legacy)], "application/x-mpegurl",
+                       head, path: "/video.M3U8", observedVideo: true)
+            await test("Extensionless video playlist", [.init(405), .init(206, legacy)],
+                       "application/x-mpegurl", fallback, observedVideo: true)
+            await test("Audio playlist lacks a video receipt", [.init(200, legacy)], nil, head, path: "/radio.m3u8")
+            await test("No speculative download for unknown audio", [.init(200, legacy)], nil, head)
+            await test("A conflicting extension stays unsupported", [.init(200, legacy)], nil, head,
+                       path: "/movie.mp4", observedVideo: true)
+        }
+        await test("An audio file is never video HLS", [.init(200, "audio/aac")], nil, head,
+                   path: "/movie.m3u8", observedVideo: true)
         await test("Rejected HEAD", [.init(405), .init(206, "application/vnd.apple.mpegurl")],
                    "application/vnd.apple.mpegurl", fallback)
         await test("HEAD not implemented", [.init(501), .init(200, "application/dash+xml")],

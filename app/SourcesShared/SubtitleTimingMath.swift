@@ -35,6 +35,8 @@ struct SubtitleCorrectionSummary: Hashable, Sendable {
     let spreadMs: Int64
     let foldable: Bool
     let confidence: UInt16
+    /// A partial correction can be measured even when every observed shift is zero.
+    var partial = false
 }
 
 /// Pure timing arithmetic shared by the hand tools, the frame rate fix and the automatic path.
@@ -185,17 +187,18 @@ enum SubtitleTimingMath {
     // MARK: - Observed correction
 
     /// What the engine actually did, measured from the cues sent and the cues returned, paired by
-    /// index. The shift is the lower median of the per-cue start shifts; the rate compares the span
-    /// of the returned starts with the span of the sent ones. A plain shift (rate under
-    /// RATE_NEGLIGIBLE_PPM, every cue within FOLD_MAX_SPREAD_MS of the shift) is foldable.
+    /// index. Measure the lower median shift and rate over the corrected prefix only. A hand
+    /// delay changes the entire file, so only a correction covering all cues can be folded.
     static func observedCorrection(
         sent: [SubtitleTimedCue],
         returned: [SubtitleReferenceNativeQuery.RetimedCue],
-        confidence: UInt16
+        confidence: UInt16,
+        correctedCueCount: Int? = nil
     ) -> SubtitleCorrectionSummary {
         let unmeasured = SubtitleCorrectionSummary(shiftMs: 0, ratePpm: 0, spreadMs: 0, foldable: false,
                                                    confidence: confidence)
-        guard !sent.isEmpty, sent.count == returned.count else { return unmeasured }
+        let count = correctedCueCount ?? sent.count
+        guard count > 0, count <= sent.count, sent.count == returned.count else { return unmeasured }
         var returnedStarts: [Int64] = []
         returnedStarts.reserveCapacity(returned.count)
         for (cue, back) in zip(sent, returned) {
@@ -205,8 +208,9 @@ enum SubtitleTimingMath {
             returnedStarts.append(Int64(back.startMs))
         }
         let shifts = zip(sent, returnedStarts).map { cue, start in start - cue.startMs }
-        let shiftMs = shifts.sorted()[(shifts.count - 1) / 2]
-        let last = sent.count - 1
+        guard shifts.dropFirst(count).allSatisfy({ $0 == 0 }) else { return unmeasured }
+        let shiftMs = shifts.prefix(count).sorted()[(count - 1) / 2]
+        let last = count - 1
         let span = sent[last].startMs - sent[0].startMs
         let ratePpm: Int32
         if span == 0 {
@@ -217,8 +221,10 @@ enum SubtitleTimingMath {
             ratePpm = Int32(min(max(rate, Double(Int32.min)), Double(Int32.max)))
         }
         let spreadMs = Int64(shifts.map { ($0 - shiftMs).magnitude }.max() ?? 0)
-        let foldable = Int(ratePpm.magnitude) < Contract.RATE_NEGLIGIBLE_PPM && spreadMs <= Contract.FOLD_MAX_SPREAD_MS
+        let partial = count < sent.count
+        let foldable = !partial && Int(ratePpm.magnitude) < Contract.RATE_NEGLIGIBLE_PPM
+            && spreadMs <= Contract.FOLD_MAX_SPREAD_MS
         return SubtitleCorrectionSummary(shiftMs: shiftMs, ratePpm: ratePpm, spreadMs: spreadMs, foldable: foldable,
-                                         confidence: confidence)
+                                         confidence: confidence, partial: partial)
     }
 }
