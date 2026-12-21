@@ -23,9 +23,9 @@ import {
 import { bindSearchForm, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
-import { liveChannelLookup, loadLive, renderLive } from "./views/live";
+import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
-import { handleSettingsClick, renderSettings } from "./views/settings";
+import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
 import { initLocalTheme } from "./lib/localTheme";
@@ -122,7 +122,7 @@ function pageTitle(route: Route): string {
 
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
 async function renderRoute(route: Route): Promise<void> {
-  disposeLogin(); disposeApprove();
+  disposeLogin(); disposeApprove(); disposeSettingsHistory();
   // A route change (e.g. browser back/forward) while the player overlay is open means the user navigated
   // away from playback, so tear the player down: otherwise it stays on top of the new route, the video
   // keeps playing audio, and its global key handler keeps capturing keystrokes.
@@ -367,6 +367,7 @@ async function start(): Promise<void> {
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 
   // Install receiving listeners before the first async load so a fast account GET cannot be missed.
+  observeLiveStorage(() => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:addons-changed", () => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") renderLibrary(mainHost()); });
   window.addEventListener("vortx:profile-changed", (event) => {

@@ -118,6 +118,52 @@ beforeEach(() => {
 });
 afterEach(() => { closeDetail(); });
 
+// Exercise guest handover before the account cases deliberately retire guest authority.
+test("Live opens the lineup for a guest created in another tab without replacing the owner", async t => {
+  const selectedBefore = profiles.activeProfileId();
+  let next = false;
+  const page = await livePaging(t, [make("Guest", "tv")], async (_, path) =>
+    path.includes("/meta/") ? Response.json({}) : Response.json({ metas: [
+      { type: "tv", id: "station", name: next ? "New station" : "Old station", channelNumber: 7 },
+    ] }));
+  assert.equal(vault.sessionOwner().mode, "guest");
+  const live = await import("../views/live.ts");
+  t.after(live.observeLiveStorage(async () => {
+    if (profiles.selectedStorageProfile()) await page.open();
+  }));
+  const previous = saved.get(rosterKey);
+  const guest = { id: "third", name: "Third", avatar: "🍿", look: {} };
+  t.after(() => {
+    saved.set(selected, selectedBefore);
+    profiles.deleteProfile(guest.id);
+    saved.set(rosterKey, previous);
+  });
+  saved.set(selected, guest.id);
+  for (const invalid of [[...roster, guest, guest], [roster[1], roster[0], guest],
+    [{ ...roster[0], kids: true }, roster[1], guest], [...roster, { ...guest, restricted: true }]]) {
+    saved.set(rosterKey, JSON.stringify(invalid));
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: rosterKey }));
+    await tick();
+    assert.equal(profiles.selectedStorageProfile(), null);
+    assert.equal(profiles.profiles().length, 2, "ambiguous or changed ownership cannot extend the roster");
+  }
+  const appended = JSON.stringify([...JSON.parse(previous), guest]);
+  next = true;
+  saved.set(rosterKey, appended);
+  saved.set(sessionKey, session("other"));
+  try {
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+    assert.equal(profiles.selectedStorageProfile(), null, "a pending account switch cannot extend the local roster");
+  } finally { saved.delete(sessionKey); }
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  await tick(); await tick();
+  assert.equal(profiles.activeProfileId(), guest.id, "a locally created viewer can take over in the receiving tab");
+  assert.equal(profiles.selectedStorageProfile()?.owner, false);
+  assert.equal(saved.get(rosterKey), appended, "refresh never rewrites the other tab's roster");
+  assert.equal(page.cards()[0].getAttribute("title"), "New station");
+  assert.equal(saved.has("vortx.live.numbers.third"), true);
+});
+
 test("guest orders stay independent on reload with opaque installation IDs, keyboard focus and per-task reset", () => {
   const original = saved.get(installed);
   show();
@@ -1034,6 +1080,91 @@ test("a persistently failing source cannot strand a healthy Search cursor", asyn
   } finally { globalThis.fetch = fetch; }
 });
 
+test("required-only Search admits only satisfiable catalogues and keeps declared paging", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { catalogPages, searchableRefs } = await import("./addon.ts");
+  const cases = JSON.parse(readFileSync(new URL("../../../tests/fixtures/catalog-required-search.json", import.meta.url), "utf8"));
+  const addon = make("Alpha");
+  for (const def of cases.catalogs) {
+    addon.manifest.catalogs = [def];
+    const [ref] = searchableRefs([addon], ["movie"], "bird");
+    assert.equal(!!ref, cases.search.includes(def.id), def.id);
+    if (!ref) continue;
+    const cursor = catalogPages(ref, "bird");
+    requests.length = 0;
+    await cursor.read(() => true);
+    assert.equal(cursor.done, !cases.pageable.includes(def.id));
+    await cursor.read(() => true);
+    const basePath = "/secret-Alpha/catalog/movie/" + def.id + "/search=bird";
+    assert.deepEqual(requests.map(([, path]) => path), cases.pageable.includes(def.id)
+      ? [basePath + ".json", basePath + "&skip=2.json"] : [basePath + ".json"]);
+  }
+});
+
+test("required-only Search picks a provider by option value and never moves its continuation", async () => {
+  const primary = make("Alpha"), fallback = make("Bravo");
+  primary.manifest.catalogs[0].extra = [{ name: "search", options: ["owl"] }];
+  fallback.manifest.catalogs[0].extra = [{ name: "skip", options: ["2"] }];
+  const addons = [primary, fallback];
+  allow(addons);
+  renderSearchShell(host, "bird");
+  await updateSearchSuggestions(addons, "bird");
+  await loadSearch(addons, "bird", false);
+  await loadMoreSearch();
+  await loadMoreSearch();
+  const first = ["bravo", "/secret-Bravo/catalog/movie/Bravo/search=bird.json"];
+  assert.deepEqual(requests, [first, first, ["bravo", "/secret-Bravo/catalog/movie/Bravo/search=bird&skip=2.json"]]);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /Load more/);
+  await loadSearch(addons, "owl", false);
+  assert.deepEqual(requests.at(-1), ["alpha", "/secret-Alpha/catalog/movie/Alpha/search=owl.json"]);
+});
+
+test("a query outside the installed catalogue options offers a different search", async () => {
+  const provider = make("Alpha");
+  provider.manifest.catalogs[0].extra = [{ name: "search", options: ["owl"] }];
+  allow([provider]);
+  renderSearchShell(host, "bird");
+  await loadSearch([provider], "bird", false);
+  assert.match(find("#search-grid").textContent, /try a different search/i);
+  await loadSearch([], "bird", false);
+  assert.match(find("#search-grid").textContent, /add one on the add-ons page/i);
+  assert.deepEqual(requests, []);
+});
+
+test("required-only Search direct reads reject absent and disallowed values", async () => {
+  const { catalogPages, fetchSearchPage } = await import("./addon.ts");
+  const addon = make("Alpha");
+  const ref = { addon, def: { id: "legacy", type: "movie", extraRequired: ["search"] } };
+  assert.deepEqual(await fetchSearchPage(ref, "bird", 2), []);
+  ref.def.extra = [{ name: "search", options: ["bird"] }, { name: "skip", options: ["2"] }];
+  assert.deepEqual(await fetchSearchPage(ref, "owl"), []);
+  assert.deepEqual(await fetchSearchPage(ref, "bird", 3), []);
+  assert.equal(await catalogPages(ref, "owl").read(() => true), null);
+  assert.deepEqual(requests, []);
+  await fetchSearchPage(ref, "bird", 2);
+  assert.deepEqual(requests, [["alpha", "/secret-Alpha/catalog/movie/legacy/search=bird&skip=2.json"]]);
+});
+
+test("required-only movie Search remains visible beside a browsable series feed", async () => {
+  const movie = make("Alpha"), series = make("Bravo", "series");
+  movie.manifest.catalogs[0] = { id: "required", type: "movie", extraRequired: ["search"] };
+  delete series.manifest.catalogs[0].extraSupported;
+  const addons = [movie, series];
+  allow(addons);
+  show(addons);
+  assert.deepEqual(names(), ["Bravo"]);
+  pick("search");
+  assert.deepEqual(names(), ["Alpha"]);
+  renderSearchShell(host, "bird");
+  requests.length = 0;
+  await loadSearch(addons, "  ", false);
+  assert.deepEqual(requests, []);
+  await loadSearch(addons, "bird", false);
+  assert.deepEqual(requests, [["alpha", "/secret-Alpha/catalog/movie/required/search=bird.json"]]);
+  assert.equal(find("#search-grid").querySelectorAll("a").length, 2);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /Load more/);
+});
+
 test("Search will not issue a partial request to a catalogue that also requires genre", async () => {
   const { searchableRefs } = await import("./addon.ts");
   const primary = make("required");
@@ -1352,14 +1483,16 @@ test("an expired queue slot does not dispatch or consume a second budget", async
       signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
     } }));
   };
-  const active = fetchStreams([...base, make("Delta")], "movie", "tt123", { current: () => true });
+  const active = fetchStreams([...base, make("Delta"), make("Echo")], "movie", "tt123", { current: () => true });
   const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
   const queued = cursor.read(() => true);
   await tick();
   t.mock.timers.tick(12000);
-  assert.equal((await active).filter(group => /timed out/.test(group.issue)).length, 4);
+  const groups = await active;
+  assert.deepEqual(groups.slice(0, 4).map(g => g.issue), Array(4).fill("Request timed out"));
+  assert.equal(groups[4].issue, "VortX was busy. Try again to send this request.");
   assert.deepEqual(await queued, []);
-  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.issue, groups[4].issue);
   assert.equal(calls, 4);
   globalThis.fetch = fetch;
   assert.equal((await cursor.read(() => true)).length, 2);
@@ -1481,7 +1614,7 @@ test("an overdue reader cannot start between timer tasks or accept a body ahead 
   await tick();
   assert.equal(calls, 4);
   assert.deepEqual(await queued, []);
-  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.issue, "VortX was busy. Try again to send this request.");
   globalThis.fetch = async () => new Response(new ReadableStream({
     pull(controller) {
       now += 12001;
@@ -1490,7 +1623,7 @@ test("an overdue reader cannot start between timer tasks or accept a body ahead 
     },
   }));
   assert.deepEqual(await cursor.read(() => true), []);
-  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.issue, "Request timed out");
   assert.equal(cursor.done, false);
 });
 
@@ -1930,6 +2063,72 @@ async function livePaging(t, providers, reply) {
   return { open, reads, lookup: api.liveChannelLookup, buttons: () => find("#live-more-wrap")?.querySelectorAll("button") ?? [],
     cards: () => find("#live-all")?.closest("section")?.querySelectorAll("a") ?? [] };
 }
+
+test("Live removes the old guide and pending digits before binding a replacement viewer", async t => {
+  const holding = Promise.withResolvers();
+  const selectedBefore = profiles.activeProfileId();
+  let next = false;
+  const page = await livePaging(t, [make("Switch", "tv")], async (_, path) => {
+    if (path.includes("/meta/")) return Response.json({});
+    if (path.includes("skip=")) {
+      await holding.promise;
+      return Response.json({ metas: [{ type: "tv", id: "late", name: "Late station" }] });
+    }
+    return Response.json({ metas: [
+      { type: "tv", id: "short", name: next ? "New station" : "Old station", channelNumber: 7 },
+      { type: "tv", id: "long", name: "Other", channelNumber: 701 },
+    ] });
+  });
+  t.after(async () => { holding.resolve(); await tick(); profiles.setActiveProfile(selectedBefore); });
+  click('[data-action="live-view"][data-view="guide"]');
+  await tick();
+  assert.match(find("#live-body").textContent, /Old station/);
+  document.body.dispatchEvent(keydown("7"));
+  assert.match(find("#live-number").textContent, /Old station/);
+  page.buttons()[0].click();
+  const before = saved.get("vortx.live.numbers.two");
+  profiles.setActiveProfile("two");
+  assert.equal(profiles.activeProfileId(), "two");
+  assert.doesNotMatch(find("#live-body").textContent, /Old station/);
+  assert.equal(find("#live-number").textContent, "");
+  assert.equal(page.buttons().length, 0);
+  holding.resolve();
+  await tick();
+  assert.doesNotMatch(find("#live-body").textContent, /Old station|Late station/);
+  assert.equal(saved.get("vortx.live.numbers.two"), before, "the old lineup made no reservations for viewer two");
+  next = true;
+  await page.open();
+  assert.equal(page.cards()[0].getAttribute("title"), "New station");
+  click('[data-action="live-view"][data-view="guide"]');
+  document.body.dispatchEvent(keydown("7"));
+  assert.match(find("#live-number").textContent, /New station/, "the new remote still works");
+  const live = await import("../views/live.ts");
+  const ready = Promise.withResolvers();
+  let reloads = 0;
+  const stop = live.observeLiveStorage(async () => {
+    reloads++;
+    await ready.promise;
+    await page.open();
+  });
+  t.after(stop);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: "unrelated" }));
+  assert.equal(reloads, 0);
+  next = false;
+  saved.set(selected, selectedBefore);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  assert.doesNotMatch(find("#live-body").textContent, /New station/);
+  assert.equal(find("#live-number").textContent, "");
+  assert.equal(reloads, 1);
+  ready.resolve();
+  await tick(); await tick();
+  assert.equal(page.cards()[0].getAttribute("title"), "Old station", "the receiving tab reloads its own guide");
+  click('[data-action="live-view"][data-view="guide"]');
+  document.body.dispatchEvent(keydown("7"));
+  assert.match(find("#live-number").textContent, /Old station/, "remote input works after the handover");
+  location.hash = "#/library";
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  assert.equal(reloads, 1, "a stale Live shell cannot reopen after navigation");
+});
 
 test("Live paging uses raw offsets once per chosen catalogue without moving stations or borrowing metadata", async t => {
   const first = make("West", "tv"), second = make("East", "tv");

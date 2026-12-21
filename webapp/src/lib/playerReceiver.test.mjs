@@ -21,7 +21,7 @@ function fixture(options = {}) {
     setAttribute(key, value) { this[key] = value; } });
   const source = { url: video.src, current: () => true };
   const binding = mountReceiver(video, button, options.unowned ? undefined : source,
-    () => options.ready !== false, () => errors.push("failed"));
+    () => options.ready !== false, message => errors.push(message));
   return { video, remote, binding, errors, button, source, events, watches, cancelled,
     press: () => button.dispatchEvent(new Event("click")) };
 }
@@ -130,4 +130,34 @@ test("partial APIs and a policy-denied receiver cannot offer another broken pick
   denied.press();
   assert.equal(count, 1);
   denied.binding.dispose();
+});
+
+test("video chooser distinguishes refusal, unavailable output and failed playback without changing the element", async () => {
+  for (const [name, expected] of [
+    ["AbortError", null],
+    ["NotAllowedError", /permission/i],
+    ["SecurityError", /blocked/i],
+    ["NotFoundError", /no receiver/i],
+    ["NotSupportedError", /video.*unsupported|cannot cast this video/i],
+    ["NetworkError", /connection/i],
+    ["UnknownError", /receiver/i],
+  ]) {
+    const tracks = [{ mode: "showing" }];
+    const s = fixture({ video: { textTracks: tracks }, remote: {
+      async prompt() { throw new DOMException("private address", name); },
+    } });
+    s.watches[0](true);
+    s.press();
+    await tick();
+    if (expected) {
+      assert.equal(s.errors.length, 1, name);
+      assert.match(s.errors[0], expected);
+      assert.doesNotMatch(s.errors[0], /private address/);
+    } else assert.deepEqual(s.errors, []);
+    assert.deepEqual([s.video.src, s.video.currentTime, s.video.paused], [url, 27, true]);
+    assert.equal(s.video.textTracks, tracks);
+    assert.equal(tracks[0].mode, "showing");
+    assert.equal(s.button.hidden, ["SecurityError", "NotSupportedError"].includes(name));
+    s.binding.dispose();
+  }
 });

@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normaliseSkipSegments, skipLabel, fetchSkipSegments, skipKey } from "./skip.ts";
+import { Storage, deferred } from "./auth-adoption.fixtures.mjs";
+
+globalThis.localStorage = new Storage();
+globalThis.window = new EventTarget();
+globalThis.document = { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+const { normaliseSkipSegments, skipLabel, fetchSkipSegments, skipKey, mountedSkipTimeline } = await import("./skip.ts");
+const { getSettings, updateSettings, canonicalizeSettings } = await import("./settings.ts");
 
 const live = {
   intro: { start_ms: 448000, end_ms: 461000 },
@@ -29,7 +35,55 @@ test("malformed neighbours, unknown types and nonfinite spans are rejected indiv
   ]), [{ kind: "intro", start: 0, end: 1 }]);
   for (const value of [undefined, null, 9, "invalid"]) assert.deepEqual(normaliseSkipSegments(value), []);
 });
+test("without a current viewer and an explicit local opt-in no lookup starts and file chapters still work", async t => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({ segments: live }); };
+  t.after(() => { globalThis.fetch = original; updateSettings({ onlineSkipSuggestions: false }); });
+  assert.equal(getSettings().onlineSkipSuggestions, false);
+  for (const value of [undefined, "true", 1, null]) {
+    assert.equal(canonicalizeSettings({ ...getSettings(), onlineSkipSuggestions: value }).onlineSkipSuggestions, false);
+  }
+  const empty = await fetchSkipSegments("tt0944947", 1, 1, () => true);
+  updateSettings({ onlineSkipSuggestions: true });
+  await fetchSkipSegments("tt0944947", 1, 1, () => false);
+  await fetchSkipSegments("tt0944947");
+  assert.equal(calls, 0);
+  const local = mountedSkipTimeline(empty, { duration: 1800, textTracks: [
+    { kind: "chapters", mode: "hidden", cues: [{ text: "Intro", startTime: 5, endTime: 37 }] },
+  ] });
+  assert.deepEqual(local.segments, [{ kind: "intro", start: 5, end: 37, manualOnly: false }]);
+});
+
+test("withdrawal aborts an in-flight lookup and a later opt-in cannot revive a stale reply", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; updateSettings({ onlineSkipSuggestions: false }); });
+  updateSettings({ onlineSkipSuggestions: true });
+  for (const change of ["owner", "permission"]) {
+    const pending = deferred();
+    let current = true, signal;
+    globalThis.fetch = async (_, options) => {
+      signal = options.signal;
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.referrerPolicy, "no-referrer");
+      return { ok: true, json: () => pending.promise };
+    };
+    const read = fetchSkipSegments("tt0944947", 1, 1, () => current);
+    await Promise.resolve();
+    if (change === "owner") current = false;
+    else {
+      updateSettings({ onlineSkipSuggestions: false });
+      assert.equal(signal.aborted, true);
+      updateSettings({ onlineSkipSuggestions: true });
+    }
+    pending.resolve({ segments: live });
+    assert.deepEqual(await read, { candidates: [], stories: [] });
+  }
+});
+
 test("actual fetch accepts the live schema and remains fail soft", async () => {
+  updateSettings({ onlineSkipSuggestions: true });
   const original = globalThis.fetch;
   try {
     globalThis.fetch = async (url, options) => {
@@ -37,11 +91,11 @@ test("actual fetch accepts the live schema and remains fail soft", async () => {
       assert.ok(options.signal);
       return { ok: true, json: async () => ({ segments: live }) };
     };
-    assert.equal((await fetchSkipSegments("tt0944947", 1, 1)).candidates.length, 3);
+    assert.equal((await fetchSkipSegments("tt0944947", 1, 1, () => true)).candidates.length, 3);
     globalThis.fetch = async () => { throw new Error("offline"); };
-    assert.deepEqual(await fetchSkipSegments("tt0944947"), { candidates: [], stories: [] });
-    assert.deepEqual(await fetchSkipSegments("kitsu:42"), { candidates: [], stories: [] });
-  } finally { globalThis.fetch = original; }
+    assert.deepEqual(await fetchSkipSegments("tt0944947", undefined, undefined, () => true), { candidates: [], stories: [] });
+    assert.deepEqual(await fetchSkipSegments("kitsu:42", undefined, undefined, () => true), { candidates: [], stories: [] });
+  } finally { globalThis.fetch = original; updateSettings({ onlineSkipSuggestions: false }); }
 });
 
 test("provider order cannot lose disjoint observed opening boundaries", () => {
@@ -133,4 +187,63 @@ test("malformed post-credit evidence keeps valid buttons and blocks automatic cr
   }
   const other = normaliseSkipTimeline({ post_credit: { start_ms: -1, end_ms: 96000, match: "out-of-range" } });
   assert.equal(mountedSkipTimeline(other, video).protectedUntil, 0);
+});
+
+const permissionKey = "vortx.web.settings.v1";
+const permissionFields = ["onlineSkipSuggestions", "trailerAutoplayAllowed", "trailerAutoplaySound"];
+
+test("other-tab withdrawal aborts an outstanding lookup, even across a quick re-enable", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; updateSettings({ onlineSkipSuggestions: false }); });
+  updateSettings({ onlineSkipSuggestions: true });
+  const pending = deferred();
+  let signal;
+  globalThis.fetch = async (_, options) => {
+    signal = options.signal;
+    return { ok: true, json: () => pending.promise };
+  };
+  const request = fetchSkipSegments("tt0944947", 1, 1, () => true);
+  await Promise.resolve();
+  const revoked = JSON.stringify({ ...getSettings(), onlineSkipSuggestions: false });
+  // Events may still be queued after the other tab has switched the preference back on.
+  window.dispatchEvent(Object.assign(new Event("storage"), { storageArea: localStorage, key: permissionKey, newValue: revoked }));
+  pending.resolve({ segments: live });
+  assert.deepEqual(await request, { candidates: [], stories: [] });
+  assert.equal(signal.aborted, true);
+});
+
+test("permission checks and unrelated writes see a withdrawal before its storage event", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const all = value => Object.fromEntries(permissionFields.map(key => [key, value]));
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({ segments: live }); };
+  updateSettings(all(true));
+  localStorage.setItem(permissionKey, JSON.stringify(all(false)));
+  await fetchSkipSegments("tt0944947", 1, 1, () => true);
+  assert.equal(calls, 0);
+  updateSettings(all(true));
+  localStorage.setItem(permissionKey, JSON.stringify(all(false)));
+  updateSettings({ skipStep: 15 });
+  const persisted = JSON.parse(localStorage.getItem(permissionKey));
+  for (const key of permissionFields) assert.equal(persisted[key], false, key);
+  assert.equal(persisted.skipStep, 15);
+});
+
+test("other-tab removal, clear and malformed browser settings fail closed and notify without writing", async t => {
+  const { onBrowserPermissionsChange } = await import("./settings.ts");
+  const seen = [];
+  t.after(onBrowserPermissionsChange(next => seen.push(next)));
+  for (const [key, newValue] of [[permissionKey, null], [null, null], [permissionKey, "bad JSON"]]) {
+    updateSettings({ onlineSkipSuggestions: true, trailerAutoplaySound: true, trailerAutoplayAllowed: true, skipStep: 15 });
+    if (newValue === null) localStorage.removeItem(permissionKey);
+    else localStorage.setItem(permissionKey, newValue);
+    const writes = localStorage.writes.length;
+    seen.length = 0;
+    window.dispatchEvent(Object.assign(new Event("storage"), { storageArea: localStorage, key, newValue }));
+    assert.equal(seen.length, 1);
+    for (const field of permissionFields) assert.equal(seen[0][field], false, field);
+    assert.equal(getSettings().skipStep, 15);
+    assert.equal(localStorage.writes.length, writes);
+  }
 });

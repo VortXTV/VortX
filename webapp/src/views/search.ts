@@ -102,10 +102,9 @@ let paging: SearchPaging | null = null;
 
 // Keep one searchable catalogue per type. An explicit order decides both which one and which
 // results come first, without sending a query to any additional provider.
-function searchOrder(addons: Addon[]) {
+function searchOrder(addons: Addon[], query?: string) {
   const order = addonOrder(addons, "search");
-  const types = discoverTypes(order.addons);
-  const refs = searchableRefs(order.addons, types.length ? types : ["movie", "series"]);
+  const refs = searchableRefs(order.addons, discoverTypes(order.addons, "search"), query);
   if (order.custom) refs.sort((a, b) => order.addons.indexOf(a.addon) - order.addons.indexOf(b.addon));
   return { ...order, refs };
 }
@@ -135,11 +134,11 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   const token = ++searchReqToken;
   const grid = document.getElementById("search-grid");
   const wrap = document.getElementById("search-more-wrap");
-  if (!grid || !query) return;
+  if (!grid || !query.trim()) return;
   if (record) addRecentSearch(query);
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
-  const { refs, custom, current } = searchOrder(addons);
+  const { refs, custom, current } = searchOrder(addons, query);
   const route = globalThis.location?.hash;
   const p: SearchPaging = {
     token,
@@ -153,7 +152,9 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   };
   paging = p;
   if (!refs.length) {
-    grid.innerHTML = `<p class="muted">No search-capable add-on is installed yet. Add one on the Add-ons page.</p>`;
+    grid.innerHTML = searchOrder(addons).refs.length
+      ? `<p class="muted">Your add-ons don’t accept this query. Try a different search.</p>`
+      : `<p class="muted">No search-capable add-on is installed yet. Add one on the Add-ons page.</p>`;
     return;
   }
   // Request in parallel. Wait for the initial skips before offering another page.
@@ -222,7 +223,7 @@ let suggestToken = 0;
 /** Top title suggestions for `query` from the first one or two searchable catalogs (fast; suggestions do
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
 async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, limit = 6): Promise<MetaItem[] | null> {
-  const { refs, current: owner } = searchOrder(addons);
+  const { refs, current: owner } = searchOrder(addons, query);
   const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();

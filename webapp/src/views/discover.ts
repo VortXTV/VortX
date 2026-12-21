@@ -13,8 +13,9 @@ import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./di
 // (The old version merged every catalog of a type into one grid; the apps pick a single catalog.)
 
 /** The distinct content types present across installed add-on catalogs, for the type switch. */
-export function discoverTypes(addons: Addon[]): string[] {
-  const types = new Set<string>();
+export function discoverTypes(addons: Addon[], purpose: "browse" | "search" = "browse"): string[] {
+  // Movie and series have built-in Search routes. Other types need a browsable catalogue.
+  const types = new Set<string>(purpose === "search" ? ["movie", "series"] : []);
   for (const ref of catalogRefs(addons)) types.add(ref.def.type);
   const order = ["movie", "series", "channel", "tv"];
   return Array.from(types).sort((a, b) => {
@@ -169,7 +170,7 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   if (initial) grid.innerHTML = "";
   if (fresh.length) {
     appendCards(grid, fresh, state);
-    if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5), state.current);
+    if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5), state.current, state.canPreview);
   } else if (initial) {
     grid.textContent = pages.failed ? "Could not load this catalog." : "No titles in this catalog yet.";
   }

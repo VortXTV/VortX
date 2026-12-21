@@ -112,6 +112,50 @@ test("backup validates and restores timestamped Continue Watching removals", () 
   assert.equal(values.get("sentinel"), "preserved");
 });
 
+const browserChoices = ["onlineSkipSuggestions", "trailerAutoplayAllowed", "trailerAutoplaySound"];
+const backupSettingsKey = "vortx.web.settings.v1";
+
+test("a backup round trip moves ordinary playback settings but never this browser's permissions", t => {
+  const previous = values.get(backupSettingsKey);
+  t.after(() => previous === undefined ? values.delete(backupSettingsKey) : values.set(backupSettingsKey, previous));
+  values.set(backupSettingsKey, JSON.stringify({
+    skipStep: 20, trailerAutoplayOrder: "latest", trailerAutoplayTeasersOnly: true,
+    onlineSkipSuggestions: true, trailerAutoplayAllowed: true, trailerAutoplaySound: false,
+  }));
+  const file = exportBackup();
+  const exported = JSON.parse(file).data[backupSettingsKey];
+  for (const key of browserChoices) assert.equal(Object.hasOwn(exported, key), false, key);
+  const local = { onlineSkipSuggestions: false, trailerAutoplayAllowed: true, trailerAutoplaySound: true };
+  values.set(backupSettingsKey, JSON.stringify({ skipStep: 10, ...local }));
+  assert.equal(importBackup(file), true);
+  const restored = JSON.parse(values.get(backupSettingsKey));
+  for (const key of browserChoices) assert.equal(restored[key], local[key], key);
+  assert.equal(restored.skipStep, 20);
+  assert.equal(restored.trailerAutoplayOrder, "latest");
+  assert.equal(restored.trailerAutoplayTeasersOnly, true);
+});
+
+test("an arbitrary backup can neither grant browser permissions nor replace explicit local choices", t => {
+  const previous = values.get(backupSettingsKey);
+  t.after(() => previous === undefined ? values.delete(backupSettingsKey) : values.set(backupSettingsKey, previous));
+  const arbitrary = (value) => JSON.stringify({ data: { [backupSettingsKey]: {
+    skipStep: 5, onlineSkipSuggestions: value, trailerAutoplayAllowed: value, trailerAutoplaySound: value,
+  } } });
+  for (const raw of [null, "not JSON", '{"onlineSkipSuggestions":"true","trailerAutoplayAllowed":1,"trailerAutoplaySound":{}}']) {
+    if (raw === null) values.delete(backupSettingsKey); else values.set(backupSettingsKey, raw);
+    assert.equal(importBackup(arbitrary(true)), true);
+    const restored = JSON.parse(values.get(backupSettingsKey));
+    assert.equal(restored.skipStep, 5);
+    for (const key of browserChoices) assert.equal(restored[key] ?? false, false, key);
+  }
+  for (const local of [true, false]) {
+    values.set(backupSettingsKey, JSON.stringify(Object.fromEntries(browserChoices.map(key => [key, local]))));
+    assert.equal(importBackup(arbitrary(!local)), true);
+    const restored = JSON.parse(values.get(backupSettingsKey));
+    for (const key of browserChoices) assert.equal(restored[key], local, key);
+  }
+});
+
 test("a failed local backup write preserves earlier settings and add-on slots", () => {
   const settingsKey = "vortx.web.settings.v1", addonsKey = "vortx.web.addons.v1", libraryKey = "vortx.web.library.v1";
   const oldSettings = values.get(settingsKey), oldAddons = values.get(addonsKey);

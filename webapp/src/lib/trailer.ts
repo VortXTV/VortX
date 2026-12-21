@@ -49,6 +49,11 @@ export function backendTrailerUrl(id: string, metaType: string, lang: string): s
   return `${TRAILER_BACKEND}/yt/lang/${encodeURIComponent(id)}?lang=${encodeURIComponent(lang)}&type=${type}`;
 }
 
+/** This route resolves exactly the selected YouTube video, without another title-level choice. */
+export function backendTrailerVideoUrl(key: string): string {
+  return `${TRAILER_BACKEND}/yt/${encodeURIComponent(key)}`;
+}
+
 /** Probe the backend for a full trailer, returning a playable mp4 URL or null (fail-soft).
  *
  *  The worker 302-redirects a resolved trailer to a direct googlevideo mp4, and 404s when it has none. We

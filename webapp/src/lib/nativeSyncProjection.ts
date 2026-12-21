@@ -40,6 +40,24 @@ function map(value: unknown): ObjectValue { if (value === undefined) return {}; 
 // into a profile, a peer document or a pending edit.
 type NativeViewer = NativeSyncProjection["profiles"][number];
 const latestWatchClock = new WeakMap<NativeViewer, number>();
+export interface HistoryPlayback {
+  type: string; metaId: string; videoId: string; title: string;
+  at: number; watched: boolean; offsetMs: number; durationMs: number; timesWatched: number;
+}
+
+export type ViewerHistory = {
+  entries: HistoryPlayback[];
+  skipped: number;
+  retired: Map<string, number>;
+  canonical?: (id: string, metaId?: string) => string;
+};
+const historyByViewer = new WeakMap<NativeViewer, ViewerHistory>();
+/** Read-only and outside the serialised projection. A new viewer object requires a new read. */
+export function nativeWatchHistory(viewer: NativeViewer) {
+  if (viewer.pending || viewer.locked || viewer.kids) return null;
+  return historyByViewer.get(viewer) ?? null;
+}
+
 export function watchOrderUnresolved(viewer: NativeViewer, now = Math.floor(Date.now() / 1000)): boolean {
   return now > 0 && (latestWatchClock.get(viewer) ?? 0) - now >= 86_400;
 }
@@ -188,7 +206,7 @@ function identityParts(raw: string): [string, string] {
   const aliases: Record<string, string> = { themoviedb: "tmdb", thetvdb: "tvdb", myanimelist: "mal" };
   return [aliases[namespace] ?? namespace, token.slice(separator + 1)];
 }
-function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<string, NativeMediaItem[]>): NativeMediaItem[] {
+function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<string, NativeMediaItem[]>, viewer?: NativeViewer): NativeMediaItem[] {
   const watch = map(raw), log = map(watch.log), contexts = map(watch.contexts);
   const aliases = new Map<string, string>();
   if (watch.identityLinks !== undefined && !Array.isArray(watch.identityLinks)) error();
@@ -300,6 +318,49 @@ function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<st
   rows.sort((a, b) => b.updatedAt - a.updatedAt || nativeStringCompare(a.id, b.id));
   const visible = rows.slice(0, 30);
   if (!alternates) return visible;
+  // Keep every supported watch unit, including finished titles excluded from the Home rail.
+  // Do not keep artwork, raw contexts, account details or a reference to the source document.
+  if (viewer && !viewer.pending && !viewer.kids && !viewer.locked) {
+    // History files support both absolute episode numbers and season/episode pairs.
+    // Prefer the known parent so a numeric provider ID is never mistaken for a season.
+    const historyKey = (value: string, metaId?: string) => {
+      if (aliases.has(value) || !metaId) return aliases.get(value) ?? value;
+      if (aliases.has(metaId) && value.startsWith(metaId + ":")) {
+        const suffix = value.slice(metaId.length);
+        if (/^:\d+(?::\d+)?$/.test(suffix)) return aliases.get(metaId)! + suffix;
+      }
+      const single = /^(.*)(:\d+)$/.exec(value);
+      return single && aliases.has(single[1]) ? aliases.get(single[1])! + single[2] : canonical(value);
+    };
+    const history: ViewerHistory = { entries: [], skipped: 0, retired: new Map(), canonical: historyKey };
+    for (const { state, context, key } of units.values()) {
+      const removed = Math.max(state.reset_at, state.removed_at);
+      const title = historyKey(context.metaId), unit = historyKey(key, context.metaId);
+      // Only the log key can retire a unit. Conflicting context cannot move that
+      // removal to a parent series, or attribute playback to an unrelated episode.
+      const conflict = context.videoId != null && historyKey(context.videoId, context.metaId) !== unit;
+      if (removed) history.retired.set(unit, Math.max(removed, history.retired.get(unit) ?? 0));
+      if (conflict) { history.skipped++; continue; }
+      const videoId = context.videoId ?? (unit === title || unit.startsWith(title + ":")
+        ? context.metaId + unit.slice(title.length) : key);
+      const durationMs = clock(context.durationMs);
+      const validOffset = state.resume_ms > 0 && state.resume_ms <= 31_536_000_000 &&
+        (!durationMs || state.resume_ms <= durationMs);
+      const media = { type: context.type, metaId: context.metaId, videoId, title: context.name || context.metaId, durationMs };
+      // Keep the completion as separate evidence for play counts. A newer valid
+      // partial wins the portable row without changing the original completion time.
+      if (state.watched_at > removed) {
+        history.entries.push({ ...media, at: state.watched_at, watched: true, timesWatched: state.times_watched,
+          offsetMs: state.resume_at === state.watched_at && validOffset ? state.resume_ms : 0 });
+      }
+      if (state.resume_at > Math.max(removed, state.watched_at)) {
+        if (validOffset) history.entries.push({ ...media, at: state.resume_at, watched: false,
+          offsetMs: state.resume_ms, timesWatched: 0 });
+        else if (state.watched_at <= removed && state.resume_ms > 0) history.skipped++;
+      }
+    }
+    historyByViewer.set(viewer, history);
+  }
   // Keep native winners unchanged. A later browser finish may hide a visible episode while
   // its unfinished siblings still exist only in this watch log. Never reopen a hidden title.
   for (const row of visible) {
@@ -428,7 +489,9 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     if (saved.some((item) => item.type === "native_magnet" || item.type === "torrent_playlist")) unsupported = true;
     libraryByProfile[profileId] = saved;
     const alternates: Record<string, NativeMediaItem[]> = Object.create(null);
-    continueByProfile[profileId] = playback(buckets.watch, saved, alternates);
+    const viewer = projectedProfiles[projectedProfiles.length - 1];
+    continueByProfile[profileId] = playback(buckets.watch, saved, alternates,
+      viewer.main && native.ownerHistory != null ? undefined : viewer);
     if (Object.keys(alternates).length) episodeAlternatesByProfile[profileId] = alternates;
     if (profileId === ownerProfileId) {
       const addons = members(buckets.addons, "addon"); ownerAddons = addons.entries; ownerAddonOrder = addons.order;

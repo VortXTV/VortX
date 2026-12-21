@@ -32,7 +32,7 @@ globalThis.history = { replaceState(_s, _t, url) { location.hash = url; } };
 const saved = new Map();
 globalThis.localStorage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
-const { fetchTopPicks } = await import("./addon.ts");
+const { fetchTopPicks, detailMeta } = await import("./addon.ts");
 const { isDesktop } = await import("./desktop.ts");
 const store = await import("./store.ts");
 const { activeProfile } = await import("./profiles.ts");
@@ -201,6 +201,44 @@ for (const desktop of [false, true]) {
     } finally { delete globalThis.__TAURI__; }
   });
 }
+
+test("a delayed episode supplier cannot replace the selected title's roles and writer", async () => {
+  const f = setup();
+  f.answers.first = { ...title, cast: [{ name: " Ada ", character: "Captain", url: "https://hidden.invalid" },
+    "Ben", null, 7, { name: "Cy", roles: [{ character: "Pilot" }] }, "https://hidden.invalid", "x".repeat(161)],
+    director: "Director", writer: [{ name: "Author" }],
+    links: [{ category: "Actor", name: "Dana", role: "Doctor" }, { category: "Writer", name: "Author" }] };
+  const pending = Promise.withResolvers();
+  f.answers.second = pending.promise;
+  const check = () => {
+    for (const text of ["Ada", "Captain", "Ben", "Cy", "Pilot", "Dana", "Doctor", "Author"]) assert.ok(host.textContent.includes(text), text);
+    assert.doesNotMatch(host.innerHTML, /hidden\.invalid|Replacement|Other writer/);
+    assert.deepEqual(plays, []);
+  };
+  await f.open("#/detail/series/tt9");
+  check();
+  const request = press(choice());
+  await tick();
+  check();
+  pending.resolve({ ...donor, cast: ["Replacement"], writers: ["Other writer"] });
+  await request;
+  check();
+  assert.ok(control("open-episode"));
+});
+
+test("a failed first provider falls back as one page and legacy credits stay bounded", async () => {
+  const f = setup();
+  f.answers.first = new Error("unavailable");
+  f.answers.second = { ...title, cast: ["Old name"], writer: "Old writer" };
+  await f.open("#/detail/series/tt9");
+  assert.match(host.textContent, /Old name/);
+  assert.match(host.textContent, /Old writer/);
+  const meta = detailMeta({ ...title, cast: Array.from({ length: 200 }, (_, i) => "Actor " + i),
+    writers: [false, {}, "https://hidden.invalid", "Author"], director: 7 }, "series", "tt9");
+  assert.equal(meta.detailCredits.cast.length, 64);
+  assert.deepEqual(meta.detailCredits.writers, ["Author"]);
+  assert.equal(JSON.stringify(meta).includes("hidden.invalid"), false);
+});
 
 test("the remote can reach a real button and follow it to the episode list without a stream lookup", async () => {
   const f = setup();

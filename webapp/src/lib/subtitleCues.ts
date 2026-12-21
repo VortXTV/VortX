@@ -102,8 +102,14 @@ export function subtitleFormat(text: string): SubtitleFormat | null {
   const head = withoutLeadingMark(text);
   if (head.startsWith("<")) return null;
   if (/^WEBVTT(?:[ \t\r\n]|$)/.test(head)) return "vtt";
-  if (ASS_SECTION.test(head)) return "ass";
-  if (SRT_TIMING_ANYWHERE.test(head)) return "srt";
+  // A script heading quoted inside an earlier timed cue is part of that cue.
+  const script = head.search(ASS_SECTION);
+  const timing = head.search(SRT_TIMING_ANYWHERE);
+  if (timing >= 0 && (script < 0 || timing < script)) return "srt";
+  if (script >= 0) {
+    const vtt = head.search(VTT_TIMING_ANYWHERE);
+    if (vtt < 0 || script < vtt) return "ass";
+  }
   return null;
 }
 

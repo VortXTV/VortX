@@ -1944,13 +1944,6 @@ function genres(meta: MetaItem): string[] {
   return (meta.links ?? []).filter((l) => l.category.toLowerCase() === "genre").map((l) => l.name);
 }
 
-/** People from the meta's typed links by category, e.g. cast or directors. Category strings mirror the
- *  Apple app's CoreModels.credits(), which is proven against real Cinemeta data. */
-function credits(meta: MetaItem, categories: string[]): string[] {
-  const set = new Set(categories);
-  return (meta.links ?? []).filter((l) => set.has(l.category.toLowerCase())).map((l) => l.name);
-}
-
 /** Cast / Director / Writer lines under the synopsis, each shown only when present and name-capped so a
  *  long IMDb cast list doesn't push the action row away (mirrors iOSDetailView's credit lines). */
 function creditsRow(meta: MetaItem): string {
@@ -1958,10 +1951,13 @@ function creditsRow(meta: MetaItem): string {
     names.length
       ? `<div class="credit"><span class="credit-role">${role}</span><span class="credit-names">${escapeHtml(names.join(", "))}</span></div>`
       : "";
+  const credits = meta.detailCredits;
+  if (!credits) return "";
   const html =
-    line("Cast", credits(meta, ["cast", "actors", "actor"]).slice(0, 5)) +
-    line("Director", credits(meta, ["director", "directors"]).slice(0, 3)) +
-    line("Writer", credits(meta, ["writer", "writers"]).slice(0, 3));
+    line("Cast", credits.cast.slice(0, 5).map(person =>
+      person.character ? person.name + " (" + person.character + ")" : person.name)) +
+    line("Director", credits.directors.slice(0, 3)) +
+    line("Writer", credits.writers.slice(0, 3));
   return html ? `<div class="credits">${html}</div>` : "";
 }
 
@@ -2345,7 +2341,8 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   let stationConfirmed = false;
   // Series projection rejects mismatched public chapter IDs. A partial episode can still play,
   // but must never start a movie lookup or borrow another episode's timing.
-  const readTiming = !!meta && !liveProgramme && current() && !!owner && owner.id === meta.id && owner.type === meta.type &&
+  const readTiming = getSettings().onlineSkipSuggestions === true && !kids && !!meta && !liveProgramme &&
+    current() && !!owner && owner.id === meta.id && owner.type === meta.type &&
     ((meta.type === "movie" && !episode) ||
       (meta.type === "series" && !!episode && episode.season !== undefined && episode.episode !== undefined));
   const playing = play(stream.url, title, {
@@ -2517,16 +2514,17 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     startSeconds,
   });
 
-  // Skip segments are a playback nicety that only matters minutes in, so they're fetched OFF the gesture path
-  // and fed into the live player once resolved. The session token guards against a stale fetch from a prior
-  // title landing on the source now playing. Fail-soft: no segments simply means no Skip button.
+  // Starting playback may synchronously change the viewer. Recheck before disclosing the title,
+  // and settle an opted-out lookup with no provider cues so chapter timing never stays pending.
   const token = currentPlayToken();
   if (meta && readTiming) {
-    void fetchSkipSegments(meta.id, episode?.season, episode?.episode)
-      .then((segs) => {
-        if (current() && token === currentPlayToken() && owner?.meta === meta) setSkipSegments(token, segs);
-      })
-      .catch(() => undefined);
+    const ownsTiming = () => current() && token === currentPlayToken() && owner?.meta === meta;
+    const permitted = () => ownsTiming() && getSettings().onlineSkipSuggestions === true;
+    if (permitted()) {
+      void fetchSkipSegments(meta.id, episode?.season, episode?.episode, permitted).then(timing => {
+        if (ownsTiming()) setSkipSegments(token, permitted() ? timing : []);
+      });
+    } else if (ownsTiming()) setSkipSegments(token, []);
   }
 
   await playing;

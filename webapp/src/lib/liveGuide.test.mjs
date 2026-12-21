@@ -135,6 +135,47 @@ test("programmes come from meta videos in start order, each ending where the nex
   assert.deepEqual(programmes(undefined), []);
 });
 
+test("partial guide data keeps valid boundaries and stable fallback labels", () => {
+  const rows = programmes([
+    null, {}, { released: 123 }, { id: "bad", released: "not a date" },
+    { id: "later", released: "2027-01-15T08:45:00Z", title: 42, name: " News ", overview: {} },
+    { id: "first", released: "2027-01-15T08:00:00Z", title: "Opening" },
+    { id: false, released: "2027-01-15T13:30:00+05:30", title: [], name: null },
+    { id: "last", released: "2027-01-15T08:45:00.000Z", title: "End" },
+  ]);
+  assert.deepEqual(rows.map(p => [p.id, p.title]), [
+    ["first", "Opening"], ["p1", "Programme"], ["later", "News"], ["last", "End"],
+  ]);
+  assert.ok(rows.every(p => p.overview === undefined));
+  assert.deepEqual(rows.map(p => (p.end - NOW) / MINUTE), [45, 45, 105, 105]);
+  assert.equal(guide.restartProgramme(rows, "channel", NOW), undefined);
+  assert.deepEqual(programmes([{ released: "broken" }, null]), []);
+});
+
+test("large tied guide rows share the next distinct start without copying every suffix", () => {
+  let copied = 0;
+  class Schedule extends Array {
+    slice(...range) {
+      const result = super.slice(...range);
+      copied += result.length;
+      return result;
+    }
+  }
+  const count = 2048;
+  const videos = new Schedule();
+  for (let i = 0; i < count; ++i) {
+    videos.push({ id: "end" + i, released: "2027-01-15T08:45:00Z" });
+    videos.push({ id: "start" + i, released: i % 2 ? "2027-01-15T13:30:00+05:30" : "2027-01-15T08:00:00Z" });
+  }
+  const rows = programmes(videos);
+  assert.equal(rows.length, count * 2);
+  assert.ok(rows.every((p, i) => i < count
+    ? p.id === "start" + i && p.start === NOW && p.end === NOW + 45 * MINUTE
+    : p.id === "end" + (i - count) && p.start === NOW + 45 * MINUTE && p.end === NOW + 105 * MINUTE));
+  assert.equal(videos[0].id, "end0");
+  assert.ok(copied <= videos.length, `copied ${copied} programme entries for ${videos.length} inputs`);
+});
+
 test("the window starts on the half hour and pages by half hours", () => {
   const now = Date.parse("2027-01-15T08:47:12Z");
   const window = guideWindow(now, 2);
@@ -273,6 +314,97 @@ test("reminders sort, toggle, fall due and stay bounded", () => {
     [{ channelKey: "tv|8", channelName: "Eight", title: "Film", start: 1_800_000_600_000, end: 1_800_004_200_000 }]);
 });
 
+test("only a unique attributed programme can follow a guide edit", () => {
+  const station = channelsFrom([{ addonBase: "https://a.example/manifest.json", items: [channel("news", "News")] }])[0];
+  const other = channelsFrom([{ addonBase: "https://b.example/manifest.json", items: [channel("news", "News")] }])[0];
+  const event = "private-provider-event";
+  const video = (minute, id = event, title = "News") => ({ id, title,
+    released: minute < 0 ? "undated" : new Date(NOW + minute * MINUTE).toISOString() });
+  const listing = (rows, provider = station) => programmes(rows, provider);
+  const at = (released, id = "event") => ({ id, title: "News", released });
+  assert.ok(listing([at("2028-02-29T00:00:00.000+05:30")])[0].occurrence);
+  for (const date of ["2027-02-29T12:00:00Z", "2028-02-30T07:00:00+01:00", "2027-04-31T10:00:00Z"]) {
+    assert.ok(listing([at(date)]).every(row => !row.occurrence), "normalized dates are not reminder evidence");
+  }
+  const boundary = listing([at("2027-02-28T12:00:00Z"), at("2027-02-29T00:00:00Z", "next")]);
+  assert.ok(boundary.length === 1 || !boundary[0].occurrence, "invalid following slots cannot move the end");
+  const original = listing([video(10)])[0];
+  const first = LiveReminderPolicy.forProgramme(station, original, []);
+  assert.match(first.event, /^[0-9a-f]{64}$/);
+  assert.deepEqual(LiveReminderPolicy.reconciled([first], station, listing([video(1450)]), first.end), [],
+    "a warm store cannot revive an expired reminder when the provider recycles its ID");
+  assert.equal(programmes([video(10)])[0].occurrence, undefined);
+  assert.equal(LiveReminderPolicy.forProgramme(other, original, []), undefined);
+  for (const rows of [[video(10), video(-1)], [video(10), video(40)], [video(10), video(10, "second")],
+    [video(10, station.id)], [video(10, " null ")], [video(10, "NULL")], [video(10, 2)], [video(10, "")]]) {
+    assert.ok(listing(rows).every(row => row.occurrence === undefined));
+  }
+  const storage = new MemoryStorage(), live = new LivePrefs(storage, "A", NOW);
+  const binding = live.reminderBinding;
+  live.toggleReminder(first, NOW);
+  for (let n = 20; n < 120; n++) {
+    const rows = listing([video(10, "different"), video(n)]);
+    live.reconcile(station, rows, binding, NOW);
+    assert.equal(live.reminders.length, 1);
+    assert.equal(LiveReminderPolicy.id(live.reminders[0]), LiveReminderPolicy.id(first));
+    assert.equal(live.reminders[0].start, rows[1].start);
+    assert.equal(live.reminders[0].end, rows[1].end);
+  }
+  const [moved] = live.reminders;
+  assert.deepEqual(live.dueReminders(original.start), []);
+  assert.deepEqual(live.dueReminders(moved.start), [moved]);
+  const raw = storage.values.get("vortx.live.reminders.A");
+  assert.doesNotMatch(raw, /private-provider-event|manifest|a\.example/);
+  assert.deepEqual(LiveReminderPolicy.decode(raw), [moved]);
+  assert.deepEqual(LiveReminderPolicy.decode(raw.replace(moved.event, "bad")), []);
+  const legacy = { channelKey: station.legacyKey, channelName: "One", title: "Old", start: first.start, end: first.end };
+  assert.deepEqual(LiveReminderPolicy.reconciled([legacy, moved], station, [original], NOW), [legacy, moved]);
+  assert.equal(LiveReminderPolicy.forProgramme(station, original, [legacy]).event, undefined);
+  const timeOnly = { ...legacy, channelKey: station.stationKey, start: moved.start, end: moved.end };
+  assert.deepEqual(LiveReminderPolicy.toggled(timeOnly, [moved], NOW), []);
+  assert.deepEqual(LiveReminderPolicy.toggled(moved, [timeOnly], NOW), []);
+  assert.equal(LiveReminderPolicy.forProgramme(station, listing([video(119, "another")])[0], [moved]), undefined);
+  for (const rows of [listing([video(45, event, "Recycled")]), listing([video(50), video(70)]),
+    listing([video(65), video(-1)]), listing([video(40)], other), []]) {
+    live.reconcile(station, rows, binding, NOW);
+    assert.deepEqual(live.reminders, [moved]);
+  }
+  assert.equal(live.watchReminder(first, () => "stale"), null);
+  live.dismissReminder(first);
+  assert.deepEqual(live.reminders, [moved]);
+  assert.deepEqual(LiveReminderPolicy.reconciled([first, moved], station, listing([video(70)]), NOW), [first, moved]);
+  live.bind("B", NOW);
+  live.bind("A", NOW);
+  live.reconcile(station, listing([video(40)]), binding, NOW);
+  assert.deepEqual(live.reminders, [moved], "old responses are retired on a round trip through another profile");
+  live.dismissReminder(moved);
+  live.reconcile(station, listing([video(45)]), live.reminderBinding, NOW);
+  assert.deepEqual(live.reminders, []);
+});
+
+test("a late guide response cannot restore a reminder another tab dismissed or overwrite its replacement", () => {
+  const station = channelsFrom([{ addonBase: "https://a.example/manifest.json", items: [channel("news", "News")] }])[0];
+  const slot = (minute, id = "first") => programmes([{ id, title: "News",
+    released: new Date(NOW + minute * MINUTE).toISOString() }], station)[0];
+  const key = "vortx.live.reminders.A";
+  for (const replace of [false, true]) {
+    const storage = new MemoryStorage(), firstTab = new LivePrefs(storage, "A", NOW);
+    const original = LiveReminderPolicy.forProgramme(station, slot(15), []);
+    firstTab.toggleReminder(original, NOW);
+    const pending = firstTab.reminderBinding;
+    const secondTab = new LivePrefs(storage, "A", NOW);
+    secondTab.dismissReminder(secondTab.reminders[0]);
+    if (replace) secondTab.toggleReminder(LiveReminderPolicy.forProgramme(station, slot(45, "new"), []), NOW);
+    const expected = storage.getItem(key);
+    firstTab.reconcile(station, [slot(30)], pending, NOW);
+    assert.equal(storage.getItem(key), expected);
+    assert.deepEqual(firstTab.reminders, secondTab.reminders);
+    assert.notEqual(firstTab.reminderBinding, pending);
+    firstTab.reconcile(station, [slot(60, "new")], pending, NOW);
+    assert.equal(storage.getItem(key), expected, "an older response cannot edit the new selection");
+  }
+});
+
 test("the store keeps each profile's channels under its own keys", () => {
   const storage = new MemoryStorage();
   const prefs = new LivePrefs(storage, "A", NOW);
@@ -368,4 +500,66 @@ test("overlapping station keys are opaque, stay with providers, and leave old am
   assert.deepEqual(LiveLibraryPolicy.channels(["tv|same"], channelsFrom([b])).map(x=>x.name), ["B"]);
   assert.deepEqual(LiveLibraryPolicy.channels(keys, channelsFrom([b,a])).map(x=>x.name), ["A","B"]);
   assert.deepEqual(LiveLibraryPolicy.channels([keys[1]], channelsFrom([a])), []);
+});
+
+test("channel numbers survive refreshes, mixed providers, missing favourites and sparse remote digits", () => {
+  const storage = new MemoryStorage(), live = new LivePrefs(storage, "viewer", NOW);
+  const rows = channelsFrom([
+    { addonBase: "https://a.example/private-feed/manifest.json", items: [
+      { ...channel("private-station", "Viewer Name"), channelNumber: "abc123" },
+      { ...channel("other", "Other"), channelNumber: 0 },
+    ] },
+    { addonBase: "https://b.example/manifest.json", items: [
+      { ...channel("other", "Three"), "tvg-chno": "0701" },
+    ] },
+  ]);
+  const [a,b,c] = rows;
+  const first = live.numbering(rows, live.reminderBinding);
+  assert.equal(first.byKey.get(a.stationKey), 1);
+  assert.equal(first.byKey.get(b.stationKey), 2);
+  assert.equal(first.byNumber.get(701), c);
+  assert.doesNotMatch(JSON.stringify([...storage.values]), /private-|Viewer Name|example/);
+  let typed = LiveNumberEntry.empty;
+  for (const digit of [0, 7, 0, 1]) {
+    const step = LiveNumberEntry.type(typed, digit, NOW, 3, first.prefixes);
+    assert.equal(step.ready, digit === 1 ? 701 : null);
+    typed = step.entry;
+  }
+  live.toggleFavourite(b.stationKey);
+  const fresh = channelsFrom([{ addonBase: c.addonBase, items: [channel("new", "New")] }])[0];
+  assert.equal(live.numbering([a, fresh], live.reminderBinding).byNumber.has(2), false);
+  const again = new LivePrefs(storage, "viewer", NOW);
+  const old = again.reminderBinding;
+  assert.deepEqual(again.numbering([...rows].reverse(), old).byKey, first.byKey);
+  again.bind("other", NOW);
+  assert.equal(again.numbering(rows, old).byKey.size, 0);
+  assert.equal(again.numbering([b, a], again.reminderBinding).byNumber.get(1), b);
+  const duplicate = channelsFrom([{ addonBase: "https://duplicate.example/manifest.json", items: [
+    { ...channel("other", "Fourth"), channelNumber: 701 },
+  ] }])[0];
+  const clash = live.numbering([duplicate, c, duplicate], live.reminderBinding);
+  assert.ok(clash.conflict);
+  assert.equal(clash.byNumber.has(701), false);
+  assert.equal(clash.byNumber.size, 2);
+  assert.equal(new Set(clash.byKey.values()).size, 2);
+  const disagreements = channelsFrom([{ addonBase: c.addonBase, items: [
+    { ...channel("other", "Three"), channelNumber: 701 },
+    { ...channel("other", "Three"), channelNumber: 702 },
+  ] }]);
+  const uncertain = live.numbering(disagreements, live.reminderBinding);
+  assert.ok(uncertain.conflict && !uncertain.byNumber.has(701) && !uncertain.byNumber.has(702));
+});
+
+test("5,000 unlocked shortcuts stay fixed for 100 reordered guides", () => {
+  const storage = new MemoryStorage(), live = new LivePrefs(storage, "viewer", NOW);
+  const stations = channelsFrom([{ addonBase: "https://a.example/manifest.json",
+    items: Array.from({ length: 5000 }, (_, i) => channel("station" + i, "Station " + i)) }]);
+  const first = live.numbering(stations, live.reminderBinding);
+  assert.equal(first.byKey.size, 5000);
+  for (let i = 1; i <= 100; i++) {
+    const shifted = stations.slice(i).concat(stations.slice(0, i));
+    const table = live.numbering(shifted, live.reminderBinding);
+    assert.deepEqual(table.byKey, first.byKey);
+    assert.equal(table.byNumber.get(i), stations[i - 1]);
+  }
 });

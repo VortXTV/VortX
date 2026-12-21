@@ -33,6 +33,7 @@ export interface LiveGuideChannel {
   /** Opaque station identity. Only an unambiguous listing has a legacy alias. */
   stationKey: string;
   legacyKey?: string;
+  providerNumbers?: number[];
 }
 
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
@@ -51,6 +52,7 @@ export interface LiveGuideProgramme {
   start: number;
   end: number;
   overview?: string;
+  occurrence?: { stationKey: string; event: string };
 }
 
 export interface LiveGuideWindow {
@@ -143,19 +145,35 @@ export function liveDVR(video: HTMLVideoElement, hls: Hls | null, show: LiveGuid
 }
 
 /** Unique channels from each live catalog's items, in catalog order. */
-export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[]): LiveGuideChannel[] {
-  const seen = new Set<string>();
+export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[], existing: readonly LiveGuideChannel[] = []): LiveGuideChannel[] {
+  const seen = new Map<string, LiveGuideChannel>();
   const result: LiveGuideChannel[] = [];
   const legacy = new Map<string, LiveGuideChannel>();
+  for (const original of existing) {
+    const copy = { ...original };
+    seen.set(JSON.stringify([copy.addonBase, copy.type, copy.id]), copy);
+    result.push(copy);
+    legacy.set(channelKey(copy.type, copy.id), copy);
+  }
   for (const group of groups) {
     for (const item of group.items) {
       if (typeof item.type !== "string" || typeof item.id !== "string") continue;
       const key = JSON.stringify([group.addonBase, item.type, item.id]);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      // Only explicit numeric metadata is evidence. Never parse names, IDs, or the manifest URL.
+      const claims = [item.channelNumber, item["tvg-chno"]].flatMap(value => {
+        const n = typeof value === "string" && /^[0-9]{1,4}$/.test(value) ? Number(value) : value;
+        return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 ? [n] : [];
+      });
+      const earlier = seen.get(key);
+      if (earlier) {
+        if (claims.length) earlier.providerNumbers = [...new Set([...(earlier.providerNumbers ?? []), ...claims])];
+        continue;
+      }
       const stationKey = "station." + canonicalJSONHashSync(key);
       const channel: LiveGuideChannel = { id: item.id, type: item.type, name: item.name ?? "",
         logo: item.logo ?? item.poster, addonBase: group.addonBase, stationKey };
+      if (claims.length) channel.providerNumbers = [...new Set(claims)];
+      seen.set(key, channel);
       const oldKey = channelKey(item.type, item.id);
       const prior = legacy.get(oldKey);
       if (prior) delete prior.legacyKey;
@@ -169,22 +187,50 @@ export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[])
   return result;
 }
 
-/** Programmes from a channel's `videos`, in start order; each ends where the next begins, the last runs an hour. */
-export function programmes(videos: Video[] | undefined): LiveGuideProgramme[] {
+// Date.parse may roll an impossible local date into the following month.
+// Validate the raw day, independent of the offset, for both reminder boundaries.
+function validReminderTime(raw: string | undefined): boolean {
+  if (!raw || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(raw)) return false;
+  const date = raw.slice(0, 10);
+  const day = new Date(date);
+  return Number.isFinite(day.getTime()) && day.toISOString().startsWith(date);
+}
+
+/** Tied programmes share the next distinct start. The final group runs for an estimated hour. */
+export function programmes(videos: Video[] | undefined, station?: LiveGuideChannel): LiveGuideProgramme[] {
   if (!Array.isArray(videos)) return [];
   const dated = videos
     .map((video) => ({ video, start: video && typeof video.released === "string" ? Date.parse(video.released) : NaN }))
     .filter((entry) => Number.isFinite(entry.start))
     .sort((a, b) => a.start - b.start);
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const ids = new Map<string, number>(), slots = new Map<number, number>();
+  if (station) {
+    // An undated duplicate is ambiguous too. Slots use the persisted whole-second clock.
+    for (const v of videos) if (typeof v?.id === "string") ids.set(v.id, (ids.get(v.id) ?? 0) + 1);
+    for (const { start } of dated) {
+      const second = Math.round(start / 1000);
+      slots.set(second, (slots.get(second) ?? 0) + 1);
+    }
+  }
+  let next = 0;
   return dated.map(({ video, start }, index) => {
-    const next = dated.slice(index + 1).find((entry) => entry.start > start)?.start;
-    const title = ((video.title ?? "").trim() || (video.name ?? "").trim());
-    const overview = (video.overview ?? "").trim();
+    // The cursor only advances, even when a provider repeats a start many times.
+    while (next < dated.length && dated[next].start <= start) next++;
+    const overview = text(video.overview);
+    const title = text(video.title) || text(video.name);
+    const id = text(video.id);
+    const occurrence = station?.stationKey && station.id && station.addonBase && id && id === video.id &&
+      id !== station.id && id.toLowerCase() !== "null" && title && !/^(programme|null)$/i.test(title) &&
+      ids.get(id) === 1 && slots.get(Math.round(start / 1000)) === 1 &&
+      validReminderTime(video.released) && (next === dated.length || validReminderTime(dated[next].video.released))
+      ? { stationKey: station.stationKey, event: canonicalJSONHashSync([station.stationKey, id]) } : undefined;
     return {
-      id: video.id || `p${index}`,
+      id: typeof video.id === "string" && video.id ? video.id : `p${index}`,
       title: title || "Programme",
+      ...(occurrence ? { occurrence } : {}),
       start,
-      end: next ?? start + DEFAULT_PROGRAMME_MS,
+      end: dated[next]?.start ?? start + DEFAULT_PROGRAMME_MS,
       ...(overview ? { overview } : {}),
     };
   });
@@ -283,18 +329,78 @@ export const LiveLibraryPolicy = {
 
 // ---- Channel numbers ----------------------------------------------------------------------------------------------
 
-/** Each channel's place in the list, from 1, until a service sends real numbers. */
+type NumberedStation = Pick<LiveGuideChannel, "type" | "id"> &
+    Partial<Pick<LiveGuideChannel, "stationKey" | "addonBase" | "providerNumbers">>;
+const stationDigest = /^station\.[a-f0-9]{64}$/;
+const numberLimit = 9999;
+
+/** Build both directions once per full listing. Disputed numbers never select the first claimant.
+ * Inactive reservations never become playback targets. Reclaim them only when the keypad is full. */
+function numberLineup<T extends NumberedStation>(channels: readonly T[], previous = new Map<string, number>(),
+  favourites: readonly string[] = []) {
+  const rows = new Map<string, T>();
+  const claims = new Map<number, string>();
+  const disputed = new Set<number>();
+  const offered = new Map<string, number>();
+  for (const row of channels) {
+    const key = keyOf(row);
+    if (!rows.has(key)) rows.set(key, row);
+    if (!row.addonBase || !stationDigest.test(key)) continue;
+    for (const n of row.providerNumbers ?? []) {
+      if (!Number.isInteger(n) || n < 1 || n > numberLimit) continue;
+      const earlier = offered.get(key);
+      if (earlier !== undefined && earlier !== n) { disputed.add(earlier); disputed.add(n); }
+      if (claims.has(n) && claims.get(n) !== key) disputed.add(n);
+      offered.set(key, n);
+      claims.set(n, key);
+    }
+  }
+  const reserved = new Map<string, number>();
+  const used = new Set(claims.keys());
+  for (const [n, key] of claims) if (!disputed.has(n)) reserved.set(key, n);
+  function keep(key: string) {
+    const n = previous.get(key);
+    if (n !== undefined && !used.has(n) && !reserved.has(key)) {
+      reserved.set(key, n);
+      used.add(n);
+    }
+  }
+  for (const key of rows.keys()) keep(key);
+  const spare = numberLimit - used.size - (rows.size - reserved.size);
+  const capacity = reserved.size + Math.max(0, spare);
+  for (const key of [...favourites, ...previous.keys()]) {
+    if (reserved.size >= capacity) break;
+    if (!rows.has(key)) keep(key);
+  }
+  const byKey = new Map<string, number>();
+  const byNumber = new Map<number, T>();
+  const prefixes = new Set<number>();
+  let cursor = 1, position = 0;
+  for (const [key, row] of rows) {
+    position++;
+    let n = reserved.get(key);
+    if (n === undefined) {
+      while (cursor <= numberLimit && used.has(cursor)) cursor++;
+      if (cursor > numberLimit) continue;
+      n = position <= numberLimit && !used.has(position) ? position : cursor;
+      used.add(n);
+      if (row.addonBase && stationDigest.test(key)) reserved.set(key, n);
+    }
+    byKey.set(key, n);
+    byNumber.set(n, row);
+    for (let p = Math.floor(n / 10); p; p = Math.floor(p / 10)) prefixes.add(p);
+  }
+  return { byKey, byNumber, prefixes, reserved, conflict: disputed.size > 0 };
+}
+
 export const LiveChannelNumbers = {
-  numbers(channels: readonly { type: string; id: string }[]): Map<string, number> {
-    const result = new Map<string, number>();
-    channels.forEach((channel, index) => {
-      if (!result.has(keyOf(channel))) result.set(keyOf(channel), index + 1);
-    });
-    return result;
+  lineup: numberLineup,
+  numbers<T extends NumberedStation>(channels: readonly T[]): Map<string, number> {
+    return numberLineup(channels).byKey;
   },
 
-  channel<T>(number: number, channels: readonly T[]): T | null {
-    return Number.isInteger(number) && number >= 1 && number <= channels.length ? channels[number - 1] : null;
+  channel<T extends NumberedStation>(number: number, channels: readonly T[]): T | null {
+    return numberLineup(channels).byNumber.get(number) ?? null;
   },
 };
 
@@ -312,12 +418,13 @@ export const LiveNumberEntry = {
   MAX_DIGITS: 4,
   empty: { digits: "", lastTyped: null } as LiveNumberState,
 
-  type(entry: LiveNumberState, digit: number, now: number, channelCount: number): { entry: LiveNumberState; ready: number | null } {
+  type(entry: LiveNumberState, digit: number, now: number, channelCount: number, prefixes?: ReadonlySet<number>): { entry: LiveNumberState; ready: number | null } {
     if (!Number.isInteger(digit) || digit < 0 || digit > 9) return { entry, ready: null };
     const digits = (entry.digits.length >= LiveNumberEntry.MAX_DIGITS ? "" : entry.digits) + String(digit);
     const next = { digits, lastTyped: now };
     const number = Number(digits);
-    const ready = digits.length >= LiveNumberEntry.MAX_DIGITS || number * 10 > channelCount;
+    const ready = digits.length >= LiveNumberEntry.MAX_DIGITS ||
+      (prefixes ? number !== 0 && !prefixes.has(number) : number * 10 > channelCount);
     return { entry: next, ready: ready ? number : null };
   },
 
@@ -341,6 +448,7 @@ export const LiveNumberEntry = {
 export interface LiveReminder {
   channelKey: string;
   channelName: string;
+  event?: string;
   title: string;
   start: number;
   end: number;
@@ -351,8 +459,67 @@ export const LiveReminderPolicy = {
   LEAD_TIME_MS: 120_000,
   LIMIT: 50,
 
-  id(reminder: { channelKey: string; start: number }): string {
-    return reminderId(reminder.channelKey, reminder.start);
+  id(reminder: { channelKey: string; start: number; event?: string }): string {
+    return reminder.event ? reminder.channelKey + "@" + reminder.event : reminderId(reminder.channelKey, reminder.start);
+  },
+
+  slot(candidate: LiveReminder, list: readonly LiveReminder[]): "set" | "ambiguous" | "free" {
+    let found = false;
+    for (const saved of list) {
+      if (saved.channelKey !== candidate.channelKey) continue;
+      if (Math.round(saved.start / 1000) !== Math.round(candidate.start / 1000)) {
+        if (candidate.event && saved.event === candidate.event) return "ambiguous";
+        continue;
+      }
+      if (found || (candidate.event && saved.event && candidate.event !== saved.event)) return "ambiguous";
+      found = true;
+    }
+    return found ? "set" : "free";
+  },
+
+  forProgramme(channel: LiveGuideChannel, row: LiveGuideProgramme, list: readonly LiveReminder[]): LiveReminder | undefined {
+    if (row.occurrence && row.occurrence.stationKey !== channel.stationKey) return;
+    const sameTime = list.filter(r => (r.channelKey === channel.stationKey || r.channelKey === channel.legacyKey) &&
+      Math.round(r.start / 1000) === Math.round(row.start / 1000));
+    if (sameTime.length > 1) return;
+    const key = sameTime[0]?.channelKey ?? channel.stationKey;
+    const candidate = { channelKey: key, channelName: channel.name, title: row.title, start: row.start, end: row.end,
+      ...(key === channel.stationKey && row.occurrence ? { event: row.occurrence.event } : {}) };
+    return LiveReminderPolicy.slot(candidate, list) === "ambiguous" ? undefined : candidate;
+  },
+
+  /** A guide can omit an airing without cancelling it. A recycled ID, conflicting saved slot
+   *  or repeat cannot establish which reminder the viewer meant to move. */
+  reconciled(list: readonly LiveReminder[], channel: LiveGuideChannel,
+             rows: readonly LiveGuideProgramme[], now: number): LiveReminder[] {
+    if (!list.some(r => r.channelKey === channel.stationKey && r.event)) return [...list];
+    const events = new Map<string, LiveGuideProgramme[]>(), slots = new Map<number, number>();
+    for (const row of rows) {
+      const second = Math.round(row.start / 1000);
+      slots.set(second, (slots.get(second) ?? 0) + 1);
+      if (row.occurrence?.stationKey !== channel.stationKey) continue;
+      const event = row.occurrence.event;
+      const group = events.get(event) ?? [];
+      group.push(row);
+      events.set(event, group);
+    }
+    const updated = list.flatMap((saved): LiveReminder[] => {
+      if (!saved.event || saved.channelKey !== channel.stationKey) return [saved];
+      // Match cold-load pruning before a provider can reuse yesterday's event ID.
+      if (!(saved.end > now)) return [];
+      if (list.filter(r => r.channelKey === saved.channelKey && r.event === saved.event).length !== 1) return [saved];
+      const matches = events.get(saved.event);
+      if (!matches || matches.length !== 1) return [saved];
+      const [row] = matches;
+      const second = Math.round(row.start / 1000);
+      if (!(row.end > row.start) || row.title !== saved.title || slots.get(second) !== 1 ||
+          list.some(other => other !== saved && (other.channelKey === channel.stationKey || other.channelKey === channel.legacyKey) &&
+            Math.round(other.start / 1000) === second)) return [saved];
+      if (row.end <= now) return [];
+      return row.start === saved.start && row.end === saved.end ? [saved] : [{ ...saved, start: row.start, end: row.end }];
+    });
+    return updated.length === list.length && updated.every((r, index) => list[index] === r)
+      ? updated : updated.sort((a, b) => a.start - b.start);
   },
 
   /** Only a programme that has not started yet can have a reminder. */
@@ -362,8 +529,10 @@ export const LiveReminderPolicy = {
 
   toggled(reminder: LiveReminder, list: readonly LiveReminder[], now: number): LiveReminder[] {
     const current = LiveReminderPolicy.pruned(list, now);
-    const id = LiveReminderPolicy.id(reminder);
-    if (current.some((r) => LiveReminderPolicy.id(r) === id)) return current.filter((r) => LiveReminderPolicy.id(r) !== id);
+    const slot = LiveReminderPolicy.slot(reminder, current);
+    if (slot === "ambiguous") return current;
+    if (slot === "set") return current.filter(r => r.channelKey !== reminder.channelKey ||
+      Math.round(r.start / 1000) !== Math.round(reminder.start / 1000));
     return [...current, reminder].sort((a, b) => a.start - b.start).slice(0, LiveReminderPolicy.LIMIT);
   },
 
@@ -385,6 +554,7 @@ export const LiveReminderPolicy = {
   encode(list: readonly LiveReminder[]): string {
     return JSON.stringify(list.map((r) => ({
       channel: r.channelKey, channelName: r.channelName, title: r.title,
+      ...(r.event ? { event: r.event } : {}),
       start: Math.round(r.start / 1000), end: Math.round(r.end / 1000),
     })));
   },
@@ -400,10 +570,13 @@ export const LiveReminderPolicy = {
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((item): LiveReminder[] => {
       if (!item || typeof item !== "object") return [];
-      const { channel, channelName, title, start, end } = item as Record<string, unknown>;
+      const { channel, channelName, title, start, end, event } = item as Record<string, unknown>;
       if (typeof channel !== "string" || !channel || typeof start !== "number" || typeof end !== "number") return [];
+      if (event !== undefined && (typeof event !== "string" || !/^[0-9a-f]{64}$/.test(event) ||
+          !/^station\.[0-9a-f]{64}$/.test(channel))) return [];
       return [{
         channelKey: channel,
+        ...(typeof event === "string" ? { event } : {}),
         channelName: typeof channelName === "string" ? channelName : "",
         title: typeof title === "string" ? title : "",
         start: Math.round(start * 1000),
@@ -429,6 +602,7 @@ export interface LiveStorage {
 export const LIVE_FAVOURITES_KEY = "vortx.live.favorites";
 export const LIVE_RECENTS_KEY = "vortx.live.recents";
 export const LIVE_REMINDERS_KEY = "vortx.live.reminders";
+const LIVE_NUMBERS_KEY = "vortx.live.numbers";
 /** Every Live TV key on this browser starts with this, for every profile. */
 export const LIVE_KEY_PREFIX = "vortx.live.";
 
@@ -487,7 +661,7 @@ export function purgeAllLiveMemory(): void {
 /** Removes a deleted profile's favourites, recent channels and reminders from this browser. */
 export function forgetLiveProfile(profileId: string): void {
   const storage = browserStorage();
-  for (const base of [LIVE_FAVOURITES_KEY, LIVE_RECENTS_KEY, LIVE_REMINDERS_KEY]) {
+  for (const base of [LIVE_FAVOURITES_KEY, LIVE_RECENTS_KEY, LIVE_REMINDERS_KEY, LIVE_NUMBERS_KEY]) {
     try {
       storage?.removeItem(`${base}.${profileId}`);
     } catch {
@@ -506,11 +680,47 @@ export class LivePrefs {
   private readonly storage: LiveStorage;
   private listeners = new Set<() => void>();
   private readAt = forgottenCount;
+  private reminderEpoch = Symbol();
+  private reminderSnapshot: string | null = null;
+
+  get reminderBinding(): symbol { return this.reminderEpoch; }
 
   constructor(storage: LiveStorage, profileId: string, now = Date.now()) {
     this.storage = storage;
     this.profileId = profileId;
     this.load(now);
+  }
+
+  private assignments?: { owner: string; rows: Map<string, number> };
+
+  numbering(channels: readonly LiveGuideChannel[], binding: symbol, account: string | null = null) {
+    const admitted = () => this.readAt === forgottenCount && binding === this.reminderEpoch;
+    if (!admitted()) return numberLineup<LiveGuideChannel>([]);
+    const owner = canonicalJSONHashSync([account, this.profileId], "live-number-owner-v1");
+    if (this.assignments?.owner !== owner) {
+      const rows = new Map<string, number>();
+      const raw = this.read(LIVE_NUMBERS_KEY);
+      try {
+        const saved = raw && raw.length <= 900_000 ? JSON.parse(raw) : null;
+        if (saved?.owner === owner && Array.isArray(saved.rows) && saved.rows.length <= numberLimit) {
+          for (const row of saved.rows) {
+            if (!Array.isArray(row) || row.length !== 2) continue;
+            const [key, n] = row;
+            if (typeof key === "string" && stationDigest.test(key) && Number.isInteger(n) && n > 0 && n <= numberLimit)
+              rows.set(key, n);
+          }
+        }
+      } catch { /* Discard unreadable, device-local reservations. */ }
+      if (!admitted()) return numberLineup<LiveGuideChannel>([]);
+      this.assignments = { owner, rows };
+    }
+    const previous = this.assignments.rows;
+    const result = numberLineup(channels, previous, this.favourites);
+    if (previous.size !== result.reserved.size || [...result.reserved].some(([k,n]) => previous.get(k) !== n)) {
+      this.assignments = { owner, rows: result.reserved };
+      this.write(LIVE_NUMBERS_KEY, JSON.stringify({ owner, rows: [...result.reserved] }));
+    }
+    return result;
   }
 
   get previousKey(): string | null {
@@ -560,7 +770,27 @@ export class LivePrefs {
 
   hasReminder(key: string, start: number): boolean {
     const id = reminderId(key, start);
-    return this.reminders.some((r) => LiveReminderPolicy.id(r) === id);
+    return this.reminders.some((r) => reminderId(r.channelKey, r.start) === id);
+  }
+
+  reconcile(channel: LiveGuideChannel, rows: readonly LiveGuideProgramme[], binding: symbol, now = Date.now()): void {
+    if (binding !== this.reminderEpoch || this.readAt !== forgottenCount) return;
+    if (!this.reminders.some(r => r.channelKey === channel.stationKey && r.event)) return;
+    // A different tab may already have dismissed or replaced this reminder. Retire
+    // outstanding reads and display the newer selection without writing it back.
+    let stored: string | null;
+    try { stored = this.storage.getItem(this.key(LIVE_REMINDERS_KEY)); }
+    catch { return; }
+    if (stored !== this.reminderSnapshot) {
+      this.reminderEpoch = Symbol();
+      this.reminderSnapshot = stored;
+      this.reminders = LiveReminderPolicy.pruned(LiveReminderPolicy.decode(stored), now);
+      this.changed();
+      return;
+    }
+    const updated = LiveReminderPolicy.reconciled(this.reminders, channel, rows, now);
+    if (updated.length === this.reminders.length && updated.every((r, index) => this.reminders[index] === r)) return;
+    this.saveReminders(updated);
   }
 
   toggleReminder(reminder: LiveReminder, now = Date.now()): void {
@@ -570,8 +800,8 @@ export class LivePrefs {
 
   dismissReminder(reminder: LiveReminder): void {
     this.current();
-    const id = LiveReminderPolicy.id(reminder);
-    this.saveReminders(this.reminders.filter((r) => LiveReminderPolicy.id(r) !== id));
+    const current = this.currentReminder(reminder);
+    if (current) this.saveReminders(this.reminders.filter(r => r !== current));
   }
 
   dueReminders(now = Date.now()): LiveReminder[] {
@@ -584,6 +814,8 @@ export class LivePrefs {
    * was removed) opens nothing and keeps the reminder.
    */
   watchReminder<T>(reminder: LiveReminder, resolve: (key: string) => T | null | undefined): T | null {
+    this.current();
+    if (!this.currentReminder(reminder)) return null;
     const channel = resolve(reminder.channelKey);
     if (channel === null || channel === undefined) return null;
     this.dismissReminder(reminder);
@@ -595,6 +827,11 @@ export class LivePrefs {
     if (this.readAt !== forgottenCount) this.load(now);
   }
 
+  private currentReminder(reminder: LiveReminder): LiveReminder | undefined {
+    return this.reminders.find(r => r.channelKey === reminder.channelKey && r.event === reminder.event &&
+      r.start === reminder.start && r.end === reminder.end && r.title === reminder.title && r.channelName === reminder.channelName);
+  }
+
   private saveReminders(list: LiveReminder[]): void {
     this.reminders = list;
     this.write(LIVE_REMINDERS_KEY, list.length ? LiveReminderPolicy.encode(list) : null);
@@ -603,9 +840,12 @@ export class LivePrefs {
 
   private load(now: number): void {
     this.readAt = forgottenCount;
+    this.reminderEpoch = Symbol();
+    this.assignments = undefined;
     this.favourites = this.readList(LIVE_FAVOURITES_KEY);
     this.recents = this.readList(LIVE_RECENTS_KEY);
-    const stored = LiveReminderPolicy.decode(this.read(LIVE_REMINDERS_KEY));
+    this.reminderSnapshot = this.read(LIVE_REMINDERS_KEY);
+    const stored = LiveReminderPolicy.decode(this.reminderSnapshot);
     this.reminders = LiveReminderPolicy.pruned(stored, now);
     if (this.reminders.length !== stored.length) {
       this.write(LIVE_REMINDERS_KEY, this.reminders.length ? LiveReminderPolicy.encode(this.reminders) : null);
@@ -639,6 +879,7 @@ export class LivePrefs {
     try {
       if (value === null) this.storage.removeItem(this.key(base));
       else this.storage.setItem(this.key(base), value);
+      if (base === LIVE_REMINDERS_KEY) this.reminderSnapshot = value;
     } catch {
       // Storage refused (private browsing or a full quota): the change still holds for this visit.
     }

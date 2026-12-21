@@ -1,10 +1,11 @@
-import { addonOrder } from "../lib/addonOrder";
+import { addonOrder, affectsAddonOrder } from "../lib/addonOrder";
 import "../styles/live.css";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { icon } from "../lib/icons";
-import { activeProfileId, onProfilesChange } from "../lib/profiles";
+import { acceptNewLocalViewer, activeProfileId, onProfilesChange } from "../lib/profiles";
+import { sessionOwner } from "../lib/vault";
 import { hashFor, parseRoute } from "../lib/router";
 import {
   LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy, onLiveMemoryPurged,
@@ -29,6 +30,19 @@ type Schedule = ({ state: "loaded"; at: number; failedAt?: number } & Listing) |
 
 let prefs: LivePrefs | null = null;
 let channels: LiveGuideChannel[] = [];
+let numbers = LiveChannelNumbers.lineup<LiveGuideChannel>([]);
+
+function refreshNumbers(): void {
+  const page = guideCurrent;
+  const live = memory();
+  if (!page?.current() || live.profileId !== activeProfileId()) {
+    numbers = LiveChannelNumbers.lineup<LiveGuideChannel>([]);
+    return;
+  }
+  numbers = page.bound
+    ? live.numbering(channels, live.reminderBinding, sessionOwner().session?.account.id ?? null)
+    : LiveChannelNumbers.lineup(channels);
+}
 let view: "channels" | "guide" = "channels";
 let favouritesOnly = false;
 let guideSpan: LiveGuideWindow = guideWindow(Date.now(), GUIDE_HOURS);
@@ -80,12 +94,21 @@ function deviceStorage(): LiveStorage {
   }
 }
 
-// Sign-out, another account adopting the browser, or a deleted profile: the memory this page read is gone, so it
-// reads it again (and repaints when open) rather than show or save the old lists.
+// Retire the listing before a profile bind can synchronously notify its observers.
+function retireListing(): void {
+  guideCurrent = undefined;
+  numbers = LiveChannelNumbers.lineup<LiveGuideChannel>([]);
+  channels = [];
+  clearNumber();
+  forgetRows();
+  const more = document.getElementById("live-more-wrap");
+  if (more) { more.innerHTML = ""; more.hidden = true; }
+  if (document.getElementById("live-root")) paint();
+}
+
 onLiveMemoryPurged(() => {
   visit += 1;
-  guideCurrent = undefined;
-  forgetRows();
+  retireListing();
   visitOnly?.clear();
   prefs?.refresh();
 });
@@ -95,6 +118,7 @@ export function renderLive(host: HTMLElement, addons: Addon[]): void {
   teardown?.();
   visit += 1;
   channels = [];
+  numbers = LiveChannelNumbers.lineup<LiveGuideChannel>([]);
   guideCurrent = undefined;
   forgetRows();
   bannerShown = "";
@@ -141,6 +165,8 @@ export async function loadLive(addons: Addon[]): Promise<void> {
   channels = channelsFrom(sources.map(({ addonBase }, i) => ({ addonBase, items: pages[i] ?? [] })));
   memory().bind(activeProfileId());
   guideCurrent = { bound: order.bound, current, sources, reading: false };
+  clearNumber();
+  refreshNumbers();
   wire(root);
   paint();
   paintMore(guideCurrent);
@@ -204,6 +230,21 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
   return lookup;
 }
 
+/** A different tab cannot send the profile-change event. Wire this at app startup
+ *  so an empty or still-loading guide also gets the replacement viewer's add-ons. */
+export function observeLiveStorage(reload: () => void): () => void {
+  const changed = ({ key }: StorageEvent) => {
+    if (!affectsAddonOrder(key) || parseRoute().name !== "live") return;
+    visit += 1;
+    teardown?.();
+    retireListing();
+    acceptNewLocalViewer();
+    reload();
+  };
+  window.addEventListener("storage", changed);
+  return () => window.removeEventListener("storage", changed);
+}
+
 function wire(root: HTMLElement): void {
   const alive = () => root.isConnected;
   const owner = guideCurrent;
@@ -216,7 +257,17 @@ function wire(root: HTMLElement): void {
   };
   const onKey = (event: KeyboardEvent) => { if (alive()) handleKey(event); else stop(); };
   const stopPrefs = memory().subscribe(() => { if (alive() && parseRoute().name === "live") paint(); });
-  const stopProfiles = onProfilesChange(() => memory().bind(activeProfileId()));
+  function checkViewer(): void {
+    if (!alive() || !owner || owner !== guideCurrent) return;
+    const viewer = activeProfileId();
+    if (viewer !== memory().profileId || !owner.current()) retireListing();
+    memory().bind(viewer);
+  }
+  const stopProfiles = onProfilesChange(checkViewer);
+  const onRemoteProfile = (event: Event) => {
+    if ((event as CustomEvent).detail?.fromSync || memory().profileId !== activeProfileId()) checkViewer();
+  };
+  window.addEventListener("vortx:profile-changed", onRemoteProfile);
   const timer = window.setInterval(() => {
     if (!alive()) return stop();
     if (owner !== guideCurrent || !guideVisible() || document.hidden) return;
@@ -233,6 +284,7 @@ function wire(root: HTMLElement): void {
     window.clearTimeout(numberTimer);
     stopPrefs();
     stopProfiles();
+    window.removeEventListener("vortx:profile-changed", onRemoteProfile);
     teardown = null;
   }
   teardown = stop;
@@ -304,16 +356,17 @@ async function moreChannels(action: HTMLElement): Promise<void> {
     if (items.length) {
       // Append in selection order so channel numbers stay put. Recompute legacy aliases
       // across providers and keep each existing station's own schedule and pending read.
-      const next = channelsFrom([...channels.map(channel => ({ addonBase: channel.addonBase, items: [channel] })),
-        { addonBase: source.addonBase, items }]);
-      if (next.length > count) {
+      const next = channelsFrom([{ addonBase: source.addonBase, items }], channels);
+      if (next.length > count || next.some((station, i) => station.providerNumbers !== channels[i]?.providerNumbers)) {
         channels = next.map((station, index) => {
           const existing = channels[index];
           if (!existing || existing.stationKey !== station.stationKey) return station;
           existing.legacyKey = station.legacyKey;
+          existing.providerNumbers = station.providerNumbers;
           return existing;
         });
         clearNumber();
+        refreshNumbers();
         paint();
       }
     }
@@ -372,10 +425,6 @@ function favouriteKey(channel: LiveGuideChannel): string {
   return channel.legacyKey && memory().isFavourite(channel.legacyKey) ? channel.legacyKey : channel.stationKey;
 }
 
-function reminderKey(channel: LiveGuideChannel, start: number): string {
-  return channel.legacyKey && memory().hasReminder(channel.legacyKey, start) ? channel.legacyKey : channel.stationKey;
-}
-
 function favouriteButton(channel: LiveGuideChannel, cls: string): string {
   const on = memory().isFavourite(favouriteKey(channel));
   const label = `${on ? "Remove" : "Add"} ${channel.name} ${on ? "from" : "to"} favourites`;
@@ -387,7 +436,6 @@ function favouriteButton(channel: LiveGuideChannel, cls: string): string {
 
 function guideMarkup(): string {
   const live = memory();
-  const numbers = LiveChannelNumbers.numbers(channels);
   const shown = favouritesOnly ? channels.filter((c) => live.isFavourite(favouriteKey(c))) : channels;
   const span = guideSpan.end - guideSpan.start;
   const now = Date.now();
@@ -397,10 +445,11 @@ function guideMarkup(): string {
     ? `<div class="live-now" style="left:${(((now - guideSpan.start) / span) * 100).toFixed(3)}%" aria-hidden="true"></div>` : "";
   const favouritesChip = live.favourites.length || favouritesOnly
     ? `<button class="chip${favouritesOnly ? " selected" : ""}" type="button" data-action="live-favs-only" aria-pressed="${favouritesOnly}">${icon("star")}Favourites</button>` : "";
-  const rows = shown.length ? shown.map((c) => row(c, numbers.get(keyOf(c)) ?? 0, now)).join("")
+  const rows = shown.length ? shown.map((c) => row(c, numbers.byKey.get(keyOf(c)), now)).join("")
     : `<p class="muted live-empty">No favourite channels yet. Use the star beside a channel to add it.</p>`;
   return `
     <div class="live-guide">
+      ${numbers.conflict ? `<p class="muted small" role="status">Conflicting channel numbers use local shortcuts.</p>` : ""}
       <div class="live-guide-bar">
         <button class="chip" type="button" data-action="live-page" data-step="-3">Earlier</button>
         <button class="chip" type="button" data-action="live-page" data-step="0">Now</button>
@@ -416,13 +465,13 @@ function guideMarkup(): string {
     </div>`;
 }
 
-function row(channel: LiveGuideChannel, number: number, now: number): string {
+function row(channel: LiveGuideChannel, number: number | undefined, now: number): string {
   const key = escapeHtml(keyOf(channel));
   const art = httpUrl(channel.logo);
   return `
     <div class="live-row" role="listitem" data-row="${key}">
       <div class="live-chan">
-        <span class="live-num" aria-label="Channel ${number}">${number}</span>
+        ${number === undefined ? "" : `<span class="live-num" aria-label="Channel ${number}">${number}</span>`}
         ${art ? `<img class="live-logo" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="" />` : ""}
         <span class="live-chan-name">${escapeHtml(channel.name)}</span>
         ${favouriteButton(channel, "live-fav-mini")}
@@ -448,10 +497,11 @@ function track(channel: LiveGuideChannel, now: number): string {
     if (segment.kind === "gap") return "";
     const { programme, x, width } = segment.cell;
     const onAir = isOn(programme, now);
-    const reminded = live.hasReminder(reminderKey(channel, programme.start), programme.start);
+    const candidate = LiveReminderPolicy.forProgramme(channel, programme, live.reminders);
+    const reminded = candidate && LiveReminderPolicy.slot(candidate, live.reminders) === "set";
     const range = `${time(programme.start)} to ${time(programme.end)}`;
     const label = `${programme.title}, ${range}${onAir ? ", on now" : ""}${reminded ? ", reminder set" : ""}`;
-    const remind = LiveReminderPolicy.canRemind(programme, now)
+    const remind = candidate && LiveReminderPolicy.canRemind(programme, now)
       ? `<button class="live-remind${reminded ? " on" : ""}" type="button" data-action="live-remind" data-key="${escapeHtml(keyOf(channel))}"
           data-start="${programme.start}" aria-pressed="${reminded}" aria-label="${escapeHtml(`${reminded ? "Cancel reminder" : "Remind me"}: ${programme.title} at ${time(programme.start)}`)}">${BELL}</button>` : "";
     return `
@@ -524,12 +574,14 @@ function pump(): void {
       continue;
     }
     loads += 1;
-    void loadSchedule(channel).then(response => {
+    const binding = memory().reminderBinding;
+    void loadSchedule(channel, owner.bound).then(response => {
       if (owner !== guideCurrent || !owner.current() || !channels.includes(channel)) return;
       const now = Date.now();
       const prior = schedules.get(channel);
       if (response?.list.some(p => p.end > now)) {
         schedules.set(channel, { state: "loaded", ...response, at: now });
+        if (owner.bound && memory().profileId === activeProfileId()) memory().reconcile(channel, response.list, binding, now);
       } else {
         // The last successful read keeps its original age. A retained row never authorises a restart.
         const keep = prior?.state === "loaded" && prior.at <= now ? prior.list.filter(p => p.end > now) : [];
@@ -546,7 +598,7 @@ function pump(): void {
   }
 }
 
-async function loadSchedule(channel: LiveGuideChannel): Promise<Listing | undefined> {
+async function loadSchedule(channel: LiveGuideChannel, bound: boolean): Promise<Listing | undefined> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 15_000);
   try {
@@ -557,7 +609,10 @@ async function loadSchedule(channel: LiveGuideChannel): Promise<Listing | undefi
     const data = (await response.json()) as { meta?: MetaItem };
     const meta = data?.meta;
     if (!meta || ("id" in meta && meta.id !== channel.id) || ("type" in meta && meta.type !== channel.type)) return;
-    const list = programmes(meta.videos);
+    // A redirect or missing station identity can supply display data, never permission to move reminders.
+    const source = bound && !response.redirected && response.url === new URL(url).href &&
+      meta.id === channel.id && meta.type === channel.type ? channel : undefined;
+    const list = programmes(meta.videos, source);
     const attributed = meta.id === channel.id && meta.type === channel.type && list.length === meta.videos?.length &&
       meta.videos.every(v => typeof v.id === "string" && !!v.id && typeof v.released === "string" &&
         /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released) &&
@@ -594,7 +649,7 @@ function handleKey(event: KeyboardEvent): void {
   if (/^[0-9]$/.test(event.key)) {
     event.preventDefault();
     missing = null;
-    const step = LiveNumberEntry.type(entry, Number(event.key), Date.now(), channels.length);
+    const step = LiveNumberEntry.type(entry, Number(event.key), Date.now(), channels.length, numbers.prefixes);
     entry = step.entry;
     if (step.ready !== null) commitNumber(); else waitForNumber();
   } else if (event.key === "Enter" && entry.digits) {
@@ -625,7 +680,7 @@ function commitNumber(): void {
   const number = LiveNumberEntry.number(entry);
   entry = LiveNumberEntry.empty;
   if (number === null) return paintNumber();
-  const channel = LiveChannelNumbers.channel(number, channels);
+  const channel = numbers.byNumber.get(number);
   if (channel) {
     missing = null;
     paintNumber();
@@ -653,7 +708,7 @@ function paintNumber(): void {
     node.innerHTML = "";
     return;
   }
-  const preview = typed !== null ? LiveChannelNumbers.channel(typed, channels) : null;
+  const preview = typed !== null ? numbers.byNumber.get(typed) : null;
   const caption = missing !== null ? `No channel ${missing}` : preview ? preview.name : "Channel number";
   node.hidden = false;
   node.innerHTML = `<span class="live-number-digits">${escapeHtml(entry.digits || String(missing))}</span>
@@ -662,22 +717,27 @@ function paintNumber(): void {
 
 // ---- Reminder banner --------------------------------------------------------------------------------------------------
 
+// A moved occurrence keeps its identity, but actions belong to the exact displayed airing.
+function bannerID(reminder: LivePrefs["reminders"][number]): string {
+  return [LiveReminderPolicy.id(reminder), reminder.start, reminder.end].join(":");
+}
+
 function paintBanner(): void {
   const node = document.getElementById("live-banner");
   if (!node) return;
   const now = Date.now();
-  const reminder = memory().dueReminders(now)[0];
+  const reminder = guideCurrent?.current() && memory().profileId === activeProfileId() ? memory().dueReminders(now)[0] : undefined;
   const started = !!reminder && reminder.start <= now;
   // Watch shows only while the channel is listed: its catalog may still be loading, or its add-on was removed.
   const listed = !!reminder && LiveLibraryPolicy.channels([reminder.channelKey], channels).length > 0;
-  const shown = reminder ? `${LiveReminderPolicy.id(reminder)}:${started}:${listed}` : "";
+  const shown = reminder ? `${bannerID(reminder)}:${started}:${listed}` : "";
   if (shown === bannerShown) return;
   bannerShown = shown;
   if (!reminder) {
     node.innerHTML = "";
     return;
   }
-  const id = escapeHtml(LiveReminderPolicy.id(reminder));
+  const id = escapeHtml(bannerID(reminder));
   node.innerHTML = `
     <div class="live-banner">
       <span class="live-banner-icon" aria-hidden="true">${BELL}</span>
@@ -729,21 +789,23 @@ function handleClick(event: MouseEvent): void {
       const channel = channels.find((c) => keyOf(c) === node.dataset.key);
       const schedule = channel ? schedules.get(channel) : undefined;
       const programme = schedule?.state === "loaded" ? schedule.list.find((p) => p.start === Number(node.dataset.start)) : undefined;
-      if (!channel || !programme) return;
-      live.toggleReminder({ channelKey: reminderKey(channel, programme.start), channelName: channel.name, title: programme.title, start: programme.start, end: programme.end });
+      if (!channel || !programme || !LiveReminderPolicy.canRemind(programme, Date.now())) return;
+      const candidate = LiveReminderPolicy.forProgramme(channel, programme, live.reminders);
+      if (!candidate || (LiveReminderPolicy.slot(candidate, live.reminders) === "set") !== (node.getAttribute("aria-pressed") === "true")) return;
+      live.toggleReminder(candidate);
       refocus(node);
       return;
     }
     case "live-watch": {
       // The channel opens first; only then is the reminder used up. One that is not listed keeps its reminder.
-      const reminder = live.reminders.find((r) => LiveReminderPolicy.id(r) === node.dataset.id);
+      const reminder = live.reminders.find((r) => bannerID(r) === node.dataset.id);
       if (!reminder) return;
       const channel = live.watchReminder(reminder, (key) => LiveLibraryPolicy.channels([key], channels)[0]);
       if (channel) openChannel(channel);
       return;
     }
     case "live-dismiss": {
-      const reminder = live.reminders.find((r) => LiveReminderPolicy.id(r) === node.dataset.id);
+      const reminder = live.reminders.find((r) => bannerID(r) === node.dataset.id);
       if (reminder) live.dismissReminder(reminder);
       return;
     }

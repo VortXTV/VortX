@@ -16,7 +16,7 @@ const mocks = {
   "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en";',
   "../lib/skip": 'export const fetchSkipSegments=async()=>[];',
   "../lib/account": 'export const currentSession=()=>null,signOut=()=>{},accountSyncStatus=()=>({}),retryAccountSync=()=>{};',
-  "../lib/vault": 'export const sessionOwner=()=>({});',
+  "../lib/vault": 'export const sessionOwner=()=>({}),onSessionAuthority=()=>()=>{};',
   "../lib/controllerInput": 'export const connectedControllerFamily=()=>null;',
   "./board": 'export const posterCard=()=>"";',
 };

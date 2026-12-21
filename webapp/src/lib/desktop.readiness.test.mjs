@@ -21,7 +21,8 @@ function install(reply) {
 }
 function page() {
   const window = new EventTarget(), rendered = [], noop = () => {};
-  let authority, changes = 0;
+  let authority, liveChange, changes = 0;
+  const reloads = [];
   const deps = {
     ...desktop, window, location, history: {}, APP_SHELL: "<main>", el: () => ({}),
     startSessionAuthority: noop, sessionOwner: () => ({ session: null, revision: 0, mode: "guest" }),
@@ -30,14 +31,15 @@ function page() {
     normalizeApproveEntry: noop, adoptWatchPath: noop, initLocalTheme: noop, dismissSplash: noop,
     wireGlobalClicks: noop, initSavedPosters: noop, initCardMenu: noop, initTvPlatform: noop,
     initControllerInput: noop, ensureValidSession: async () => {}, startAccountSync: noop,
-    reloadAddonsAndRender: noop, loadInstalledAddons: async () => [], isPlayerOpen: () => false,
+    observeLiveStorage: fn => { liveChange = fn; }, reloadAddonsAndRender: preserve => reloads.push(preserve),
+    loadInstalledAddons: async () => [], isPlayerOpen: () => false,
     onRouteChange: fn => fn("detail"), renderRoute: route => rendered.push(route),
     refreshDesktopSources: () => { changes++; },
   };
   const start = Function(...Object.keys(deps),
     "let addonReloadGeneration = 0, addons = [];\n" + boot + "\nreturn start;")(...Object.values(deps));
   const started = start();
-  return { window, started, rendered, changeAccount: () => authority?.(), changes: () => changes };
+  return { window, started, rendered, reloads, liveChange: () => liveChange(), changeAccount: () => authority?.(), changes: () => changes };
 }
 
 beforeEach(t => {
@@ -50,6 +52,14 @@ afterEach(() => {
   delete globalThis.__TAURI__;
   delete globalThis.location;
   globalThis.fetch = originalFetch;
+});
+
+test("the receiving Live tab refreshes installed add-ons without interrupting active playback", async () => {
+  const app = page();
+  await app.started;
+  assert.deepEqual(app.reloads, []);
+  app.liveChange();
+  assert.deepEqual(app.reloads, [true]);
 });
 
 test("route paints during a blocked shell call, then a bounded retry admits only its own response", async t => {

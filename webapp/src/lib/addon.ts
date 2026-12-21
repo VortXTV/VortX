@@ -57,9 +57,13 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
   const deadline = performance.now() + REQUEST_TIMEOUT_MS;
   const expired = () => controller.signal.aborted || performance.now() >= deadline;
+  // A slot can be granted before an overdue timer runs. Only fetch dispatch spends provider time.
+  let dispatched = false;
+  const timeoutIssue = () => new ProviderError(dispatched
+    ? "Request timed out" : "VortX was busy. Try again to send this request.");
   const check = () => {
     if (!current()) throw new ProviderError("Request cancelled");
-    if (expired()) throw new ProviderError("Request timed out");
+    if (expired()) throw timeoutIssue();
   };
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let admitted = false;
@@ -72,13 +76,14 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
       };
       const expire = () => {
         readers.delete(start);
-        reject(new ProviderError("Request timed out"));
+        reject(timeoutIssue());
       };
       readers.add(start);
       controller.signal.addEventListener("abort", expire, { once: true });
     });
     admitted = true;
     check();
+    dispatched = true;
     const response = await fetch(url, {
       signal: controller.signal, headers: { Accept: "application/json" }, cache: refind ? "reload" : "default",
     });
@@ -95,12 +100,12 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
     } catch {
       throw new ProviderError("Invalid response");
     }
-    if (expired()) throw new ProviderError("Request timed out");
+    if (expired()) throw timeoutIssue();
     return result;
   } catch (error) {
     const timeout = expired();
     controller.abort();
-    if (timeout) throw new ProviderError("Request timed out");
+    if (timeout) throw timeoutIssue();
     throw error;
   } finally {
     clearTimeout(timer);
@@ -274,17 +279,31 @@ export interface CatalogRef {
   def: AddonCatalogDef;
 }
 
-/** Every catalog across the installed add-ons, in install order (the Board renders one rail each). */
-export function catalogRefs(addons: Addon[]): CatalogRef[] {
+function acceptsValue(def: AddonCatalogDef, name: "search" | "skip", value?: string): boolean {
+  const declared = def.extra?.find(extra => extra.name === name);
+  if (declared) return !declared.options ||
+    (value === undefined ? declared.options.length > 0 : declared.options.includes(value));
+  return !!(def.extraSupported?.includes(name) || (name === "search" && def.extraRequired?.includes(name)));
+}
+
+function acceptsCatalog(def: AddonCatalogDef, purpose: "browse" | "search", query?: string): boolean {
+  const supplied = purpose === "search" ? "search" : undefined;
+  if (def.extra?.some(extra => extra.isRequired && extra.name !== supplied) ||
+      def.extraRequired?.some(name => name !== supplied)) return false;
+  return purpose === "browse" || ((query === undefined || catalogText(query)) && acceptsValue(def, "search", query));
+}
+
+function acceptsOffset(def: AddonCatalogDef, skip: number): boolean {
+  return skip === 0 || (Number.isSafeInteger(skip) && skip > 0 && acceptsValue(def, "skip", String(skip)));
+}
+
+/** A search-only type can be absent from Home and Discover. Keep provider order in both lists. */
+export function catalogRefs(addons: Addon[], purpose: "browse" | "search" = "browse"): CatalogRef[] {
   const refs: CatalogRef[] = [];
   for (const addon of addons) {
     if (!resourceNames(addon.manifest).includes("catalog")) continue;
     for (const def of addon.manifest.catalogs ?? []) {
-      // Catalogs that REQUIRE extra props (search, genre) can't be loaded as a plain rail; skip them
-      // on the Board (search is handled separately).
-      const required = (def.extra ?? []).filter((e) => e.isRequired).length + (def.extraRequired?.length ?? 0);
-      if (required > 0) continue;
-      refs.push({ addon, def });
+      if (acceptsCatalog(def, purpose)) refs.push({ addon, def });
     }
   }
   return refs;
@@ -323,15 +342,21 @@ function catalogCards(list: unknown): MetaItem[] {
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
 export function catalogPages(ref: CatalogRef, query?: string) {
-  const supportsSkip = ref.def.extra?.some(e => e.name === "skip") || ref.def.extraSupported?.includes("skip");
+  const { transportUrl } = ref.addon;
+  const { type, id } = ref.def;
   const seen = new Set<string>();
-  let skip = 0, loading = false, done = false, issue = "";
+  let skip = 0, loading = false, issue = "";
+  const allowed = () => acceptsCatalog(ref.def, query === undefined ? "browse" : "search", query) &&
+    acceptsOffset(ref.def, skip);
+  let done = !allowed();
   return {
     get done() { return done; },
     get failed() { return !!issue; },
     get issue() { return issue; },
     label: `${ref.addon.manifest.name} · ${ref.def.type}`,
-    async read(current: () => boolean): Promise<MetaItem[] | null> {
+    async read(mounted: () => boolean): Promise<MetaItem[] | null> {
+      const current = () => mounted() && ref.addon.transportUrl === transportUrl &&
+        ref.def.type === type && ref.def.id === id && allowed();
       if (loading || done || !current()) return null;
       loading = true;
       const extra: Record<string, string | number> = {};
@@ -346,7 +371,7 @@ export function catalogPages(ref: CatalogRef, query?: string) {
         const fresh = distinctTitles(cards, seen);
         issue = "";
         skip += data.metas.length;
-        done = !supportsSkip || !fresh.length || !Number.isSafeInteger(skip);
+        done = !fresh.length || !acceptsOffset(ref.def, skip);
         if (done) seen.clear();
         return fresh;
       } catch (error) {
@@ -370,6 +395,7 @@ export function distinctTitles(items: MetaItem[], seen: Set<string>): MetaItem[]
 
 /** Fetch one catalog page's meta items (empty array on failure so one bad add-on never breaks Home). */
 export async function fetchCatalog(ref: CatalogRef, skip = 0, current = () => true): Promise<MetaItem[]> {
+  if (!acceptsCatalog(ref.def, "browse") || !acceptsOffset(ref.def, skip)) return [];
   const url = catalogUrl(ref, skip > 0 ? { skip } : undefined);
   try {
     const data = await resourceJson<CatalogResponse>(url, current);
@@ -475,33 +501,18 @@ export async function fetchTopPicks(
 
 // ---- Search ------------------------------------------------------------------------------------
 
-/** The first add-on catalog that declares it supports the `search` extra prop for `type` (if any). */
-function searchableCatalog(addons: Addon[], type: string): CatalogRef | undefined {
-  for (const addon of addons) {
-    if (!resourceNames(addon.manifest).includes("catalog")) continue;
-    for (const def of addon.manifest.catalogs ?? []) {
-      if (def.type !== type) continue;
-      const supportsSearch =
-        (def.extra ?? []).some((e) => e.name === "search") || (def.extraSupported ?? []).includes("search");
-      if (!supportsSearch || def.extra?.some(extra => extra.isRequired && extra.name !== "search") ||
-          def.extraRequired?.some(name => name !== "search")) continue;
-      return { addon, def };
-    }
-  }
-  return undefined;
-}
-
-/** The searchable catalog refs (one per type that exposes a search-capable catalog), for paged search.
- *  The view layer merges + de-dupes across these and pages each one independently (see views/search). */
-export function searchableRefs(addons: Addon[], types: string[]): CatalogRef[] {
+/** Keep the first eligible provider for each requested type. */
+export function searchableRefs(addons: Addon[], types: string[], query?: string): CatalogRef[] {
+  const refs = catalogRefs(addons, "search");
   return types
-    .map((type) => searchableCatalog(addons, type))
+    .map(type => refs.find(ref => ref.def.type === type && acceptsCatalog(ref.def, "search", query)))
     .filter((r): r is CatalogRef => r !== undefined);
 }
 
 /** Fetch one searchable catalog's page of results for `query`, with an optional `skip` for paging.
  *  Validated + empty on failure, so one bad add-on never breaks the merged results grid. */
 export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0, current = () => true): Promise<MetaItem[]> {
+  if (!acceptsCatalog(ref.def, "search", query) || !acceptsOffset(ref.def, skip)) return [];
   const extra: Record<string, string | number> = { search: query };
   if (skip > 0) extra.skip = skip;
   try {
@@ -578,6 +589,48 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
   return text === null ? null : JSON.parse(text) as MetaResponse;
 }
 
+const creditFields = ["cast", "actors", "actor", "director", "directors", "writer", "writers"];
+const creditEncoder = new TextEncoder();
+
+function creditText(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || raw.length > 160 || creditEncoder.encode(raw).length > 160) return;
+  const value = raw.trim();
+  if (!value || value.toLowerCase() === "null" || value.startsWith("/") || value.includes("://") ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]/u.test(value)) return;
+  return value;
+}
+
+// Read only display text from this provider. IDs, actions and profile URLs are not credit fields.
+function detailCredits(meta: MetaItem): NonNullable<MetaItem["detailCredits"]> {
+  const fields = meta as unknown as Record<string, unknown>;
+  const links = Array.isArray(meta.links) ? meta.links.slice(0, 256) : [];
+  function people(...keys: string[]) {
+    const names = new Map<string, { name: string; character?: string }>();
+    function add(raw: unknown) {
+      const row = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+      const name = creditText(row ? row.name : raw);
+      if (!name || (names.size >= 64 && !names.has(name)) || names.get(name)?.character) return;
+      const first = Array.isArray(row?.roles) ? row.roles[0] : undefined;
+      const character = creditText(row?.character) ?? creditText(row?.role) ?? creditText(first?.character);
+      names.set(name, character ? { name, character } : { name });
+    }
+    for (const key of keys) {
+      const field = fields[key];
+      if (Array.isArray(field)) field.slice(0, 128).forEach(add);
+      else add(field);
+    }
+    for (const link of links) {
+      if (typeof link?.category === "string" && keys.includes(link.category.toLowerCase())) add(link);
+    }
+    return [...names.values()];
+  }
+  return {
+    cast: people("cast", "actors", "actor"),
+    directors: people("director", "directors").map(person => person.name),
+    writers: people("writer", "writers").map(person => person.name),
+  };
+}
+
 export function detailMeta(meta: MetaItem, type: string, id: string): MetaItem | null {
   if (meta.type !== type || meta.id !== id || typeof meta.name !== "string" || !meta.name.trim()) return null;
   const item = { ...meta };
@@ -585,7 +638,10 @@ export function detailMeta(meta: MetaItem, type: string, id: string): MetaItem |
     if (typeof item[key] !== "string") delete item[key];
   }
   item.genres = Array.isArray(meta.genres) ? meta.genres.filter(g => typeof g === "string") : [];
-  item.links = Array.isArray(meta.links) ? meta.links.filter(l => typeof l?.name === "string" && typeof l.category === "string") : [];
+  item.detailCredits = detailCredits(meta);
+  for (const key of creditFields) Reflect.deleteProperty(item, key);
+  item.links = Array.isArray(meta.links) ? meta.links.filter(l => typeof l?.name === "string" &&
+    typeof l.category === "string" && !creditFields.includes(l.category.toLowerCase())) : [];
   item.trailerStreams = Array.isArray(meta.trailerStreams) ? meta.trailerStreams.filter(s => !hasArchive(s) && typeof s?.ytId === "string") : [];
   return item;
 }

@@ -13,7 +13,7 @@ const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
     export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
-  "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});};
+  "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});globalThis.detailFixture.onPlay?.();};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
     export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
@@ -30,7 +30,7 @@ const mocks = {
     export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async(...args)=>{
-      const f=globalThis.detailFixture; f.skipRequests.push(args); return f.pendingTiming?.promise??[];
+      const f=globalThis.detailFixture; f.skipRequests.push(args.slice(0,3)); return f.pendingTiming?.promise??[];
     };`,
   "./board": `export const posterCard=()=>"";`,
 };
@@ -975,7 +975,25 @@ test("Detail vetoes animation upscaling from original range evidence without cha
   }
 });
 
-test("timings belong to the mounted episode and cannot follow a changed viewer", async () => {
+test("declining online timings or changing viewer synchronously inside Play prevents a lookup", async t => {
+  t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+  for (const change of ["disabled", "owner", "permission"]) {
+    globalThis.detailSettings = { onlineSkipSuggestions: change !== "disabled" };
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    if (change === "owner") f.onPlay = () => f.account++;
+    if (change === "permission") f.onPlay = () => { globalThis.detailSettings.onlineSkipSuggestions = false; };
+    await watchEpisode(newHost(), 1);
+    assert.equal(f.played.length, 1);
+    assert.deepEqual(f.skipRequests, []);
+    if (change === "disabled") assert.equal(f.played[0].options.skipTimingPending, false);
+    if (change === "permission") assert.equal(f.skipDeliveries, 1, "empty timings release pending chapter protection");
+    closeDetail();
+  }
+});
+
+test("timings belong to the mounted episode and cannot follow a changed viewer", async t => {
+  globalThis.detailSettings = { onlineSkipSuggestions: true };
+  t.after(() => { globalThis.detailSettings = {}; });
   const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
   f.pendingTiming = deferred();
   await watchEpisode(newHost(), 1);
@@ -987,7 +1005,9 @@ test("timings belong to the mounted episode and cannot follow a changed viewer",
   closeDetail();
 });
 
-test("partial episode coordinates cannot borrow a film or a neighbouring episode timing", async () => {
+test("partial episode coordinates cannot borrow a film or a neighbouring episode timing", async t => {
+  globalThis.detailSettings = { onlineSkipSuggestions: true };
+  t.after(() => { globalThis.detailSettings = {}; });
   const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
   f.meta = async () => ({ ...series, videos: [{ ...series.videos[0], episode: undefined }] });
   await watchEpisode(newHost(), 1);

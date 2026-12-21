@@ -1,5 +1,6 @@
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
+import { readPlayerVolume, VOL_KEY } from "./playerVolume";
 import { mountReceiver, observeOutput, type ReceiverSource } from "./playerReceiver";
 import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
@@ -16,6 +17,7 @@ import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
 import { savedMoments, type MomentSource } from "./savedMoments";
 import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
+import { autoSkipKindSetting } from "./autoSkipKinds";
 import { captionEditor, captionRows, sample } from "./captionStyle";
 import { mountCaptions } from "./captionRenderer";
 import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
@@ -25,6 +27,7 @@ import {
   cancelAutoSkip,
   cancelAutoSkipLabel,
   completeAutoSkip,
+  effectiveAutoSkipDelay,
   invalidatePendingAutoSkip,
   isAutoSkipSuppressed,
   skipButtonView,
@@ -54,10 +57,6 @@ import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, 
 // returned controller: setHls() wires the quality/audio menus once hls.js is up; refreshSubtitles() rebuilds
 // the CC menu as <track>s arrive.
 
-// v2: v1 could contain a `muted: true` written from the autoplay auto-mute (not a real user choice), which
-// made every later mobile session start silently with no unmute affordance. Bumping the key drops that
-// poisoned state so affected devices reset to sound-on; going forward the auto-mute is never persisted.
-const VOL_KEY = "vortx.web.player.volume.v2";
 const ASPECT_KEY = "vortx.web.player.aspect.v1";
 // Aspect / zoom, mirroring the apps' "Aspect Ratio" panel (original / fill / stretch).
 const ASPECTS: Array<{ label: string; value: "contain" | "cover" | "fill" }> = [
@@ -374,7 +373,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- restore remembered volume ----
   try {
-    const v = JSON.parse(localStorage.getItem(VOL_KEY) ?? "null") as { volume?: number; muted?: boolean } | null;
+    const v = readPlayerVolume();
     if (v && typeof v.volume === "number") video.volume = Math.min(1, Math.max(0, v.volume));
     if (v && typeof v.muted === "boolean") video.muted = v.muted;
   } catch {
@@ -636,7 +635,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     else void video.requestPictureInPicture().catch(() => undefined);
   });
   const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
-    () => canSeek() && scrubPointer === null && previewTime === null, () => flash("Receiver unavailable"));
+    () => canSeek() && scrubPointer === null && previewTime === null, message => flash(message));
   const frameSave = mountFrameSave(video, $<HTMLButtonElement>("pl-snap")!,
     frameOwner && ctx.canSaveFrame ? () => frameOwner.current() && !!ctx.canSaveFrame?.() : undefined,
     () => canSeek() && scrubPointer === null && previewTime === null, message => flash(message));
@@ -702,6 +701,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let activeSeg: SkipSegment | null = null;
   let skipDisposed = false;
+  const skipViewer = viewerLocal("auto-skip-kinds");
+  let autoSkipKinds = autoSkipKindSetting(skipViewer)?.values;
   let autoSkip = invalidatePendingAutoSkip(ctx.autoSkipMemory?.get() ?? autoSkipState(ctx.title), null);
   const keepAutoSkip = (next: AutoSkipState): void => {
     autoSkip = next;
@@ -709,6 +710,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   let shownSkip = "";
   const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
+  // Never auto-seek underneath a preview or after the viewer chose to stay for the credits.
+  const configuredSkipDelay = () => activeSeg?.manualOnly || previewTime !== null ||
+    (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay") ? 0 : getSettings().autoSkipDelaySeconds;
   const renderSkip = () => {
     if (!skipBtn || !mounted()) return;
     skipSegments = ctx.refreshSkipTiming?.(false) ?? skipSegments;
@@ -719,12 +723,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const evaluate = () => advanceAutoSkip(autoSkip, {
       mediaId: ctx.title,
       segment: activeSeg,
+      kinds: autoSkipKinds,
       position: t,
       duration: video.duration,
       playbackActive: playbackActive(),
-      // Follow the actual segment on screen, but never auto-seek underneath the preview.
-      delaySeconds: activeSeg?.manualOnly || previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
-        ? 0 : getSettings().autoSkipDelaySeconds,
+      delaySeconds: configuredSkipDelay(),
     });
     let step = evaluate();
     if (step.decision.kind === "skip") {
@@ -1954,6 +1957,20 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const refreshViewer = (event: StorageEvent) => {
+    if (skipViewer && event.key === skipViewer.key && ownsVideo()) {
+      // A roster rename retires old controls. Only the original account, profile and binding may refresh this play.
+      const current = viewerLocal("auto-skip-kinds");
+      const updated = current?.key === skipViewer.key ? autoSkipKindSetting(current) : null;
+      if (updated) {
+        const delay = configuredSkipDelay();
+        const previousDelay = effectiveAutoSkipDelay(activeSeg, delay, autoSkipKinds);
+        autoSkipKinds = updated.values;
+        if (effectiveAutoSkipDelay(activeSeg, delay, autoSkipKinds) !== previousDelay) {
+          keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
+          renderSkip();
+        }
+      }
+    }
     if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
         event.key?.startsWith("vortx.web.addon-order.")) {
       refreshOutput();

@@ -290,7 +290,7 @@ test("real Add-ons route reuses the reviewed response without fetching its manif
   const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
   const routes = main.slice(main.indexOf("async function renderRoute("), main.indexOf("/** Wire the search box:"));
   const none = () => {};
-  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, isPlayerOpen: () => false,
+  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, disposeSettingsHistory: none, isPlayerOpen: () => false,
     markActiveNav: none, pageTitle: none, document: {}, setDetailVisible: none, mainHost: () => host,
     parseRoute: () => ({ name: "addons" }), renderAddons, wireAddons, loadInstalledAddons };
   const entry = Function(...Object.keys(deps), "let addons = [], addonReloadGeneration = 0;" +
@@ -332,6 +332,27 @@ test("a failed guest save cannot announce an installation or request a reload", 
     assert.equal(values.has(installed), false);
     assert.match(host.textContent, /couldn.t install|could not install/i);
   } finally { localStorage.setItem = set; }
+});
+
+test("hosted playlists keep management links out of markup and retain exact health and removal targets", async t => {
+  const hosted = slug => "https://iptv.vortx.tv/c/" + slug + "/manifest.json";
+  const rows = ["SyntheticFeed_A", "SyntheticFeed_B"].map((slug, i) => ({
+    manifest: { id: "live", name: "Channels " + i, types: ["tv"], behaviorHints: { configurable: true } },
+    transportUrl: hosted(slug),
+  }));
+  values.set(installed, JSON.stringify(rows.map(row => row.transportUrl)));
+  const { host, render, calls, changes } = directory(t, () => new Response("ok"));
+  render(rows);
+  await turn();
+  assert.doesNotMatch(host.innerHTML, /SyntheticFeed_|the key lives inside.*never in/i);
+  assert.deepEqual(calls.map(c => c.url), rows.map(row => row.transportUrl));
+  assert.deepEqual([...host.querySelectorAll("[data-health-url]")].map(node => node.textContent), ["Online", "Online"]);
+  const buttons = host.querySelectorAll('[data-action="remove-addon"]');
+  assert.equal(buttons.length, 2);
+  buttons[1].click();
+  assert.equal(changes(), 1);
+  assert.ok(installedUrls().includes(hosted("SyntheticFeed_A")));
+  assert.ok(!installedUrls().includes(hosted("SyntheticFeed_B")));
 });
 
 function healthView(t, count, respond) {

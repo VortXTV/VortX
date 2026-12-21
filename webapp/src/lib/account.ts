@@ -53,7 +53,7 @@ import {
   type ProfileLook,
   type SyncedProfile,
 } from "./profiles";
-import { getSettings, updateSettings, onSettingsChange, type Settings } from "./settings";
+import { getSettings, applySettingsSnapshot, onSettingsChange, type Settings } from "./settings";
 import {
   settingsPatchFromDoc,
   mergeWebappSettingsPatchIntoProfile,
@@ -61,13 +61,14 @@ import {
   mainProfileId,
 } from "./syncSettings";
 import { CINEMETA_URL, loadAddon } from "./addon";
-import { effectiveAddonRemovals, applyAddonIntents } from "./addonRemovals";
+import { addonImportAdmission, applyAddonIntents } from "./addonRemovals";
 import { projectNativeSync, type NativeSyncProjection } from "./nativeSyncProjection";
 import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, watchlistField, watchlistValue, type HostIntent, type HostTarget } from "./nativeHostEdits";
 import { applyProfileIntent, createProfileIntent, nativeBadgeBasis, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
-import { canonicalJSON } from "./nativeProfileEvents";
+import { canonicalJSON, canonicalJSONHashSync } from "./nativeProfileEvents";
 import { purgeAllSubtitleTiming } from "./subtitleTimingStore";
 import { purgeAllLiveMemory } from "./liveGuide";
+import { forgetAccountHistory } from "./watchHistoryDevice";
 let appliedNativeProjection: NativeSyncProjection | null = null;
 function nativeSettingsTarget(profile: NativeSyncProjection["profiles"][number]): string { return `${profile.id}|${profile.binding}`; }
 
@@ -88,6 +89,7 @@ function setSession(next: Session | null): void {
   if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) {
     purgeAllSubtitleTiming();
     purgeAllLiveMemory();
+    if (previousAccount) forgetAccountHistory(previousAccount);
   }
   cached = next;
   try { bindSettingsSyncState(next); } catch { /* retained intents remain; authority is not rolled back */ }
@@ -366,7 +368,7 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
   const active = view.profiles.find((profile) => profile.id === activeProfileId())!;
   const activeLook: Partial<Settings> = localProfiles().find((profile) => profile.id === active.id)?.look ?? nativeSettingsPatch(active);
   const look = Object.fromEntries(PROFILE_SCOPED_SETTING_KEYS.filter((key) => key in activeLook).map((key) => [key, activeLook[key]]));
-  updateSettings(active.main ? ownerSettings : { ...sharedSettingsPatch(ownerSettings), ...look });
+  applySettingsSnapshot(active.main ? ownerSettings : { ...sharedSettingsPatch(ownerSettings), ...look });
   if (changed || rosterChanged) window.dispatchEvent(new Event("vortx:addons-changed"));
   if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
 }
@@ -393,11 +395,11 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
   if (Object.keys(ownerPatch).length) {
     const ownerSettings = mergeOwnerSettings(ownerPatch);
     if (isOwnerProfile(activeProfileId())) {
-      withSuppressedUp(() => updateSettings(ownerSettings));
+      withSuppressedUp(() => applySettingsSnapshot(ownerSettings));
     } else {
       const sharedPatch = sharedSettingsPatch(ownerPatch);
       if (Object.keys(sharedPatch).length) {
-        withSuppressedUp(() => updateSettings(sharedPatch));
+        withSuppressedUp(() => applySettingsSnapshot(sharedPatch));
       }
     }
   }
@@ -421,13 +423,14 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
   // stack's tombstones) + doc.webAddonRemovals (the flat mirror) + doc.vortx.deletedAddons (removals done in
   // the Apple app). Normalize (trim+lowercase) BOTH sides so casing differences can't cause a miss - the app
   // keys its tombstones the same way. Re-adding a URL clears the web tombstone (add wins LWW).
-  const removedNorm = effectiveAddonRemovals(doc);
+  const { removed: removedNorm, deferred } = addonImportAdmission(
+    doc, urls, settingsSyncState.session?.account.id, canonicalJSONHashSync);
   for (const intent of Object.values(settingsSyncState.addonIntents)) {
     const normalized = normalizeAddonUrl(intent.url);
-    if (intent.added) { removedNorm.delete(normalized); urls.push(intent.url); }
+    if (intent.added) { removedNorm.delete(normalized); deferred.delete(normalized); urls.push(intent.url); }
     else removedNorm.add(normalized);
   }
-  const liveUrls = removedNorm.size ? urls.filter((u) => !removedNorm.has(normalizeAddonUrl(u))) : urls;
+  const liveUrls = urls.filter((u) => !removedNorm.has(normalizeAddonUrl(u)) && !deferred.has(normalizeAddonUrl(u)));
   const addedChanged = mergeInstalledAddons(liveUrls);
   const toPrune = removedNorm.size ? installedUrls().filter((u) => removedNorm.has(normalizeAddonUrl(u))) : [];
   const prunedChanged = toPrune.length ? pruneInstalledAddons(toPrune) : false;
@@ -598,7 +601,7 @@ function resumeReceiver(state: ReceiveState, flushWrites = false): void {
   if (!isCurrentReceiver(state) || !syncIsActive()) return;
   discardTransferredIntents(settingsSyncState);
   if (!settingsSyncState.writeQueued && restoreIntents(settingsSyncState, true)) {
-    withSuppressedUp(() => updateSettings(isOwnerProfile(activeProfileId())
+    withSuppressedUp(() => applySettingsSnapshot(isOwnerProfile(activeProfileId())
       ? settingsSyncState.ownerSettingsSnapshot : sharedSettingsPatch(settingsSyncState.ownerSettingsSnapshot)));
     persistIntents(settingsSyncState);
     scheduleIntentPush(settingsSyncState, 350);
@@ -616,6 +619,15 @@ function resumeReceiver(state: ReceiveState, flushWrites = false): void {
   }
 }
 
+// Sample the clipped window anew, even at the cap. Only the nominal delay doubles.
+function reconnectDelayMs(attempt: number, random: () => number = Math.random): number {
+  const baseMs = Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
+  const lower = Math.max(1_000, baseMs * 0.75);
+  const upper = Math.min(30_000, baseMs * 1.25);
+  const sample = Math.max(0, Math.min(1 - Number.EPSILON, random()));
+  return lower + Math.floor(sample * (upper - lower + 1));
+}
+
 function connectReceiver(state: ReceiveState): void {
   if (state.socket || state.reconnectTimer || typeof WebSocket === "undefined") return;
   const retry = (): void => {
@@ -623,7 +635,7 @@ function connectReceiver(state: ReceiveState): void {
     state.reconnectTimer = setTimeout(() => {
       state.reconnectTimer = undefined;
       if (isCurrentReceiver(state) && syncIsActive()) connectReceiver(state);
-    }, Math.min(30_000, 1_000 * 2 ** Math.min(state.reconnectAttempt++, 5)));
+    }, reconnectDelayMs(state.reconnectAttempt++));
   };
   try {
     const socket = connectSyncSocket(state.session);
@@ -1259,7 +1271,7 @@ function bindSettingsSyncState(session: Session | null): void {
     // Clear only its badge choices. A genuinely local profile has no account digest.
     if (!session && localProfiles()[0]?.badgeAccount) {
       const badges = bindBadgeAccount(undefined);
-      withSuppressedUp(() => updateSettings(badges.active));
+      withSuppressedUp(() => applySettingsSnapshot(badges.active));
       mergeOwnerSettings(badges.owner);
     }
     if (!sameSession(settingsSyncState.session, session)) settingsSyncState.writeReconnectRequired = false;
@@ -1277,7 +1289,7 @@ function bindSettingsSyncState(session: Session | null): void {
   const badges = bindBadgeAccount(session?.account.id);
   let resetSnapshot: Settings | undefined;
   withSuppressedUp(() => {
-    resetSnapshot = updateSettings({
+    resetSnapshot = applySettingsSnapshot({
       ...ACCOUNT_SCOPED_SETTING_DEFAULTS,
       ...ACCOUNT_READ_SETTING_DEFAULTS,
       ...badges.active,
@@ -1288,7 +1300,7 @@ function bindSettingsSyncState(session: Session | null): void {
   settingsSyncState = createSettingsSyncState(session, { ...resetSnapshot!, ...badges.owner });
   if (session) {
     const active = isOwnerProfile(activeProfileId()) ? {} : badges.active;
-    withSuppressedUp(() => updateSettings({ ...settingsSyncState.ownerSettingsSnapshot, ...active }));
+    withSuppressedUp(() => applySettingsSnapshot({ ...settingsSyncState.ownerSettingsSnapshot, ...active }));
     scheduleIntentPush(settingsSyncState, 350);
   }
 }
@@ -1320,7 +1332,7 @@ function mergeOwnerSettings(patch: Partial<Settings>): Settings {
 }
 
 function restoreOwnerSettings(): void {
-  withSuppressedUp(() => updateSettings(copySettings(settingsSyncState.ownerSettingsSnapshot)));
+  withSuppressedUp(() => applySettingsSnapshot(copySettings(settingsSyncState.ownerSettingsSnapshot)));
 }
 
 onProfilesChange(() => {
@@ -1613,6 +1625,7 @@ async function pushAddons(
   intents: AddonIntent[],
   isCurrent: () => boolean,
 ): Promise<void> {
+    const historyOwner = session.account.id;
     // Pre-resolve each URL's FULL manifest (async, outside the mutate): the app installs from doc.addons
     // network-free and DROPS any entry without a manifest, so a URL-only entry would never reach the apps.
     const resolved = new Map<string, { transportUrl: string; name: string; manifest: unknown }>();
@@ -1629,6 +1642,7 @@ async function pushAddons(
           }
         }),
     );
+    let candidate: Record<string, unknown> | undefined;
     await mutateSyncDoc(session, (doc) => {
       // doc.addons is the WEB-ONLY sibling channel. Exclude app-owned URLs (doc.vortx.addons): the webapp's
       const native = intents.some((intent) => intent.binding) ? projectNativeSync(doc, `account.${session.account.id.toLowerCase()}`) : null;
@@ -1680,7 +1694,15 @@ async function pushAddons(
       for (const intent of intents) {
         applyAddonIntents(doc, intent.added ? { added: [intent.url] } : { removed: [intent.url] }, intent.at);
       }
-    }, isCurrent);
+      candidate = doc;
+    }, isCurrent, {
+      rejected: () => { candidate = undefined; },
+      accepted: () => {
+        // Legacy PUT has no readback. Before retiring the journal, remember the accepted
+        // candidate's winning clocks, including newer peer edits that outran our intent.
+        if (candidate && isCurrent()) addonImportAdmission(candidate, [], historyOwner, canonicalJSONHashSync);
+      },
+    });
 }
 
 // Capture exact add/remove intent and the already validated manifest before scheduling any upload.
