@@ -2034,7 +2034,7 @@ internal class NativeCatalogRepository(
             }
             val providers = launch {
                 check(context.stationCurrent()) { "Station changed" }
-                session.loadProviders(slot, read.owner, legs, issueInitialReceipt = linked != null) { update, ticket ->
+                session.loadProviders(slot, read.owner, legs, issueInitialReceipt = linked != null, background = context.prepared) { update, ticket ->
                     synchronized(this@NativeCatalogRepository) {
                         check(!context.closed) { "Native source consumer closed" }
                         context.ticket = ticket

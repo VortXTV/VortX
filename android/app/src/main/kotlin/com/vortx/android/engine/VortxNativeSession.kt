@@ -20,7 +20,12 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -761,12 +766,36 @@ internal class VortxNativeSession private constructor(
     }
     private var rawHostMergeActive = false
     private var rawHostMerge: ByteArray? = null
+    private class SupersededProviders : kotlinx.coroutines.CancellationException("Native request superseded")
+
+    // Interrupt a retired batch promptly. Keep supersession a failed request for
+    // the repository, while a cancelled caller still receives its cancellation.
+    private suspend fun providerScope(work: suspend (Job) -> Unit) {
+        try {
+            coroutineScope { work(coroutineContext.job) }
+        } catch (retired: SupersededProviders) {
+            currentCoroutineContext().ensureActive()
+            throw IllegalStateException("Native request superseded", retired)
+        }
+    }
+
     private data class Slot(val ticket: UUID, val owner: VortxNativeOwner,
                             val bridges: MutableList<VortxResourceBridge> = mutableListOf(),
-                            var completed: List<Pair<String, Long>>? = null) {
-        fun close() = bridges.forEach { it.close() }
+                            var completed: List<Pair<String, Long>>? = null,
+                            var providerJob: Job? = null) {
+        fun close() {
+            bridges.toList().forEach { it.close() }
+            // A waiter has no bridge yet. Retire just this scope, never its caller.
+            providerJob?.cancel(SupersededProviders())
+        }
+    }
+    private fun retireSlots() {
+        val retired = slots.values.toList()
+        slots.clear()
+        retired.forEach { it.close() }
     }
     private val slots = mutableMapOf<String, Slot>()
+    private val providerAdmission = NativeProviderAdmission()
     /** The kernel's reason the latest offered legacy delta was held; null once one is accepted. */
     @Volatile var heldLegacyReconciliation: String? = null
         private set
@@ -1397,7 +1426,7 @@ internal class VortxNativeSession private constructor(
             catch (failure: NativeOwnerHistoryCoordinator.Uncertain) {
                 com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
                 enterCheckpointUncertainty(); unconfirmedHistoryRetirement = true
-                slots.values.forEach { it.close() }; slots.clear()
+                retireSlots()
                 throw failure
             }
             newOwner = true
@@ -1449,7 +1478,7 @@ internal class VortxNativeSession private constructor(
                 ownerHistory = adapter
                 runCatching { adapter.close() }
             }
-            slots.values.forEach { it.close() }; slots.clear()
+            retireSlots()
             throw failure
         }
         }
@@ -1914,7 +1943,7 @@ internal class VortxNativeSession private constructor(
         if (resetAddonViewer) addonViewerIdentity.value = Any()
         beforeOwnerChange()
         revision = nextRevision.incrementAndGet()
-        slots.values.forEach { it.close() }; slots.clear()
+        retireSlots()
         signalPlaylistInvalidation()
     }
     /** Only this Session creates it from its actual original runtime and validated candidate.
@@ -1985,7 +2014,7 @@ internal class VortxNativeSession private constructor(
             if (preparedAccountAdmission != null && typedCheckpointStillCurrent(preparedOriginalCheckpoint)) throw error
             com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
             enterCheckpointUncertainty()
-            slots.values.forEach { it.close() }; slots.clear()
+            retireSlots()
             changes.value += 1
             throw error
         }
@@ -2014,9 +2043,9 @@ internal class VortxNativeSession private constructor(
         retirementComplete = true
         changes.value += 1
     }
-    @Synchronized private fun begin(name: String, owner: VortxNativeOwner): Slot = owned(owner) {
+    @Synchronized private fun begin(name: String, owner: VortxNativeOwner, providerJob: Job? = null): Slot = owned(owner) {
         slots.remove(name)?.close()
-        Slot(UUID.randomUUID(), owner).also { slots[name] = it }
+        Slot(UUID.randomUUID(), owner, providerJob = providerJob).also { slots[name] = it }
     }
     @Synchronized private fun current(name: String, slot: Slot): Boolean = accepts(slot.owner) && slots[name] === slot
     @Synchronized private fun bridge(name: String, slot: Slot): VortxResourceBridge {
@@ -2028,6 +2057,7 @@ internal class VortxNativeSession private constructor(
         slot.bridges.remove(bridge)
     }
     @Synchronized private fun finish(name: String, slot: Slot, revoke: Boolean) {
+        slot.providerJob = null
         slot.close()
         if (revoke && slots[name] === slot) slots.remove(name)
     }
@@ -2128,8 +2158,11 @@ internal class VortxNativeSession private constructor(
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
                               remainingPeerMs: (() -> Long?)? = null,
                               issueInitialReceipt: Boolean = false,
-                              onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) {
-        val slot = begin(name, owner)
+                              background: Boolean = false,
+                              onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) = providerScope { batch ->
+        val slot = begin(name, owner, batch)
+        val decision = if (remainingPeerMs != null) Mutex() else null
+        var peerOnly = false
         var completed = false
         try {
             val observeRows = NativeStreamRows.enabled() &&
@@ -2144,20 +2177,31 @@ internal class VortxNativeSession private constructor(
                 onUpdate(NativeProviderUpdate(emptyList(), 0, legs.size), slot.ticket)
             }
             collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
-                val bridge = bridge(name, slot)
-                try {
-                    bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request, listOf(leg.addon),
-                        budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES,
-                        observeStreamRows = observeRows && NativeStreamRows.enabled()).also {
-                        check(current(name, slot) && bridge.accepts(it)) { "Native request superseded" }
+                providerAdmission.run(leg.request.resource, background) { permit ->
+                    // Once a usable description arrives, only the already active peer
+                    // can improve it. Do not start a queued read during its grace period.
+                    val bridge = if (decision == null) bridge(name, slot) else decision.withLock {
+                        check(!peerOnly) { "Metadata already selected" }
+                        bridge(name, slot)
                     }
-                } finally { retire(slot, bridge) }
+                    try {
+                        bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request, listOf(leg.addon),
+                            budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES,
+                            observeStreamRows = observeRows && NativeStreamRows.enabled(), permit = permit).also {
+                            check(current(name, slot) && bridge.accepts(it)) { "Native request superseded" }
+                        }
+                    } finally { retire(slot, bridge) }
+                }
             }) { update ->
                 synchronized(this) {
                     check(current(name, slot)) { "Native request superseded" }
                     slot.completed = update.pages.map { it.requestId to it.generation }
                 }
-                onUpdate(update, slot.ticket)
+                if (decision == null) onUpdate(update, slot.ticket)
+                else decision.withLock {
+                    onUpdate(update, slot.ticket)
+                    peerOnly = remainingPeerMs?.invoke() != null
+                }
             }
             completed = true
         } finally { finish(name, slot, revoke = !completed) }

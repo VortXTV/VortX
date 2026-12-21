@@ -60,6 +60,48 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
     }
 }
 
+private const val MAX_ACTIVE_STREAMS = 8
+private const val MAX_ACTIVE_METADATA = 2
+
+/** A session shares its capacity between lists. Keep the per-list queues below too,
+ * so a long list cannot enqueue every waiting provider ahead of a new Play request. */
+internal class NativeProviderAdmission {
+    private val streams = Semaphore(MAX_ACTIVE_STREAMS)
+    private val metadata = Semaphore(MAX_ACTIVE_METADATA)
+
+    private val backgroundStreams = Semaphore(MAX_ACTIVE_STREAMS - 1)
+    private val backgroundMetadata = Semaphore(MAX_ACTIVE_METADATA - 1)
+
+    suspend fun <T> run(resource: VortxResourceRequest.Resource, background: Boolean, load: suspend (Permit) -> T): T {
+        val isStream = resource == VortxResourceRequest.Resource.STREAM
+        val slots = if (isStream) streams else metadata
+        val preparation = if (!background) null else if (isStream) backgroundStreams else backgroundMetadata
+        // A prepared episode or download cannot take the last place from an explicit Play.
+        preparation?.acquire()
+        try { slots.acquire() } catch (e: Throwable) {
+            preparation?.release()
+            throw e
+        }
+        val permit = Permit {
+            slots.release()
+            preparation?.release()
+        }
+        return try { load(permit) } finally { permit.releaseIfUnused() }
+    }
+
+    class Permit(private val release: () -> Unit) {
+        // Transferred synchronously on the caller before the worker is submitted.
+        // A cancelled coroutine can return while its native call is still running.
+        private var claimed = false
+        fun transfer(): () -> Unit {
+            check(!claimed)
+            claimed = true
+            return release
+        }
+        fun releaseIfUnused() { if (!claimed) release() }
+    }
+}
+
 /** Ten independent host calls at most: eight streams and two metadata, each queue admitted in registry order.
  * Eight stream slots keep one or two slow add-ons from holding every later add-on's first answer behind them.
  * Queue time is NOT request time. Settlements are serialized and receipts remain in registry order. Only
@@ -72,8 +114,8 @@ internal suspend fun collectNativeProviderBatch(
     onUpdate: suspend (NativeProviderUpdate) -> Unit,
 ) = coroutineScope {
     if (legs.isEmpty()) { onUpdate(NativeProviderUpdate(emptyList(), 0, 0)); return@coroutineScope }
-    val streams = Semaphore(8)
-    val metadata = Semaphore(2)
+    val streams = Semaphore(MAX_ACTIVE_STREAMS)
+    val metadata = Semaphore(MAX_ACTIVE_METADATA)
     val settled = Channel<Pair<Int, Result<VortxResourceSnapshot>>>(capacity = 2)
     val pages = MutableList<VortxResourceSnapshot?>(legs.size) { null }
     val budget = NativeProviderResultBudget()

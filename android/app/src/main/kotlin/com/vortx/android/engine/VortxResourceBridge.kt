@@ -235,7 +235,8 @@ internal class VortxResourceBridge(
 
     suspend fun load(ownerId: String, request: VortxResourceRequest, addons: List<VortxResourceAddon>,
                      budgetMs: Long = 5000, maxResponseBytes: Long = 8_388_608,
-                     observeStreamRows: Boolean = false): VortxResourceSnapshot {
+                     observeStreamRows: Boolean = false,
+                     permit: NativeProviderAdmission.Permit? = null): VortxResourceSnapshot {
         require(ownerId.isNotEmpty() && addons.all { it.id.isNotEmpty() } && addons.map { it.id }.toSet().size == addons.size)
         require(budgetMs in 1..60_000 && maxResponseBytes in 1..33_554_432)
         // Serialize caller-owned collections before starting work, so later UI mutation cannot change
@@ -261,6 +262,10 @@ internal class VortxResourceBridge(
         }
         return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { cancel(lease, cancellation) }
+            val release = permit?.transfer()
+            fun finished() {
+                try { cancellation.close() } finally { release?.invoke() }
+            }
             try {
                 workers.execute {
                     try {
@@ -310,11 +315,10 @@ internal class VortxResourceBridge(
                         check(accepts(snapshot)) { "Resource request superseded" }
                         continuation.resume(snapshot)
                     } catch (error: Throwable) { continuation.resumeWithException(error) }
-                    finally { cancellation.close() }
+                    finally { finished() }
                 }
             } catch (error: Throwable) {
-                cancel(lease, cancellation)
-                cancellation.close()
+                try { cancel(lease, cancellation) } finally { finished() }
                 continuation.resumeWithException(error)
             }
         }

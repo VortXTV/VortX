@@ -36,6 +36,143 @@ class NativeProviderBatchTest {
     private fun page(leg: NativeProviderLeg, body: String = "{\"streams\":[]}") = VortxResourceSnapshot("owner", leg.addon.id, 1, leg.request,
         listOf(VortxResourceGroup(leg.addon.id, "ready", body, null)), mapOf(leg.addon.id to leg.addon.transportUrl))
 
+    @Test fun `one session bounds overlapping batches until each cancelled worker exits`() = runBlocking {
+        val transport = Transport(slow = (0..7).map { "p$it" }.toSet(), enteredCount = 10)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val blocked = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("background", owner, legs(8) + legs(2, true)) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                val waiting = launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.loadProviders("waiting", owner, legs(1) + legs(1, true)) { _, _ -> fail("Cancelled waiter published") }
+                }
+                assertEquals(10, transport.created.get())
+                waiting.cancelAndJoin()
+                blocked.cancelAndJoin()
+                assertEquals(10, transport.cancelled.get())
+                // Cancellation is visible to the transport, which is deliberately still blocked.
+                val play = async(start = CoroutineStart.UNDISPATCHED) {
+                    session.loadProviders("play", owner, legs(1) + legs(1, true)) { _, _ -> }
+                }
+                assertEquals(10, transport.created.get())
+                transport.release.countDown()
+                withTimeout(3000) { play.await() }
+                assertEquals(12, transport.calls.get())
+                assertEquals(12, transport.created.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `metadata waiting on its last slot cannot delay a stream or another session`() = runBlocking {
+        val transport = Transport(slow = setOf("p0", "p1"), enteredCount = 2)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val slow = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("catalogue", owner, legs(2, true)) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                val waiting = launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.loadProviders("detail", owner, legs(1, true)) { _, _ -> }
+                }
+                assertEquals(2, transport.created.get())
+                withTimeout(3000) {
+                    session.loadProviders("play", owner, listOf(NativeProviderLeg(stream, addon(9)))) { _, _ -> }
+                    open(Transport(emptySet(), 0)).use { other ->
+                        other.loadProviders("detail", other.read().owner, legs(2, true)) { _, _ -> }
+                    }
+                }
+                assertEquals(3, transport.created.get())
+                transport.release.countDown()
+                withTimeout(3000) { joinAll(slow, waiting) }
+                assertEquals(4, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `retiring a queued provider list is independent of a blocked sibling`() = runBlocking {
+        val transport = Transport(slow = setOf("p0", "p1"), enteredCount = 2)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val blocked = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("catalogue", owner, legs(2, true)) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                for (replace in listOf(false, true)) {
+                    var pending: java.util.UUID? = null
+                    val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching {
+                            session.loadProviders("detail", owner, legs(2, true), issueInitialReceipt = true) { update, ticket ->
+                                assertEquals(0, update.settled)
+                                pending = ticket
+                            }
+                        }
+                    }
+                    if (replace) session.loadProviders("detail", owner, emptyList()) { _, _ -> }
+                    else session.retireResourceSlot("detail", requireNotNull(pending))
+                    assertTrue(withTimeout(1200) { waiting.await().isFailure })
+                    assertEquals(2, transport.created.get())
+                    assertTrue(blocked.isActive)
+                }
+            } finally { transport.release.countDown() }
+            blocked.join()
+        }
+    }
+
+    @Test fun `the grace period can listen to a running peer but cannot start a queued one`() = runBlocking {
+        val transport = Transport(slow = setOf("p9"), enteredCount = 1)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val sibling = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("other", owner, listOf(NativeProviderLeg(meta, addon(9)))) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                var answered = false
+                transport.delayFirstClose.set(true)
+                // p9 has already entered. Keep the next worker's slot occupied until the
+                // first usable answer reaches its consumer, when only active peers may finish.
+                withTimeout(3000) {
+                    session.loadProviders("detail", owner, legs(2, true), remainingPeerMs = { if (answered) 450L else null }) { update, _ ->
+                        if (update.pages.isNotEmpty()) {
+                            answered = true
+                            transport.finishFirst.countDown()
+                            yield()
+                        }
+                    }
+                }
+                assertTrue(answered)
+                assertEquals(2, transport.created.get())
+            } finally { transport.finishFirst.countDown(); transport.release.countDown() }
+            sibling.join()
+        }
+    }
+
+    @Test fun `preparation keeps one stream and metadata place open for Play`() = runBlocking {
+        val transport = Transport(slow = (0..7).map { "p$it" }.toSet(), enteredCount = 8)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val preparing = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("next", owner, legs(8) + legs(2, true), background = true) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                assertEquals(8, transport.created.get())
+                withTimeout(1500) {
+                    val requested = listOf(NativeProviderLeg(stream, addon(9)), NativeProviderLeg(meta, addon(9)))
+                    session.loadProviders("play", owner, requested) { _, _ -> }
+                }
+                assertEquals(10, transport.created.get())
+                assertTrue(preparing.isActive)
+            } finally { transport.release.countDown() }
+            preparing.join()
+            assertEquals(12, transport.calls.get())
+        }
+    }
+
     @Test fun `twenty two providers settle once in registry order with fast partial and malformed peer retained as failure`() = runBlocking {
         val gates = List(22) { CompletableDeferred<Unit>() }
         val entered = Channel<Int>(Channel.UNLIMITED)
@@ -804,7 +941,11 @@ class NativeProviderBatchTest {
         val entered = CountDownLatch(enteredCount); val release = CountDownLatch(1); val cancelled = AtomicInteger(); val calls = AtomicInteger()
         val virtualClock = AtomicInteger(); val dispatched = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Int>>())
         val wires = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
+        val created = AtomicInteger()
+        val finishFirst = CountDownLatch(1)
+        val delayFirstClose = java.util.concurrent.atomic.AtomicBoolean()
         override fun makeCancellation() = object : VortxResourceCancellation {
+            init { created.incrementAndGet() }
             private var once = false
             @Synchronized override fun cancel() {
                 if (once) return
@@ -812,7 +953,9 @@ class NativeProviderBatchTest {
                 cancelled.incrementAndGet()
                 if (held.get() === this) heldCancelled.countDown()
             }
-            override fun close() {}
+            override fun close() {
+                if (delayFirstClose.compareAndSet(true, false)) check(finishFirst.await(3, TimeUnit.SECONDS))
+            }
         }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request"); val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
