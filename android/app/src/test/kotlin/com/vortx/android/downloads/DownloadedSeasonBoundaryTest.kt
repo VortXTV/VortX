@@ -33,6 +33,21 @@ class DownloadedSeasonBoundaryTest {
         assertNull(DownloadStore.recordFromJson(index)?.seasonBoundary)
     }
 
+    @Test fun releaseInstantSurvivesRestartAndControlsCrossSeasonPlayback() = runBlocking {
+        val origin = record("origin", imdb, 1, 2)
+        val next = record("next", imdb, 2, 1).copy(state = DownloadState.COMPLETED, episodeReleaseAtMs = 500L)
+        val proof = requireNotNull(resolve(origin, next, endpoints()).single())
+        val json = DownloadStore.recordToJson(next)
+        val restored = requireNotNull(DownloadStore.recordFromJson(json))
+        assertEquals(500L, restored.episodeReleaseAtMs)
+        assertFalse(proof.matchesNext(restored, nowMs = 499L))
+        assertTrue(proof.matchesNext(restored, nowMs = 500L))
+        json.remove("episodeReleaseAtMs")
+        assertNull(DownloadStore.recordFromJson(json)?.episodeReleaseAtMs)
+        json.put("episodeReleaseAtMs", "TBA")
+        assertFalse(proof.matchesNext(requireNotNull(DownloadStore.recordFromJson(json)), nowMs = 500L))
+    }
+
     @Test fun tmdbRouteMayKeepExactImdbVideoIdsWithoutGuessingAliases() = runBlocking {
         val origin = record("origin", "tmdb:$tmdb", 1, 2)
         val next = record("next", "tmdb:$tmdb", 2, 1)
@@ -190,6 +205,10 @@ class DownloadedSeasonBoundaryTest {
         assertTrue(handoff.isCurrent(listOf(retained, next)))
         assertTrue(handoff.isCurrent(listOf(next))) // exact ended origin may be reclaimed after admission
         assertFalse(handoff.isCurrent(listOf(origin, next))) // live origin's proof was revoked
+        val datedCopy = next.copy(id = "later-date", episodeReleaseAtMs = Long.MAX_VALUE)
+        assertFalse(handoff.isCurrent(listOf(retained, next, datedCopy)))
+        assertFalse(proof.permitsNext(listOf(retained, next, datedCopy)))
+        assertTrue(proof.permitsNext(listOf(retained, next, datedCopy.copy(contentId = "other"))))
         assertFalse(handoff.isCurrent(listOf(retained, next.copy(id = "replacement"))))
         assertFalse(handoff.isCurrent(listOf(retained, next.copy(addedAt = next.addedAt + 1))))
         assertFalse(handoff.isCurrent(listOf(retained.copy(addedAt = retained.addedAt + 1), next)))

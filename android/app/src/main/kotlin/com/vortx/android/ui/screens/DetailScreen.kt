@@ -2684,6 +2684,10 @@ private fun SourcesSection(
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
+                SourcePinStore.repinAction(pin.resolved, facetGroups, entryNoun)?.let { action ->
+                    Text("Several add-ons match your saved pin. Touch and hold the source you want, then choose “$action”.",
+                        style = VortXTheme.type.body.copy(color = VortXTheme.colors.textPrimary))
+                }
                 library?.let { it.filter.Control(tv = false, visible = listed != null, onManual = onLibraryCheck) }
                 failure?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textPrimary),

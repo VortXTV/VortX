@@ -11,7 +11,7 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** A title's successor comes from episode coordinates, never the order of history writes. */
-internal fun automaticSuccessor(videos: List<Episode>, from: String): Episode? {
+internal fun automaticSuccessor(videos: List<Episode>, from: String, nowMs: Long = System.currentTimeMillis()): Episode? {
     if (from.isBlank()) return null
     val current = videos.singleOrNull { it.id == from } ?: return null
     val ordered = videos.filter { it.season > 0 }.sortedWith(compareBy({ it.season }, { it.episode }))
@@ -20,7 +20,7 @@ internal fun automaticSuccessor(videos: List<Episode>, from: String): Episode? {
         it.season == current.season && it.episode == current.episode
     } != 1) return null
     val next = ordered.getOrNull(index + 1) ?: return null
-    if (next.id.isBlank() || videos.count { it.id == next.id } != 1 ||
+    if (!next.mayAutoAdvance(nowMs) || next.id.isBlank() || videos.count { it.id == next.id } != 1 ||
         ordered.count { it.season == next.season && it.episode == next.episode } != 1) return null
     return next.takeIf {
         (it.season == current.season && it.episode == current.episode + 1) ||

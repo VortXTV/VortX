@@ -15,6 +15,7 @@ data class SourcePinOrigin private constructor(
     private val profile: String?,
     private val installation: String,
     private val uniqueNames: Set<String>,
+    private val ambiguousNames: Set<String> = emptySet(),
 ) {
     override fun toString(): String = "SourcePinOrigin"
 
@@ -27,6 +28,9 @@ data class SourcePinOrigin private constructor(
         localDigest?.takeIf { it.first == viewer }?.let { return it.second }
         return digest(installation, "pin-local-v1:" + viewer).also { localDigest = viewer to it }
     }
+
+    internal fun hasLegacyCollision(pin: ResolvedPin): Boolean =
+        pin.pin.installation == null && profile == pin.profile && pin.pin.addon.lowercase() in ambiguousNames
 
     internal fun matches(pin: ResolvedPin): Boolean {
         val actual = token(pin.profile) ?: return false
@@ -57,7 +61,8 @@ data class SourcePinOrigin private constructor(
                     val token = candidate.token ?: continue
                     if (tokens[token] != 1) continue
                     val unique = candidate.aliases.filterTo(mutableSetOf()) { names[it] == 1 && it !in localLabels }
-                    put(candidate.url, SourcePinOrigin(viewer, token, unique))
+                    val ambiguous = candidate.aliases.filterTo(mutableSetOf()) { names.getValue(it) > 1 }
+                    put(candidate.url, SourcePinOrigin(viewer, token, unique, ambiguous))
                 }
             }
         }

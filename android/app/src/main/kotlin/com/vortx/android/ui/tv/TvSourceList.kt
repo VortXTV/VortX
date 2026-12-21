@@ -426,6 +426,10 @@ private fun TvSourceListContent(
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
+        SourcePinStore.repinAction(pin.resolved, facetGroups, entryNoun)?.let { action ->
+            Text("Several add-ons match your saved pin. Hold Select on the source you want, then choose “$action”.",
+                style = VortXTheme.type.label.copy(color = colors.textPrimary))
+        }
         library?.let { it.filter.Control(tv = true, visible = listed != null, onManual = onLibraryCheck) }
         if (result != null && facetCount == 0) Text(
             text = if (serverOnly) "No matching server copies. Choose Show all matches to return."

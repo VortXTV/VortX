@@ -260,6 +260,30 @@ data class Episode(
     val hasExplicitSeason: Boolean = true,
     val hasExplicitEpisode: Boolean = true,
 ) {
+    /** UTC lower bound for automatic selection. A supplied but invalid date cannot become an
+     * undated legacy episode when the local download index is saved. */
+    internal val automaticReleaseAtMs: Long?
+        get() {
+            val raw = released?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (raw.length > 48) return Long.MAX_VALUE
+            return runCatching {
+                val instant = if (raw.length == 10) {
+                    java.time.LocalDate.parse(raw).atStartOfDay(java.time.ZoneOffset.UTC).toInstant()
+                } else {
+                    require(episodeTimestamp.matches(raw))
+                    OffsetDateTime.parse(raw).toInstant()
+                }
+                instant.toEpochMilli()
+            }.getOrDefault(Long.MAX_VALUE)
+        }
+
+    internal fun mayAutoAdvance(nowMs: Long = System.currentTimeMillis()): Boolean =
+        automaticReleaseAtMs?.let { it <= nowMs } ?: true
+
+    private companion object {
+        val episodeTimestamp = Regex("""\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)""")
+    }
+
     /// The [released] string parsed as an instant (non-breaking -- display still uses the raw string).
     /// Live/EPG schedules carry an ISO-8601 timestamp here; `OffsetDateTime.parse` handles both the
     /// plain (`2020-01-01T00:00:00Z`) and fractional-seconds (`...000Z`) forms Apple's two

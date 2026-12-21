@@ -4,6 +4,7 @@ import com.vortx.android.mediaserver.MediaServerConfig
 import com.vortx.android.mediaserver.MediaServerKind
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.model.Episode
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
@@ -32,6 +33,27 @@ class ServerOriginalDownloadTest {
         season = 1, episode = 2, remoteURL = ServerDownloads.MARKER, serverOriginal = ref, bytesTotal = 8,
         localFilename = "00000000-0000-0000-0000-000000000000.mkv", id = "00000000-0000-0000-0000-000000000000",
         state = DownloadState.PAUSED)
+
+    @Test fun recoveredCopiesRetainTheSelectedEpisodesReleaseWithoutTheRawLabel() {
+        val now = java.time.Instant.parse("2027-02-03T00:00:00Z").toEpochMilli()
+        val current = row.copy(videoId = "tt1:1:1", episode = 1).playbackContext(PlaybackContext.Owner("viewer", true))
+        for (date in listOf("2027-02-03", "TBA", null)) {
+            val episode = Episode("tt1:1:2", "Two", 1, 2, released = date)
+            val recovered = recoveredDownloadRecord("Fixture", row.contentId, episode, owner,
+                row.id, "mkv", 16, "a".repeat(64))
+            assertTrue(ServerDownloads.recovered(recovered))
+            val encoded = DownloadStore.recordToJson(recovered)
+            if (date != null) assertFalse(encoded.toString().contains(date))
+            val restored = requireNotNull(DownloadStore.recordFromJson(encoded))
+            assertEquals(episode.id, restored.videoId)
+            assertEquals(episode.automaticReleaseAtMs, restored.episodeReleaseAtMs)
+            if (date != null) assertNull(immediateDownloadedSuccessor(current, listOf(restored), nowMs = now - 1))
+            if (date != "TBA") assertEquals(restored, immediateDownloadedSuccessor(current, listOf(restored), nowMs = now))
+        }
+        assertEquals(500L, row.copy(episodeReleaseAtMs = 500).retainingRelease(null).episodeReleaseAtMs)
+        assertEquals(500L, row.copy(episodeReleaseAtMs = 500).retainingRelease(200).episodeReleaseAtMs)
+        assertEquals(500L, row.retainingRelease(500).episodeReleaseAtMs)
+    }
 
     private fun fresh() = JSONObject().put("Id", item).put("CanDownload", true).put("Type", "Episode")
         .put("Etag", "version1").put("IndexNumber", 2).put("ParentIndexNumber", 1).put("PartCount", 1)

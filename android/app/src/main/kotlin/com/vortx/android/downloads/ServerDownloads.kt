@@ -148,8 +148,10 @@ internal object ServerDownloads {
         val id = previous?.id ?: UUID.randomUUID().toString()
         val version = hit.editionLabel?.substringBefore(" · ")?.takeIf { it.matches(Regex("Version [1-9][0-9]{0,3}")) }
         val quality = listOfNotNull(version, hit.resolution?.let { "${it}p" }, file.container.uppercase()).joinToString(" · ")
-        val row = previous ?: DownloadRecord(id = id, contentId = contentId, videoId = videoId,
+        val row = previous?.retainingRelease(episode?.automaticReleaseAtMs) ?: DownloadRecord(
+            id = id, contentId = contentId, videoId = videoId,
             type = if (episode == null) "movie" else "series", season = file.season, episode = file.episode,
+            episodeReleaseAtMs = episode?.automaticReleaseAtMs,
             name = name, sourceName = "Server original", qualityText = quality, remoteURL = MARKER, serverOriginal = ref,
             localFilename = "$id.${file.container}", bytesTotal = file.bytes)
         val grant = ServerDownloadGrant(file, ref, token, snapshot.generation, config.id)

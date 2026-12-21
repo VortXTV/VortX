@@ -42,9 +42,16 @@ data class DownloadedSeasonBoundary internal constructor(
         record.type == "series" && record.contentId == contentId && record.videoId == originVideoId &&
             record.season == season && record.episode == finalEpisode
 
-    internal fun matchesNext(record: DownloadRecord): Boolean =
-        record.state == DownloadState.COMPLETED && record.type == "series" && record.contentId == contentId &&
-            record.videoId == nextVideoId && record.season == season + 1 && record.episode == 1
+    private fun isPremiere(record: DownloadRecord): Boolean =
+        record.type == "series" && record.contentId == contentId && record.videoId == nextVideoId &&
+            record.season == season + 1 && record.episode == 1
+
+    internal fun matchesNext(record: DownloadRecord, nowMs: Long = System.currentTimeMillis()): Boolean =
+        record.state == DownloadState.COMPLETED && isPremiere(record) && (record.episodeReleaseAtMs ?: Long.MIN_VALUE) <= nowMs
+
+    /** Never let an older undated copy bypass a known date for the same premiere. */
+    internal fun permitsNext(records: List<DownloadRecord>, nowMs: Long = System.currentTimeMillis()): Boolean =
+        records.none { contradicts(it) || isPremiere(it) && (it.episodeReleaseAtMs ?: Long.MIN_VALUE) > nowMs }
 
     /** Exact indexed episode evidence can permanently disprove a previously saved finale. */
     internal fun isDisprovedByLaterEpisode(record: DownloadRecord): Boolean {
@@ -93,7 +100,7 @@ internal data class DownloadedRollover(
     val boundary: DownloadedSeasonBoundary,
 ) {
     fun isCurrent(records: List<DownloadRecord>): Boolean =
-        records.none(boundary::contradicts) &&
+        boundary.permitsNext(records) &&
             // The exact ended file was proved before the offer. Normal watched reclamation can now
             // remove it on decoder release, but a surviving predecessor may not replace its proof.
             (records.firstOrNull { it.id == origin.id }?.let {

@@ -117,6 +117,8 @@ data class DownloadRecord(
     val serverOriginal: ServerOriginalReference? = null,
     /** Device-local evidence for a stopped peer partial. Never a source or a background grant. */
     val peerCheckpoint: String? = null,
+    /** Optional UTC release time for unattended playback. Older index rows omit it. */
+    val episodeReleaseAtMs: Long? = null,
 ) {
     /** Display title, episode-aware (matches the streaming episode title format). */
     val displayTitle: String

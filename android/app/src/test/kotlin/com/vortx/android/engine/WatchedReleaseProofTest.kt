@@ -33,6 +33,26 @@ class WatchedReleaseProofTest {
         assertNotNull(capture())
     }
 
+    @Test fun aDatedSuccessorMustHaveAiredBeforeItCanBePreparedOrPlayed() {
+        val now = java.time.Instant.parse("2027-02-03T00:00:00Z").toEpochMilli()
+        val first = Episode("1", "A", 1, 1)
+        for (next in listOf(Episode("2", "B", 1, 2), Episode("2", "B", 2, 1))) {
+            val later = next.copy(id = "3", episode = next.episode + 1)
+            fun successor(released: String?, clock: Long): Episode? =
+                automaticSuccessor(listOf(later, first, next.copy(released = released)), "1", nowMs = clock)
+            for (date in listOf("2027-02-03", "2027-02-02T19:00:00-05:00", "2027-02-03T05:30:00+05:30")) {
+                assertNull(successor(date, now - 1))
+                assertEquals("2", successor(date, now)?.id)
+            }
+            assertNull(successor("2027-02-03T00:00:00.500Z", now))
+            assertEquals("2", successor("2027-02-03T00:00:00.500Z", now + 500)?.id)
+            for (date in listOf("TBA", "2026-02-29", "2027-02-03T00:00:00", "2027-02-03T00:00:00Z trailing")) {
+                assertNull(successor(date, now))
+            }
+            for (date in listOf(null, " ")) assertEquals("2", successor(date, now)?.id)
+        }
+    }
+
     @Test fun ambiguousOrIncompleteMetadataCannotAdvanceOrReuseTheSameTarget() {
         val first = Episode("1", "A", 1, 1)
         val second = Episode("2", "B", 1, 2)

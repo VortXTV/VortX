@@ -250,10 +250,16 @@ internal sealed interface DownloadedContinueWatchingResult {
     data class Ready(val playable: Playable) : DownloadedContinueWatchingResult
 }
 
+/** The caller has already verified the exact identity of the resumed transfer. An undated
+ * or earlier snapshot must not remove a known release restriction from that same file. */
+internal fun DownloadRecord.retainingRelease(otherMs: Long?): DownloadRecord =
+    if (otherMs != null && otherMs > (episodeReleaseAtMs ?: Long.MIN_VALUE)) copy(episodeReleaseAtMs = otherMs) else this
+
 /** The local index can prove episode+1 within the same season. A source list cannot prove season finality. */
 internal fun immediateDownloadedSuccessor(
     current: PlaybackContext,
     records: List<DownloadRecord>,
+    nowMs: Long = System.currentTimeMillis(),
     isAvailable: (DownloadRecord) -> Boolean = { true },
 ): DownloadRecord? {
     val season = current.season?.takeIf { it > 0 } ?: return null
@@ -263,6 +269,7 @@ internal fun immediateDownloadedSuccessor(
         it.type == "series" && it.contentId == current.contentId && it.season == season &&
             it.episode == episode + 1 && it.state == DownloadState.COMPLETED && it.videoId != current.videoId
     }
+    if (coordinate.any { (it.episodeReleaseAtMs ?: Long.MIN_VALUE) > nowMs }) return null
     if (coordinate.map { it.videoId }.distinct().size != 1) return null
     return ServerDownloads.implicitCopies(coordinate).firstOrNull(isAvailable)
 }
@@ -378,7 +385,7 @@ internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): 
             DownloadStore.completedPlaybackFile(it) != null
         }?.let { return@withContext it to null }
         val boundary = origin.seasonBoundary?.takeIf { it.matchesOrigin(origin) } ?: return@withContext null
-        if (records.any(boundary::contradicts)) return@withContext null
+        if (!boundary.permitsNext(records)) return@withContext null
         val successor = ServerDownloads.implicitCopies(records).firstOrNull {
             boundary.matchesNext(it) && DownloadStore.completedPlaybackFile(it) != null
         } ?: return@withContext null

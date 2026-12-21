@@ -5,6 +5,7 @@ import android.net.Uri
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.model.Episode
 import com.vortx.android.model.ServerOriginalReference
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.ProtectedNzbRuntime
@@ -15,12 +16,30 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 
+/** Keep the same exact catalogue coordinates and automatic admission time as an ordinary download. */
+internal fun recoveredDownloadRecord(
+    title: String, contentId: String, episode: Episode?, viewer: String,
+    id: String, extension: String, length: Long, digest: String,
+): DownloadRecord {
+    val videoId = episode?.id ?: contentId
+    return DownloadRecord(
+        id = id, contentId = contentId, videoId = videoId,
+        type = if (episode == null) "movie" else "series",
+        season = episode?.season, episode = episode?.episode, episodeReleaseAtMs = episode?.automaticReleaseAtMs,
+        name = title, sourceName = "Recovered copy",
+        remoteURL = ServerDownloads.RECOVERED, localFilename = "$id.$extension",
+        serverOriginal = ServerOriginalReference(viewer,
+            ServerDownloads.digest("recovered-v1", viewer, contentId, videoId, digest)),
+        bytesDone = length, bytesTotal = length, state = DownloadState.COMPLETED,
+    )
+}
+
 /** One foreground selection. Only the catalogue identity and viewer-scoped, completed
  * file survive. The private document grants, operation, digest and NZB never do. */
 internal class RecoveryOffer(
     val title: String,
     private val contentId: String,
-    private val videoId: String,
+    private val episode: Episode?,
     private val viewer: String,
     val url: String,
     val file: NativeNzbTransport.Selection,
@@ -31,15 +50,8 @@ internal class RecoveryOffer(
 ) {
     private val consumed = AtomicBoolean()
 
-    fun row(id: String, extension: String, length: Long, digest: String) = DownloadRecord(
-        id = id, contentId = contentId, videoId = videoId,
-        type = if (file.episode == null) "movie" else "series",
-        season = file.season, episode = file.episode, name = title, sourceName = "Recovered copy",
-        remoteURL = ServerDownloads.RECOVERED, localFilename = "$id.$extension",
-        serverOriginal = ServerOriginalReference(viewer,
-            ServerDownloads.digest("recovered-v1", viewer, contentId, videoId, digest)),
-        bytesDone = length, bytesTotal = length, state = DownloadState.COMPLETED,
-    )
+    fun row(id: String, extension: String, length: Long, digest: String) =
+        recoveredDownloadRecord(title, contentId, episode, viewer, id, extension, length, digest)
 
     /** Only after the separate download confirmation. No persisted Android document permissions. */
     suspend fun confirm(context: Context, original: Uri, parity: List<Uri>, digest: String): Boolean {

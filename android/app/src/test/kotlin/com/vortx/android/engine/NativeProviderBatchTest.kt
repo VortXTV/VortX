@@ -641,6 +641,20 @@ class NativeProviderBatchTest {
         }
     }
 
+    @Test fun supplementalDatesCannotBeCoercedToUndatedEpisodes() = runBlocking {
+        for (date in listOf(JSONObject.NULL, false, 1234, JSONObject().put("date", "2022-01-11"),
+                JSONArray().put("2022-01-11"))) {
+            Details(detail(), episodes(row().put("released", date))).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val rows = result.await().getOrThrow().supplementalEpisodes
+                if (date === JSONObject.NULL) assertNull(rows.single().released)
+                else assertTrue(rows.isEmpty())
+            }
+        }
+    }
+
     @Test fun exactMatchingSeriesCanUseALocalisedTitleWithoutYearEvidence() = runBlocking {
         val peer = episodes(row().put("released", "2022-01-11")).put("name", "Other language")
             .also { it.remove("releaseInfo") }

@@ -108,6 +108,7 @@ internal object DownloadReplacement {
         return DownloadRecord(
             id = id, contentId = row.contentId, videoId = row.videoId, type = row.type, name = row.name,
             poster = row.poster, season = row.season, episode = row.episode, addedAt = row.addedAt,
+            episodeReleaseAtMs = row.episodeReleaseAtMs,
             sourceName = providerLabel(source), qualityText = StreamRanking.qualityLabel(source),
             isDolbyVision = playable.isDolbyVision, isAtmos = playable.isAtmos,
             headers = playable.headers.toMap().takeIf { it.isNotEmpty() }, remoteURL = playable.url,

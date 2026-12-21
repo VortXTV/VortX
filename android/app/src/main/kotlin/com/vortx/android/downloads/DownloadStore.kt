@@ -15,6 +15,9 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URI
 
+/** Storage admission and index publication are independent. Only VERIFIED binds the next body or Ready. */
+internal enum class DownloadIndexWrite { MEMORY, CHECKPOINT, VERIFIED }
+
 /**
  * Device-local persistence for offline downloads. Android port of Apple `app/SourcesShared/DownloadStore.swift`.
  *
@@ -141,6 +144,17 @@ object DownloadStore {
      * row whose file was purged out from under us -- Android reclaims app storage under pressure much as tvOS does).
      */
     fun fileExists(record: DownloadRecord): Boolean = fileFor(record).isFile
+
+    /** The rename succeeded but the index did not. Never replace another partial or touch a newer row. */
+    internal fun restoreUncommittedPartial(row: DownloadRecord, bytes: Long): Boolean =
+        hydrationGate.withLock {
+            if (record(row.id) !== row) return@withLock false
+            val files = managedFilesFor(row) ?: return@withLock false
+            runCatching {
+                files.part.name == row.localFilename + ".part" && !files.part.exists() &&
+                    files.media.isFile && files.media.length() == bytes && files.media.renameTo(files.part)
+            }.getOrDefault(false)
+        }
 
     /** Completed, still indexed and inside our managed directory. Run on the IO dispatcher. */
     internal fun completedPlaybackFile(record: DownloadRecord): File? {
@@ -419,22 +433,23 @@ object DownloadStore {
      * second. State transitions keep the default and persist.
      */
     fun update(id: String, persistIndex: Boolean = true, mutate: (DownloadRecord) -> DownloadRecord) {
-        updateIf(id, persistIndex, predicate = { true }, mutate = mutate)
+        val write = if (persistIndex) DownloadIndexWrite.CHECKPOINT else DownloadIndexWrite.MEMORY
+        updateIf(id, write, predicate = { true }, mutate = mutate)
     }
 
     /**
      * Atomically mutate only when the current row still satisfies [predicate]. Returns the published row, or null
      * when the id disappeared or its ownership changed before this callback arrived.
      * With [requireDurable], a failed disk commit leaves the published row untouched and returns null.
-     * With [verifyResponse], read the committed index back before admitting body bytes. Report a
+     * With [DownloadIndexWrite.VERIFIED], read the committed index back before admitting body bytes or Ready. Report a
      * storage failure to the worker separately from a retired generation.
      */
     internal fun updateIf(
         id: String,
-        persistIndex: Boolean = true,
+        write: DownloadIndexWrite = DownloadIndexWrite.CHECKPOINT,
         predicate: (DownloadRecord) -> Boolean,
         requireDurable: Boolean = false,
-        verifyResponse: Boolean = false,
+        writeIndex: (List<DownloadRecord>, (() -> Boolean)?) -> Boolean = ::persistLocked,
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? = hydrationGate.withLock {
         val current = _records.value
@@ -442,13 +457,13 @@ object DownloadStore {
         if (index < 0 || !predicate(current[index])) return@withLock null
         val updated = mutate(current[index]).forPublication()
         val updatedRecords = current.toMutableList().also { it[index] = updated }
-        if (verifyResponse) {
-            if (!persistLocked(updatedRecords) { _records.value === current }) {
+        if (write == DownloadIndexWrite.VERIFIED) {
+            if (!writeIndex(updatedRecords) { _records.value === current }) {
                 throw DownloadWriteException("Could not save the download details", null)
             }
-        } else if (requireDurable && !persistLocked(updatedRecords)) return@withLock null
+        } else if (requireDurable && !writeIndex(updatedRecords, null)) return@withLock null
         _records.value = updatedRecords
-        if (persistIndex && !requireDurable && !verifyResponse) persistLocked()
+        if (write == DownloadIndexWrite.CHECKPOINT && !requireDurable) writeIndex(_records.value, null)
         updated
     }
 
@@ -706,6 +721,7 @@ object DownloadStore {
         record.poster?.let { put("poster", it) }
         record.season?.let { put("season", it) }
         record.episode?.let { put("episode", it) }
+        record.episodeReleaseAtMs?.let { put("episodeReleaseAtMs", it) }
         record.sourceName?.let { put("sourceName", it) }
         record.qualityText?.let { put("qualityText", it) }
         record.isDolbyVision?.let { put("isDolbyVision", it) }
@@ -750,6 +766,12 @@ object DownloadStore {
             poster = json.optStringOrNull("poster"),
             season = if (json.has("season")) json.optInt("season") else null,
             episode = if (json.has("episode")) json.optInt("episode") else null,
+            episodeReleaseAtMs = when (val raw = json.opt("episodeReleaseAtMs")) {
+                null -> null
+                is Int -> raw.toLong()
+                is Long -> raw
+                else -> Long.MAX_VALUE
+            },
             sourceName = json.optStringOrNull("sourceName"),
             qualityText = json.optStringOrNull("qualityText"),
             // Old index rows contain only display quality such as "4K", not codec capabilities.

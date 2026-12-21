@@ -1537,7 +1537,7 @@ internal class NativeCatalogRepository(
         if (videos.length() !in 1..10_000) return emptyList()
         val ids = mutableSetOf<String>()
         val coordinates = mutableSetOf<Pair<Int, Int>>()
-        val now = java.time.Instant.now()
+        val nowMs = System.currentTimeMillis()
         return List(videos.length()) { i ->
             val row = videos.optJSONObject(i) ?: return emptyList()
             val id = row.opt("id") as? String ?: return emptyList()
@@ -1548,14 +1548,11 @@ internal class NativeCatalogRepository(
                 (':' in id && id != "${first.id}:$season:$number") ||
                 !ids.add(id) || !coordinates.add(season to number)) return emptyList()
             if (row.liveOrScheduled()) return emptyList()
+            val release = row.opt("released")
+            if (!row.isNull("released") && release !is String) return emptyList()
             val episode = Episode(id, (row.opt("title") as? String)?.takeIf { it.isNotBlank() } ?: "Episode $number",
-                season, number, released = (row.opt("released") as? String)?.trim()?.takeIf { it.isNotEmpty() })
-            episode.released?.let { date ->
-                val instant = episode.releasedDate ?: runCatching {
-                    java.time.LocalDate.parse(date).atStartOfDay().toInstant(java.time.ZoneOffset.UTC)
-                }.getOrNull() ?: return emptyList()
-                if (instant > now) return emptyList()
-            }
+                season, number, released = (release as? String)?.trim()?.takeIf { it.isNotEmpty() })
+            if (!episode.mayAutoAdvance(nowMs)) return emptyList()
             episode
         }
     }
@@ -1795,6 +1792,7 @@ internal class NativeCatalogRepository(
             val identityDetail = if (context.prepared || shown != null) currentDetail else detail
             val approved = !context.prepared && !parental(read) || identityDetail != null && if (type == MediaType.SERIES) {
                 episodeId != null && identityDetail.videos.any { it.id == episodeId &&
+                    (!context.prepared || context.downloadOnly || context.partyLookup || it.mayAutoAdvance()) &&
                     (context.episode == null || it.season == context.episode.season && it.episode == context.episode.episode) }
             } else episodeId == null || episodeId == id
             if (context.partyLookup && terminal && type == MediaType.SERIES) {

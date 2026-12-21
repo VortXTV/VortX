@@ -123,7 +123,11 @@ class DownloadManagerOwnerClaimContractTest {
         val store = readSource("DownloadStore.kt")
         assertInOrder(
             store.substringAfter("internal fun updateIf("),
-            "if (requireDurable && !persistLocked(updatedRecords)) return@withLock null",
+            "writeIndex: (List<DownloadRecord>, (() -> Boolean)?) -> Boolean = ::persistLocked",
+            "if (write == DownloadIndexWrite.VERIFIED)",
+            "if (!writeIndex(updatedRecords) { _records.value === current })",
+            "throw DownloadWriteException(",
+            "else if (requireDurable && !writeIndex(updatedRecords, null)) return@withLock null",
             "_records.value = updatedRecords",
         )
     }

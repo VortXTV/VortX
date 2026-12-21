@@ -1056,7 +1056,7 @@ class DetailViewModel(
                         authority.account == account && authority.valid() && authority.confirmed() &&
                         viewer == permission.viewer && selection.current()
                     if (!current()) return@withContext null
-                    RecoveryOffer(detail.name, id, episode?.id ?: id, viewer, url, file, authority, selection, permission, ::current)
+                    RecoveryOffer(detail.name, id, episode, viewer, url, file, authority, selection, permission, ::current)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -3470,6 +3470,7 @@ class DetailViewModel(
                         poster = detail.poster,
                         season = episode?.season?.takeIf { it >= 0 },
                         episode = episode?.episode?.takeIf { it > 0 },
+                        episodeReleaseAtMs = episode?.automaticReleaseAtMs,
                         resolvedUrl = playable.url,
                         sourceName = source.addon,
                         qualityText = StreamRanking.qualityLabel(source),
@@ -3500,6 +3501,7 @@ class DetailViewModel(
                         val row = DownloadRecord(id = unique, contentId = id, videoId = episode?.id ?: id,
                             type = if (type == MediaType.SERIES) "series" else "movie", name = detail.name,
                             season = episode?.season, episode = episode?.episode, poster = detail.poster,
+                            episodeReleaseAtMs = episode?.automaticReleaseAtMs,
                             sourceName = "Peer download", qualityText = StreamRanking.qualityLabel(source),
                             isTorrent = true, remoteURL = PeerDownload.MARKER, localFilename = "$unique.mp4")
                         val resumeId = continueWatchingAdmission?.peerTarget?.stoppedId?.takeIf(DownloadManager::hasPeerProgress)
@@ -4878,7 +4880,7 @@ internal fun detailEpisodeTargetOrder(videos: List<Episode>): List<Episode> {
 }
 
 /** Explicit saved progress can resume a special; only fresh/next selection skips season zero. */
-internal fun detailPrimaryEpisode(detail: MetaDetail): Pair<Episode, Boolean>? {
+internal fun detailPrimaryEpisode(detail: MetaDetail, nowMs: Long = System.currentTimeMillis()): Pair<Episode, Boolean>? {
     if (detail.videos.isEmpty()) return null
     val sorted = detailEpisodeTargetOrder(detail.videos)
     val lib = detail.libraryItem
@@ -4886,9 +4888,9 @@ internal fun detailPrimaryEpisode(detail: MetaDetail): Pair<Episode, Boolean>? {
         val resumeVideo = detail.videos.firstOrNull { it.id == lib.videoId }
         if (resumeVideo != null && resumeVideo.id !in detail.watchedVideoIds) return resumeVideo to true
     }
-    val next = sorted.firstOrNull { it.id !in detail.watchedVideoIds }
-    if (next != null) return next to false
-    return sorted.first() to false
+    val next = sorted.firstOrNull { it.id !in detail.watchedVideoIds || !it.mayAutoAdvance(nowMs) }
+    val target = next ?: sorted.first()
+    return if (target.mayAutoAdvance(nowMs)) target to false else null
 }
 
 /**
@@ -4904,6 +4906,7 @@ internal fun detailEpisodeTargetForRoute(
     preferredEpisode: PreferredEpisode?,
     manualEpisodeId: String?,
     watchedVideoIds: Set<String> = emptySet(),
+    nowMs: Long = System.currentTimeMillis(),
 ): Episode? {
     manualEpisodeId?.let { selectedId ->
         videos.firstOrNull { it.id == selectedId }?.let { return it }
@@ -4920,7 +4923,8 @@ internal fun detailEpisodeTargetForRoute(
     // Up next (twin of Apple DetailEpisodeTargetPolicy): the next unwatched episode after the finished one,
     // never back to earlier specials; the last episode stays put.
     val ordered = videos.sortedWith(compareBy<Episode>({ it.season }, { it.episode }))
-    return ordered.drop(ordered.indexOf(hinted) + 1).firstOrNull { it.id !in watchedVideoIds } ?: hinted
+    return ordered.asSequence().drop(ordered.indexOf(hinted) + 1).takeWhile { it.mayAutoAdvance(nowMs) }
+        .firstOrNull { it.id !in watchedVideoIds } ?: hinted
 }
 
 /**
