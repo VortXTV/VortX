@@ -120,6 +120,17 @@ class OkHttpPin(unittest.TestCase):
                 catalog_version(text, "okhttp")
 
 
+class MediaSessionDependencies(unittest.TestCase):
+    def test_player_and_first_frame_runner_select_the_same_android_guava(self):
+        catalog = (ANDROID / "gradle/libs.versions.toml").read_text(encoding="utf-8")
+        app = (ANDROID / "app/build.gradle.kts").read_text(encoding="utf-8")
+        runner = (ROOT / "scripts/test-android-first-frame-presentation.sh").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r'^guava = "\d+\.\d+\.\d+-android"$', catalog, re.MULTILINE)), 1)
+        self.assertIn('guava = { group = "com.google.guava", name = "guava", version.ref = "guava" }', catalog)
+        self.assertIn('implementation(libs.guava)', app)
+        self.assertIn('guava_version="$(catalog_version guava -android)"', runner)
+
+
 class ReviewedMpvComponentOnly(unittest.TestCase):
     """The Full flavor links only the reviewed, checksum-pinned component; no Maven libmpv."""
 

@@ -52,7 +52,7 @@ trap finish EXIT
 printf 'Retaining actual first-frame receipt: %s\n' "$receipt"
 catalog_version() {
     local value
-    value="$(sed -n "s/^$1 = \"\([0-9][0-9.]*\)\"$/\1/p" "$catalog")"
+    value="$(sed -n "s/^$1 = \"\([0-9][0-9.]*${2:-}\)\"$/\1/p" "$catalog")"
     test -n "$value" && test "$(printf '%s\n' "$value" | wc -l | tr -d ' ')" -eq 1 || {
         printf 'Need one exact catalog version: %s\n' "$1" >&2; return 1;
     }
@@ -138,10 +138,10 @@ if "$with_exo"; then
         sdk_generated+=("$target")
         runtime_cp="$runtime_cp:$target"
     done
-    guava_version="$(dependency_version "$common_pom" guava)"
+    guava_version="$(catalog_version guava -android)"
     guava="$(jar com.google.guava guava "$guava_version")"
     # Annotation metadata classfiles, not application pin changes. Explicitly recorded test-only inputs.
-    annotation_jvm="$(jar androidx.annotation annotation-jvm "${VORTX_FIRST_FRAME_ANNOTATION_JVM_VERSION:-1.10.0}")"
+    annotation_jvm="$(jar androidx.annotation annotation-jvm "${VORTX_FIRST_FRAME_ANNOTATION_JVM_VERSION:-1.11.0}")"
     annotation_experimental="$(cached_file androidx.annotation annotation-experimental "${VORTX_FIRST_FRAME_ANNOTATION_EXPERIMENTAL_VERSION:-1.4.1}" aar)"
     annotation_classes="$receipt/annotation-experimental.jar"
     unzip -p "$annotation_experimental" classes.jar > "$annotation_classes"
@@ -165,7 +165,13 @@ if "$with_exo"; then
     test -f "$android_jar"
     sdk_sources+=("$android_jar")
     runtime_cp="$runtime_cp:$android_jar"
-    production_sources+=("$player/ExoMetadataInputs.kt")
+    # Compile the real Dolby Vision and routed audio readers used by ExoMetadataInputs.
+    metadata_sources=(
+        "$player/DolbyVisionInput.kt" "$player/Media3RoutedAudio.kt" "$player/audio/AudioRoute.kt"
+        "$player/AudioOutputReading.kt"
+    )
+    origin_sources+=("${metadata_sources[@]}")
+    production_sources+=("$player/ExoMetadataInputs.kt" "${metadata_sources[@]}")
     test_sources+=("$test_player/ExoStartupAdmissionTest.kt")
     test_classes+=(com.vortx.android.player.ExoStartupAdmissionTest)
     printf 'ATTEMPTING: actual ExoMetadataInputs + 4 actual tests against cached Media3 %s and real compileSdk %s jars. Not device/rendering proof.\n' \

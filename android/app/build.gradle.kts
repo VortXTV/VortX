@@ -343,6 +343,8 @@ dependencies {
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)
     implementation(libs.media3.session)
+    // PlayerMediaSession uses Futures and ListenableFuture directly.
+    implementation(libs.guava)
 
     // androidx.tv Compose-for-TV: the Android TV 10-foot surface (com.vortx.android.ui.tv.*).
     // Provides the focus-first `androidx.tv.material3.Surface`/`Text`/`MaterialTheme` the D-pad browse +
@@ -424,6 +426,14 @@ dependencies {
     // exposed by the user's selected LAN server, and rejects device-loopback-only URLs.
     implementation(libs.play.services.cast.framework)
     implementation(libs.androidx.mediarouter)
+
+    // Accept newer patches without introducing these modules if their parent goes away.
+    constraints {
+        implementation(libs.play.services.base)
+        implementation(libs.play.services.basement)
+        implementation(libs.androidx.window)
+        implementation(libs.slf4j.api)
+    }
 
     testImplementation(libs.junit)
     testImplementation(libs.json.jvm)
