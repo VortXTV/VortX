@@ -64,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +75,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -104,6 +106,7 @@ import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.theme.rememberGlassOpaque
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -308,7 +311,13 @@ internal fun TvPartyRoomContent(role: String, back: String, onBack: () -> Unit, 
                 }
             }
         }
-        LaunchedEffect(safeFocus) { safeFocus.requestFocus() }
+        // A TV dialog can compose before Android gives it the remote. Request focus once,
+        // without resetting a viewer's choice when they return from a child dialog.
+        val window = LocalWindowInfo.current
+        LaunchedEffect(safeFocus) {
+            snapshotFlow { window.isWindowFocused }.first { it }
+            safeFocus.requestFocus()
+        }
     }
 }
 

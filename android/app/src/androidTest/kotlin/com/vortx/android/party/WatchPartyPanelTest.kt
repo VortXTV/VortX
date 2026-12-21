@@ -48,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -154,6 +156,9 @@ class WatchPartyPanelTest {
         assertTrue(title.right < qr.left)
         compose.onNodeWithText("Take a break").assertIsDisplayed().assertHasClickAction()
         compose.onNodeWithText("Leave party").assertIsDisplayed().assertHasClickAction()
+        compose.waitUntil(timeoutMillis = 3_000) {
+            compose.onAllNodes(hasText("Back to video") and isFocused()).fetchSemanticsNodes().size == 1
+        }
         val back = compose.onNodeWithText("Back to video").assertIsDisplayed().assertIsFocused()
         assertTrue(back.fetchSemanticsNode().boundsInRoot.height >= 48)
         val layouts = mutableListOf<TextLayoutResult>()
