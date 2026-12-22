@@ -871,14 +871,16 @@ fun VortXApp(
         var queuePolicyEpoch by remember(repo) { mutableStateOf(0L) }
         val queuePolicyForComposition = queuePolicyEpoch
         val queueProfileForComposition = profileStore?.active
-        val queueOwnerIsSelected: (ContinueWatchingOwner) -> Boolean = { owner ->
+        fun matchesQueueProfile(owner: ContinueWatchingOwner): Boolean {
             val store = profileStore
-            !fileRecoveryPausedNow() && store != null && !store.needsPicker && store.active?.id == owner.profileId &&
-                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition &&
-                !showWhosWatching && runCatching { repo.continueWatchingOwner() }.getOrNull() == owner
+            return !fileRecoveryPausedNow() && store != null && !store.needsPicker && store.active?.id == owner.profileId &&
+                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition && !showWhosWatching
         }
+        // Capture once per composition. A later action still has to prove the same live account and revision.
+        fun queueOwnerIsSelected(owner: ContinueWatchingOwner): Boolean =
+            matchesQueueProfile(owner) && runCatching { repo.continueWatchingOwner() }.getOrNull() == owner
         val queueOwner = if (fileRecoveryPausedNow()) null
-        else runCatching { repo.continueWatchingOwner() }.getOrNull()?.takeIf(queueOwnerIsSelected)
+        else runCatching { repo.continueWatchingOwner() }.getOrNull()?.takeIf { matchesQueueProfile(it) }
         LaunchedEffect(repo, playbackQueue, activeProfile, vortxSessionUi, queueState.revision, fileRecoveryPausedNow) {
             if (fileRecoveryPausedNow()) return@LaunchedEffect
             repo.ctxUpdates().onStart { emit(Unit) }.collect {

@@ -561,15 +561,17 @@ fun TvApp(
         }
         val queuePolicyForComposition = queuePolicyEpoch
         val queueProfileForComposition = profileStore?.active
-        fun queueOwnerIsSelected(owner: ContinueWatchingOwner): Boolean {
+        fun matchesQueueProfile(owner: ContinueWatchingOwner): Boolean {
             if (fileRecoveryPausedNow()) return false
             val store = profileStore ?: return false
             return !store.needsPicker && store.active?.id == owner.profileId &&
-                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition &&
-                repo.continueWatchingOwner() == owner
+                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition
         }
+        // Capture once per composition. A later action still has to prove the same live account and revision.
+        fun queueOwnerIsSelected(owner: ContinueWatchingOwner): Boolean =
+            matchesQueueProfile(owner) && repo.continueWatchingOwner() == owner
         val currentQueueOwner = repo.continueWatchingOwner()
-        val selectedQueueOwner = currentQueueOwner.takeIf { queueOwnerIsSelected(it) }
+        val selectedQueueOwner = currentQueueOwner.takeIf { matchesQueueProfile(it) }
         val visibleQueueState = rememberPlaybackQueuePresentation(
             source = queueState,
             repo = repo,
