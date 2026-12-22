@@ -144,6 +144,15 @@ assert.match(app,/addPlaylistScopeTransitionListener \{ transition ->[\s\S]*PROJ
   'App must route the typed reason to the matching local-only Store cut');
 const phoneShell=read('ui/VortXApp.kt'), tvShell=read('ui/tv/TvApp.kt');
 for(const [name,shell,owner] of [['phone',phoneShell,'queueOwner == playlistOwner'],['tv',tvShell,'playlistOwner == currentQueueOwner']]) {
+  const match=method(shell,'        fun matchesQueueProfile(');
+  assert.doesNotMatch(match,/continueWatchingOwner\(/,`${name} profile match must not reopen the account`);
+  const action=shell.indexOf('fun queueOwnerIsSelected(');
+  const capture=shell.indexOf(name==='phone'?'val queueOwner =':'val currentQueueOwner =',action);
+  const end=shell.indexOf(name==='phone'?'LaunchedEffect(':'val visibleQueueState =',capture);
+  assert(action >= 0 && capture > action && end > capture,`${name} queue binding missing`);
+  assert.match(shell.slice(action,capture),/matchesQueueProfile\(owner\) && [^\n]*repo\.continueWatchingOwner\(\)[^\n]*== owner/);
+  assert.equal(shell.slice(capture,end).match(/continueWatchingOwner\(/g)?.length,1,`${name} owner reads per composition`);
+  assert.match(shell.slice(capture,end),/takeIf \{ matchesQueueProfile\(it\) \}/);
   const start=shell.indexOf('if (playlistOwner != null && playlistStore != null && '+owner+')');
   const stop=shell.indexOf('if (playable != null) {',start);
   const overlay=shell.slice(start,stop);
