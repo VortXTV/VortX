@@ -2119,7 +2119,7 @@ extension CoreStream {
         }
     }
 
-    static func declaresArchive(_ raw: [String: Any]) -> Bool {
+    static func declaresArchive<Value>(_ raw: [String: Value]) -> Bool {
         archiveKeys.contains { raw[$0.0.rawValue] != nil }
     }
 

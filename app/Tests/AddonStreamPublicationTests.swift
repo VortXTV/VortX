@@ -732,12 +732,34 @@ import os
             "content": ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie", "name": "Synthetic"]]]
         let object: [String: Any] = ["metaItems": [meta], "streams": [group(a, [row]), group(b, [row])]]
         let probe = try SourceOriginBindingProbe(object)
+        let empty = try SourceOriginBindingProbe(["streams": [group(a, [])]])
+        let loading = try SourceOriginBindingProbe(["streams": [["content": ["type": "Loading"]]]])
+        check(VortxResourceProjection.hasStreamRows(probe.metadata)
+              && !VortxResourceProjection.hasStreamRows(loading.metadata)
+              && !VortxResourceProjection.hasStreamRows(empty.metadata),
+              "only the first nonempty Ready group can skip trailing coalescing")
         check(probe.loadEnginePlayer(for: selected, sourceGroupID: b),
               "the actual production movie attribution method dispatches the clicked second instance")
         let action = probe.dispatched.last?["args"] as? [String: Any]
         let selection = action?["args"] as? [String: Any]
         let request = selection?["streamRequest"] as? [String: Any]
         check(request?["base"] as? String == b, "the dispatched source request binds B rather than first-equal A")
+        // A non-encodable sentinel in an unrelated leg would fail any attempt to round-trip
+        // the complete metadata snapshot. Only the selected provider record needs encoding.
+        var exact = row
+        exact["providerExtension"] = ["retain": "verbatim"]
+        let unrelated = (0..<2000).map { ["url": "https://media.invalid/other-\($0)"] as [String: Any] }
+        let large = try SourceOriginBindingProbe(["metaItems": [meta], "streams": [group(b, unrelated + [exact])]])
+        guard case .object(var snapshot) = large.metadata else { preconditionFailure("fixture snapshot") }
+        snapshot["unrelated"] = .number(.nan)
+        let tail = SourceOriginBindingProbe(snapshot: .object(snapshot))
+        check(tail.loadEnginePlayer(for: selected, sourceGroupID: b) && tail.dispatched.count == 1,
+              "an explicit pick behind 2000 unrelated streams binds without encoding the full snapshot")
+        let tailAction = tail.dispatched.last?["args"] as? [String: Any]
+        let tailSelection = tailAction?["args"] as? [String: Any]
+        let tailStream = tailSelection?["stream"] as? [String: Any]
+        check((tailStream?["providerExtension"] as? [String: String])?["retain"] == "verbatim",
+              "selection retains unmodeled provider metadata in the engine request")
         let missing = try SourceOriginBindingProbe(object)
         check(!missing.loadEnginePlayer(for: selected, sourceGroupID: b + "-missing") && missing.dispatched.isEmpty,
               "missing explicit movie origin does not dispatch or borrow another ready instance")
@@ -747,6 +769,8 @@ import os
               "full-record mismatch at clicked B never falls back to matching A")
         let embedded = try SourceOriginBindingProbe(["metaItems": [meta], "metaStreams": [group(b, [row])],
             "streams": [group(a, [row])]])
+        let embeddedOnly = try SourceOriginBindingProbe(["metaStreams": [group(b, [row])]])
+        check(VortxResourceProjection.hasStreamRows(embeddedOnly.metadata), "embedded-only streams also wake the first result")
         check(embedded.loadEnginePlayer(for: selected, sourceGroupID: b),
               "an explicitly clicked meta-embedded source retains its actual instance attribution")
         let local = try SourceOriginBindingProbe(object)

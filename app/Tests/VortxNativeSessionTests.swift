@@ -808,7 +808,8 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             manifest: .object(["resources": .array([.string("meta"), .string("stream")])])) }
         let healthyFirst = [0, 2, 3, 4, 5, 6, 7, 8]
         let held = healthyFirst.map { "second:1:1/stream/source\($0)" }
-        let transport = DetailFanoutTransport(held: held,
+        let thirdWave = (0..<8).map { "third:1:1/stream/source\($0)" }
+        let transport = DetailFanoutTransport(held: held + thirdWave,
             timeouts: ["first:1:1/stream/source1", "second:1:1/stream/source9"],
             serverErrors: ["first:1:1/stream/source9"])
         let session = try VortxNativeSession(scope: .init(account: "leg-scheduling", ownerProfileID: "owner"), ownerName: "Owner",
@@ -830,7 +831,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(!transport.started.contains("second:1:1/stream/source9"))
         check(transport.maximumStreamActive == 8 && transport.maximumActive <= 10)
         check(transport.budget(of: "second:1:1/stream/source0") == 40_000)
-        for key in held { transport.release(key) }
+        // Let one slot drain the queue. Releasing all eight at once tests the OS's
+        // ordering of concurrent worker starts, which need not match admission order.
+        transport.release(held[0])
+        try await eventually { transport.started.contains("second:1:1/stream/source9") }
+        for key in held.dropFirst() { transport.release(key) }
         let rows = try await second.value["streams"]?.array ?? []
         let order = transport.started.filter { $0.hasPrefix("second:1:1/stream/") }
         check(Array(order.suffix(2)) == ["second:1:1/stream/source1", "second:1:1/stream/source9"],
@@ -841,7 +846,12 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(rows[1]["content"]?["type"] == .string("Ready"), "a deprioritized provider still merges its late rows")
         // source1 succeeded, so the third title schedules it in install order. source9 timed out on its short
         // budget, which recorded nothing: it stays failing from its original 522 and is not marked slow anew.
-        _ = try await load("third")
+        let third = Task { try await load("third") }
+        try await eventually { Set(thirdWave).isSubset(of: transport.started) }
+        transport.release(thirdWave[0])
+        try await eventually { transport.started.contains("third:1:1/stream/source9") }
+        for key in thirdWave.dropFirst() { transport.release(key) }
+        _ = try await third.value
         check(transport.budget(of: "third:1:1/stream/source1") == 40_000)
         check(transport.budget(of: "third:1:1/stream/source9") == 8_000)
         check(transport.started.filter { $0.hasPrefix("third:1:1/stream/") }.last == "third:1:1/stream/source9")
@@ -849,6 +859,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         print("Native provider leg scheduling: stream window 8 under a 10-leg cap, degraded providers admitted last, 522 on a short budget, timeouts on the full budget, short-budget timeouts never extend the window, install order kept")
     }
     static func detailFanoutTests() async throws {
+        try await detailProfileReadTests()
         let registry = (0..<22).map { VortxResourceAddon(id: "source\($0)", transportUrl: "https://source\($0).fixture/manifest.json",
             manifest: .object(["resources": .array([.string("meta"), .string("stream")])])) }
         let blocked = (0..<8).map { "title:1:1/stream/source\($0)" }
@@ -1015,6 +1026,46 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             await scoped.close()
         }
         print("Native detail fanout: all22 providers, singleton stream40s/meta20s budgets, meta2/stream8 bounds,32MiB aggregate/resource, early partial/order/failure/empty rows and latest-request/owner cancellation passed")
+    }
+    /// A detail load and resume lookup need only the active profile. Exercise both
+    /// sides of an actual profile switch so a cached pre-switch identity cannot pass.
+    static func detailProfileReadTests() async throws {
+        let abi = SessionABI(), transport = DetailFanoutTransport(held: [])
+        let session = try VortxNativeSession(scope: .init(account: "detail-profile", ownerProfileID: "owner"),
+            ownerName: "Owner", abi: abi, store: SessionStore(), transport: transport, allowNewAccount: true)
+        let addon = VortxResourceAddon(id: "fixture", transportUrl: "https://fixture.invalid/manifest.json", manifest: nil)
+        let request = VortxResourceRequest(resource: .meta, type: "movie", id: "example")
+        let stream = VortxResourceRequest(resource: .stream, type: "movie", id: request.id)
+        for owner in ["owner", "kid", "owner"] {
+            if transport.started.count > 0 {
+                _ = try await session.dispatch([#"{"type":"switch_profile","id":"\#(owner)"}"#], now: 1)
+            }
+            let reads = abi.stateReads
+            let other = owner == "owner" ? "kid" : "owner"
+            let before = transport.started.count
+            do {
+                _ = try await session.loadMeta(request: request, stream: stream, addons: [addon], expectedProfileID: other)
+                preconditionFailure("A stale profile started provider work")
+            } catch VortxNativeError.superseded {}
+            do {
+                _ = try await session.resumeSeconds(id: request.id, profileID: other)
+                preconditionFailure("A stale profile read another viewer's position")
+            } catch VortxNativeError.superseded {}
+            check(transport.started.count == before)
+            let publications = CatalogPublications()
+            let result = try await session.loadMeta(request: request, stream: stream, addons: [addon],
+                expectedProfileID: owner, onUpdate: { publications.append($0) })
+            check(result["streams"]?.array?.first?["content"]?["type"] == .string("Ready"))
+            check(try await session.resumeSeconds(id: request.id, profileID: owner) == 3.001)
+            check(abi.stateReads == reads, "Detail and resume reread whole state \(abi.stateReads - reads) times")
+            check(publications.count == 3, "Publish one loading frame and one frame per completed provider leg")
+        }
+        await session.close()
+        do {
+            _ = try await session.resumeSeconds(id: request.id, profileID: "owner")
+            preconditionFailure("Closed profile remained readable")
+        } catch VortxNativeError.closed {}
+        print("Detail and resume across profile ABA: no full-state reads, no stale dispatch, one frame per leg")
     }
     static func catalogFanoutTests() async throws {
         let ids = ["slow", "failure", "fast", "fourth", "fifth", "sixth", "unrequested"]

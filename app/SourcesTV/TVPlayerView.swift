@@ -1812,6 +1812,7 @@ struct TVPlayerView: View {
         #if VORTX_AETHER_ENGINE
         // Resolve an account-only resume before the synchronous host starts its load.
         if let resumeOrigin = initialAVResumeOrigin {
+            let mpvSurfacePlayback = self.mpvSurfacePlayback
             AetherEngineView(coordinator: coordinator)
                 .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                       audioSidecar: mpvSurfacePlayback.audioSidecar, isDolbyVision: mpvSurfacePlayback.isDolbyVision)
@@ -1987,6 +1988,7 @@ struct TVPlayerView: View {
                 Color.black.ignoresSafeArea()
             }
         } else {
+            let mpvSurfacePlayback = self.mpvSurfacePlayback
             MPVMetalPlayerView(coordinator: coordinator)
                 .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                       audioSidecar: mpvSurfacePlayback.audioSidecar,

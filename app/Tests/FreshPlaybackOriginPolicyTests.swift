@@ -71,15 +71,21 @@ private enum FreshPlaybackOriginPolicyTests {
 
         let source = try String(contentsOfFile: "app/Sources/Player/MPVMetalViewController.swift", encoding: .utf8)
         expect(source.contains("preservingSeekEOFRecovery ? nil : requestedOrigin"), "internal EOF reload excluded")
-        expect(source.contains("freshOrigin.begin(owner: issuedToken"), "origin bound only at accepted load")
-        expect(source.contains("if commandResult >= 0 {\n            // Refused replacements"), "rejection retains configuration")
-        expect(source.contains("if requestedFreshOriginGeneration == requestedOriginGeneration"), "newer configured origin cannot be cleared")
+        let admitted = source.components(separatedBy: "if commandResult >= 0 {\n            loadStartOrigin =")
+            .dropFirst().first?.components(separatedBy: "\n        }").first ?? ""
+        expect(admitted.contains("freshOrigin.begin(owner: issuedToken"), "origin bound only at accepted load")
+        expect(admitted.contains("initialPosition.begin(owner: opening ? issuedToken : nil)"),
+               "rejected replacements cannot reset the opening clock")
+        expect(admitted.contains("requestedFreshOrigin = nil"), "rejection retains configuration")
+        expect(admitted.contains("if requestedFreshOriginGeneration == requestedOriginGeneration {\n                requestedFreshOrigin = nil"),
+               "newer configured origin cannot be cleared")
         expect(source.contains("self.command(\"seek\", args: [\"0\", \"absolute+exact\"]"), "warm exact correction, not reload")
         let intercept = source.range(of: "self.acceptsFreshOriginPosition(value, owner: originOwner)")!
         let coalescing = source.range(of: "let minInterval = PerformanceMode.reduced ? 0.5 : 0.25")!
         expect(intercept.lowerBound < coalescing.lowerBound, "raw origin checked before UI throttling/progress")
-        let correction = source.components(separatedBy: "private func acceptsFreshOriginPosition")[1]
-            .components(separatedBy: "func readEvents()")[0]
+        let correction = source.components(separatedBy: "func acceptsFreshOriginPosition(")
+            .dropFirst().first?.components(separatedBy: "\n    }").first ?? ""
+        expect(correction.contains("self.freshOrigin.admitCorrection(owner: owner)"), "found the correction body")
         expect(!correction.contains("setFlag("), "correction never changes user pause intent")
         expect(!correction.contains("loadFile("), "correction never restarts the stream")
         expect(source.contains("guard !originFailed else { return }"), "failed correction EOF fenced")

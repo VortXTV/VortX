@@ -87,6 +87,55 @@ enum VortxResourceProjection {
         return .object(["selected": pages.isEmpty ? .null : .object([:]), "catalogs": .array(rows.map(VortxJSON.array))])
     }
 
+    /// Scheduling hint only. Inspect provider envelopes without decoding their streams.
+    /// The normal typed decoder and generation checks still decide what can be published.
+    static func hasStreamRows(_ value: VortxJSON) -> Bool {
+        func nonempty(_ group: VortxJSON) -> Bool {
+            group["content"]?["type"] == .string("Ready")
+                && group["content"]?["content"]?.array?.isEmpty == false
+        }
+        return value["streams"]?.array?.contains(where: nonempty) == true
+            || value["metaStreams"]?.array?.contains(where: nonempty) == true
+    }
+
+    /// Keep each provider's immutable entry in its installation slot. A late reply
+    /// replaces one Loading row without reparsing earlier providers' streams.
+    struct DetailRows {
+        private let selected: VortxJSON
+        var metaItems: [VortxJSON]
+        var streams: [VortxJSON]
+        var embedded: [VortxJSON?]
+
+        init(request: VortxResourceRequest, stream: VortxResourceRequest?, addons: [VortxResourceAddon]) throws {
+            let metaPath = try path(request), streamPath = try stream.map(path)
+            func loading(_ path: VortxJSON) -> [VortxJSON] {
+                addons.map { addon in
+                    .object(["request": .object(["base": .string(addon.transportUrl), "path": path]),
+                             "content": .object(["type": .string("Loading")])])
+                }
+            }
+            selected = .object(["metaPath": metaPath, "streamPath": streamPath ?? .null])
+            metaItems = loading(metaPath)
+            streams = streamPath.map(loading) ?? []
+            embedded = .init(repeating: nil, count: addons.count)
+        }
+
+        var value: VortxJSON {
+            .object(["selected": selected, "metaItems": .array(metaItems), "streams": .array(streams),
+                     "metaStreams": .array(embedded.compactMap { $0 })])
+        }
+    }
+
+    static func embeddedStreamEntry(_ group: VortxResourceGroup, request: VortxResourceRequest,
+                                    expectedStream: VortxResourceRequest?, registry: [VortxResourceAddon]) throws -> VortxJSON? {
+        guard group.status == .ready, let value = try group.items(for: .meta).first else { return nil }
+        let target = expectedStream ?? VortxResourceRequest(resource: .stream, type: request.type, id: request.id)
+        let video = value["videos"]?.array?.first { $0["id"] == .string(target.id) }
+        guard let items = video?["streams"]?.array ?? (target.id == request.id ? value["streams"]?.array : nil) else { return nil }
+        let source = VortxResourceGroup(addonId: group.addonId, status: .ready, content: .object(["streams": .array(items)]), error: nil)
+        return try entry(source, request: target, registry: registry)
+    }
+
     static func metaDetails(meta: VortxResourceSnapshot, streams: VortxResourceSnapshot?,
                             expectedStream: VortxResourceRequest?, registry: [VortxResourceAddon]) throws -> VortxJSON {
         guard meta.request.resource == .meta else { throw VortxNativeError.invalidResponse }
@@ -97,16 +146,8 @@ enum VortxResourceProjection {
                   streams.request.resource == .stream, streams.request.type == meta.request.type
             else { throw VortxNativeError.invalidResponse }
         }
-        var embedded: [VortxJSON] = []
-        for group in meta.groups where group.status == .ready {
-            guard let value = try group.items(for: .meta).first else { continue }
-            let target = expectedStream ?? VortxResourceRequest(resource: .stream, type: meta.request.type, id: meta.request.id)
-            let video = value["videos"]?.array?.first { $0["id"] == .string(target.id) }
-            let items = video?["streams"]?.array ?? (target.id == meta.request.id ? value["streams"]?.array : nil)
-            if let items {
-                let source = VortxResourceGroup(addonId: group.addonId, status: .ready, content: .object(["streams": .array(items)]), error: nil)
-                embedded.append(try entry(source, request: target, registry: registry))
-            }
+        let embedded = try meta.groups.compactMap {
+            try embeddedStreamEntry($0, request: meta.request, expectedStream: expectedStream, registry: registry)
         }
         return .object([
             "selected": .object(["metaPath": try path(meta.request), "streamPath": try expectedStream.map(path) ?? .null]),

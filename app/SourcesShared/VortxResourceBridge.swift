@@ -33,6 +33,7 @@ indirect enum VortxJSON: Codable, Equatable, Sendable {
         guard case .object(let v) = self else { return nil }; return v[key]
     }
     var array: [VortxJSON]? { guard case .array(let v) = self else { return nil }; return v }
+    var stringValue: String? { guard case .string(let v) = self else { return nil }; return v }
     // History and library projections read several counters per row under the
     // facade lock. Keep the original Codable conversion for all non-integer cases.
     var projectedUInt64: UInt64? {

@@ -73,6 +73,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// Published in the same main-actor transaction as the ranked rows it describes. Auto-pick reads this
     /// receipt instead of independently polling one subset of contributors.
     @Published private var publishedSettlement: SourceSettlementDecision = .waiting
+    let selectionUpdates = SourceSelectionUpdates()
     /// Session-scoped audio-language filter (ISO codes) chosen in the pre-play picker. Non-nil overrides the
     /// persisted `TrackPreferences.audioLanguages` for RANKING only (the profile preference is never mutated).
     /// Setting it changes `inputsHash`, which retriggers the detached rank with the override installed as a
@@ -297,6 +298,51 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         return signature
     }
     // END RANDOM PLAY SOURCE RECEIPT
+
+    /// An explicit Watch press can use one already displayed direct link. This never
+    /// grants a playback receipt, changes settlement or authorizes unattended playback.
+    private struct EarlyWatch {
+        let generation: Int
+        let profile: UUID?
+        let viewer: CredentialScopeRegistry.Capture
+        let audioLanguages: [String]
+    }
+    private var earlyWatch: EarlyWatch?
+
+    var earlyWatchGeneration: Int? {
+        guard let earlyWatch, earlyWatch.generation == generation,
+              earlyWatch.profile == ProfileStore.shared.activeID, pendingSignature == nil,
+              publishedIdentity == outputIdentity(for: context),
+              let selected = core?.metaDetails?.selected, selected.liveProvider == nil,
+              selected.metaPath.id == context.metaId,
+              selected.metaPath.type == (context.streamId == nil ? "movie" : "series"),
+              selected.streamPath?.type == selected.metaPath.type,
+              selected.streamPath?.id == (context.streamId ?? context.metaId),
+              CredentialScopeRegistry.shared.isCurrent(earlyWatch.viewer) else { return nil }
+        return generation
+    }
+
+    /// Movie Watch and tvOS episode Watch may renew an older request. Check the
+    /// active profile both when displaying the button and when admitting its tap.
+    func earlyWatchGeneration(checkingRenewalFor libraryID: String, episodeID: String? = nil) -> Int? {
+        guard let generation = earlyWatchGeneration else { return nil }
+        if let entry = LastStreamStore.entry(for: libraryID, profileID: ProfileStore.shared.activeID),
+           SourceSettlementPolicy.savedSourceMayOverrideWatch(
+                service: entry.debridService, infoHash: entry.infoHash, url: entry.url,
+                blockedTorrent: PlaybackSettings.torrentsDisabled && entry.torrent == true,
+                savedVideoID: entry.videoId, episodeID: episodeID) { return nil }
+        return generation
+    }
+
+    func admittedEarlyWatchOrigin(_ stream: CoreStream, generation: Int, pin: ResolvedPin?) -> SourceOrigin? {
+        guard !Task.isCancelled, earlyWatchGeneration == generation, stream == best, let signature = publishedSignature,
+              signature == currentPlaybackSignature(context: livePlaybackContext(pin: pin)) else { return nil }
+        let languages = TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
+            TrackPreferences.current.audioLanguages
+        }
+        guard earlyWatch?.audioLanguages == languages else { return nil }
+        return SourceOrigin.current(for: stream, clicked: nil, groups: groups)
+    }
 
     // MARK: Context (the view-owned ranking inputs, set from body, equality-guarded)
 
@@ -799,6 +845,18 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
             let sample = comparison
+            // Require a unique native add-on occurrence. Leave complete-set decisions to
+            // the normal path for server versions, title fallbacks and remembered releases.
+            let earlyWatch = !settlement.isSettled && !serverSettlement.isUnsettled
+                && ctx.titleMatchThreshold == 0 && ctx.continuity == nil && sticky == nil
+                && rankedBest.map { stream in
+                    guard StreamRanking.canWatchWhileLoading(stream, preferences: workerPreferences,
+                              debridCachedHashes: cachedHashes),
+                          let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
+                          origin.engineBase != nil, !providerPenalty(origin.addon) else { return false }
+                    guard let pin = ctx.pin else { return true }
+                    return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
+                } == true
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
@@ -859,6 +917,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.pendingSignature = nil
                 publicationOwner.publishedSignature = signature
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
+                publicationOwner.earlyWatch = earlyWatch ? EarlyWatch(generation: gen, profile: lookupProfile,
+                    viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages) : nil
                 // HEALTH METRIC: one line per rebuild. More than ~4/sec on a loading title means the
                 // 250 ms coalescer is broken (this used to fire per body eval, thousands of lines).
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
@@ -875,6 +935,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     )
                 }
                 publicationOwner.publishedSettlement = settlement
+                publicationOwner.selectionUpdates.published()
                 if settlement == .settledAll {
                     publicationOwner.settlementDeadlineTask?.cancel()
                     publicationOwner.settlementDeadlineTask = nil

@@ -1584,6 +1584,26 @@ enum StreamRanking {
         var indexerRefused: @Sendable (CoreStream) -> Bool = { _ in false }
     }
 
+    /// Only for an explicit press on the displayed, already filtered winner. A pending
+    /// provider must not turn a preference fallback into a one-press recommendation.
+    static func canWatchWhileLoading(_ stream: CoreStream, preferences: WorkerPreferences,
+                                     debridCachedHashes: Set<String>) -> Bool {
+        let prefs = preferences.source
+        guard !prefs.useAddonOrder, stream.archive == nil, stream.vortxProvider == nil,
+              stream.mediaServerPlaybackURL == nil, stream.installedServiceID == nil,
+              stream.communityPlaybackGrant == nil, stream.ytId == nil,
+              let raw = stream.url, let url = URL(string: raw), url.host?.isEmpty == false,
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
+        let text = qualityText(stream)
+        guard !deniesInstant(stream, text), isCached(stream, text, debridCachedHashes: debridCachedHashes),
+              junkClass(text) == nil, knownResolution(text) != nil,
+              prefs.typeOrder.first(where: { $0 != .mediaServer }) == sourceType(stream, text),
+              chipScoreOffset(text, preferences: ScorePreferences(prefs)) >= (prefs.preferTerms.isEmpty ? 0 : 1)
+        else { return false }
+        let languages = canonicalAudioLanguagePreference(preferences.audioLanguages)
+        return languages.isEmpty || languages.contains { advertisesAudio(stream, language: $0) }
+    }
+
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
     /// ranking with no binge override, stickyAuthoritative=false. Existing UI and
     /// binge/preload entry points retain their richer live policy unchanged.

@@ -5284,60 +5284,64 @@ final class CoreBridge: ObservableObject {
 
     // MARK: - Live playback progress (engine Player)
 
+    /// Read only the current selection's immutable native value. A tap must not
+    /// encode and reparse thousands of unrelated rows on the main actor.
+    @MainActor private func playerBindingDetails() -> VortxJSON? {
+        guard !enginePublicationBlocked, let selection = ownedMetadataSelection else { return nil }
+        return nativeFacade?.metadataSnapshot(expected: selection)
+    }
+
     /// Load the engine Player for the picked stream, so it records progress against the right library
     /// item. Built from the raw meta_details JSON (the engine wants back the exact Stream + the stream
     /// and meta requests it gave us). Best-effort: a shape mismatch is a silent no-op, never a crash.
     @discardableResult
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, sourceGroupID: String? = nil) -> Bool {
-        guard stream.archive == nil, let data = stateData("meta_details"),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        let metaItems = object["metaItems"] as? [[String: Any]] ?? []
-        let metaRequest = (metaItems.first { ($0["content"] as? [String: Any])?["type"] as? String == "Ready" }
-                           ?? metaItems.first)?["request"]
-        let metaPath = ((metaRequest as? [String: Any])?["path"] as? [String: Any])
-        let metaType = metaPath?["type"] as? String
-        var rawStream: [String: Any]?
-        var streamRequest: Any?
-        var firstReadyStream: [String: Any]?
-        var firstReadyRequest: Any?
+        guard stream.archive == nil, let object = playerBindingDetails() else { return false }
+        let metaItems = object["metaItems"]?.array ?? []
+        let metaRequest = (metaItems.first { $0["content"]?["type"] == .string("Ready") } ?? metaItems.first)?["request"]
+        let metaPath = metaRequest?["path"], metaType = metaPath?["type"]?.stringValue
+        var rawStream: VortxJSON?, streamRequest: VortxJSON?
+        var firstReadyStream: VortxJSON?, firstReadyRequest: VortxJSON?
         // A captured explicit origin is authority, not a label or a best-effort hint. Include meta-embedded
         // streams for that instance, but never fall back into a different configured transport.
-        let ordinary = object["streams"] as? [[String: Any]] ?? []
-        let candidates = sourceGroupID == nil ? ordinary
-            : (object["metaStreams"] as? [[String: Any]] ?? []) + ordinary
+        let ordinary = object["streams"]?.array ?? []
+        let candidates = sourceGroupID == nil ? ordinary : (object["metaStreams"]?.array ?? []) + ordinary
         if let sourceGroupID {
-            guard !sourceGroupID.isEmpty, candidates.contains(where: {
-                ($0["request"] as? [String: Any])?["base"] as? String == sourceGroupID
-            }) else {
+            guard !sourceGroupID.isEmpty, candidates.contains(where: { $0["request"]?["base"] == .string(sourceGroupID) }) else {
                 DiagnosticsLog.log("cw", "loadEnginePlayer no-op (selected source origin is no longer current)")
                 return false
             }
         }
+        func ordinaryRow(_ value: VortxJSON) -> Bool {
+            guard case .object(let row) = value else { return false }
+            return !CoreStream.declaresArchive(row)
+        }
         for group in candidates {
-            if let sourceGroupID,
-               (group["request"] as? [String: Any])?["base"] as? String != sourceGroupID { continue }
-            guard let content = group["content"] as? [String: Any],
-                  content["type"] as? String == "Ready",
-                  let streams = content["content"] as? [[String: Any]] else { continue }
-            if firstReadyStream == nil, let s = streams.first(where: { !CoreStream.declaresArchive($0) }) {
+            if let sourceGroupID, group["request"]?["base"] != .string(sourceGroupID) { continue }
+            guard group["content"]?["type"] == .string("Ready"),
+                  let streams = group["content"]?["content"]?.array else { continue }
+            if sourceGroupID == nil, firstReadyStream == nil, let s = streams.first(where: ordinaryRow) {
                 firstReadyStream = s
                 firstReadyRequest = group["request"]
             }
-            let requestPath = ((group["request"] as? [String: Any])?["path"] as? [String: Any])
-            let requestVideoID = requestPath?["id"] as? String ?? metaPath?["id"] as? String ?? ""
-            let requestType = requestPath?["type"] as? String ?? metaType
+            let requestPath = group["request"]?["path"]
+            let requestVideoID = requestPath?["id"]?.stringValue ?? metaPath?["id"]?.stringValue ?? ""
+            let requestType = requestPath?["type"]?.stringValue ?? metaType
             let isEpisode = EpisodePlaybackIdentity.isEpisodicContext(
                 type: requestType, season: nil, episode: nil, videoID: requestVideoID
             )
             if let match = streams.first(where: { raw in
-                guard !CoreStream.declaresArchive(raw) else { return false }
+                // Reject unrelated candidates with cheap exact fields. Only a full decoded
+                // equality check can confirm the clicked row, including its headers and hints.
+                if let url = stream.url, raw["url"] != .string(url) { return false }
                 if sourceGroupID != nil {
-                    guard let data = try? JSONSerialization.data(withJSONObject: raw),
-                          let candidate = try? JSONDecoder().decode(CoreStream.self, from: data) else { return false }
-                    return candidate == stream
+                    if let hash = stream.infoHash, raw["infoHash"] != .string(hash) { return false }
+                    if let name = stream.name, raw["name"] != .string(name) { return false }
+                    if let nzb = stream.nzbUrl, raw["nzbUrl"] != .string(nzb) { return false }
+                    return ordinaryRow(raw) && (try? raw.decode(CoreStream.self)) == stream
                 }
-                return streamMatches(raw, stream, isEpisode: isEpisode)
+                return ordinaryRow(raw) && streamMatches(raw, stream, isEpisode: isEpisode)
             }) {
                 rawStream = match; streamRequest = group["request"]; break
             }
@@ -5357,7 +5361,7 @@ final class CoreBridge: ObservableObject {
         // no library item, so CW + progress stopped tracking after a suspend / re-resolve. Gate the skip on the
         // episodic context, not the source type, so a movie always binds while an episode keeps the guard.
         let titleIsEpisode = EpisodePlaybackIdentity.isEpisodicContext(
-            type: metaType, season: nil, episode: nil, videoID: metaPath?["id"] as? String ?? ""
+            type: metaType, season: nil, episode: nil, videoID: metaPath?["id"]?.stringValue ?? ""
         )
         if sourceGroupID == nil, rawStream == nil, !(titleIsEpisode && (stream.isTorrent || stream.isUsenet)) {
             rawStream = firstReadyStream
@@ -5367,13 +5371,11 @@ final class CoreBridge: ObservableObject {
             DiagnosticsLog.log("cw", "loadEnginePlayer no-op (meta_details/stream/metaRequest missing); CW + progress will not track for this item")
             return false
         }
-        let selected: [String: Any] = [
-            "stream": rawStream,
-            "streamRequest": streamRequest,
-            "metaRequest": metaRequest,
-            "subtitlesPath": NSNull(),
-        ]
-        return dispatch(action: ["action": "Load", "args": ["model": "Player", "args": selected]], field: "player")
+        let selected = VortxJSON.object(["stream": rawStream, "streamRequest": streamRequest,
+                                         "metaRequest": metaRequest, "subtitlesPath": .null])
+        guard let data = try? JSONEncoder().encode(selected),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return dispatch(action: ["action": "Load", "args": ["model": "Player", "args": payload]], field: "player")
     }
 
     /// Re-point the engine Player to a KNOWN episode id SYNCHRONOUSLY, without waiting for that episode's
@@ -5392,14 +5394,16 @@ final class CoreBridge: ObservableObject {
     func loadEnginePlayer(for stream: CoreStream, videoId: String, libraryId: String? = nil, base: String?,
                           resolvedURL: URL? = nil) -> Bool {
         guard stream.archive == nil else { return false }
-        let object = stateData("meta_details").flatMap {
-            (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
-        } ?? [:]
-        let metaItems = object["metaItems"] as? [[String: Any]] ?? []
-        let residentMetaRequest = (metaItems.first { ($0["content"] as? [String: Any])?["type"] as? String == "Ready" }
-                                    ?? metaItems.first)?["request"] as? [String: Any]
-        let residentBase = (object["streams"] as? [[String: Any]])?
-            .compactMap { ($0["request"] as? [String: Any])?["base"] as? String }.first
+        // An explicit native installation and title fully determine this episode's
+        // requests. The resident detail slot may already belong to another title.
+        let object = usesNativeProfileState && base != nil ? nil : playerBindingDetails()
+        let metaItems = object?["metaItems"]?.array ?? []
+        let metaRequestValue = (metaItems.first { $0["content"]?["type"] == .string("Ready") } ?? metaItems.first)?["request"]
+        let residentMetaRequest = metaRequestValue.flatMap { request -> [String: Any]? in
+            guard let data = try? JSONEncoder().encode(request) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        let residentBase = object?["streams"]?.array?.lazy.compactMap { $0["request"]?["base"]?.stringValue }.first
         guard let binding = EpisodeEngineBindingRequest.build(libraryID: libraryId,
             native: usesNativeProfileState, sourceBase: base,
             residentMetaRequest: residentMetaRequest, residentSourceBase: residentBase) else {
@@ -5487,27 +5491,29 @@ final class CoreBridge: ObservableObject {
         VXProbeState.shared.clearPlayer()
     }
 
-    private func streamMatches(_ raw: [String: Any], _ stream: CoreStream, isEpisode: Bool) -> Bool {
-        if let url = stream.url { return raw["url"] as? String == url }
-        if stream.infoHash != nil {
+    private func streamMatches(_ raw: VortxJSON, _ stream: CoreStream, isEpisode: Bool) -> Bool {
+        if let url = stream.url { return raw["url"] == .string(url) }
+        if let hash = stream.infoHash {
+            guard let rawHash = raw["infoHash"]?.stringValue,
+                  rawHash.caseInsensitiveCompare(hash) == .orderedSame else { return false }
             return EpisodePlaybackIdentity.torrentMatches(
-                rawInfoHash: raw["infoHash"] as? String,
-                rawFileIdx: raw["fileIdx"] as? Int,
-                selectedInfoHash: stream.infoHash,
+                rawInfoHash: rawHash,
+                rawFileIdx: try? raw["fileIdx"]?.decode(Int.self),
+                selectedInfoHash: hash,
                 selectedFileIdx: stream.fileIdx,
                 isEpisode: isEpisode
             )
         }
         if stream.isUsenet {
-            if let nzb = stream.nzbUrl, raw["nzbUrl"] as? String != nzb { return false }
-            if let nzbs = stream.nzbUrls, raw["nzbUrls"] as? [String] != nzbs { return false }
-            if let servers = stream.servers, raw["servers"] as? [String] != servers { return false }
+            if let nzb = stream.nzbUrl, raw["nzbUrl"] != .string(nzb) { return false }
+            if let nzbs = stream.nzbUrls, raw["nzbUrls"] != .array(nzbs.map(VortxJSON.string)) { return false }
+            if let servers = stream.servers, raw["servers"] != .array(servers.map(VortxJSON.string)) { return false }
             if let include = stream.fileMustInclude {
-                return raw["fileMustInclude"] as? String == include
+                return raw["fileMustInclude"] == .string(include)
             }
             return true
         }
-        if let yt = stream.ytId { return raw["ytId"] as? String == yt }
+        if let yt = stream.ytId { return raw["ytId"] == .string(yt) }
         return false
     }
 
@@ -8692,7 +8698,12 @@ extension CoreBridge {
         }
         let operation = NativeMetadataOperation(kind: kind, intent: intent, selection: selection,
             source: source, decode: decode)
-        let receiver = metadataDecodeReceiver, delay = debounce ? Self.metaDetailsDebounce : 0
+        // Do not hold the first rows behind the trailing burst timer. Once visible,
+        // keep coalescing later providers to avoid repeated large-list decodes.
+        let firstRows = debounce && metaDetails?.streams.contains { $0.content?.ready?.isEmpty == false } != true
+            && metaDetails?.metaStreams?.contains { $0.content?.ready?.isEmpty == false } != true
+            && VortxResourceProjection.hasStreamRows(value)
+        let receiver = metadataDecodeReceiver, delay = debounce && !firstRows ? Self.metaDetailsDebounce : 0
         previous?.cancel()
         guard nativeMetadataOperationIsCurrent(operation) else { return }
         let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation] in
@@ -8700,7 +8711,9 @@ extension CoreBridge {
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
                 try Task.checkCancellation()
                 let data = try JSONEncoder().encode(value)
+                try Task.checkCancellation()
                 let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)
+                try Task.checkCancellation()
                 let status = try Self.streamAddonStatusProjection(data: data, details: details)
                 try Task.checkCancellation()
                 await receiver.publish(.init(details: details, status: status), operation: operation)

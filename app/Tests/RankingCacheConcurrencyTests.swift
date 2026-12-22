@@ -44,6 +44,22 @@ private func require(_ condition: @autoclosure () -> Bool, _ name: String) {
     static func main() async throws {
         let base = try stream(#"{"url":"https://fixture.invalid/movie","name":"Film 2026 1080p WEB English"}"#)
         let plain = prefs(), preferred = prefs(prefer: ["web"])
+        func immediate(_ row: CoreStream, _ snapshot: SourcePreferences.Snapshot, language: [String] = ["en"]) -> Bool {
+            StreamRanking.canWatchWhileLoading(row,
+                preferences: .init(source: snapshot, audioLanguages: language, isKids: false), debridCachedHashes: [])
+        }
+        let instant = try stream(#"{"url":"https://fixture.invalid/instant","name":"[RD+] Film 2160p WEB English"}"#)
+        let waiting = try stream(#"{"url":"https://fixture.invalid/waiting","name":"[RD] Uncached Film 2160p WEB English"}"#)
+        let raw = try stream(#"{"infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"[RD+] Film 2160p WEB English"}"#)
+        require(immediate(instant, plain) && immediate(instant, preferred),
+                "explicit Watch accepts a cached direct link with positive quality and language evidence")
+        require(!immediate(waiting, plain) && !immediate(raw, plain) && !immediate(instant, plain, language: ["fr"]),
+                "uncached, resolver-only and wrong-language picks stay gated")
+        require(!immediate(instant, prefs(prefer: ["remux"])) &&
+                !immediate(instant, prefs(avoid: ["web"], behavior: "rank")),
+                "preferred and avoided release terms cannot become an early fallback")
+        require(immediate(base, plain) && !immediate(instant, prefs(order: [.usenet, .debrid, .direct, .torrent, .mediaServer])),
+                "a lower-priority provider type waits while a matching first choice is usable")
         var shared = prefs(behavior: "rank", regexMode: true)
         shared.patternTerms = ["web"]
         require(score(base, shared) == score(base, plain) - 20_000, "shared literals survive manual regex mode")

@@ -988,10 +988,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         var ownedFields: [String] = []
         fields.forEach {
             let projected = $0.key == "meta_details" ? metaWithPlayback($0.value, library: metadataLibraryMembership) : $0.value
-            if values[$0.key] != projected { changedFields.append($0.key) }
+            let changed = values[$0.key] != projected
+            if changed { changedFields.append($0.key) }
             // The first accepted value of a NEW task must reach owned consumers even if
             // its bytes equal the prior task's value. Legacy value suppression is unchanged.
-            if values[$0.key] != projected || resourceValueTasks[$0.key] != ticket { ownedFields.append($0.key) }
+            if changed || resourceValueTasks[$0.key] != ticket { ownedFields.append($0.key) }
             values[$0.key] = projected
             resourceValueTasks[$0.key] = ticket
             if $0.key == "meta_details" { observeExternalMetadata(projected) }
@@ -2103,10 +2104,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 }
                 guard addons.count == 1 else { return fail("invalid_live_station") }
             } else { addons = registrySnapshot }
-            let loading: VortxJSON = .object([
-                "selected": .object(["metaPath": (try? VortxResourceProjection.path(request)) ?? .null, "streamPath": (try? stream.map(VortxResourceProjection.path)) ?? .null]),
-                "metaItems": .array(addons.compactMap { try? loadingEntry($0, request) }),
-                "streams": .array(stream.map { path in addons.compactMap { try? loadingEntry($0, path) } } ?? []), "metaStreams": .array([])])
+            guard let loading = try? VortxResourceProjection.DetailRows(request: request, stream: stream, addons: addons).value
+            else { return fail("invalid_meta_path") }
             guard let profile = string(values["native_state"]?["activeProfileId"]) else { return fail("missing_profile") }
             // Dispatch owns the lock: capture the preceding value and acknowledged owner together.
             // A queued sync is not a new owner; committed identity changes retire these generations
@@ -2131,9 +2130,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 }
             }
             return enqueue(field, initial: project(loading)) { [self] publish in
-                let result = try await session.loadMeta(request: request, stream: stream, addons: addons,
+                _ = try await session.loadMeta(request: request, stream: stream, addons: addons,
                     expectedProfileID: profile, onUpdate: { value in publish(project(value)) })
-                return [field: project(result)]
+                return [:] // The final provider already published the settled frame.
             }
         }
         if name == "Load", model == "CatalogWithFilters", field == "discover" {

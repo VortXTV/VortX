@@ -136,11 +136,30 @@ enum MetaResolutionFallbackTests {
         let tv = source("app/SourcesTV/DetailView.swift", root: root)
         let ios = source("app/SourcesiOS/iOSDetailView.swift", root: root)
 
+        for (surface, detail, resident) in [("tvOS", tv, "fencedMeta"), ("iOS/Mac", ios, "meta")] {
+            let known = "} else if \(resident) != nil || metaRequestID.hasPrefix(\"tt\") {"
+            let firstOpen = detail.components(separatedBy: known).dropFirst().first?
+                .components(separatedBy: "\n            } else {").first ?? ""
+            check(firstOpen.contains("loadMovieStreamsIfNeeded()") && !firstOpen.contains("core.loadMeta("),
+                  "\(surface) starts one combined IMDb lookup without a superseded metadata load")
+            check(detail.contains("details?.selected?.metaPath.id == metaRequestID")
+                    && detail.contains("details?.selected?.metaPath.type == effectiveType"),
+                  "\(surface) checks title identity and type before reusing resident streams")
+        }
+
         check(models.contains("let selected: CoreMetaSelection?"), "CoreModels decodes selected.metaPath")
         check(models.contains("func metaResolution(for requestedID: String)"), "CoreModels exposes scoped resolution")
+        // The full-value gate also catches selection and resolution transitions. Require
+        // both inputs to the decision in the actual equality implementation.
+        let equality = models.components(separatedBy: "extension CoreMetaDetails: Equatable {").dropFirst().first?
+            .components(separatedBy: "\n}").first ?? ""
+        let fullValueGate = bridge.contains("func metaDetailsNeedsRepublish(current: CoreMetaDetails?, next: CoreMetaDetails?) -> Bool {\n        current != next\n    }")
+            && equality.contains("lhs.selected == rhs.selected\n            && lhs.metaItems == rhs.metaItems")
+            && models.contains("extension CoreMetaEntry: Equatable {}")
+            && models.contains("extension CoreMetaSelection: Equatable {}")
         check(
-            bridge.contains("current.selectedMetaID != next.selectedMetaID")
-                && bridge.contains("current.metaResolution != next.metaResolution"),
+            fullValueGate || (bridge.contains("current.selectedMetaID != next.selectedMetaID")
+                && bridge.contains("current.metaResolution != next.metaResolution")),
             "CoreBridge republishes selection and resolution transitions"
         )
         check(

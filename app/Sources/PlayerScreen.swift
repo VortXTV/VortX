@@ -3641,6 +3641,7 @@ struct PlayerScreen: View {
     /// AetherEngine gets the same playback inputs as the libmpv surface; it plays loopback and remote HTTP alike.
     @ViewBuilder private var aetherSurface: some View {
         #if VORTX_AETHER_ENGINE
+        let mpvSurfacePlayback = self.mpvSurfacePlayback
         AetherEngineView(coordinator: coordinator)
             .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                   audioSidecar: mpvSurfacePlayback.audioSidecar, isDolbyVision: mpvSurfacePlayback.isDolbyVision)
@@ -3828,6 +3829,7 @@ struct PlayerScreen: View {
     }
 
     @ViewBuilder private var mpvSurface: some View {
+        let mpvSurfacePlayback = self.mpvSurfacePlayback
         MPVMetalPlayerView(coordinator: coordinator)
             // libmpv KEEPS the proxied initialPlayback tuple: the embedded server applies per-stream headers
             // server-side (the official-Stremio path picky CDNs need) and rewrites HLS playlists for mpv.

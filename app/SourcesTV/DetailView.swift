@@ -338,14 +338,12 @@ struct DetailView: View {
                 detailDownloads.refreshSeasonBoundaries(libraryID: fencedMeta?.id ?? id, type: effectiveType,
                                                     owner: PlaybackMutationTarget.capture(core: core))
                 core.loadMeta(type: effectiveType, id: metaRequestID)
-            } else if fencedMeta != nil {
+            } else if fencedMeta != nil || metaRequestID.hasPrefix("tt") {
+                // The stream ID is known. One combined request starts both provider queues.
                 loadMovieStreamsIfNeeded()
             } else {
+                // Catalog IDs need the provider's defaultVideoId before requesting streams.
                 core.loadMeta(type: effectiveType, id: metaRequestID)
-                // An imdb tt whose Cinemeta meta may never arrive (new/unreleased) would never reach the
-                // onChange(meta?.id) that dispatches streams: fire the tt-keyed streams now so the sources
-                // list populates regardless of the meta race. No-op'd by hasStreams once they land.
-                loadMovieStreamsIfNeeded()
             }
             loadCredits()
             loadCollection()
@@ -852,7 +850,10 @@ struct DetailView: View {
         let streamId = movieStreamId
         // Either surface counts as resident: meta-embedded streams (metaStreams, #122) are keyed by the
         // same stream path id, and their presence means the engine already selected this id.
-        let hasStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == streamId } ?? false
+        let details = core.metaDetails
+        let hasStreams = details?.selected?.metaPath.id == metaRequestID
+            && details?.selected?.metaPath.type == effectiveType
+            && details?.allStreamGroups.contains { $0.request.path.id == streamId } == true
         guard !hasStreams else { return }
         if effectiveType != type {
             VXProbe.log(
@@ -3597,6 +3598,15 @@ struct CoreStreamList: View {
         return secs >= 1 ? secs : nil
     }
 
+    private var earlyWatchGeneration: Int? {
+        guard !isLive, let meta,
+              let generation = sourceList.earlyWatchGeneration(checkingRenewalFor: meta.libraryId, episodeID: episodeStreamId),
+              !autoPlayOnAppear, randomPlayIntent == nil, playbackQueueToken == nil,
+              initialStartAtSeconds == nil, initialTraktNextEpisodeOffer == nil, initialContinueWatchingIntent == nil,
+              !WatchPartyLobby.shared.isPartyPage(watchPartyPage), resumeSeconds == nil else { return nil }
+        return generation
+    }
+
     /// The runtime used to turn Trakt's playback PERCENT into a timecode. Prefers the engine's real
     /// (mpv-measured) duration and falls back to the meta's PROVISIONAL `runtime` string; nil when neither
     /// is known, which suppresses the chip rather than inventing a timecode. Unlike iOS, this view's `meta`
@@ -3825,15 +3835,15 @@ struct CoreStreamList: View {
         let addons = episodeStreamId.map { core.streamLoadProgress(forStreamId: $0) } ?? core.streamLoadProgress()
         let loadingAddons = addons.total == 0 || addons.loaded < addons.total
 
-        // Beta 25 diag 6: `watchReady` (full add-on settlement) no longer gates the Watch button itself -
-        // playable candidates existed ~7 s after open while settlement took ~26 s, stranding the page's
-        // only primary action behind a passive status view. It now gates only (a) the compact "Still
-        // ranking" indicator beside the early button and (b) the UNATTENDED auto-pick deadline below.
+        // Only an explicit Watch press can use an eligible partial result. Downloads, secondary
+        // actions and automatic playback keep their complete-set requirement.
         let watchReady = sourceList.isSettled
+        let earlyWatch = earlyWatchGeneration
+        let primaryReady = watchReady || earlyWatch != nil
         let actionState = TVDetailActionState(
             isLive: isLive,
             hasTrailer: secondaryAction != nil,
-            best: best == nil ? .absent : (watchReady ? .ready : .settling),
+            best: best == nil ? .absent : (primaryReady ? .ready : .settling),
             download: downloadChipState()
         )
         let actionRows = TVDetailActionFocusPolicy.rows(for: actionState)
@@ -3885,18 +3895,14 @@ struct CoreStreamList: View {
                     .buttonStyle(ChipButtonStyle())
                 }
                 if let best {
-                    // Restored 0.3.13 semantics (reverses the Beta 25 diag-6 experiment): the Watch button is
-                    // gated on full add-on settlement again, so the single primary action can no longer be
-                    // pressed against an incomplete rank. While ranking, the SAME button stays focused but
-                    // inert (not SwiftUI-.disabled, which is unfocusable on tvOS and would dump focus onto the
-                    // Quality chip), dimmed to translucent, with a spinner + "Finding best…" inside it. The
-                    // instant the add-ons settle (or the open gate fires), it springs alive in place and names
-                    // the committed quality via `watchLabel`, prefixed by the resume lead-in when one exists.
-                    // The pressed source is still frozen by `playBest`'s generation guard, and the UNATTENDED
-                    // auto-pick keeps its own isSettled deadline below.
+                    // Keep the button focusable while loading. A press always names the displayed row.
                     HStack(spacing: Theme.Space.sm) {
-                        Button { if watchReady { playBest(best, in: groups) } } label: {
-                            if watchReady {
+                        Button {
+                            if primaryReady, earlyWatch != nil || sourceList.isSettled {
+                                playBest(best, in: groups, earlyWatch: earlyWatch)
+                            }
+                        } label: {
+                            if primaryReady {
                                 // watchLabel derives from the EXACT stream this button plays, so it can never
                                 // promise a quality it doesn't deliver. A saved resume position turns the
                                 // lead-in into "Resume · 1:03" (playback already seeks there).
@@ -3912,7 +3918,7 @@ struct CoreStreamList: View {
                             }
                         }
                         .buttonStyle(PrimaryActionStyle())
-                        .opacity(watchReady ? 1 : 0.55)
+                        .opacity(primaryReady ? 1 : 0.55)
                         .focused($watchFocused)   // FIX H: target of the page's default focus
                     }
                 } else if loadingAddons {
@@ -4224,7 +4230,7 @@ struct CoreStreamList: View {
                   let metadata = randomPlayMetadata,
                   intent.bind(meta: metadata, video: randomPlayVideo, core: core, profiles: profiles) else { return }
             // No detached resolver: SwiftUI cancellation reaches every async boundary below.
-            for _ in 0..<120 {
+            for await _ in sourceList.selectionUpdates.observe() {
                 guard !Task.isCancelled, presenter.request == nil,
                       intent.isCurrent(core: core, profiles: profiles) else { intent.revoke(); return }
                 if let best = sourceList.best, let source = sourceList.playbackReceipt(pin: sourcePin),
@@ -4236,8 +4242,6 @@ struct CoreStreamList: View {
                     intent.revoke() // Failure/cancellation cannot retry this command on reappearance.
                     return
                 }
-                do { try await Task.sleep(for: .milliseconds(250)) }
-                catch { intent.revoke(); return }
             }
             intent.revoke()
         }
@@ -4263,23 +4267,15 @@ struct CoreStreamList: View {
                   SourcePreferences.shared.autoPickBest,
                   meta?.usesSeriesLifecycle == true,
                   !didAutoPick else { return }
-            var step = 0
-            // Honor cancellation: SwiftUI cancels this .task when the page pops, so the loop must BAIL the
-            // instant that happens instead of spinning up to 120 main-actor iterations during the pop
-            // animation and firing playBest onto a dismissed view (the ac4e3f1 cancel-fire class).
-            while !Task.isCancelled, step < 120 {                   // ~30s ceiling (250 ms steps)
-                step += 1
-                if presenter.request != nil || didAutoPick { return }   // a manual pick / re-entry: stand down
-                if let best = sourceList.best, sourceList.isSettled {
-                    // Re-check right before firing: the view may have popped (task cancelled) or a manual pick
-                    // landed during this iteration, so never route playBest onto a dismissed page.
-                    guard !Task.isCancelled, presenter.request == nil, !didAutoPick else { return }
+            for await _ in sourceList.selectionUpdates.observe() {
+                guard !Task.isCancelled, presenter.request == nil, !didAutoPick,
+                      SourcePreferences.shared.autoPickBest,
+                      !WatchPartyLobby.shared.isPartyPage(watchPartyPage) else { return }
+                if let best = sourceList.best, sourceList.playbackReceipt(pin: sourcePin) != nil {
                     didAutoPick = true
                     playBest(best, in: sourceList.groups, explicitSourceChoice: false)
                     return
                 }
-                do { try await Task.sleep(for: .milliseconds(250)) }
-                catch { return }   // cancelled during the sleep (page popped): stop, do not fire
             }
         }
         // Debrid cache awareness: as add-ons answer (the load count climbs), check which raw torrents the
@@ -4839,6 +4835,7 @@ struct CoreStreamList: View {
     ) {
         guard liveChoiceIsCurrent(stream, origin: sourceOrigin),
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        didAutoPick = true
         sourceHandoff.retire()
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         trackerPlaybackTask?.cancel()
@@ -4916,11 +4913,13 @@ struct CoreStreamList: View {
         in groups: [CoreStreamSourceGroup],
         explicitSourceChoice: Bool = true,
         fromStart: Bool = false,
-        resumeSuggestion: AcceptedTrackerResume? = nil
+        resumeSuggestion: AcceptedTrackerResume? = nil,
+        earlyWatch: Int? = nil
     ) {
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
         guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
+        if explicitSourceChoice { didAutoPick = true }
         sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
         let proposedStart = proposedInitialStart(
@@ -4928,12 +4927,19 @@ struct CoreStreamList: View {
             resumeSuggestion: resumeSuggestion
         )
         let task = Task {
+            let earlyOrigin: SourceOrigin?
+            if let earlyWatch {
+                guard earlyWatchGeneration == earlyWatch,
+                      let origin = sourceList.admittedEarlyWatchOrigin(best, generation: earlyWatch, pin: sourcePin) else { return }
+                earlyOrigin = origin
+            } else { earlyOrigin = nil }
             await playBestResolving(
                 best,
                 in: groups,
                 fromStart: fromStart,
                 explicitSourceChoice: explicitSourceChoice,
-                startProposal: proposedStart, trackerResume: resumeSuggestion
+                startProposal: proposedStart, trackerResume: resumeSuggestion,
+                earlyOrigin: earlyOrigin
             )
         }
         trackerPlaybackTask = resumeSuggestion == nil ? nil : task
@@ -4982,7 +4988,8 @@ struct CoreStreamList: View {
         explicitSourceChoice: Bool = false,
         startProposal: AccountBoundResumeProposal<TraktSessionID>,
         trackerResume: AcceptedTrackerResume? = nil,
-        randomAttempt: RandomPlayAttempt? = nil
+        randomAttempt: RandomPlayAttempt? = nil,
+        earlyOrigin: SourceOrigin? = nil
     ) async {
         guard trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
@@ -5011,6 +5018,7 @@ struct CoreStreamList: View {
            // Movie: always this title. Series: only when the stored episode is the one being played.
            (!isEpisodePlayback || entry.videoId == (episodeStreamId ?? m.videoId)),
            !(PlaybackSettings.torrentsDisabled && entry.torrent == true) {
+            guard earlyOrigin == nil else { return }
             let resumeResult: (url: URL, refreshed: Bool, torrentId: Int?, fileId: Int?)
             if isEpisodePlayback, entry.fileIdx == nil, episodeHint == nil {
                 resumeResult = (URL(string: entry.url) ?? URL(fileURLWithPath: "/"), false, nil, nil)
@@ -5118,7 +5126,9 @@ struct CoreStreamList: View {
             explicitSourceChoice: explicitSourceChoice,
             fromStart: fromStart,
             startProposal: startProposal, trackerResume: trackerResume,
-            randomAttempt: randomAttempt, automaticChoice: automatic, capturedMovie: movieAttempt
+            sourceOrigin: earlyOrigin, randomAttempt: randomAttempt,
+            automaticChoice: automatic, capturedMovie: movieAttempt,
+            earlyOwner: earlyOrigin == nil ? nil : playbackOwner
         )
     }
 
@@ -5136,7 +5146,8 @@ struct CoreStreamList: View {
         randomAttempt: RandomPlayAttempt? = nil,
         partyLaunch: WatchPartySourceLaunch? = nil,
         automaticChoice: ServerEditionPlayback.Automatic? = nil,
-        capturedMovie: MovieFileChooser.Attempt? = nil
+        capturedMovie: MovieFileChooser.Attempt? = nil,
+        earlyOwner: UsenetLocalResolver.NativeOwner? = nil
     ) async {
         var partyLaunchIsCurrent: Bool {
             guard let partyLaunch else { return true }
@@ -5209,6 +5220,12 @@ struct CoreStreamList: View {
             ) else { ref?.nativeUsenetLease?.close(); return }
         } else {
             ref = nil
+        }
+        if let earlyOwner {
+            guard await earlyOwner.isCurrent(), !Task.isCancelled, presenter.request == nil else {
+                ref?.nativeUsenetLease?.close()
+                return
+            }
         }
         if let ref {
             guard sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else {

@@ -623,6 +623,7 @@ private final class MPVNativeState: Sendable {
         var requestedFreshOrigin: Double?
         var requestedFreshOriginGeneration: UInt64 = 0
         var freshOrigin = FreshPlaybackOriginPolicy<PlayerLoadToken>()
+        var initialPosition = MPVInitialPositionGate<PlayerLoadToken>()
         var cacheReanchorEventWitness: MPVCacheReanchorEventWitness?
         var seekSettlement = MPVSeekSettlementPolicy<PlayerLoadToken>()
         var nativeSeekDiagnostics = MPVNativeSeekDiagnosticPolicy<PlayerLoadToken>()
@@ -2265,6 +2266,7 @@ final class MPVMetalViewController: PlatformViewController {
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
         loadProvenance.invalidate()
         seekSettlement.reset(owner: nil)
+        native.update { $0.initialPosition.begin(owner: nil) }
         nativeSeekDiagnostics.reset(owner: nil)
         previewSeekStorm.reset(owner: nil)
         latestAcceptedAbsoluteSeek = nil
@@ -3044,6 +3046,10 @@ final class MPVMetalViewController: PlatformViewController {
         if commandResult >= 0 {
             loadStartOrigin = loadStart.map { (owner: issuedToken, seconds: $0) }
             seekSettlement.reset(owner: issuedToken)
+            let opening = ownsSharedProbeState && !startMuted && !startPaused && !loopPlayback && !live
+                && !preservingSeekEOFRecovery && preparedTrailer == nil && sidecar == nil
+                && loadStart == nil && (requestedOrigin == nil || requestedOrigin == 0)
+            native.update { $0.initialPosition.begin(owner: opening ? issuedToken : nil) }
             nativeSeekDiagnostics.reset(owner: issuedToken)
             previewSeekStorm.reset(owner: issuedToken)
             latestAcceptedAbsoluteSeek = nil
@@ -7404,10 +7410,24 @@ final class MPVMetalViewController: PlatformViewController {
     /// scrubber. Coalesce to ~4 Hz: smooth for a scrubber, and it stops the playhead
     /// from competing with remote input on the main thread (the player-sluggishness
     /// the audit flagged). Threshold logic in the delegate still fires fine at 4 Hz.
-    private nonisolated var lastTimePosEmit: TimeInterval {
-        get { native.read { $0.lastTimePosEmit } }
-        set { native.update { $0.lastTimePosEmit = newValue } }
+    /// Check the opening exception and clock under one lock. Native pause reads
+    /// happen outside the storage lock only when an extra sample is possible.
+    private nonisolated func shouldEmitPosition(
+        owner: PlayerLoadToken, seconds: Double, evidence: MPVSeekSettlementEvidence?,
+        now: TimeInterval, minInterval: TimeInterval, handle: OpaquePointer
+    ) -> Bool {
+        let (due, first) = native.update { state in
+            (now - state.lastTimePosEmit >= minInterval,
+             state.initialPosition.take(owner: owner, seconds: seconds,
+                                        evidence: evidence, transport: state.seekSettlement))
+        }
+        guard due || (first && diagnosticFlag(MPVProperty.pause, handle: handle) == false
+            && diagnosticFlag(MPVProperty.pausedForCache, handle: handle) == false
+            && acceptsSettledPosition(evidence, owner: owner)) else { return false }
+        native.update { $0.lastTimePosEmit = now }
+        return true
     }
+
     /// Coalesces the buffered-ahead (`demuxer-cache-time`) emits to ~2 Hz for the grey scrubber band.
     private nonisolated var lastCacheTimeEmit: TimeInterval {
         get { native.read { $0.lastCacheTimeEmit } }
@@ -7813,8 +7833,10 @@ final class MPVMetalViewController: PlatformViewController {
                                 // and the embedded server for its weak main thread, which is what froze
                                 // the remote during torrent playback there. Capable devices are unaffected.
                                 let minInterval = PerformanceMode.reduced ? 0.5 : 0.25
-                                if now - self.lastTimePosEmit >= minInterval {
-                                    self.lastTimePosEmit = now
+                                if self.shouldEmitPosition(
+                                    owner: originOwner, seconds: value, evidence: rawSeekEvidence,
+                                    now: now, minInterval: minInterval, handle: handle
+                                ) {
                                     if self.ownsSharedProbeState { VXProbeState.shared.setPlayer(pos: Int(value)) }
                                     if let loadToken = rawSeekOwner {
                                         self.emit(
@@ -7939,6 +7961,10 @@ final class MPVMetalViewController: PlatformViewController {
                     if let owner = rawSeekOwner, let evidence = rawSeekEvidence, evidence.settled,
                        let position = rawRestartPosition, position.isFinite, position >= 0,
                        self.acceptsFreshOriginPosition(position, owner: owner) {
+                        self.native.update { state in
+                            state.initialPosition.take(owner: owner, seconds: position,
+                                evidence: evidence, transport: state.seekSettlement)
+                        }
                         self.emit(MPVProperty.timePos,
                                   PlayerTimePositionEvent(seconds: position, loadToken: owner,
                                                           mpvSeekSettlement: evidence),

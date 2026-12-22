@@ -1505,6 +1505,9 @@ actor VortxNativeSession {
     private let ownerHistoryLocalCheckpointPreparation: OwnerHistoryLocalCheckpointPreparation?
     // Quarantined before transfer retirement; no generic route may reuse it afterward.
     private var runtime: VortxNativeRuntime!
+    // Generic runtimes are replaced atomically. Take this scalar from the validated
+    // snapshot installed with each runtime, never from a speculative action or caller.
+    private var genericActiveProfile: VortxJSON?
     private var genericRetirementUnconfirmed = false
     private var ownerHistory: OwnerHistorySessionCoordinator?
     // Actor-owned throughout warm validation; never sent from a local region into
@@ -1721,7 +1724,9 @@ actor VortxNativeSession {
             try scope.validateHydration(from: captured, to: hydrated)
             try Self.bind(runtime, scope: scope)
             let bound = try runtime.stateJSON()
-            try Self.validateAuthenticatedSources(authenticatedSourceArchive, state: scope.validateSnapshot(bound))
+            let state = try scope.validateSnapshot(bound)
+            try Self.validateAuthenticatedSources(authenticatedSourceArchive, state: state)
+            genericActiveProfile = state["activeProfileId"]
             try lease.withActive {
                 func commit() throws {
                     if authenticatedSourceArchive != nil { try store.commit(bound, scope: scope, hostPreferences: initialHost) }
@@ -1746,8 +1751,9 @@ actor VortxNativeSession {
                 }
             }
             let bound = try runtime.stateJSON()
-            _ = try scope.validateSnapshot(bound)
-            try Self.validateAuthenticatedSources(authenticatedSourceArchive, state: scope.validateSnapshot(bound))
+            let state = try scope.validateSnapshot(bound)
+            try Self.validateAuthenticatedSources(authenticatedSourceArchive, state: state)
+            genericActiveProfile = state["activeProfileId"]
             try lease.withActive {
                 func commit() throws {
                     if authenticatedSourceArchive != nil { try store.commit(bound, scope: scope, hostPreferences: initialHost) }
@@ -2360,6 +2366,12 @@ actor VortxNativeSession {
         guard !persistenceFailed, !ownerHistoryRetirementPending else { throw VortxNativeError.checkpointUncertain }
         try lease.withActive {}
     }
+    private func activePresentationProfileID() throws -> String {
+        try requireActiveRoute()
+        if let ownerHistory { return try ownerHistory.activeProfileID() }
+        guard case .string(let profile) = genericActiveProfile else { throw VortxNativeError.invalidSnapshot }
+        return profile
+    }
     /// Trusted native presentation copy ONLY; no caller may back-persist this DTO.
     private func presentationState() throws -> VortxJSON {
         if let ownerHistory {
@@ -2848,7 +2860,7 @@ actor VortxNativeSession {
     }
 
     func resumeSeconds(id: String, profileID: String, edition: ServerEdition? = nil) throws -> Double {
-        guard try presentationState()["activeProfileId"] == .string(profileID) else { throw VortxNativeError.superseded }
+        guard try activePresentationProfileID() == profileID else { throw VortxNativeError.superseded }
         let query: VortxJSON
         if let edition {
             guard !id.isEmpty, edition.digest.utf8.count == 64,
@@ -3337,8 +3349,10 @@ actor VortxNativeSession {
             if progressOnly { writeProgressUntil = 0 }
         }
         guard case .generic(let generic) = candidate else { throw VortxNativeError.invalidSnapshot }
-        let previous = runtime!; runtime = generic; hostPreferences = candidateHost; if hasHostChanges { hostPublicationCache = nil }; installed = true; previous.close()
-        if try scope.validateSnapshot(old)["activeProfileId"] != state["activeProfileId"] { invalidateScreens() }
+        let previousProfile = genericActiveProfile
+        let previous = runtime!; runtime = generic; genericActiveProfile = state["activeProfileId"]
+        hostPreferences = candidateHost; if hasHostChanges { hostPublicationCache = nil }; installed = true; previous.close()
+        if previousProfile != genericActiveProfile { invalidateScreens() }
         failureStage = nil
         if watchClockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
         return results
@@ -3381,7 +3395,7 @@ actor VortxNativeSession {
     }
     private func begin(_ name: String, expectedProfileID: String? = nil) throws -> (VortxResourceBridge, UUID, UUID, String) {
         try Task.checkCancellation()
-        guard case .string(let profile) = try presentationState()["activeProfileId"] else { throw VortxNativeError.invalidSnapshot }
+        let profile = try activePresentationProfileID()
         guard expectedProfileID == nil || expectedProfileID == profile else { throw VortxNativeError.superseded }
         resourceBatchBridges.removeValue(forKey: name)?.forEach { $0.invalidate() }
         let ticket = UUID(); tickets[name] = ticket; screens[name] = .loading
@@ -3563,44 +3577,22 @@ actor VortxNativeSession {
             workers.forEach { $0.invalidate() }
             if tickets[name] == ticket { resourceBatchBridges.removeValue(forKey: name) }
         }
-        var metas = [VortxResourceGroup?](repeating: nil, count: addons.count)
-        var streams = [VortxResourceGroup?](repeating: nil, count: stream == nil ? 0 : addons.count)
-        var completed = 0
+        var rows = try VortxResourceProjection.DetailRows(request: request, stream: stream, addons: addons)
+        var completed = 0, ready = 0, empty = 0, failed = 0
         var metaContentBudget = VortxResourceContentBudget(), streamContentBudget = VortxResourceContentBudget()
-        let sourceURLs = Dictionary(uniqueKeysWithValues: addons.map { ($0.id, $0.transportUrl) })
-        func snapshot(_ path: VortxResourceRequest, _ groups: [VortxResourceGroup?]) -> VortxResourceSnapshot {
-            .init(ownerID: profile, requestID: ticket.uuidString, generation: 0, request: path,
-                  groups: groups.compactMap { $0 }, sourceURLs: sourceURLs)
-        }
-        func rows(_ path: VortxResourceRequest, _ groups: [VortxResourceGroup?]) throws -> [VortxJSON] {
-            try groups.enumerated().map { index, group in
-                if let group { return try VortxResourceProjection.entry(group, request: path, registry: addons) }
-                return .object(["request": .object(["base": .string(addons[index].transportUrl), "path": try VortxResourceProjection.path(path)]),
-                                "content": .object(["type": .string("Loading")])])
-            }
-        }
-        func publish(logStreams: Bool = false, settled: Bool = false) throws -> VortxJSON {
+        func publish(logStreams: Bool) throws -> VortxJSON {
             try Task.checkCancellation()
             guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
-            let projection = try VortxResourceProjection.metaDetails(meta: snapshot(request, metas),
-                streams: stream.map { snapshot($0, streams) }, expectedStream: stream, registry: addons)
-            let value: VortxJSON = .object(["selected": projection["selected"] ?? .null,
-                "metaItems": .array(try rows(request, metas)), "streams": .array(try stream.map { try rows($0, streams) } ?? []),
-                "metaStreams": projection["metaStreams"] ?? .array([])])
+            let value = rows.value
             screens[name] = completed == 0 && !jobs.isEmpty ? .loading : .ready(value)
             onUpdate(value)
             if logStreams, stream != nil {
-                var ready = 0, empty = 0, failed = 0
-                for case let group? in streams {
-                    if group.status != .ready { failed += 1 }
-                    else if (try? group.items(for: .stream).isEmpty) == true { empty += 1 }
-                    else { ready += 1 }
-                }
-                NSLog("[VortXNative] resource=stream result=%@ ready=%d empty=%d error=%d loading=%d", settled ? "settled" : "partial", ready, empty, failed, streams.count - ready - empty - failed)
+                NSLog("[VortXNative] resource=stream result=%@ ready=%d empty=%d error=%d loading=%d",
+                      completed == jobs.count ? "settled" : "partial", ready, empty, failed, rows.streams.count - ready - empty - failed)
             }
             return value
         }
-        _ = try publish(logStreams: true)
+        var latest = try publish(logStreams: true)
         let scheduledAt = Date()
         let health = addons.map { providerHealth.health($0.id, now: scheduledAt) }
         let degraded = Set(addons.indices.filter { health[$0] != .healthy })
@@ -3628,20 +3620,28 @@ actor VortxNativeSession {
                 var value: VortxResourceGroup
                 switch result {
                 case .success(let result):
-                    guard workers[offset].accepts(result) else { throw VortxNativeError.superseded }
+                    guard workers[offset].accepts(result), result.ownerID == profile, result.request == job.1,
+                          result.sourceURLs[addon.id] == addon.transportUrl else { throw VortxNativeError.superseded }
                     // Unsupported/empty singleton responses are terminal, not still-loading rows.
                     value = result.groups.first ?? .init(addonId: addon.id, status: .ready,
                         content: .object(job.1.resource == .meta ? ["meta": .null] : ["streams": .array([])]), error: nil)
                 case .failure(let failure):
                     value = .failed(addonId: addon.id, failure: failure)
                 }
+                // Refill the completed worker's own window before normalizing a large reply.
+                if job.1.resource == .meta, scheduledMeta < addons.count {
+                    schedule(scheduledMeta * metaStride); scheduledMeta += 1
+                } else if job.1.resource == .stream, scheduledStreams < streamOrder.count {
+                    schedule(streamOrder[scheduledStreams] * 2 + 1); scheduledStreams += 1
+                }
+                var embedded: VortxJSON?
                 if value.status == .ready {
                     do {
                         // Validate embedded streams before they enter the combined projection;
                         // malformed metadata from one provider must not discard valid peers.
                         if job.1.resource == .meta {
-                            _ = try VortxResourceProjection.metaDetails(meta: snapshot(request, [value]), streams: nil,
-                                expectedStream: stream, registry: addons)
+                            embedded = try VortxResourceProjection.embeddedStreamEntry(value, request: request,
+                                expectedStream: stream, registry: [addon])
                         }
                         // Retain the incumbent32MiB normalized-content cap separately for meta
                         // and stream. This is not a consumed-wire-byte measure: the ABI does not
@@ -3654,13 +3654,20 @@ actor VortxNativeSession {
                         value = .init(addonId: addon.id, status: .error, content: nil, error: .init(code: "invalid_response"))
                     }
                 }
-                if job.1.resource == .meta { metas[job.0] = value } else {
-                    streams[job.0] = value
+                let entry = try VortxResourceProjection.entry(value, request: job.1, registry: [addon])
+                if job.1.resource == .meta {
+                    rows.metaItems[job.0] = entry
+                    rows.embedded[job.0] = value.status == .ready ? embedded : nil
+                } else {
+                    rows.streams[job.0] = entry
+                    if value.status != .ready { failed += 1 }
+                    else if entry["content"]?["content"]?.array?.isEmpty == true { empty += 1 }
+                    else { ready += 1 }
                     providerHealth.record(value, budgetMs: VortxProviderLegPolicy.budgetMs(.stream, health: health[job.0]),
                         now: Date())
                 }
                 completed += 1
-                _ = try publish(logStreams: job.1.resource == .stream)
+                latest = try publish(logStreams: job.1.resource == .stream || completed == jobs.count)
                 // Publish/log the accepted terminal leg once, not every snapshot of prior legs.
                 // No await separates these ownership checks from submitting the redacted receipt.
                 try Task.checkCancellation()
@@ -3678,20 +3685,16 @@ actor VortxNativeSession {
                 #endif
                 VXProbe.log("native-addon", value.terminalDiagnostic(requestID: ticket,
                     request: job.1, sourceOrdinal: job.0 + 1))
-                if job.1.resource == .meta, scheduledMeta < addons.count {
-                    schedule(scheduledMeta * metaStride); scheduledMeta += 1
-                } else if job.1.resource == .stream, scheduledStreams < streamOrder.count {
-                    schedule(streamOrder[scheduledStreams] * 2 + 1); scheduledStreams += 1
-                }
             }
-            let settled = try publish(logStreams: true, settled: true)
+            try Task.checkCancellation()
+            guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
             #if DEBUG
             if observe, acceptedRows.groups.values.reduce(0, +) == addons.count, acceptedRows.original <= 1024,
                !Task.isCancelled, current(name, ticket, capturedEpoch), VXProbe.enabled {
                 observedStreamRows = acceptedRows
             }
             #endif
-            return settled
+            return latest
         }
     }
     /// Independent, non-UI metadata lookup for a deliberate library add. It cannot replace the

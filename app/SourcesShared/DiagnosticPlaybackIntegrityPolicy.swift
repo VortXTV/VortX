@@ -593,6 +593,33 @@ struct MPVSeekSettlementPolicy<Owner: Equatable> {
     }
 }
 
+/// A zero or unsettled time-pos can use up the scrubber's first 250–500 ms interval.
+/// Allow one advancing, settled opening sample through that interval, never a seek or replay.
+struct MPVInitialPositionGate<Owner: Equatable & Sendable>: Sendable {
+    private var owner: Owner?
+    private var highWater: Double = 0
+
+    mutating func begin(owner: Owner?) {
+        self.owner = owner
+        highWater = 0
+    }
+
+    /// Call for ordinary samples and restart publications, even when already due.
+    mutating func take(owner: Owner, seconds: Double, evidence: MPVSeekSettlementEvidence?,
+                       transport: MPVSeekSettlementPolicy<Owner>) -> Bool {
+        guard self.owner == owner, let evidence, transport.accepts(evidence, owner: owner) else { return false }
+        guard transport.current == nil, evidence.attributed else {
+            self.owner = nil
+            return false
+        }
+        guard seconds.isFinite, seconds > highWater else { return false }
+        highWater = seconds
+        guard evidence.settled else { return false }
+        self.owner = nil
+        return seconds <= FreshPlaybackOriginPolicy<Owner>.openingTolerance
+    }
+}
+
 /// The next-episode prefetch keeps the playing file open at its end (keep-open=always), so mpv sends no END_FILE
 /// for it. When no frame is left on screen there (a skip landed past what a truncated source can still serve),
 /// mpv seeks to the end by itself and time-pos reads the duration, though playback never got there. Without

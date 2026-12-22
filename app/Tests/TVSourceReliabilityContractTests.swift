@@ -70,6 +70,19 @@ private enum TVSourceReliabilityContractTests {
             "let activeHeaders = useActiveTuple ? curHeaders : headers"
         ]
         let play = ".play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,"
+        for (label, view, declaration, host) in [
+            ("iOS/Mac mpv", playerScreen, "private var mpvSurface:", "MPVMetalPlayerView"),
+            ("tvOS mpv", tvPlayer, "private var playerSurface:", "MPVMetalPlayerView"),
+            ("iOS/Mac Aether", playerScreen, "private var aetherSurface:", "AetherEngineView"),
+            ("tvOS Aether", tvPlayer, "private var aetherSurface:", "AetherEngineView")
+        ] {
+            let surface = member(declaration, in: view)
+            check("\(label) projects the current proxy URL, headers and source hints once per render",
+                  ordered(["let mpvSurfacePlayback = self.mpvSurfacePlayback", "\(host)(coordinator: coordinator)",
+                           play, "audioSidecar: mpvSurfacePlayback.audioSidecar",
+                           "isDolbyVision: mpvSurfacePlayback.isDolbyVision", ".live(mpvSurfacePlayback.live)"],
+                          in: surface) && surface.components(separatedBy: "self.mpvSurfacePlayback").count == 2)
+        }
         check(
             "direct libmpv fallback preserves the active raw URL and only proxies declared headers",
             ordered(activeTuple + [
