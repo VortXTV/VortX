@@ -2279,7 +2279,7 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "8.1.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2422,7 +2422,7 @@ dependencies = [
 [[package]]
 name = "librqbit-dualstack-sockets"
 version = "0.7.0"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "backon",
  "futures",
@@ -2490,7 +2490,7 @@ dependencies = [
 [[package]]
 name = "librqbit-upnp"
 version = "9.1.0"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "anyhow",
  "bstr",
@@ -5066,7 +5066,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 [[package]]
 name = "vortx-archive"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5082,7 +5082,7 @@ dependencies = [
 [[package]]
 name = "vortx-nntp"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -5103,7 +5103,7 @@ dependencies = [
 [[package]]
 name = "vortx-nzb"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "crc32fast",
  "md-5",
@@ -5116,7 +5116,7 @@ dependencies = [
 [[package]]
 name = "vortx-streaming-server"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=eb46da81ac295f726e068ef2d4bab89fa482ff9b#eb46da81ac295f726e068ef2d4bab89fa482ff9b"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e8508c1361206b6dc0c7c4622dcb864ed1903e94#e8508c1361206b6dc0c7c4622dcb864ed1903e94"
 dependencies = [
  "anyhow",
  "async-trait",

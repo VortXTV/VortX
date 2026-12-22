@@ -108,7 +108,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: VortXTV/vortx-core
-          ref: eb46da81ac295f726e068ef2d4bab89fa482ff9b
+          ref: e8508c1361206b6dc0c7c4622dcb864ed1903e94
           token: ${{ secrets.ENGINE_REPO_TOKEN }}
           path: _vortx_core_src
           persist-credentials: false
@@ -117,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           vortx_sha="$(git -C _vortx_core_src rev-parse HEAD^{commit})"
-          test "$vortx_sha" = "eb46da81ac295f726e068ef2d4bab89fa482ff9b" \
+          test "$vortx_sha" = "e8508c1361206b6dc0c7c4622dcb864ed1903e94" \
             || { echo "::error::vortx-core checkout does not match the reviewed private pin"; exit 1; }
           echo "VORTX_ENGINE_SOURCE_SHA=$vortx_sha" >> "$GITHUB_ENV"
           rm -rf vortx-core
@@ -211,7 +211,7 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          test "$VORTX_ENGINE_SOURCE_SHA" = eb46da81ac295f726e068ef2d4bab89fa482ff9b
+          test "$VORTX_ENGINE_SOURCE_SHA" = e8508c1361206b6dc0c7c4622dcb864ed1903e94
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           target="$(mktemp -d "$RUNNER_TEMP/owner-history-host.XXXXXXXX")"
           proof="$GITHUB_WORKSPACE/android/app/build/reports/owner-history-host"
