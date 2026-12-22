@@ -18,8 +18,8 @@ import Combine
 @MainActor
 final class JSProviderSource: ObservableObject {
 
-    /// The per-provider groups, ready to merge. Empty until a run completes (and always with the gate off).
-    /// Replaced atomically; the epoch bump lets `SourceListModel` fold it into its O(1) rebuild signature.
+    /// Each admitted provider can appear while later providers are running. Only the
+    /// completed list enters the session cache. The epoch identifies each visible snapshot.
     @Published private(set) var groups: [CoreStreamSourceGroup] = [] { didSet { epoch &+= 1 } }
     private(set) var epoch = 0
     /// Sealed page identity for the currently published groups.
@@ -168,7 +168,10 @@ final class JSProviderSource: ObservableObject {
             guard let self else { return }
             @MainActor func admitted() -> Bool {
                 // Cancellation can mean a newer request already owns the same title. Never clear its rows.
-                guard !Task.isCancelled else { return false }
+                guard SourceContributorCompletionOwnership.accepts(
+                    completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
+                    canceled: Task.isCancelled
+                ) else { return false }
                 guard self.gate(), owner == JSProviderStore.shared.admissionOwner,
                       revision == JSProviderStore.shared.epoch else {
                     self.revokeAccess()
@@ -179,10 +182,6 @@ final class JSProviderSource: ObservableObject {
             guard admitted() else { return }
             // imdb -> tmdb (community providers require the numeric TMDB id).
             let tmdbId = await self.resolveTMDB(imdbID, mediaType)
-            guard SourceContributorCompletionOwnership.accepts(
-                completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
-                canceled: Task.isCancelled
-            ) else { return }
             guard admitted() else { return }
             guard let tmdbId else {
                 self.inFlightKey = nil
@@ -208,20 +207,18 @@ final class JSProviderSource: ObservableObject {
                         return admitted
                     }
                     built.append(CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams))
+                    // Allow manual picks now. Settlement (including an empty final provider)
+                    // still belongs to the whole run, so an early result cannot end ranking.
+                    self.groups = built
                 }
             }
 
-            guard SourceContributorCompletionOwnership.accepts(
-                completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
-                canceled: Task.isCancelled
-            ) else { return }
             // The rollout can be withdrawn while a bounded interpreter is running. Recheck immediately before
             // publication and discard both result and session cache when it is no longer effective.
             guard admitted() else { return }
             self.inFlightKey = nil
             self.task = nil
             self.cache[fetchKey] = built
-            self.groups = built
             VXProbe.log("jsplugin", "ran \(providers.count) provider(s) -> \(built.count) group(s) for id=\(VXProbeRedaction.identityToken(imdbID))")
             self.publishSettlement(contentID: fetchKey, terminal: true)
         }

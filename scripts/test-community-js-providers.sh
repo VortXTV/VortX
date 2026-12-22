@@ -42,3 +42,9 @@ for mode in debug release; do
     echo "Checking the $mode provider runtime"
     "$out/provider-proof"
 done
+# Source publication and revocation use injected providers and a local fixture store.
+xcrun swiftc -swift-version 5 -warnings-as-errors \
+    app/SourcesShared/{VortxNativeBootstrapArchive,SourceSettlementPolicy}.swift \
+    "$js"/{JSProviderManifest,JSProviderURLPolicy,JSProviderSource}.swift \
+    app/Tests/JSProviderSourceAdmissionTests.swift -o "$work/source-admission"
+"$work/source-admission"
