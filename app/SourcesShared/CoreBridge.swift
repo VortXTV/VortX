@@ -1815,6 +1815,11 @@ final class CoreBridge: ObservableObject {
     @MainActor private lazy var metadataPresentation =
         MetadataPresentation(objectWillChange: self.objectWillChange)
     @MainActor var metaDetails: CoreMetaDetails? { metadataPresentation.metaDetails }
+    @MainActor var hasReadyStreamRows: Bool {
+        guard let details = metaDetails else { return false }
+        return details.streams.contains { $0.content?.ready?.isEmpty == false }
+            || details.metaStreams?.contains { $0.content?.ready?.isEmpty == false } == true
+    }
     private let metaLoadTargetLock = NSLock()
     private var requestedMetaLoadTarget: MetaLoadTarget?
     private var nativeMetaRequestAction: Data?
@@ -8700,9 +8705,7 @@ extension CoreBridge {
             source: source, decode: decode)
         // Do not hold the first rows behind the trailing burst timer. Once visible,
         // keep coalescing later providers to avoid repeated large-list decodes.
-        let firstRows = debounce && metaDetails?.streams.contains { $0.content?.ready?.isEmpty == false } != true
-            && metaDetails?.metaStreams?.contains { $0.content?.ready?.isEmpty == false } != true
-            && VortxResourceProjection.hasStreamRows(value)
+        let firstRows = debounce && !hasReadyStreamRows && VortxResourceProjection.hasStreamRows(value)
         let receiver = metadataDecodeReceiver, delay = debounce && !firstRows ? Self.metaDetailsDebounce : 0
         previous?.cancel()
         guard nativeMetadataOperationIsCurrent(operation) else { return }

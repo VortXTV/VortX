@@ -516,8 +516,19 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
             events.append(jsProvider.$settlementEpoch.map { _ in () }.eraseToAnyPublisher()) // including empty/error terminal
         }
+        // Bind paints the current snapshot. A loading event can use up the first throttle
+        // window, so let the empty-to-ready edge wake ranking once. Read the committed
+        // state at the epoch and queue the normal rebuild, including all settlement checks.
+        let firstRows = core.streamsEpochPublisher
+            .map { [weak core] _ in core?.hasReadyStreamRows == true }
+            .removeDuplicates()
+            .dropFirst()
+            .filter { $0 }
+            .map { _ in () }
+            .receive(on: DispatchQueue.main)
         Publishers.MergeMany(events)
             .throttle(for: .milliseconds(Self.coalesceMs), scheduler: DispatchQueue.main, latest: true)
+            .merge(with: firstRows)
             .sink { [weak self] in MainActor.assumeIsolated { self?.rebuild() } }
             .store(in: &subscriptions)
         // Paint immediately on first bind (back-navigation can arrive with streams already resident).
@@ -919,8 +930,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
                 publicationOwner.earlyWatch = earlyWatch ? EarlyWatch(generation: gen, profile: lookupProfile,
                     viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages) : nil
-                // HEALTH METRIC: one line per rebuild. More than ~4/sec on a loading title means the
-                // 250 ms coalescer is broken (this used to fire per body eval, thousands of lines).
+                // The first ready batch can wake ranking once outside the 250 ms window.
+                // Subsequent replies should produce at most about four rebuilds per second.
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)
