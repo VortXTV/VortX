@@ -41,7 +41,9 @@ const REQUEST_TIMEOUT_MS = 12_000;
 // Reserve up to 32 MiB of in-flight catalogue and stream bodies across the page. A waiting
 // request keeps its original deadline and must still belong to the view when a slot opens.
 const readers = new Set<() => void>();
-let availableReaders = 4;
+const foregroundReaders = new Set<() => void>();
+const READER_LIMIT = 4;
+let availableReaders = READER_LIMIT;
 
 class ProviderError extends Error {}
 
@@ -51,7 +53,15 @@ function providerIssue(error: unknown): string {
   return "Could not reach this add-on";
 }
 
-async function resourceJson<T>(url: string, current: () => boolean, refind = false): Promise<T> {
+interface ResourceRead {
+  refind?: boolean;
+  foreground?: boolean;
+  signal?: AbortSignal;
+}
+
+async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead): Promise<T> {
+  if (read?.signal?.aborted) throw new ProviderError("Request cancelled");
+  const queue = read?.foreground ? foregroundReaders : readers;
   const controller = new AbortController();
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
   const deadline = performance.now() + REQUEST_TIMEOUT_MS;
@@ -64,7 +74,9 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
     if (!current()) throw new ProviderError("Request cancelled");
     if (expired()) throw timeoutIssue();
   };
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const abort = () => controller.abort();
+  read?.signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
   let admitted = false;
   try {
     if (availableReaders) availableReaders--;
@@ -74,17 +86,17 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
         resolve();
       };
       const expire = () => {
-        readers.delete(start);
+        queue.delete(start);
         reject(timeoutIssue());
       };
-      readers.add(start);
+      queue.add(start);
       controller.signal.addEventListener("abort", expire, { once: true });
     });
     admitted = true;
     check();
     dispatched = true;
     const response = await fetch(url, {
-      signal: controller.signal, headers: { Accept: "application/json" }, cache: refind ? "reload" : "default",
+      signal: controller.signal, headers: { Accept: "application/json" }, cache: read?.refind ? "reload" : "default",
     });
     check();
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
@@ -108,9 +120,12 @@ async function resourceJson<T>(url: string, current: () => boolean, refind = fal
     throw error;
   } finally {
     clearTimeout(timer);
+    read?.signal?.removeEventListener("abort", abort);
     if (admitted) {
-      const next = readers.values().next().value;
-      if (next) { readers.delete(next); next(); }
+      // A viewer waiting to play gets the next free slot, without evicting a response in flight.
+      const waiting = foregroundReaders.size ? foregroundReaders : readers;
+      const next = waiting.values().next().value;
+      if (next) { waiting.delete(next); next(); }
       else availableReaders++;
     }
   }
@@ -701,33 +716,49 @@ function isStreamRow(row: Stream): boolean {
     hints?.filename, hints?.bingeGroup].every(value => value == null || typeof value === "string");
 }
 
+interface StreamListing extends ResourceRead {
+  current: () => boolean;
+  onGroup?: (group: StreamGroup, pending: number) => void;
+  watchedInstallation?: (transport: string) => boolean;
+}
+
 /** Keep the success-only projection for standalone callers. A mounted listing also receives
  *  empty and failed installations, in the original order, for explicit single-provider retry. */
 export async function fetchStreams(addons: Addon[], type: string, id: string,
-  listing?: { current: () => boolean; refind?: boolean }): Promise<StreamGroup[]> {
-  const current = listing?.current ?? (() => true);
+  listing?: StreamListing): Promise<StreamGroup[]> {
+  const current = () => !listing || (!listing.signal?.aborted && listing.current());
   const seen = new Set<string>();
   const candidates = addons.filter(a => {
     if (seen.has(a.transportUrl) || !supportsResource(a, "stream", type, id)) return false;
     seen.add(a.transportUrl);
     return true;
   });
-  const groups = await Promise.all(
-    candidates.map(async (addon): Promise<StreamGroup | null> => {
-      const { transportUrl, manifest: { name: addonName } } = addon;
-      const active = () => current() && addon.transportUrl === transportUrl && supportsResource(addon, "stream", type, id);
-      try {
-        const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
-        const data = await resourceJson<StreamResponse>(url, active, listing?.refind);
-        if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
-        const streams = data.streams.map(displayStream).filter(isStreamRow);
-        if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
-        return { addonName, transportUrl, streams };
-      } catch (error) {
-        return listing && active() ? { addonName, transportUrl, streams: [], issue: providerIssue(error) } : null;
-      }
-    }),
-  );
+  let pending = candidates.length;
+  const read = async (addon: Addon): Promise<StreamGroup | null> => {
+    const { transportUrl, manifest: { name: addonName } } = addon;
+    const active = () => current() && addon.transportUrl === transportUrl && supportsResource(addon, "stream", type, id);
+    let group: StreamGroup;
+    try {
+      const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
+      const data = await resourceJson<StreamResponse>(url, active, listing);
+      if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
+      const streams = data.streams.map(displayStream).filter(isStreamRow);
+      if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
+      group = { addonName, transportUrl, streams };
+    } catch (error) {
+      return listing && active() ? { addonName, transportUrl, streams: [], issue: providerIssue(error) } : null;
+    } finally {
+      pending--;
+    }
+    // Preview only whole, validated responses. The final result stays in configured order.
+    if (listing?.onGroup && active()) listing.onGroup(group, pending);
+    return group;
+  };
+  // Start the only installation eligible for Next in the first batch without moving its row.
+  const watched = listing?.watchedInstallation;
+  const index = watched ? candidates.findIndex(addon => watched(addon.transportUrl)) : -1;
+  const priority = index >= READER_LIMIT ? read(candidates[index]) : null;
+  const groups = await Promise.all(candidates.map((addon, i) => i === index && priority ? priority : read(addon)));
   if (!current()) return [];
   return groups.filter((g): g is StreamGroup => g !== null);
 }

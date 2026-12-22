@@ -592,6 +592,211 @@ async function film() {
 }
 const allBackups = () => find('[data-action="all-backups"]');
 
+test("the first useful stream can play before the last response and late arrivals cannot replace its listing", async () => {
+  globalThis.episodePlays = [];
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  try {
+    await film();
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.match(host.textContent, /Still finding more sources/);
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    const early = find('[data-action="play-stream"]');
+    assert.equal(early?.dataset.base, A.transportUrl);
+    await handleDetailClick(early);
+    assert.equal(episodePlays.length, 1);
+    assert.equal(episodePlays[0].fallbacks[0], direct("alpha").url);
+    assert.equal(episodePlays[0].subtitleChoiceCurrent(), true);
+  } finally { await finish("bravo", "charlie"); }
+  assert.equal(episodePlays.length, 1);
+  assert.equal(episodePlays[0].subtitleChoiceCurrent(), true);
+  assert.doesNotMatch(host.textContent, /Still finding/);
+  assert.equal(find('[data-action="refresh-sources"]').disabled, false);
+});
+
+test("a late higher-priority provider restores the final order without moving focus to another file", async () => {
+  globalThis.episodePlays = [];
+  const delayed = Promise.withResolvers();
+  let preview;
+  streamReply = async id => {
+    if (id === "alpha") await delayed.promise;
+    return Response.json({ streams: id === "charlie" ? [] : [direct(id)] });
+  };
+  try {
+    await film();
+    preview = find('[data-action="play-best"]');
+    assert.ok(preview);
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    const early = find('[data-action="play-stream"]');
+    assert.equal(early?.dataset.base, B.transportUrl);
+    early.focus();
+  } finally { delayed.resolve(); await tick(); }
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+  assert.equal(document.activeElement.dataset.base, B.transportUrl);
+  assert.match(retrySource(2).textContent, /no sources/i);
+  assert.doesNotMatch(host.textContent, /Still finding/);
+  await handleDetailClick(preview);
+  assert.equal(episodePlays.length, 0, "a retired Watch press cannot select a different file");
+  await handleDetailClick(find('[data-action="play-best"]'));
+  assert.equal(episodePlays[0].fallbacks[0], direct("alpha").url);
+});
+
+test("filtered and protected-only replies cannot occupy the early playable slot", async () => {
+  const { getSettings, updateSettings } = await import("./settings.ts");
+  const old = getSettings().hideWords;
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: id === "alpha" ? [
+    { ...direct(id), name: "1080p avoid" }, { ...direct(id), drm: true },
+  ] : [direct(id)] });
+  try {
+    updateSettings({ hideWords: "avoid" });
+    await film();
+    assert.equal(find('[data-action="toggle-sources"]'), null);
+    await finish("bravo");
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    assert.equal(find('[data-action="play-stream"]')?.dataset.base, B.transportUrl);
+  } finally {
+    await finish("bravo", "charlie");
+    updateSettings({ hideWords: old });
+  }
+});
+
+test("closing Detail aborts active stream reads and retires queued installations before dispatch", async t => {
+  const all = [...base, make("Delta"), make("Echo"), make("Foxtrot")];
+  allow(all);
+  const original = globalThis.fetch, signals = [], delayed = Promise.withResolvers();
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/stream/")) {
+      signals.push(init.signal);
+      await delayed.promise;
+    }
+    return original(url, init);
+  };
+  try {
+    await openDetail(host, all, "movie", "tt123", null);
+    assert.equal(signals.length, 4);
+    closeDetail();
+    assert.ok(signals.every(signal => signal.aborted));
+  } finally { delayed.resolve(); await tick(); }
+  assert.equal(signals.length, 4);
+  assert.equal(find('[data-action="play-best"]'), null);
+});
+
+test("a primary result is usable while backups run, and changing viewer retires it and the pending wave", async () => {
+  useBackups(3);
+  wait("bravo");
+  try {
+    await film();
+    assert.deepEqual(streamHosts(), ["alpha", "charlie", "bravo"]);
+    assert.ok(find('[data-action="play-best"]'));
+    saved.set(selected, "two");
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  } finally { await finish("bravo"); }
+  assert.equal(find('[data-action="play-best"]'), null);
+  assert.equal(find('[data-action="toggle-sources"]'), null);
+});
+
+for (const preparing of [false, true]) {
+  test((preparing ? "pending" : "cold") + " Next can use the watched installation before unrelated providers finish", async () => {
+    globalThis.episodePlays = [];
+    streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+    await openDetail(host, base, "series", "tt123", null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play] = episodePlays;
+    play.continuity.measured(1920, 1080);
+    requests.length = 0;
+    wait("bravo", "charlie");
+    try {
+      if (preparing) { play.onPrepareNextEpisode(); await tick(); }
+      assert.equal(episodePlays.length, 1);
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+    } finally { await finish("bravo", "charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(episodePlays.length, 2);
+    assert.equal(episodePlays[1].subtitleChoiceCurrent(), true);
+  });
+}
+
+test("Next gives the watched installation a slot even behind four slow providers", async () => {
+  const last = make("Echo"), list = [...base, make("Delta"), last];
+  allow(list);
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, list, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(host.querySelectorAll(".stream").find(row => row.dataset.base === last.transportUrl));
+  const [play] = episodePlays;
+  assert.equal(play.fallbacks[0], direct("echo", 1).url);
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  const slow = ["alpha", "bravo", "charlie", "delta"];
+  wait(...slow);
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(episodePlays[1]?.fallbacks[0], direct("echo", 2).url);
+  } finally { await finish(...slow); }
+  assert.equal(streamHosts().filter(id => id === "echo").length, 1);
+  assert.equal(episodePlays.length, 2);
+});
+
+test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  wait("alpha");
+  play.onNextEpisode();
+  await tick();
+  await finish("alpha");
+  assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  assert.equal(episodePlays[1].onShowSources(), true);
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+});
+
+for (const reason of ["different release", "lower picture", "protected", "changed picture", "viewer left"]) {
+  test("a pending Next cannot start early (" + reason + ")", async () => {
+    globalThis.episodePlays = [];
+    streamReply = (id, path) => {
+      const next = path.endsWith(":2.json");
+      const row = direct(id, next ? 2 : 1);
+      if (next && id === "alpha") {
+        if (reason === "different release") row.behaviorHints.bingeGroup = "new-edition";
+        if (reason === "lower picture") row.name = row.name.replace("1080p", "720p");
+        if (reason === "protected") row.drm = true;
+      }
+      return Response.json({ streams: [row] });
+    };
+    await openDetail(host, base, "series", "tt123", null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play] = episodePlays;
+    play.continuity.measured(1920, 1080);
+    wait("bravo", "charlie");
+    try {
+      play.onPrepareNextEpisode();
+      await tick();
+      if (reason === "changed picture") play.continuity.measured(3840, 2160);
+      if (reason === "viewer left") saved.set(selected, "two");
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays.length, 1);
+    } finally {
+      closeDetail();
+      await finish("bravo", "charlie");
+    }
+    assert.equal(episodePlays.length, 1);
+  });
+}
+
 test("backup roles belong to the exact installation, viewer and stream task alone", async () => {
   const other = make("Alpha");other.transportUrl="https://second.invalid/private/manifest.json";
   const list=[A,other,B];allow(list);show(list);
@@ -1327,6 +1532,32 @@ test("catalogue and stream readers share four slots and a retired queued owner s
 });
 
 const retrySource = index => find(`[data-action="retry-provider"][data-provider="${index}"]`);
+
+test("a foreground listing takes the next free reader ahead of a waiting catalogue without increasing the cap", async t => {
+  const { catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const events = [], gates = Array.from({ length: 5 }, () => Promise.withResolvers());
+  let i = 0;
+  globalThis.fetch = async (url, init) => {
+    const kind = new URL(url).pathname.match(/\/(catalog|stream)\//)?.[1];
+    if (kind) events.push(kind);
+    if (kind === "catalog") await gates[i++].promise;
+    return original(url, init);
+  };
+  const reads = gates.map(() => catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true));
+  try {
+    await film();
+    assert.deepEqual(events, Array(4).fill("catalog"));
+    gates[0].resolve();
+    await tick();
+    assert.equal(events[4], "stream");
+    assert.ok(find('[data-action="play-best"]'));
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await Promise.all(reads);
+  }
+});
 
 test("Detail distinguishes a failed provider from no results and retries only that installation", async () => {
   globalThis.episodePlays = [];
