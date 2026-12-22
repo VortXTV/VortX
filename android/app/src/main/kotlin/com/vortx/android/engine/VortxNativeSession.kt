@@ -237,17 +237,15 @@ internal class VortxEncryptedCheckpointStore(
     private fun file(scope: VortxAccountScope) = File(directory, "native-state-v1-${scope.digest}.sealed")
     private fun readSealed(scope: VortxAccountScope): ByteArray? = try {
         val target = file(scope)
-        require(Files.size(target.toPath()) <= MAX_BYTES) { "Invalid native checkpoint size" }
-        java.io.FileInputStream(target).use { input ->
-            val output = java.io.ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                require(output.size().toLong() + count <= MAX_BYTES) { "Invalid native checkpoint size" }
-                output.write(buffer, 0, count)
-            }
-            output.toByteArray()
+        val length = Files.size(target.toPath())
+        require(length in 0L..MAX_BYTES.toLong()) { "Invalid native checkpoint size" }
+        // Each source receipt checks the installed bytes. Read into one bounded array and
+        // reject either kind of length change between the size check and the actual read.
+        java.io.DataInputStream(java.io.FileInputStream(target)).use { input ->
+            val sealed = ByteArray(length.toInt())
+            input.readFully(sealed)
+            check(input.read() == -1) { "Native checkpoint size changed" }
+            sealed
         }
     } catch (_: java.nio.file.NoSuchFileException) { null }
     private fun open(scope: VortxAccountScope, bytes: ByteArray,
