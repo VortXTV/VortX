@@ -1898,7 +1898,9 @@ class DetailViewModel(
                 val accepted = movieOpening.collect(META_WATCHDOG_MS) { detail, updates ->
                     if (!current()) return@collect
                     publishMeta(detail ?: placeholderMeta())
-                    loadSources(null, token, false, null, updates.takeUnless { MediaServerRepository.hasServers })
+                    // This batch is already running. Servers activated during metadata
+                    // loading join the next refresh without repeating this add-on lookup.
+                    loadSources(null, token, false, null, updates)
                 }
                 if (!accepted && current()) _meta.value = UiState.Error("Profile changed. Open this title again.")
             }
