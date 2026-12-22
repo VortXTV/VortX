@@ -826,7 +826,7 @@ internal class VortxNativeSession private constructor(
     /** The kernel's reason the latest offered legacy delta was held; null once one is accepted. */
     @Volatile var heldLegacyReconciliation: String? = null
         private set
-    private var revision = nextRevision.incrementAndGet()
+    @Volatile private var revision = nextRevision.incrementAndGet()
     // Only the identity is reusable. Presentation JSON, progress and source choices remain live.
     private var admittedOwner: VortxNativeOwner? = null
     private var closed = false
@@ -1170,6 +1170,11 @@ internal class VortxNativeSession private constructor(
     /** Only recheck an already admitted owner. Profile and registry invalidation advance revision. */
     @Synchronized internal fun retainsPlaybackOwner(owner: VortxNativeOwner): Boolean =
         !closed && !requiresRecovery() && owner.scope == scope && owner.revision == revision && isAccountCurrent()
+
+    /** Reject a retired result after an IO hop without waiting for a provider on Main.
+     * A matching generation alone cannot authorize a read, publication or playback. */
+    internal fun sourceGenerationMatches(owner: VortxNativeOwner): Boolean =
+        owner.scope == scope && owner.revision == revision
 
     @Synchronized fun accepts(owner: VortxNativeOwner): Boolean = !closed && !requiresRecovery() && isAccountCurrent() && read().owner == owner
 

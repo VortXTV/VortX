@@ -946,6 +946,164 @@ class NativeProviderBatchTest {
         assertNull(NativeStreamRows.total(pages.take(2), stream, addons))
     }
 
+    private fun movieSession(transport: Transport, kids: Boolean = false,
+                             runtime: VortxRuntimeBindings = NativeSearchBatchTest.Runtime()): VortxNativeSession {
+        val store = NativeSearchBatchTest.Store()
+        val scope = VortxAccountScope("movie-fixture", "owner")
+        VortxNativeSession.open(scope, "Owner", runtime, store, transport, true).close()
+        val state = JSONObject(store.value!!)
+        state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
+            .getJSONObject("parental").put("kids", kids)
+        val endpoint = addon(0).transportUrl
+        val manifest = JSONObject().put("id", "p0").put("name", "Provider")
+            .put("resources", JSONArray(listOf("meta", "stream"))).put("catalogs", JSONArray())
+        val value = JSONObject().put("transportUrl", endpoint).put("flags", JSONObject()).put("manifest", manifest)
+        val records = JSONObject().put(endpoint, JSONObject().put("addedAt", 1).put("removedAt", 0)
+            .put("valueAt", 1).put("value", value))
+        state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject()
+            .put("records", records).put("order", JSONObject().put("ids", JSONArray())))
+        store.value = state.toString()
+        return VortxNativeSession.open(scope, "Owner", runtime, store, transport)
+    }
+
+    @Test fun `a movie starts both requests before either returns and reuses the sole approved description`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            val ready = CompletableDeferred<String>()
+            val received = mutableListOf<com.vortx.android.data.StreamLoadUpdate>()
+            val job = launch {
+                assertTrue(opening.collect(4_000L) { detail, updates ->
+                    ready.complete(checkNotNull(detail).name)
+                    updates.collect { received += it }
+                })
+            }
+            try {
+                withTimeout(2_000L) { while (transport.calls.get() < 2) yield() }
+                assertFalse(ready.isCompleted)
+                assertEquals(setOf("meta", "stream"), transport.wires.map { it.getJSONObject("request").getString("resource") }.toSet())
+            } finally { transport.release.countDown() }
+            withTimeout(2_000L) { job.join() }
+            assertEquals("Fixture", ready.await())
+            assertEquals("Fixture", repo.peekMeta(MediaType.MOVIE, "tt1234567")?.name)
+            assertEquals(2, transport.calls.get())
+            val last = received.last()
+            assertTrue(last.terminal && last.selectionReady)
+            val chosen = last.groups.flatMap { it.streams }.single()
+            val playback = repo.resolve(chosen, null).getOrThrow()
+            assertEquals("tt1234567", playback.playbackContext?.contentId)
+            assertEquals("Fixture", playback.playbackContext?.title)
+        }
+    }
+
+    @Test fun `movie details display before a slow stream and cancelling retires the lookup`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "stream")
+        movieSession(transport).use { session ->
+            val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+            val ready = CompletableDeferred<String>()
+            val job = launch {
+                opening.collect(4_000L) { detail, updates ->
+                    ready.complete(checkNotNull(detail).name)
+                    updates.collect { assertTrue(it.groups.isEmpty()) }
+                }
+            }
+            try {
+                assertEquals("Fixture", withTimeout(2_000L) { ready.await() })
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                job.cancelAndJoin()
+                assertTrue(transport.heldCancelled.await(1, TimeUnit.SECONDS))
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `movie opening watchdog keeps early streams and late enrichment never reopens the hero`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            var shown = 0
+            var received = false
+            try {
+                assertTrue(opening.collect(100L) { detail, updates ->
+                    shown++
+                    assertNull(detail)
+                    withTimeout(2_000L) {
+                        updates.collect {
+                            if (it.groups.isNotEmpty()) {
+                                received = true
+                                transport.release.countDown()
+                            }
+                        }
+                    }
+                })
+                assertTrue(received)
+                assertEquals(1, shown)
+                // A verified late description can still enrich the retained playback binding.
+                assertEquals("Fixture", repo.peekMeta(MediaType.MOVIE, "tt1234567")?.name)
+                assertEquals(2, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `unavailable movie watch status falls back to a placeholder without dropping a valid source`() = runBlocking {
+        val transport = Transport(emptySet(), 0)
+        val delegate = NativeSearchBatchTest.Runtime()
+        val statusReads = AtomicInteger()
+        val runtime = object : VortxRuntimeBindings by delegate {
+            override fun resolve(handle: Long, request: String): String {
+                if (JSONObject(request).getString("kind") == "profile_playback") {
+                    statusReads.incrementAndGet()
+                    return JSONObject().put("kind", "error").toString()
+                }
+                return delegate.resolve(handle, request)
+            }
+        }
+        movieSession(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            var played = false
+            assertTrue(opening.collect(2_000L) { detail, updates ->
+                assertNull(detail)
+                updates.collect { update ->
+                    if (update.terminal) {
+                        val chosen = update.groups.flatMap { it.streams }.single()
+                        assertEquals("tt1234567", repo.resolve(chosen, null).getOrThrow().playbackContext?.contentId)
+                        played = true
+                    }
+                }
+            })
+            assertEquals(1, statusReads.get())
+            assertTrue(played)
+            assertEquals(2, transport.calls.get())
+        }
+    }
+
+    @Test fun `a movie opening is bound to its original owner across a profile round trip`() = runBlocking {
+        val transport = Transport(emptySet(), 0)
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            for (target in listOf("guest", "owner")) {
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", target)))
+            }
+            assertFalse(opening.collect(2_000L) { _, _ -> fail("retired movie") })
+            assertEquals(0, transport.calls.get())
+        }
+    }
+
+    @Test fun `combined movie requests exclude recovery and restricted or mismatched profiles`() = runBlocking {
+        val transport = Transport(emptySet(), 0)
+        for (kids in listOf(false, true)) movieSession(transport, kids).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertNull(repo.movieOpening("tmdb:123", "owner"))
+            assertNull(repo.movieOpening("tt1234567:1:2", "owner"))
+            assertNull(repo.movieOpening("tt1234567", "guest"))
+            if (kids) assertNull(repo.movieOpening("tt1234567", "owner"))
+            assertEquals(0, transport.calls.get())
+        }
+    }
+
     private fun open(transport: VortxResourceTransport) = VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner",
         NativeSearchBatchTest.Runtime(), NativeSearchBatchTest.Store(), transport, true)
     private class Transport(private val slow: Set<String>, enteredCount: Int, private val malformed: String? = null,

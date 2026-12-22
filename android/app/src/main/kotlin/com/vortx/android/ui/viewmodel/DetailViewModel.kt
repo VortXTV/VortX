@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.CloudLibraryComparison
 import com.vortx.android.debrid.LibrarySourceCheck
@@ -122,6 +123,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -1657,6 +1659,18 @@ class DetailViewModel(
             startSourceLoad(_selectedEpisodeId.value)
             return
         }
+        if (type == MediaType.MOVIE && repo is NativeCatalogRepository && liveStation == null &&
+            continueWatchingAdmission == null && initialPreferredEpisode == null && metaId == id &&
+            !MediaServerRepository.hasServers) {
+            val opening = repo.movieOpening(id, initialProfile)
+            if (sourceSticky.currentProfileId() != initialProfile || !isRouteAdmissionCurrent()) return
+            if (opening != null && !MediaServerRepository.hasServers) {
+                _metaUnavailable.value = false
+                _meta.value = UiState.Loading
+                startSourceLoad(null, movieOpening = opening)
+                return
+            }
+        }
         val detail = loadMetaWithRecovery(initialProfile) ?: return
         if (sourceSticky.currentProfileId() != initialProfile) return
         if (type == MediaType.SERIES) {
@@ -1824,6 +1838,7 @@ class DetailViewModel(
         forceRefresh: Boolean = false,
         randomPlay: RandomEpisodePlayTarget? = null,
         switchAddon: String? = null,
+        movieOpening: NativeCatalogRepository.MovieOpening? = null,
     ) {
         dismissServerDownload()
         // A non-random request may never inherit the outgoing random auto-play latch.
@@ -1874,7 +1889,20 @@ class DetailViewModel(
         episodeBudgetJob?.cancel()
         automaticEpisodeBudget = null
         if (forceRefresh) torbox.reset(token.generation, clearCache = true)
-        sourceLoadJob = viewModelScope.launch { loadSources(episodeId, token, forceRefresh, switchAddon) }
+        sourceLoadJob = viewModelScope.launch {
+            if (movieOpening == null) {
+                loadSources(episodeId, token, forceRefresh, switchAddon)
+            } else {
+                fun current() = sourceRequestFence.accepts(token, sourceSticky.currentProfileId()) &&
+                    metaId == id && isRouteAdmissionCurrent()
+                val accepted = movieOpening.collect(META_WATCHDOG_MS) { detail, updates ->
+                    if (!current()) return@collect
+                    publishMeta(detail ?: placeholderMeta())
+                    loadSources(null, token, false, null, updates.takeUnless { MediaServerRepository.hasServers })
+                }
+                if (!accepted && current()) _meta.value = UiState.Error("Profile changed. Open this title again.")
+            }
+        }
         if (pendingAutoPick && episodeId != null) armAutomaticEpisodeBudget(token)
     }
 
@@ -2117,6 +2145,7 @@ class DetailViewModel(
         request: SourceRequestFence.Token,
         forceRefresh: Boolean,
         switchAddon: String?,
+        openingUpdates: Flow<StreamLoadUpdate>? = null,
     ) {
         try {
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
@@ -2184,7 +2213,7 @@ class DetailViewModel(
                 else -> true
             }
             check(currentSelection()) { if (choosingDownloadSource) "Source selection expired" else "Episode selection expired" }
-            val updates = if (liveStation != null) {
+            val updates = openingUpdates ?: if (liveStation != null) {
                 checkNotNull(repo as? NativeCatalogRepository).liveStationStreams(type, metaId, liveStation)
             } else if (detail?.hasEpisodeChoices == true) {
                 val selected = checkNotNull(detail.supplementalEpisodes.singleOrNull { it.id == episodeId })

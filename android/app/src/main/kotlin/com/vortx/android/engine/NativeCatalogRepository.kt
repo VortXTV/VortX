@@ -49,6 +49,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -61,6 +63,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -68,6 +74,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
+import com.vortx.android.sources.CanonicalContentIdentity
 import com.vortx.android.sources.SourcePinOrigin
 import org.json.JSONObject
 
@@ -1575,6 +1582,60 @@ internal class NativeCatalogRepository(
         groups
     }
 
+    internal fun interface MovieOpening {
+        suspend fun collect(timeoutMs: Long, show: suspend (MetaDetail?, Flow<StreamLoadUpdate>) -> Unit): Boolean
+    }
+
+    /** Ordinary IMDb movies always use the title id, even when the description times out.
+     * Their foreground source request already fetches the same metadata. Let that one batch
+     * supply both, without guessing a series episode or bypassing a profile decision. */
+    internal suspend fun movieOpening(id: String, profileId: String): MovieOpening? {
+        if (CanonicalContentIdentity.imdb(id) == null) return null
+        val mount = PlaybackOwnerEpoch.capture() ?: return null
+        val context = attempt {
+            val session = session()
+            session.withCurrentRead { read ->
+                if (read.owner.profileID != profileId || parental(read) || sessionProvider() !== session) null
+                else SourceContext(session, read, MediaType.MOVIE, id, null, null, "streams",
+                    prepared = false, downloadOnly = false)
+            }
+        }.getOrNull() ?: return null
+        // Checking an authenticated checkpoint may read the installed file. Keep that and
+        // the provider monitor off Main, then reject a mount or revision change on return.
+        suspend fun current(): Boolean = withContext(Dispatchers.IO) { context.isCurrent() } &&
+            context.session.sourceGenerationMatches(context.read.owner) && PlaybackOwnerEpoch.isCurrent(mount)
+        return MovieOpening { timeoutMs, show ->
+            supervisorScope {
+                if (!current()) return@supervisorScope false
+                val description = CompletableDeferred<MetaDetail?>()
+                // Updates are cumulative here. Keep only the latest while the hero waits, so a
+                // full buffer of stream replies cannot block the metadata that opens the screen.
+                val pending = sourceUpdates(context, movieDetail = description)
+                    .onCompletion { description.complete(null) }.conflate().produceIn(this)
+                try {
+                    val detail = withTimeoutOrNull(timeoutMs) {
+                        val raw = description.await() ?: return@withTimeoutOrNull null
+                        // Watch status is optional for a title-level lookup. Keep its normal
+                        // placeholder fallback independent of the actual provider/stream errors.
+                        attempt {
+                            context.session.withCurrentRead { read ->
+                                check(read.owner == context.read.owner && sessionProvider() === context.session)
+                                decorate(raw, read)
+                            }
+                        }.getOrNull()
+                    }
+                    description.complete(null)
+                    currentCoroutineContext().ensureActive()
+                    if (!current()) return@supervisorScope false
+                    show(detail, pending.consumeAsFlow())
+                    true
+                } finally {
+                    pending.cancel()
+                }
+            }
+        }
+    }
+
     override fun streamUpdates(type: MediaType, id: String, episodeId: String?, rememberedQuality: String?, wantedAddon: String?, forceRefresh: Boolean): Flow<StreamLoadUpdate> = flow {
         // Every native load starts a new provider slot. A manual refresh has no inherited automatic
         // preference. Remembered quality stays in ranking and cannot itself authorise a pool wait.
@@ -1707,7 +1768,7 @@ internal class NativeCatalogRepository(
     }
 
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
-                              wantedAddon: String? = null): Flow<StreamLoadUpdate> = flow {
+                              wantedAddon: String? = null, movieDetail: CompletableDeferred<MetaDetail?>? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
@@ -1795,6 +1856,10 @@ internal class NativeCatalogRepository(
                 detailCache[type to id]?.takeIf { it.first == read.owner }?.second
             }
             check(detail == null || (detail.id == id && detail.type == type)) { "Native metadata identity mismatch" }
+            if (movieDetail != null && (currentDetail != null ||
+                    update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))) {
+                movieDetail.complete(currentDetail)
+            }
             // Prepared metadata must be approved in this exact request, never borrowed from a
             // foreground cached title; include the expected episode coordinates, not just its id.
             val identityDetail = if (context.prepared || shown != null) currentDetail else detail
