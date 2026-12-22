@@ -13,7 +13,7 @@ test -f "$preamble"
 test "$(node --version)" = "v22.24.0"
 test "$(npm --ignore-scripts --version)" = "12.2.3"
 mkdir "$out"
-cp "$src"/package.json "$src"/package-lock.json "$src"/entry.cjs \
+cp "$src"/package.json "$src"/package-lock.json "$src"/entry.cjs "$src"/domutils-adapter.mjs \
    "$src"/bundle.mjs "$src"/smoke.mjs "$src"/boolbase-ISC.txt "$out/"
 cd "$out"
 node - <<'JS'

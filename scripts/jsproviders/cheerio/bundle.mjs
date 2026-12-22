@@ -32,6 +32,7 @@ for (const [format, expected] of [
 const result = await build({
   entryPoints: ['entry.cjs'], outfile: 'cheerio.bundle.js', bundle: true, write: false,
   platform: 'browser', format: 'cjs', target: 'es2020', charset: 'ascii', minify: true,
+  alias: { domutils: './domutils-adapter.mjs' },
   define: { Buffer: 'undefined' }, legalComments: 'external', metafile: true,
   plugins: [{
     name: 'standalone-entity-data',
@@ -51,8 +52,13 @@ assert(!/\b(?:Buffer|process|require|fetch|import|XMLHttpRequest|WebSocket|WebTr
 assert(!bundle.includes('\x00'));
 const embedded = new Set();
 for (const [file, input] of Object.entries(result.metafile.inputs)) {
-  assert(!input.imports.some(i => i.external), 'External import in ' + file);
-  if (file === 'entry.cjs') continue;
+  // esbuild lowers class fields to an inline helper for ES2020. Its synthetic
+  // input has no source specifier. The output must still have zero imports.
+  for (const item of input.imports.filter(i => i.external)) {
+    assert.deepEqual(item, { path: '<runtime>', kind: 'import-statement', external: true },
+      'External import in ' + file);
+  }
+  if (file === 'entry.cjs' || file === 'domutils-adapter.mjs') continue;
   const key = file.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//)?.[1];
   assert(key && lock[key], 'Unexpected bundle source ' + file);
   if (info.inputs[file]?.bytesInOutput) embedded.add(key);

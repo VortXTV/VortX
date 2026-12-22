@@ -42,8 +42,25 @@ assert.equal($('li:nth-child(2)').text(), 'x');
 assert.equal($('li:contains("Málaga")').length, 1);
 assert.equal($('#r li.video a').map((i, el) => $(el).attr('href')).get().join('|'), '/one|/two');
 assert.equal($.contains($('#r')[0], $('a').first()[0]), true);
+// Cheerio, its selectors and the browser serializer share nodes across
+// domhandler versions. Overlapping roots must stay in document order.
+for (const options of [{}, { _useHtmlParser2: true }]) {
+  const list = parser.load('<ul><li><a href="/one">A &amp; B</a></li><li><a href="/two">C</a></li></ul>', options);
+  const links = list('ul, li').find('a');
+  assert.deepEqual(Array.from(links, a => list(a).attr('href')), ['/one', '/two']);
+  assert.equal(links.first().parent().next().text(), 'C');
+  assert.equal(links.first().html(), 'A &amp; B');
+  links.last().remove();
+  assert.equal(list('ul a').length, 1);
+  assert.equal(list('ul').text(), 'A & B');
+}
 assert.equal(parser.load('<div>one', {}, false).html(), '<div>one</div>');
 assert.equal(parser.load('<X attr="v"/>', { xmlMode: true })('X').attr('attr'), 'v');
+// The parse5 8 path still has to construct and serialize Cheerio's tree.
+const table = parser.load('<table><tr><td title="A &amp; B">🍏<td>Deux</table>', {}, false);
+assert.equal(table('tbody > tr > td + td').text(), 'Deux');
+assert.equal(table('td:first').attr('title'), 'A & B');
+assert.equal(table('tr').html(), '<td title="A &amp; B">🍏</td><td>Deux</td>');
 assert.equal(parser.load('<p>&euro; &amp; &#x1F600;</p>')('p').text(), '€ & 😀');
 assert.equal(parser.load('<p>&euro; &amp; &#x1F600;</p>', { _useHtmlParser2: true })('p').text(), '€ & 😀');
 for (const name of ['fromURL', 'loadBuffer', 'stringStream', 'decodeStream']) {
