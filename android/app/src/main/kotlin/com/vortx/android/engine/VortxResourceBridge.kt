@@ -57,15 +57,18 @@ internal data class VortxResourceGroup(
     /** Exact protocol objects; includes every source/subtitle option and unknown provider extension. */
     fun items(resource: VortxResourceRequest.Resource): List<JSONObject> {
         if (status != "ready") return emptyList()
-        val content = JSONObject(requireNotNull(contentJson) { "Ready resource has no content" })
-        if (resource == VortxResourceRequest.Resource.MANIFEST) return listOf(content)
-        if (resource == VortxResourceRequest.Resource.META) {
-            require(content.has("meta")) { "Metadata payload missing" }
-            return if (content.isNull("meta")) emptyList() else listOf(content.getJSONObject("meta"))
-        }
-        val array = content.getJSONArray(resource.contentKey)
-        return (0 until array.length()).map(array::getJSONObject)
+        return JSONObject(requireNotNull(contentJson) { "Ready resource has no content" }).resourceItems(resource)
     }
+}
+
+private fun JSONObject.resourceItems(resource: VortxResourceRequest.Resource): List<JSONObject> {
+    if (resource == VortxResourceRequest.Resource.MANIFEST) return listOf(this)
+    if (resource == VortxResourceRequest.Resource.META) {
+        require(has("meta")) { "Metadata payload missing" }
+        return if (isNull("meta")) emptyList() else listOf(getJSONObject("meta"))
+    }
+    val array = getJSONArray(resource.contentKey)
+    return (0 until array.length()).map(array::getJSONObject)
 }
 
 /** Describe a failed request only when all its receipts agree. Never display provider text. */
@@ -294,7 +297,11 @@ internal class VortxResourceBridge(
                         require(groups.all { group -> capturedAddons.any { it.id == group.addonId } })
                         val sizes = if (nonce != null) IntArray(groups.size) else null
                         groups.forEachIndexed { index, group ->
-                            val items = group.items(capturedRequest.resource)
+                            // Validate the original parsed response. Only the immutable string crosses
+                            // the worker boundary, so a consumer cannot mutate another reader's data.
+                            val items = if (group.status == "ready") {
+                                array.getJSONObject(index).getJSONObject("content").resourceItems(capturedRequest.resource)
+                            } else emptyList()
                             if (sizes != null) sizes[index] = items.size
                             if (group.status == "ready") require(requireNotNull(group.contentJson).toByteArray(Charsets.UTF_8).size <= maxResponseBytes) {
                                 "Resource response exceeded body limit"

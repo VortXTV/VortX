@@ -9,6 +9,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -16,6 +18,39 @@ class EngineStateSourceInstanceGroupsTest {
     private val baseA = "https://aio.example.invalid/config-a/manifest.json?fixture=a"
     private val baseB = "https://aio.example.invalid/config-b/manifest.json?fixture=b"
     private val target = "tt123"
+
+    @Test
+    fun progressiveResultsReuseOnlyTheSameSearchAndKeepInstallationOrder() {
+        val first = VortxResourceAddon("a", baseA)
+        val second = VortxResourceAddon("b", baseB)
+        val registry = listOf(first, second)
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", target)
+        val streamRequest = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "movie", target)
+        val embedded = snapshot(meta, first, JSONObject().put("meta", JSONObject().put("type", "movie")
+            .put("id", target).put("name", "Movie").put("streams", JSONArray().put(stream("embedded")))))
+        fun page(addon: VortxResourceAddon, name: String) = snapshot(streamRequest, addon,
+            JSONObject().put("streams", JSONArray().put(stream(name))))
+        val fast = page(second, "fast")
+        val slow = page(first, "slow")
+        fun batch() = VortxResourceProjection.SourceBatch(meta, streamRequest, registry)
+        val batch = batch()
+        val initial = batch.project(listOf(embedded, fast))
+        val completed = listOf(embedded, slow, fast)
+        val result = batch.project(completed)
+        val reference = VortxResourceProjection.providerDetails(completed, meta, streamRequest, registry)
+        assertEquals(EngineState.parseMetaDetail(reference), result.detail)
+        assertEquals(EngineState.parseStreamGroups(reference, target), result.groups)
+        assertEquals(listOf(baseA, baseB), result.groups.map { it.base })
+        assertSame(initial.detail, result.detail)
+        assertSame(initial.groups.last().streams.single(), result.groups.last().streams.single())
+        assertNotSame(result.groups.last().streams.single(), batch().project(completed).groups.last().streams.single())
+        val replaced = batch.project(listOf(page(second, "new")))
+        assertEquals(null, replaced.detail)
+        assertEquals(url("new"), replaced.groups.single().streams.single().url)
+        assertTrue(runCatching { batch.project(listOf(fast.copy(sourceUrls = mapOf("b" to baseA)))) }.isFailure)
+        assertTrue(runCatching { batch.project(listOf(fast.copy(ownerId = "foreign"))) }.isFailure)
+        assertTrue(runCatching { batch.project(listOf(fast.copy(request = streamRequest.copy(id = "other")))) }.isFailure)
+    }
 
     @Test
     fun actualProjectionCanSupplyBothLanesForOneConfiguredAddon() {

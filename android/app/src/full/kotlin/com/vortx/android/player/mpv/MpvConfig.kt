@@ -269,7 +269,7 @@ object MpvConfig {
         val digest = MessageDigest.getInstance("SHA-256")
         val unique = LinkedHashMap<String, X509Certificate>()
         for (certificate in certificates) {
-            val fingerprint = digest.digest(certificate.encoded).hex()
+            val fingerprint = digest.digest(certificate.encoded).toHexString()
             unique.putIfAbsent(fingerprint, certificate)
         }
         require(unique.isNotEmpty()) { "Android system CA store has no encodable certificates" }
@@ -296,7 +296,7 @@ object MpvConfig {
                     .filterIsInstance<X509Certificate>()
             }
             val parsedFingerprints = parsed.map { certificate ->
-                digest.digest(certificate.encoded).hex()
+                digest.digest(certificate.encoded).toHexString()
             }
             require(parsedFingerprints == unique.keys.toList()) {
                 "Published TLS CA bundle failed validation"
@@ -354,9 +354,6 @@ object MpvConfig {
     private val trustStoreRefreshExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "vortx-trust-store-refresh").apply { isDaemon = true }
     }
-
-    private fun ByteArray.hex(): String =
-        joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
     private const val SYSTEM_CA_ALIAS_PREFIX = "system:"
     private const val SYSTEM_CA_BUNDLE_FILENAME = "mpv-system-ca-bundle.pem"

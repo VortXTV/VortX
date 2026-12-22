@@ -384,8 +384,13 @@ class NativeOwnerHistoryJniTest {
                 cold.receiveOwnerHistory(exported, authority, NativeOwnerHistoryJniBindings, remoteHost = playlistCloudHost)
                 assertTrue(cold.hasOwnerHistory())
                 assertFalse(cold.accepts(playlistOwner))
+                assertFalse(cold.acceptsSourceOwner(playlistOwner))
+                val activeOwner = cold.read().owner
+                assertTrue(cold.acceptsSourceOwner(activeOwner))
                 assertTrue(cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { true })
                 authority.active = false
+                assertFalse(runCatching { cold.acceptsSourceOwner(activeOwner) }.getOrDefault(false))
+                assertTrue(runCatching { cold.playbackOwner() }.isFailure)
                 assertTrue(runCatching {
                     cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { error("Retired account admitted") }
                 }.exceptionOrNull()?.message == "Playlist receipt session unavailable")
@@ -409,6 +414,8 @@ class NativeOwnerHistoryJniTest {
                 authority.active = true
                 assertTrue(failedCheckpoint.isFailure)
                 assertTrue(cold.requiresRecovery())
+                assertFalse(cold.acceptsSourceOwner(failureOwner))
+                assertTrue(runCatching { cold.playbackOwner() }.isFailure)
                 assertEquals("Playlist receipt session unavailable", runCatching {
                     cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { error("Recovering receipt admitted") }
                 }.exceptionOrNull()?.message)

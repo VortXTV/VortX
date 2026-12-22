@@ -1110,9 +1110,16 @@ class NativeNzbSourcesTest {
         val context = File(application.parentFile, "engine/NativeCatalogRepository.kt").readText()
             .substringAfter("private fun sourceContext(", "").substringBefore("override fun openSourcePreparation(")
             .filterNot(Char::isWhitespace)
-        assertTrue("Source loading must read and own the captured session",
-            context.contains("valsession=session();valread=session.read()") &&
-                context.contains("returnsession.owned(read.owner){check(sessionProvider()===session)"))
+        assertTrue("Capture the indexer scope inside the session's atomic read",
+            context.contains("valsession=session()returnsession.withCurrentRead{read->check(sessionProvider()===session)") &&
+                context.contains("SourceContext(session,read,type,id,episodeId,episode,") &&
+                context.contains(".also{check(sessionProvider()===session)"))
+        val session = File(application.parentFile, "engine/VortxNativeSession.kt").readText()
+            .filterNot(Char::isWhitespace)
+        assertTrue("The session must hold ownership and reject retired state throughout capture",
+            session.contains("@Synchronizedinternalfun<T>withCurrentRead(action:(VortxNativeRead)->T):T{" +
+                "check(!closed&&!requiresRecovery())") && session.substringAfter("fun<T>withCurrentRead(", "")
+                .substringBefore("@Synchronized").contains("returnaction(read())"))
     }
 
     @Test fun emptyDisabledAndExplicitNullScopeNeverSearchOrRetarget() = runBlocking {

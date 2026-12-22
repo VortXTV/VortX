@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -111,6 +112,7 @@ class SourceListModel(
     private val rawGroups = MutableStateFlow<List<StreamGroup>>(emptyList())
     private val mediaServerGroups = MutableStateFlow<List<StreamGroup>>(emptyList())
     private val context = MutableStateFlow(Context())
+    private val playbackWaiters = MutableStateFlow(0)
 
     private var torbox: TorBoxSearchSource? = null
     private var singularity: SourceIndexServeSource? = null
@@ -197,9 +199,11 @@ class SourceListModel(
             allChanges
                 .conflate()
                 .collect {
-                    // Trailing coalesce window: a burst of input changes collapses to the latest, and the
-                    // rebuild below always reads the freshest .value of every input.
-                    kotlinx.coroutines.delay(coalesceMs)
+                    // A pending pick can interrupt an existing display delay. Rebuilds
+                    // still run serially here and read the latest contributor snapshots.
+                    if (coalesceMs > 0 && playbackWaiters.value == 0) {
+                        withTimeoutOrNull(coalesceMs) { playbackWaiters.first { it > 0 } }
+                    }
                     rebuild()
                 }
         }
@@ -280,12 +284,17 @@ class SourceListModel(
         val js = communityJs
         val jsSettled = js?.settled ?: MutableStateFlow(true)
         val jsEpoch = js?.epoch ?: MutableStateFlow(0)
-        val settled = withTimeoutOrNull(deadlineMs) {
-            combine(state, tb.settlement, sing.settlement, jsSettled, jsEpoch) { current, torboxState, singularityState, communitySettled, communityEpoch ->
-                current.takeIf { sourceAssemblySettledForTarget(it, requestGeneration, streamId,
-                    torboxState, singularityState, tb.epoch, sing.epoch, communityEpoch, communitySettled,
-                    rawGroups.value.hashCode(), mediaServerGroups.value.hashCode()) }
-            }.first { it != null }
+        playbackWaiters.update { it + 1 }
+        val settled = try {
+            withTimeoutOrNull(deadlineMs) {
+                combine(state, tb.settlement, sing.settlement, jsSettled, jsEpoch) { current, torboxState, singularityState, communitySettled, communityEpoch ->
+                    current.takeIf { sourceAssemblySettledForTarget(it, requestGeneration, streamId,
+                        torboxState, singularityState, tb.epoch, sing.epoch, communityEpoch, communitySettled,
+                        rawGroups.value.hashCode(), mediaServerGroups.value.hashCode()) }
+                }.first { it != null }
+            }
+        } finally {
+            playbackWaiters.update { it - 1 }
         }
         return settled ?: state.value.takeIf {
             it.requestGeneration == requestGeneration && it.streamId == streamId
@@ -344,8 +353,8 @@ class SourceListModel(
             torboxEpoch = torboxSnapshot.epoch,
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
-            rawGroupsHash = raw.hashCode(),
-            mediaServerGroupsHash = media.hashCode(),
+            rawGroupsHash = signature.rawHash,
+            mediaServerGroupsHash = signature.mediaHash,
         )
         comparison = if (compareOwner == null || mode == null) null else eligible?.let {
             VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)

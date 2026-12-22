@@ -450,13 +450,60 @@ class VortxNativeSessionTest {
             session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), owner)
             transport.release.countDown()
             assertTrue(old.await().isFailure); assertFalse(session.accepts(owner))
+            assertFalse(session.acceptsSourceOwner(owner))
+            val guest = session.playbackOwner()
+            assertTrue(session.acceptsSourceOwner(guest))
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", owner.profileID)), guest)
+            val returned = session.playbackOwner()
+            assertEquals(owner.profileID, returned.profileID)
+            assertTrue(session.acceptsSourceOwner(returned))
+            assertFalse(session.acceptsSourceOwner(owner))
+            assertFalse(session.acceptsSourceOwner(guest))
             assertTrue(runCatching { session.dispatch(listOf(JSONObject().put("type", "get_state")), owner) }.isFailure)
         }
     }
+    @Test fun switchedProfileRevokesSourceBeforeRetirementCallbacksEvenOnFailure() {
+        for (failure in listOf("none", "hook", "retirement")) {
+            val runtime = Runtime()
+            var retired: (() -> Unit)? = null
+            val bindings = object : VortxRuntimeBindings by runtime {
+                override fun free(handle: Long) {
+                    runtime.free(handle)
+                    retired?.invoke()
+                }
+            }
+            var notify: (() -> Unit)? = null
+            VortxNativeSession.open(scope, "Owner", bindings, Store(), Transport(), true,
+                beforeOwnerChange = { notify?.invoke() }).use { session ->
+                val owner = session.read().owner
+                val stale = mutableListOf<Boolean>()
+                fun reenter() {
+                    stale += session.acceptsSourceOwner(owner)
+                    stale += session.retainsPlaybackOwner(owner)
+                    stale += runCatching { session.playbackResumeMs(owner, "tt-fixture") }.isSuccess
+                }
+                retired = { reenter(); check(failure != "retirement") { "Retirement failed" } }
+                notify = { reenter(); check(failure != "hook") { "Hook failed" } }
+                val result = runCatching {
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), owner)
+                }
+                retired = null
+                notify = null
+                assertEquals(failure, failure == "none", result.isSuccess)
+                assertTrue(failure, stale.isNotEmpty())
+                assertFalse("Stale profile accepted during $failure: $stale", stale.any { it })
+                assertFalse(session.acceptsSourceOwner(owner))
+                assertFalse(session.retainsPlaybackOwner(owner))
+            }
+        }
+    }
+
     @Test fun `authenticated account revocation fences reads even without repository reacquisition`() {
         var current = true
         VortxNativeSession.open(scope, "Owner", Runtime(), Store(), Transport(), true) { current }.use { session ->
             val owner = session.read().owner; current = false
+            assertFalse(session.acceptsSourceOwner(owner))
+            assertTrue(runCatching { session.playbackOwner() }.isFailure)
             assertFalse(session.accepts(owner)); assertTrue(runCatching { session.read() }.isFailure)
         }
     }
@@ -496,8 +543,9 @@ class VortxNativeSessionTest {
     }
     private fun catalogFixture(
         transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null, catalogs: JSONArray? = null,
+        runtime: Runtime = Runtime(),
     ): VortxNativeSession {
-        val runtime = Runtime(); val store = Store(); open(runtime, store).close()
+        val store = Store(); open(runtime, store).close()
         val state = JSONObject(store.value!!)
         val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
             .put("id", "fixture").put("name", "Fixture").put("catalogs", JSONArray().put(JSONObject().put("type", "series").put("id", "popular")
@@ -1145,6 +1193,52 @@ class VortxNativeSessionTest {
             assertTrue(requests.isEmpty())
             repo.meta(MediaType.TV, "same").getOrThrow()
             assertEquals(2, requests.map { it.second }.distinct().size)
+        }
+    }
+
+    @Test fun providerReceiptsDoNotRebuildTheAccountForEveryLeg() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val owner = session.read().owner
+            val stream = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "series", "tt-fixture:1:2")
+            suspend fun readCount(size: Int): Int {
+                val legs = List(size) { index ->
+                    NativeProviderLeg(stream, VortxResourceAddon("p$index", "https://p$index.invalid/manifest.json", "{}"))
+                }
+                val before = runtime.stateReads
+                var reports = 0
+                session.loadProviders("streams", owner, legs) { update, ticket ->
+                    session.publishIfLatestReceipt("streams", owner, update.pages, ticket) {
+                        assertEquals(++reports, update.pages.size)
+                        true
+                    }
+                }
+                assertEquals(size, reports)
+                return runtime.stateReads - before
+            }
+            val single = readCount(1)
+            val many = readCount(22)
+            assertEquals("Full account reads for 1 vs 22 providers", single, many)
+            assertEquals("The batch already owns an admitted profile", 0, single)
+        }
+    }
+
+    @Test fun directPicksCheckOwnershipWithoutRepeatingFullAccountReads() = runBlocking {
+        val runtime = Runtime()
+        catalogFixture(Transport(), runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val initial = runtime.stateReads
+            val selected = repo.streams(MediaType.SERIES, "tt-fixture", "tt-fixture:1:2").getOrThrow()
+                .flatMap { it.streams }.first { it.url != null }
+            val episode = Episode("tt-fixture:1:2", "Episode", 1, 2)
+            val before = runtime.stateReads
+            val manual = repo.resolveExplicitPick(selected, episode).getOrThrow()
+            val middle = runtime.stateReads
+            val auto = repo.resolve(selected, episode).getOrThrow()
+            assertEquals(manual.url, auto.url)
+            assertEquals("Manual play snapshots", 0, middle - before)
+            assertEquals("Automatic play snapshots", 0, runtime.stateReads - middle)
+            assertEquals("One admitted source context", 1, before - initial)
         }
     }
 

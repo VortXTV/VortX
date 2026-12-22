@@ -17,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -105,6 +107,43 @@ class SourceListTargetSettlementTest {
             assertNotNull(settled)
             assertTrue("settlement burned the deadline: ${elapsedMs}ms", elapsedMs < 1_500L)
         } finally {
+            model.close()
+            torbox.close()
+            singularity.close()
+        }
+    }
+
+    @Test
+    fun waitingForPlaybackBypassesTheDisplayDelayAndStillRequiresFreshContributors() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val pending = CompletableDeferred<Unit>()
+        val torbox = TorBoxSearchSource(scope = scope, fetchStreams = { _, _, _, _ ->
+            pending.await()
+            TorBoxSearch.Result(emptyList(), rateLimited = false, transportError = false)
+        })
+        val singularity = SourceIndexServeSource(scope = scope, fetchStreams = { _, _ -> emptyList() }, testMarker = Unit)
+        // Deliberately longer than the outer deadline. A display-only timer must not hold the pick.
+        val model = SourceListModel(scope, coalesceMs = 60_000)
+        val target = "tt1234567:1:3"
+        val generation = 9L
+        try {
+            model.setContext(SourceListModel.Context(requestGeneration = 8L, streamId = "tt1234567:1:2"))
+            model.setRawGroups(listOf(StreamGroup("Earlier", listOf(direct("earlier", "Earlier")))))
+            model.bind(torbox, singularity)
+            withTimeout(2_000) { model.state.first { it.requestGeneration == 8L } }
+            torbox.refresh("tt1234567", 1, 3, generation)
+            singularity.reset(generation)
+            model.setRawGroups(listOf(StreamGroup("Current", listOf(direct("current", "Current")))))
+            model.setContext(SourceListModel.Context(requestGeneration = generation, streamId = target, contentId = target))
+            val pick = async { model.awaitSettledTarget(generation, target, deadlineMs = 5_000) }
+            withTimeout(2_000) { model.state.first { it.requestGeneration == generation } }
+            assertTrue("An unfinished contributor must still hold the decision", !pick.isCompleted)
+            pending.complete(Unit)
+            val result = withTimeout(2_000) { requireNotNull(pick.await()) }
+            assertTrue(model.observationSettled(result))
+            assertEquals(listOf("Current"), result.groups.map { it.addon })
+        } finally {
+            pending.complete(Unit)
             model.close()
             torbox.close()
             singularity.close()

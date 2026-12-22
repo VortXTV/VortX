@@ -1,7 +1,10 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.StreamGroup
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.IdentityHashMap
 
 /** Presentation-wire projection consumed by EngineState. Does not call or initialize Stremio. */
 internal object VortxResourceProjection {
@@ -41,7 +44,11 @@ internal object VortxResourceProjection {
     }
 
     fun metaDetails(meta: VortxResourceSnapshot, streams: VortxResourceSnapshot?, expectedStream: VortxResourceRequest?,
-                    registry: List<VortxResourceAddon>): String {
+                    registry: List<VortxResourceAddon>): String =
+        metadata(meta, streams, expectedStream, registry).toString()
+
+    private fun metadata(meta: VortxResourceSnapshot, streams: VortxResourceSnapshot?, expectedStream: VortxResourceRequest?,
+                         registry: List<VortxResourceAddon>): JSONObject {
         require(meta.request.resource == VortxResourceRequest.Resource.META)
         validate(meta, registry)
         if (streams != null) validate(streams, registry)
@@ -59,7 +66,48 @@ internal object VortxResourceProjection {
         return JSONObject().put("selected", JSONObject().put("metaPath", meta.request.json()).put("streamPath", expectedStream?.json() ?: JSONObject.NULL))
             .put("metaItems", JSONArray(meta.groups.map { entry(it, meta.request, registry) }))
             .put("streams", JSONArray(streams?.groups?.map { entry(it, streams.request, registry) } ?: emptyList<JSONObject>()))
-            .put("metaStreams", embedded).toString()
+            .put("metaStreams", embedded)
+    }
+
+    /** One progressive lookup. Keep decoded rows only for its immutable provider receipts.
+     * Recheck transport, request and owner before reuse, and rebuild order from this publication. */
+    class SourceBatch(private val meta: VortxResourceRequest, private val stream: VortxResourceRequest,
+                      private val registry: List<VortxResourceAddon>) {
+        class Projection(val detail: MetaDetail?, val groups: List<StreamGroup>)
+        private var owner: String? = null
+        private val rows = IdentityHashMap<VortxResourceGroup, List<StreamGroup>>()
+        private var priorMetadata = emptyList<VortxResourceGroup>()
+        private var detail: MetaDetail? = null
+        private var embedded = emptyList<StreamGroup>()
+
+        init {
+            require(meta.resource == VortxResourceRequest.Resource.META &&
+                stream.resource == VortxResourceRequest.Resource.STREAM && stream.type == meta.type)
+        }
+
+        fun project(pages: List<VortxResourceSnapshot>): Projection {
+            if (owner == null) owner = pages.firstOrNull()?.ownerId
+            pages.forEach { page ->
+                require(page.ownerId == owner && (page.request == meta || page.request == stream))
+                validate(page, registry)
+            }
+            val current = pages.filter { it.request == meta }.flatMap { it.groups }.filter { it.status == "ready" }
+            if (priorMetadata != current) {
+                val view = VortxResourceSnapshot(owner.orEmpty(), "projection-only", 0L, meta, current,
+                    registry.associate { it.id to it.transportUrl })
+                val root = metadata(view, null, stream, registry)
+                detail = EngineState.projectedMetaDetail(root)
+                embedded = EngineState.parseStreamGroupArray(root.optJSONArray("metaStreams"), stream.id)
+                priorMetadata = current
+            }
+            val groups = embedded.toMutableList()
+            for (page in pages) if (page.request == stream) for (group in page.groups) {
+                groups += rows.getOrPut(group) {
+                    EngineState.parseStreamGroupArray(JSONArray().put(entry(group, stream, registry)), stream.id)
+                }
+            }
+            return Projection(detail, EngineState.mergeStreamGroups(groups))
+        }
     }
 
     /** A projection container is not a transport receipt. Validate every actual provider receipt first. */

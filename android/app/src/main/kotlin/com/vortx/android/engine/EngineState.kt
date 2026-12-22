@@ -515,6 +515,10 @@ internal object EngineState {
     /// live in `streams: [{ request, content: Loadable<[stream]> }]` grouped by the source add-on.
     fun parseMetaDetail(json: String, appliedAddonOrder: List<String> = emptyList()): MetaDetail? {
         val root = json.toJsonObjectOrNull() ?: return null
+        return projectedMetaDetail(root, appliedAddonOrder)
+    }
+
+    internal fun projectedMetaDetail(root: JSONObject, appliedAddonOrder: List<String> = emptyList()): MetaDetail? {
         val metaItems = root.optJSONArray("metaItems") ?: return null
         // #144: choose the ready meta by the user's applied ADD-ON ORDER, not the engine's raw
         // `profile.addons` order (which a reorder never rewrites). Collect every add-on that returned a
@@ -622,6 +626,10 @@ internal object EngineState {
         // payload with only `metaStreams` (no `streams`) is now surfaced instead of dropped.
         val groups = parseStreamGroupArray(root.optJSONArray("metaStreams"), streamId) +
             parseStreamGroupArray(root.optJSONArray("streams"), streamId)
+        return mergeStreamGroups(groups)
+    }
+
+    internal fun mergeStreamGroups(groups: List<StreamGroup>): List<StreamGroup> {
         val result = mutableListOf<StreamGroup>()
         val indexByBase = mutableMapOf<String, Int>()
         val merges = mutableMapOf<String, Pair<MutableList<StreamSource>, MutableSet<StreamSource>>>()
@@ -681,7 +689,7 @@ internal object EngineState {
     /// One pass over a `[{ request, content: Loadable<[stream]> }]` array into [StreamGroup]s, dropping
     /// still-loading/empty entries. Shared by the metaStreams and streams passes so both decode
     /// identically.
-    private fun parseStreamGroupArray(array: JSONArray?, streamId: String?): List<StreamGroup> {
+    internal fun parseStreamGroupArray(array: JSONArray?, streamId: String?): List<StreamGroup> {
         if (array == null) return emptyList()
         val groups = mutableListOf<StreamGroup>()
         for (i in 0 until array.length()) {
