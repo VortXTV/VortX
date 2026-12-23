@@ -730,6 +730,32 @@ import os
         let meta: [String: Any] = ["request": ["base": a,
             "path": ["resource": "meta", "type": "movie", "id": "synthetic-title"]],
             "content": ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie", "name": "Synthetic"]]]
+        // The same installation can supply embedded rows and a separate stream response.
+        // Only later exact repeats disappear. Existing duplicates and response order survive.
+        let torrent: [String: Any] = ["infoHash": String(repeating: "a", count: 40), "fileIdx": 4]
+        var episode = torrent
+        episode["fileIdx"] = 5
+        var differentGroup = row
+        differentGroup["behaviorHints"] = ["proxyHeaders": ["request": ["X-Synthetic": "same"]],
+                                            "bingeGroup": "other-release"]
+        let overlap: [String: Any] = [
+            "metaItems": [meta], "metaStreams": [group(a, [row, row, torrent])],
+            "streams": [group(a, [torrent, differentHeaders, episode, row, differentGroup, episode]),
+                        group(b, [row])]
+        ]
+        let merged = AddonPublicationProbe()
+        merged.accept(try JSONDecoder().decode(CoreMetaDetails.self, from: JSONSerialization.data(withJSONObject: overlap)))
+        let byBase = merged.groups()
+        let combined = byBase.first { $0.id == a }?.streams ?? []
+        check(combined.count == 6 && Array(combined.prefix(2)) == [selected, selected]
+              && combined.map(\.fileIdx) == [nil, nil, 4, nil, 5, nil]
+              && combined[3] == other && combined[5].behaviorHints?.bingeGroup == "other-release",
+              "same installation keeps first-list duplicates, distinct headers, episodes and hints in order")
+        check(byBase.count == 2 && byBase.first { $0.id == b }?.streams == [selected],
+              "an equal row on a different installation remains selectable")
+        check(merged.groups(streamID: "unrelated-episode").isEmpty,
+              "neither list contributes rows for a different episode")
+
         let object: [String: Any] = ["metaItems": [meta], "streams": [group(a, [row]), group(b, [row])]]
         let probe = try SourceOriginBindingProbe(object)
         let empty = try SourceOriginBindingProbe(["streams": [group(a, [])]])

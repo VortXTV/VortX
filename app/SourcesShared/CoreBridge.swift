@@ -3863,17 +3863,7 @@ final class CoreBridge: ObservableObject {
                 }
             }
             if let i = indexByBase[group.request.base] {
-                // Dedupe by FULL Equatable containment, not CoreStream.id: the id fingerprint excludes
-                // behaviorHints and fileIdx, so keying on it could conflate two genuinely different
-                // streams (a shared infoHash split into episodes only by fileIdx, or one URL carried on
-                // both surfaces with different proxy headers) and silently drop one. Containment is
-                // O(n^2) over the merged group, which is fine here: it runs only on a same-base
-                // collision (rare), and a single add-on's group is tens of streams.
-                var merged = groups[i].streams
-                for stream in streams where !merged.contains(stream) {
-                    merged.append(stream)
-                }
-                groups[i] = CoreStreamSourceGroup(id: groups[i].id, addon: groups[i].addon, streams: merged)
+                groups[i] = groups[i].appendingDistinct(streams)
             } else {
                 indexByBase[group.request.base] = groups.count
                 groups.append(CoreStreamSourceGroup(id: group.request.base,

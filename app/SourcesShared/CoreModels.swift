@@ -2274,6 +2274,31 @@ struct CoreStreamSourceGroup: Identifiable, Equatable, Sendable {
     let id: String
     let addon: String
     let streams: [CoreStream]
+
+    func appendingDistinct(_ incoming: [CoreStream]) -> Self {
+        // Preserve duplicates already in the first response. This index narrows the candidates.
+        // Full equality preserves different grants and hints even on a collision.
+        func bucket(_ row: CoreStream) -> Int {
+            var hasher = Hasher()
+            hasher.combine(row.url)
+            hasher.combine(row.infoHash)
+            hasher.combine(row.fileIdx)
+            hasher.combine(row.nzbUrl)
+            hasher.combine(row.name)
+            hasher.combine(row.description)
+            hasher.combine(row.behaviorHints?.proxyHeaders?.request)
+            return hasher.finalize()
+        }
+        var merged = streams
+        var indices = Dictionary(grouping: streams.indices) { bucket(streams[$0]) }
+        for row in incoming {
+            let key = bucket(row)
+            if indices[key]?.contains(where: { merged[$0] == row }) == true { continue }
+            indices[key, default: []].append(merged.count)
+            merged.append(row)
+        }
+        return Self(id: id, addon: addon, streams: merged)
+    }
 }
 
 /// A source instance's configured identity plus its human label. Labels remain the pin/sticky contract;
