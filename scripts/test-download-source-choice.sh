@@ -31,7 +31,7 @@ batch=app/SourcesiOS/iOSBatchDownloadCoordinator.swift
 } > "$out/Choices.swift"
 nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -j 1 -num-threads 1 -whole-module-optimization -parse-as-library -warnings-as-errors \
   app/Sources/Player/{AudioLanguagePolicy,StreamRequestHeaderPolicy}.swift \
-  "$shared"/{DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint,UsenetStreamValidation}.swift \
+  "$shared"/{ReleaseAgenda,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint,UsenetStreamValidation}.swift \
   "$shared"/{DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess,CoreModels}.swift \
   "$shared"/{SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
   "$shared"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \

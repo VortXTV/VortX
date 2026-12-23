@@ -50,6 +50,7 @@ struct TVDetailActionRows: Equatable {
     let secondaryAnchor: DetailFocusRegion
     let showsLibrary: Bool
     let showsTrailer: Bool
+    let showsSourceList: Bool
     let showsDownload: Bool
 }
 
@@ -72,6 +73,7 @@ enum TVDetailActionFocusPolicy {
             secondaryAnchor: .secondary,
             showsLibrary: true,
             showsTrailer: state.hasTrailer,
+            showsSourceList: state.best != .absent,
             showsDownload: !state.isLive && state.best != .absent && state.download != .unavailable
         )
     }

@@ -4038,21 +4038,32 @@ struct CoreStreamList: View {
                         Button("VortX Player") { randomPlayIntent?.revoke(); launchEnginePreference = .mpv }
                         Button("AVPlayer when compatible") { randomPlayIntent?.revoke(); launchEnginePreference = .avfoundation }
                     }
+                }
 
-                    Button { withAnimation { showAllSources.toggle() } } label: {
+                // Keep the disclosure in one focus seat from first result through settlement.
+                if actionRows.showsSourceList {
+                    Button {
+                        if !showAllSources {
+                            if WatchPartyLobby.shared.isPartyPage(watchPartyPage) {
+                                WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
+                            }
+                            didAutoPick = true
+                            randomPlayIntent?.revoke()
+                        }
+                        withAnimation { showAllSources.toggle() }
+                    } label: {
                         Label(showAllSources ? "Hide sources" : "All sources · \(streamCount)",
                               systemImage: showAllSources ? "chevron.up" : "list.bullet")
                     }
                     .buttonStyle(ChipButtonStyle(selected: showAllSources))
+                }
 
-                    // Re-find sources: re-query the add-ons fresh so expired sources are replaced. Only on the
-                    // detail screen (never mid-play), so the warmed next-episode lane is never disturbed.
-                    if refindEnabled {
-                        Button { refindSources() } label: {
-                            Label("Re-find sources", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(ChipButtonStyle())
+                // Re-find only after settlement. Leave a warmed next episode alone.
+                if best != nil, watchReady, refindEnabled {
+                    Button { refindSources() } label: {
+                        Label("Re-find sources", systemImage: "arrow.clockwise")
                     }
+                    .buttonStyle(ChipButtonStyle())
                 }
                 if let meta, !isLive {
                     WatchPartyEntry(meta: meta, overview: watchPartyOverview, artwork: meta.poster, onInteraction: {
