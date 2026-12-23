@@ -430,8 +430,8 @@ class SourceListModel(
 
         /// The PURE assembly: subtract disabled add-ons, merge the TorBox + Singularity + media-server lanes in
         /// Apple's order (TorBox first, then Singularity, then media-server groups), apply the direct-links
-        /// filter, then rank through the SAME [StreamRanking] the app uses (calling `rankedGroups` / `best` /
-        /// `tiers` / `resolutionOptions` as-is). Value types in, value types out, no state. Mirrors the
+        /// filter, then rank through the SAME [StreamRanking] the app uses. The state defers both quality
+        /// menus until requested. Value types in, value types out, no state. Mirrors the
         /// detached-task body of Apple `SourceListModel.rebuild`.
         fun assemble(
             raw: List<StreamGroup>,
@@ -463,9 +463,7 @@ class SourceListModel(
             assembled = displayGroups(assembled, ctx)
             if (!ctx.prefs.useAddonOrder) onEligible?.invoke(assembled)
 
-            // Install the frozen snapshot so tiers()/resolutionOptions() (which read the installed reading) and
-            // the explicit-prefs rankedGroups()/best() all rank against the SAME frozen copy, never a live
-            // store, mirroring Apple's task-local prefs binding.
+            // Keep the installed reading for existing callers. This publication captures its own menu prefs.
             StreamRanking.installReading(ctx.prefs)
             StreamRanking.installReleases(releases)
             val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases,
@@ -482,13 +480,10 @@ class SourceListModel(
                 keepInstantSource = ctx.keepInstantSource,
                 automaticBinge = ctx.automaticBinge,
             )
-            val tiers = StreamRanking.tiers(ranked)
-            val resolutionOptions = StreamRanking.resolutionOptions(ranked)
             return SourceListState(
                 groups = ranked,
                 best = best,
-                tiers = tiers,
-                resolutionOptions = resolutionOptions,
+                qualityPrefs = SourceListState.QualityPrefs(ctx.prefs),
                 requestGeneration = ctx.requestGeneration,
                 streamId = ctx.streamId,
                 releases = releases,
@@ -615,8 +610,7 @@ internal class SourceHoardLedger(private val maxEntries: Int = 40_000) {
 data class SourceListState(
     val groups: List<StreamGroup> = emptyList(),
     val best: StreamSource? = null,
-    val tiers: List<String> = emptyList(),
-    val resolutionOptions: List<Pair<String, StreamSource>> = emptyList(),
+    private val qualityPrefs: QualityPrefs = QualityPrefs(SourcePrefsSnapshot.DEFAULT),
     val requestGeneration: Long = -1L,
     val streamId: String? = null,
     val torboxEpoch: Int = -1,
@@ -628,7 +622,21 @@ data class SourceListState(
     /// so a label-only change (nothing reordered) is still a new state. A snapshot is one instance per memory
     /// revision, so an unchanged memory keeps the state equal.
     val releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
-)
+) {
+    // Recompiled regexes can have different identities. Use the same preference key as the ranker so
+    // equivalent snapshots stay equal without evaluating either menu during StateFlow publication.
+    class QualityPrefs internal constructor(private val prefs: SourcePrefsSnapshot) {
+        override fun equals(other: Any?) = other is QualityPrefs && prefs.cacheTag == other.prefs.cacheTag
+        override fun hashCode() = prefs.cacheTag.hashCode()
+        internal fun options(groups: List<StreamGroup>) = lazy(LazyThreadSafetyMode.PUBLICATION) {
+            StreamRanking.resolutionOptions(groups, prefs)
+        }
+    }
+
+    val tiers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { StreamRanking.tiers(groups) }
+    internal val playerQualities = qualityPrefs.options(groups)
+    val resolutionOptions: List<Pair<String, StreamSource>> get() = playerQualities.value
+}
 
 /** Completion is usable only after the coalescer has published every contributor's accepted epoch. */
 internal fun sourceAssemblySettledForTarget(

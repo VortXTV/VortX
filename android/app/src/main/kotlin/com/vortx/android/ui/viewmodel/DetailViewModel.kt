@@ -531,7 +531,7 @@ internal class SourceIndexPublicationBridge(
         if (state.requestGeneration == request.generation && state.streamId == request.targetId &&
             !isRevoked(request)
         ) {
-            return lazyOf(state.resolutionOptions)
+            return state.playerQualities
         }
         val visible = visibleGroups(request, groups ?: return null)
         val prefs = StreamRanking.reading()

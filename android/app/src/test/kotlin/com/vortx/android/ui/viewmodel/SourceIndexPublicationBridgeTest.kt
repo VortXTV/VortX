@@ -83,14 +83,61 @@ class SourceIndexPublicationBridgeTest {
         }
     }
 
+    @Test fun assembledMenuIsLazyAcrossStateComparisonAndKeepsItsOwnPreferenceSnapshot() {
+        val request = SourceRequestFence("profile").begin("profile", "episode-1")
+        val bridge = SourceIndexPublicationBridge()
+        val first = ordinary.streams.single().copy(title = "1080p WEB")
+        val second = pooled.streams.single().copy(title = "1080p WEB alternate")
+        val groups = mutableListOf(ordinary.copy(streams = listOf(first)), pooled.copy(streams = listOf(second)))
+        fun prefs(prefer: List<String>) = SourcePrefsSnapshot.DEFAULT.copy(
+            useAddonOrder = true, preferTerms = prefer, keywordsAreRegex = true, excludeRegex = Regex("diagnostics"),
+        )
+        val original = StreamRanking.reading()
+        fun assemble(reading: SourcePrefsSnapshot) = SourceListModel.assemble(
+            groups, emptyList(), emptyList(), emptyList(), emptyList(), SourceListModel.Context(
+                requestGeneration = request.generation, streamId = request.targetId, prefs = reading,
+            ),
+        )
+        try {
+            bridge.accept(request, "current", groups)
+            val state = assemble(prefs(listOf("alternate")))
+            val choices = checkNotNull(bridge.playerQualityOptions(request, state, null))
+            val equivalent = assemble(prefs(listOf("alternate")))
+            assertEquals(state, equivalent)
+            assertEquals(state.hashCode(), equivalent.hashCode())
+            assertEquals(state, state.copy())
+            val next = assemble(prefs(emptyList()))
+            assertEquals(state.groups, next.groups)
+            assertSame(first, next.best)
+            assertSame(first, state.best)
+            assertFalse(state == next)
+            assertFalse(choices.isInitialized())
+            assertSame(choices, bridge.playerQualityOptions(request, state, null))
+            groups.clear()
+            assertEquals(listOf("1080p"), state.tiers)
+            assertFalse(choices.isInitialized())
+            assertSame(second, choices.value.single().second)
+            assertSame(choices.value, state.resolutionOptions)
+            assertSame(first, next.resolutionOptions.single().second)
+            assertEquals(state, equivalent)
+            val unpublished = checkNotNull(bridge.playerQualityOptions(request, equivalent, null))
+            bridge.revoke("current")
+            val filtered = checkNotNull(bridge.playerQualityOptions(request, equivalent, equivalent.groups))
+            assertSame(first, filtered.value.single().second)
+            assertFalse(unpublished.isInitialized())
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
     @Test fun playerQualitiesReuseOnlyMatchingActivePublicationsAndStripRevokedPoolRows() {
         val bridge = SourceIndexPublicationBridge()
         val request = SourceRequestFence("profile").begin("profile", "episode-1")
         val groups = listOf(ordinary, pooled)
         bridge.accept(request, "current", groups)
-        val choices = listOf("1080p" to pooled.streams.single())
-        val state = SourceListState(requestGeneration = request.generation, streamId = request.targetId,
-            resolutionOptions = choices)
+        val state = SourceListState(requestGeneration = request.generation, streamId = request.targetId, groups = listOf(pooled))
+        val choices = state.resolutionOptions
+        assertSame(pooled.streams.single(), choices.single().second)
         assertNull(bridge.playerQualityOptions(null, state, groups))
         assertSame(choices, bridge.playerQualityOptions(request, state, null)?.value)
         assertNull(bridge.playerQualityOptions(request, state.copy(streamId = "episode-2"), null))
