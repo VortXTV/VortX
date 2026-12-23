@@ -57,7 +57,8 @@ final class ServerEditionPlayback {
     }
 
     /// Capture authority before returning the ranked choice. Resolution itself may suspend.
-    func automatic(_ proposed: CoreStream, candidates: [CoreStream], meta: PlaybackMeta?,
+    /// Flatten the source list only when matching a remembered server version.
+    func automatic(_ proposed: CoreStream, candidates: @autoclosure () -> [CoreStream], meta: PlaybackMeta?,
                    explicit: Bool, needsChoice: Bool) -> Automatic? {
         func bind(_ stream: CoreStream) -> Automatic {
             Automatic(stream: stream, isCurrent: launchAdmission(stream, meta: meta))
@@ -65,7 +66,7 @@ final class ServerEditionPlayback {
         guard !explicit, proposed.mediaServerSelectionID != nil else { return bind(proposed) }
         guard available, let owner = MediaServerOwner.current, let key = viewer(owner), let meta, let history
         else { return needsChoice ? nil : bind(proposed) }
-        let rows = candidates.filter { $0.mediaServerSelectionID != nil }
+        let rows = candidates().filter { $0.mediaServerSelectionID != nil }
         switch history.preferred(viewer: key, video: video(meta), files: rows.map(\.mediaServerEditionDigest)) {
         case .none: return needsChoice ? nil : bind(proposed)
         case .unavailable: return nil
@@ -94,9 +95,10 @@ final class ServerEditionPlayback {
     }
 
     private func selection(_ stream: CoreStream, meta: PlaybackMeta) -> Selection? {
-        guard available, let owner = MediaServerOwner.current, owner.revision == stream.mediaServerGrantRevision,
+        guard stream.mediaServerSelectionID != nil, available,
+              let owner = MediaServerOwner.current, owner.revision == stream.mediaServerGrantRevision,
               let key = viewer(owner), let provider = stream.vortxProvider, let server = UUID(uuidString: provider),
-              owner.allows(server), stream.mediaServerSelectionID != nil, let route = stream.mediaServerPlaybackURL,
+              owner.allows(server), let route = stream.mediaServerPlaybackURL,
               stream.mediaServerLinkedFile != true || PlexMultipartGrant.admits(route, server: server, digest: stream.mediaServerEditionDigest),
               let file = stream.mediaServerEditionDigest, !meta.libraryId.isEmpty, !meta.videoId.isEmpty,
               let ticket = history?.ticket(viewer: key, video: video(meta), file: file) else { return nil }
