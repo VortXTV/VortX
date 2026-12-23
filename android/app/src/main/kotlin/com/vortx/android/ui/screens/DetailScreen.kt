@@ -2482,7 +2482,8 @@ private fun SourcesSection(
                     snapshotFlow { rowsReady }.first { it }
                     sourceAnchors[id]?.bringIntoView()
                 }
-                val availableAudioLanguages = remember(facetIndex) { detailAudioLanguageOptions(filteredGroups) }
+                // Defer the full language scan until the menu or its selected label needs it.
+                val availableAudioLanguages by remember(facetIndex) { lazy { detailAudioLanguageOptions(filteredGroups) } }
                 // Header + the "Re-find" escape hatch: re-query the add-ons fresh so an expired/dead source
                 // (or an empty result) is replaced. All the work lives in [DetailViewModel.refreshSources];
                 // this only calls [onRefresh]. Disabled mid-resolve so a re-find can't race an in-flight play.
@@ -2567,8 +2568,9 @@ private fun SourcesSection(
                         // chosen variant straight through [onPlay]. Hidden until at least one tier resolves.
                         // Quality choices are built from the active add-on filter, so a visible option always
                         // maps to a source the viewer can actually play in the selected provider scope.
-                        val tiers = remember(facetIndex) { StreamRanking.tiers(filteredGroups) }
-                        if (tiers.isNotEmpty()) {
+                        val hasQualityOptions = remember(facetIndex) { StreamRanking.hasQualityOptions(filteredGroups) }
+                        val tiers by remember(facetIndex) { lazy { StreamRanking.tiers(filteredGroups) } }
+                        if (hasQualityOptions) {
                             Box {
                                 Chip(
                                     label = "Quality",

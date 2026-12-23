@@ -330,6 +330,11 @@ internal fun Episode.debridEpisodeForResolve(): DebridResolver.Episode? {
     return DebridResolver.Episode(season, episode)
 }
 
+/** The eventual batch still checks visible rows and each installation's live permissions. */
+internal fun hasTorrentProbeCandidate(groups: List<StreamGroup>, torBox: List<StreamSource>): Boolean =
+    groups.any { group -> group.streams.any { it.torrentRouteHash() != null } } ||
+        torBox.any { it.torrentRouteHash() != null }
+
 internal data class DebridCacheEvidence(
     val owner: DebridOwnerToken,
     val credentialRevision: Long,
@@ -2580,13 +2585,15 @@ class DetailViewModel(
         request: SourceRequestFence.Token,
         contentId: String?,
     ) {
+        // Retire the previous decoration even when this publication is direct-only.
+        val cacheGeneration = cacheCheckGate.begin()
+        cacheCheckJob?.cancel()
+        if (!hasTorrentProbeCandidate(raw, torbox.streamsFor(contentId))) return
         if (!debrid.hasAnyResolver && !debrid.hasUsenetResolver) return
         val owner = debridKeys.ownerToken() ?: return
         val credentialRevision = debridKeys.currentCredentialRevision()
         val cacheDisplayRevision = DebridKeys.credentialRevision.value
         val playbackOwner = PlaybackOwnerEpoch.capture()
-        val cacheGeneration = cacheCheckGate.begin()
-        cacheCheckJob?.cancel()
         cacheCheckJob = viewModelScope.launch {
             // Gather over the CURRENT lanes for this title (repository raw groups + TorBox), never an
             // independent frontend pool snapshot or a possibly-stale prior assembly. Late-arriving TorBox

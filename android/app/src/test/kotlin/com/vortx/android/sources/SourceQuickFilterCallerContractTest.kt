@@ -113,9 +113,21 @@ class SourceQuickFilterCallerContractTest {
         assertTrue(policy.contains("hash in hashes"))
     }
 
+    @Test fun `closed pickers defer full source scans on both screens`() {
+        for ((path, key, groups) in listOf(
+            Triple("ui/screens/DetailScreen.kt", "facetIndex", "filteredGroups"),
+            Triple("ui/tv/TvSourceList.kt", "groups", "groups"),
+        )) {
+            val src = read(main + path)
+            assertTrue(src.contains("by remember($key) { lazy { detailAudioLanguageOptions($groups) } }"))
+            assertTrue(src.contains("by remember($key) { lazy { StreamRanking.tiers($groups) } }"))
+            assertTrue(src.contains("remember($key) { StreamRanking.hasQualityOptions($groups) }"))
+        }
+    }
+
     @Test fun `phone jumps wait for a mounted section and TV does not announce zero during search`() {
         val phone = read(main + "ui/screens/DetailScreen.kt")
-        val jump = between(phone, "val rowsReady by rememberUpdatedState(result != null)", "val availableAudioLanguages =")
+        val jump = between(phone, "val rowsReady by rememberUpdatedState(result != null)", "val availableAudioLanguages by remember(facetIndex)")
         assertTrue(jump.contains("LaunchedEffect(effectiveSourceFilter, sourceJumpRevision)"))
         val awaitRows = jump.indexOf("snapshotFlow { rowsReady }.first { it }")
         assertTrue(awaitRows >= 0 && jump.indexOf("bringIntoView()") > awaitRows)

@@ -2361,11 +2361,11 @@ fun VortXApp(
                         if (!randomDetailRouteIsCurrent()) {
                             false
                         } else if (randomRequestForDetail != null) {
-                            val admitted = randomTitlePlayIsCurrent()
-                            if (randomRequestForDetail.sameIntent(pendingRandomTitlePlayRequest)) {
+                            if (randomRequestForDetail.canConsume(pendingRandomTitlePlayRequest)) {
+                                val admitted = randomTitlePlayIsCurrent()
                                 pendingRandomTitlePlayRequest = if (admitted) randomRequestForDetail.copy(consumed = true) else null
-                            }
-                            admitted
+                                admitted
+                            } else false
                         } else if (quickWatchForDetail != null && quickWatchIdentity === quickWatchForDetail) {
                             quickWatchIdentity = null
                             true
