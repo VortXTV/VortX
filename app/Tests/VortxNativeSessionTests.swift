@@ -1059,6 +1059,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             check(try await session.resumeSeconds(id: request.id, profileID: owner) == 3.001)
             check(abi.stateReads == reads, "Detail and resume reread whole state \(abi.stateReads - reads) times")
             check(publications.count == 3, "Publish one loading frame and one frame per completed provider leg")
+            let expected = ["\(request.id)/meta/fixture", "\(request.id)/stream/fixture"].sorted()
+            check(transport.started.dropFirst(before).sorted() == expected,
+                  "Each admitted movie attempt starts exactly one request per resource for the current profile")
         }
         await session.close()
         do {

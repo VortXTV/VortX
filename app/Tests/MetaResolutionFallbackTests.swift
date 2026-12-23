@@ -14,6 +14,7 @@
 import Foundation
 
 @main
+@MainActor
 enum MetaResolutionFallbackTests {
     private static var failures = 0
 
@@ -142,8 +143,23 @@ enum MetaResolutionFallbackTests {
                 .components(separatedBy: "\n            } else {").first ?? ""
             check(firstOpen.contains("loadMovieStreamsIfNeeded()") && !firstOpen.contains("core.loadMeta("),
                   "\(surface) starts one combined IMDb lookup without a superseded metadata load")
-            check(detail.contains("details?.selected?.metaPath.id == metaRequestID")
-                    && detail.contains("details?.selected?.metaPath.type == effectiveType"),
+            let adoption = detail.components(separatedBy: "private func adoptRecoveredIMDbID(").dropFirst().first?
+                .components(separatedBy: "\n    }").first ?? ""
+            let knownMovie = adoption.components(separatedBy: "} else {").first ?? ""
+            check(knownMovie.contains("requestType == \"movie\", imdb.hasPrefix(\"tt\"), liveChannelPage == nil")
+                    && knownMovie.components(separatedBy: "core.loadMeta(").count == 2
+                    && knownMovie.contains("core.loadMeta(type: requestType, id: imdb, streamType: requestType, streamId: imdb)")
+                    && !knownMovie.contains("loadMovieStreamsIfNeeded()"),
+                  "\(surface) submits a recovered movie once with the mapped type and identity")
+            check(adoption.contains("core.loadMeta(type: requestType, id: imdb)")
+                    && adoption.contains("if requestType != \"series\" { loadMovieStreamsIfNeeded() }"),
+                  "\(surface) still waits for an episode before requesting series streams")
+            let coverage = models.components(separatedBy: "func coversMovieLookup(").dropFirst().first?
+                .components(separatedBy: "\n    }").first ?? ""
+            check(detail.contains("details?.coversMovieLookup(for: metaRequestID, type: effectiveType,")
+                    && detail.contains("streamID: streamId, isLive: liveChannelPage != nil)")
+                    && coverage.contains("selected.metaPath.id == id")
+                    && coverage.contains("selected.metaPath.type == type"),
                   "\(surface) checks title identity and type before reusing resident streams")
         }
 

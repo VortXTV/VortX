@@ -526,8 +526,14 @@ struct DetailView: View {
     private func adoptRecoveredIMDbID(_ imdb: String, requestType: String) {
         recoveredIMDbID = imdb
         metaWatchdogExpired = false
-        core.loadMeta(type: requestType, id: imdb)
-        if requestType != "series" { loadMovieStreamsIfNeeded() }
+        // The page can still describe the original catalogue entry. Submit the mapped
+        // type and ID together so a second load doesn't cancel the first one.
+        if requestType == "movie", imdb.hasPrefix("tt"), liveChannelPage == nil {
+            core.loadMeta(type: requestType, id: imdb, streamType: requestType, streamId: imdb)
+        } else {
+            core.loadMeta(type: requestType, id: imdb)
+            if requestType != "series" { loadMovieStreamsIfNeeded() }
+        }
         loadCredits()
         loadCollection()
         loadRatings()

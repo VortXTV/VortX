@@ -418,8 +418,12 @@ check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.allows(chosen)', 
   'saved.state != .failed && saved.matchesPlayback(meta)']) && !pickStart.includes('NativeDownloadOwner()'),
   'the picker checks the original owner before and after resolution and confirms a saved transfer of the chosen video');
 const ios = read('app/SourcesiOS/iOSDetailView.swift');
-check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 7,
+check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 8,
   'the movie page and the episode page each keep the owner their sources were requested for');
+const recoveredMovie = slice(ios, '    private func adoptRecoveredIMDbID(', '\n    }\n');
+check(ordered(recoveredMovie, ['requestType == "movie"', 'sourcesOwner = NativeDownloadOwner()',
+  'core.loadMeta(type: requestType, id: imdb, streamType: requestType, streamId: imdb)']),
+  'a recovered movie captures the owner before requesting its sources');
 check(ordered(slice(ios, '    private func loadMovieStreamsIfNeeded() {', '\n    }\n'),
   ['sourcesOwner = NativeDownloadOwner()', 'core.loadMeta(type: effectiveType, id: metaRequestID, streamType: effectiveType, streamId: streamId)'])
   && ordered(slice(ios, '    private func refindMovieSources() {', '\n    }\n'), ['sourcesOwner = NativeDownloadOwner()', 'core.refindSources(']),
