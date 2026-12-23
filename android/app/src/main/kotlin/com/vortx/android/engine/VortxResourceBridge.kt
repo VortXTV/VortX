@@ -98,6 +98,7 @@ internal data class VortxResourceSnapshot(
     val ownerId: String, val requestId: String, val generation: Long,
     val request: VortxResourceRequest, val groups: List<VortxResourceGroup>,
     val sourceUrls: Map<String, String>,
+    val singleEmptyStream: Boolean = false,
 ) {
     // Keep observations out of equality, toString and copies made for unrelated requests.
     internal var rowCounts: NativeStreamRows.Counts? = null
@@ -169,14 +170,14 @@ internal object NativeStreamRows {
     // Provider fanout uses one native call per installation. Only the terminal
     // accepted receipt can combine these per-call counts in installation order.
     fun total(pages: List<VortxResourceSnapshot>, request: VortxResourceRequest,
-              addons: List<VortxResourceAddon>): Counts? {
+              addons: List<VortxResourceAddon>, expected: (VortxResourceAddon) -> VortxResourceRequest = { request }): Counts? {
         if (addons.size !in 1..32 || request.resource != VortxResourceRequest.Resource.STREAM) return null
         val direct = pages.filter { it.request.resource == VortxResourceRequest.Resource.STREAM }
         if (direct.size != addons.size || direct.distinctBy { it.requestId }.size != direct.size) return null
         val statuses = mutableMapOf<String, Int>()
         val counts = direct.mapIndexed { index, page ->
             val addon = addons[index]
-            if (page.request != request || page.ownerId != direct.first().ownerId ||
+            if (page.request != expected(addon) || page.ownerId != direct.first().ownerId ||
                 page.sourceUrls.size != 1 || page.sourceUrls[addon.id] != addon.transportUrl) return null
             val count = page.rowCounts ?: return null
             count.statuses.forEach { (status, n) -> statuses[status] = (statuses[status] ?: 0) + n }
@@ -310,8 +311,11 @@ internal class VortxResourceBridge(
                                 it.getString("id") == capturedRequest.id && it.getString("type") == capturedRequest.type
                             }) { "Metadata response identity mismatch" }
                         }
+                        val emptyStream = capturedRequest.resource == VortxResourceRequest.Resource.STREAM &&
+                            groups.singleOrNull()?.status == "ready" &&
+                            array.getJSONObject(0).getJSONObject("content").getJSONArray("streams").length() == 0
                         val snapshot = VortxResourceSnapshot(ownerId, lease.id, lease.generation, capturedRequest, groups,
-                            capturedAddons.associate { it.id to it.transportUrl })
+                            capturedAddons.associate { it.id to it.transportUrl }, singleEmptyStream = emptyStream)
                         if (nonce != null && sizes != null && result.opt("cancelled") == false) {
                             val before = System.nanoTime()
                             val counts = try {

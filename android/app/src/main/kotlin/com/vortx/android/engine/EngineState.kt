@@ -561,6 +561,7 @@ internal object EngineState {
             trailerYouTubeId = youtube,
             directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
             relations = parseRelations(metaObj),
+            movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
         )
     }
 

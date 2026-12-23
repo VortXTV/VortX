@@ -1780,8 +1780,13 @@ internal class NativeCatalogRepository(
         val slot = context.slot
         val stream = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, type.id, episodeId ?: id)
         val metaRequest = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
-        val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map { NativeProviderLeg(stream, it) }
-        val sourceBatch = VortxResourceProjection.SourceBatch(metaRequest, stream, addons)
+        val foregroundMovie = type == MediaType.MOVIE && episodeId == null && context.station == null &&
+            !context.prepared && !context.downloadOnly && !context.partyLookup && !parental(read)
+        val preferredVideo = if (foregroundMovie) synchronized(this@NativeCatalogRepository) {
+            detailCache[type to id]?.takeIf { it.first == read.owner }?.second?.movieVideoId
+        } else null
+        val sourceBatch = VortxResourceProjection.SourceBatch(metaRequest, stream, addons, foregroundMovie, preferredVideo)
+        val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map(sourceBatch::streamLeg)
         val coroutine = currentCoroutineContext()
         // Capture once on the request's IO lane, before issuing resource requests. Never
         // substitute a newer permission during partial updates of this same selection.
@@ -1916,16 +1921,16 @@ internal class NativeCatalogRepository(
                 StreamRanking.passesUserFilters(it, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(isKids = true))
             }) } else combined
             if (terminal && NativeStreamRows.enabled()) {
-                val counts = NativeStreamRows.total(update.pages, stream, addons)
+                val counts = NativeStreamRows.total(update.pages, stream, addons, sourceBatch::streamRequest)
                 synchronized(this@NativeCatalogRepository) {
                     if (coroutine.isActive && !context.closed && NativeStreamRows.enabled()) context.streamRowCounts = counts
                 }
             }
             val addonsUnavailable = terminal && addons.isNotEmpty() &&
-                update.pages.none { it.request == stream && it.groups.any { group -> group.status == "ready" } }
+                update.pages.none { it.request.resource == VortxResourceRequest.Resource.STREAM && it.groups.any { group -> group.status == "ready" } }
             if (addonsUnavailable && groups.none { it.streams.isNotEmpty() })
                 check(linked != null && linked.lookup.current() && linked.batch.notices.isNotEmpty()) {
-                    update.pages.filter { it.request == stream }.flatMap { it.groups }.resourceFailureMessage()
+                    update.pages.filter { it.request.resource == VortxResourceRequest.Resource.STREAM }.flatMap { it.groups }.resourceFailureMessage()
                 }
             val bound = synchronized(this) {
                 if (detail != null && !context.downloadOnly && !context.partyLookup && context.station?.exclusive != true) detailCache[type to id] = read.owner to detail

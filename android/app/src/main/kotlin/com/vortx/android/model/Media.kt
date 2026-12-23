@@ -347,6 +347,7 @@ data class MetaDetail(
     val relations: List<MediaRelation> = emptyList(),
     @Transient internal val directTrailer: com.vortx.android.trailer.DirectTrailer? = null,
     val castCredits: List<CastMember> = emptyList(),
+    @Transient internal val movieVideoId: String? = null,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {

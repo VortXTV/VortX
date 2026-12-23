@@ -946,8 +946,9 @@ class NativeProviderBatchTest {
         assertNull(NativeStreamRows.total(pages.take(2), stream, addons))
     }
 
-    private fun movieSession(transport: Transport, kids: Boolean = false,
-                             runtime: VortxRuntimeBindings = NativeSearchBatchTest.Runtime()): VortxNativeSession {
+    private fun movieSession(transport: VortxResourceTransport, kids: Boolean = false,
+                             runtime: VortxRuntimeBindings = NativeSearchBatchTest.Runtime(),
+                             onlyIMDbStreams: Boolean = false): VortxNativeSession {
         val store = NativeSearchBatchTest.Store()
         val scope = VortxAccountScope("movie-fixture", "owner")
         VortxNativeSession.open(scope, "Owner", runtime, store, transport, true).close()
@@ -957,6 +958,9 @@ class NativeProviderBatchTest {
         val endpoint = addon(0).transportUrl
         val manifest = JSONObject().put("id", "p0").put("name", "Provider")
             .put("resources", JSONArray(listOf("meta", "stream"))).put("catalogs", JSONArray())
+            .put("types", JSONArray(listOf("movie")))
+        if (onlyIMDbStreams) manifest.put("resources", JSONArray().put("meta").put(JSONObject()
+            .put("name", "stream").put("types", JSONArray().put("movie")).put("idPrefixes", JSONArray().put("tt"))))
         val value = JSONObject().put("transportUrl", endpoint).put("flags", JSONObject()).put("manifest", manifest)
         val records = JSONObject().put(endpoint, JSONObject().put("addedAt", 1).put("removedAt", 0)
             .put("valueAt", 1).put("value", value))
@@ -964,6 +968,115 @@ class NativeProviderBatchTest {
             .put("records", records).put("order", JSONObject().put("ids", JSONArray())))
         store.value = state.toString()
         return VortxNativeSession.open(scope, "Owner", runtime, store, transport)
+    }
+
+    @Test fun `compatible movie provider receives one preferred video request and retains the original title on refresh`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 0)
+        val catalog = "tmdb:123"
+        val video = "tt700001"
+        val replies = object : VortxResourceTransport by transport {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                val result = JSONObject(transport.load(requestJson, cancellation))
+                val request = result.getJSONObject("request")
+                val content = result.getJSONArray("groups").getJSONObject(0).getJSONObject("content")
+                if (request.getString("resource") == "meta") {
+                    content.getJSONObject("meta").put("videos", JSONArray()).put("streams", JSONArray())
+                        .put("behaviorHints", JSONObject().put("defaultVideoId", video))
+                } else if (request.getString("id") != video) {
+                    content.put("streams", JSONArray())
+                }
+                return result.toString()
+            }
+        }
+        movieSession(replies).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertEquals(catalog, repo.meta(MediaType.MOVIE, catalog).getOrThrow().id)
+            for (refresh in listOf(false, true)) {
+                transport.wires.clear()
+                val updates = mutableListOf<com.vortx.android.data.StreamLoadUpdate>()
+                repo.streamUpdates(MediaType.MOVIE, catalog, null, null, null, refresh).collect { updates += it }
+                val requests = transport.wires.map { it.getJSONObject("request") }
+                assertEquals(listOf(video), requests.filter { it.getString("resource") == "stream" }.map { it.getString("id") })
+                assertEquals(listOf(catalog), requests.filter { it.getString("resource") == "meta" }.map { it.getString("id") })
+                val last = updates.last()
+                assertTrue(last.terminal && last.selectionReady)
+                val chosen = last.groups.flatMap { it.streams }.single()
+                assertEquals(catalog, repo.resolve(chosen, null).getOrThrow().playbackContext?.contentId)
+            }
+        }
+    }
+
+    @Test fun `cancelling a movie fallback retires both requests without publishing an empty first result`() = runBlocking {
+        val first = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "movie", "tt700001")
+        val original = first.copy(id = "tmdb:123")
+        val provider = addon(0)
+        val leg = NativeProviderLeg(first, provider, original)
+        val retry = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        val job = launch {
+            collectNativeProviderBatch(listOf(leg), load = { attempt ->
+                events += attempt.request.id
+                if (attempt.request == original) {
+                    retry.complete(Unit)
+                    awaitCancellation()
+                }
+                VortxResourceSnapshot("owner", "preferred", 1, first,
+                    listOf(VortxResourceGroup(provider.id, "ready", """{"streams":[]}""", null)),
+                    mapOf(provider.id to provider.transportUrl), singleEmptyStream = true)
+            }) { events += "published" }
+        }
+        try { withTimeout(2_000) { retry.await() } } finally { job.cancelAndJoin() }
+        assertEquals(listOf(first.id, original.id), events)
+        assertEquals(first, leg.servedRequest)
+    }
+
+    @Test fun `only a valid empty movie result retries on the catalog ID without losing its playback identity`() = runBlocking {
+        val catalog = "tmdb:123"
+        val preferred = "tt700001"
+        for (mode in listOf("recover", "both-empty", "failed", "invalid", "only-tt")) {
+            val transport = Transport(slow = emptySet(), enteredCount = 0)
+            val replies = object : VortxResourceTransport by transport {
+                override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                    val result = JSONObject(transport.load(requestJson, cancellation))
+                    val request = result.getJSONObject("request")
+                    val group = result.getJSONArray("groups").getJSONObject(0)
+                    val content = group.getJSONObject("content")
+                    if (request.getString("resource") == "meta") {
+                        content.getJSONObject("meta").put("videos", JSONArray())
+                            .put("behaviorHints", JSONObject().put("defaultVideoId", preferred))
+                    } else if (mode == "failed") {
+                        group.put("status", "timeout").remove("content")
+                    } else if (mode == "invalid") {
+                        content.put("streams", "invalid")
+                    } else if (request.getString("id") == preferred || mode == "both-empty") {
+                        content.put("streams", JSONArray())
+                    }
+                    return result.toString()
+                }
+            }
+            movieSession(replies, onlyIMDbStreams = mode == "only-tt").use { session ->
+                val repo = NativeCatalogRepository { session }
+                repo.meta(MediaType.MOVIE, catalog).getOrThrow()
+                val updates = mutableListOf<com.vortx.android.data.StreamLoadUpdate>()
+                val collected = runCatching {
+                    repo.streamUpdates(MediaType.MOVIE, catalog, null, null, null, false).collect { updates += it }
+                }
+                val ids = transport.wires.map { it.getJSONObject("request") }
+                    .filter { it.getString("resource") == "stream" }.map { it.getString("id") }
+                val retry = mode == "recover" || mode == "both-empty"
+                assertEquals(mode, if (retry) listOf(preferred, catalog) else listOf(preferred), ids)
+                if (mode == "failed" || mode == "invalid") {
+                    assertTrue(collected.isFailure)
+                } else {
+                    collected.getOrThrow()
+                    assertTrue(updates.last().terminal)
+                    val rows = updates.last().groups.flatMap { it.streams }
+                    if (mode == "recover") {
+                        assertEquals(catalog, repo.resolve(rows.single(), null).getOrThrow().playbackContext?.contentId)
+                    } else assertTrue(rows.isEmpty())
+                }
+            }
+        }
     }
 
     @Test fun `a movie starts both requests before either returns and reuses the sole approved description`() = runBlocking {

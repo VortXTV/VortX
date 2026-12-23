@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.utf8Size
+import kotlin.time.TimeSource
 
 internal const val NATIVE_PROVIDER_METADATA_BUDGET_MS = 20_000L
 internal const val NATIVE_PROVIDER_STREAM_BUDGET_MS = 40_000L
@@ -32,7 +33,29 @@ internal fun nativePlaybackIdentityCanRecord(context: com.vortx.android.model.Pl
     context.contentId.isNotBlank() && context.videoId.isNotBlank() && context.type in setOf("movie", "series") &&
         (context.type != "series" || context.videoId != context.contentId)
 
-internal data class NativeProviderLeg(val request: VortxResourceRequest, val addon: VortxResourceAddon)
+internal data class NativeProviderLeg(val request: VortxResourceRequest, val addon: VortxResourceAddon,
+                                      private val originalMovie: VortxResourceRequest? = null) {
+    @Volatile var servedRequest = request
+        private set
+
+    // One settlement for this installation. Rejoin both admission queues on an empty reply,
+    // sharing the original stream deadline and never retrying a timeout, failure or malformed row.
+    suspend fun read(permits: Semaphore, load: suspend (NativeProviderLeg) -> VortxResourceSnapshot): VortxResourceSnapshot {
+        val original = originalMovie ?: return permits.withPermit { load(this) }
+        require(request.resource == VortxResourceRequest.Resource.STREAM && request.type == "movie" &&
+            original == request.copy(id = original.id) && original.id != request.id)
+        val (started, first) = permits.withPermit { TimeSource.Monotonic.markNow() to load(this) }
+        if (!first.singleEmptyStream || first.request != request ||
+            first.groups.singleOrNull()?.addonId != addon.id || first.sourceUrls[addon.id] != addon.transportUrl) return first
+        val remaining = NATIVE_PROVIDER_STREAM_BUDGET_MS - started.elapsedNow().inWholeMilliseconds
+        val retry = withTimeoutOrNull(remaining) {
+            permits.withPermit { load(NativeProviderLeg(original, addon)) }
+        } ?: return first
+        require(retry.ownerId == first.ownerId && retry.request == original)
+        servedRequest = original
+        return retry
+    }
+}
 internal data class NativeProviderUpdate(val pages: List<VortxResourceSnapshot>, val settled: Int, val total: Int,
     val settledByResource: Map<VortxResourceRequest.Resource, Int> = emptyMap()) {
     val pending: Boolean get() = settled < total
@@ -130,7 +153,7 @@ internal suspend fun collectNativeProviderBatch(
     fun start(index: Int) = launch(start = CoroutineStart.UNDISPATCHED) {
         val leg = legs[index]
         val permits = if (leg.request.resource == VortxResourceRequest.Resource.STREAM) streams else metadata
-        val result = try { Result.success(permits.withPermit { load(leg) }) }
+        val result = try { Result.success(leg.read(permits, load)) }
         catch (error: CancellationException) {
             // Parent/collector retirement cancels this child too, but must not replace a Flow.first
             // abort with a new parent cancellation. An independently cancelled peer settles as failure.
