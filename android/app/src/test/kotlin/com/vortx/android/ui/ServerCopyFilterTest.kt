@@ -135,7 +135,8 @@ class ServerCopyFilterTest {
         assertTrue(vm.contains("if (_serverProgress.value?.pending == true) return null"))
         assertTrue(vm.contains("sourceModel.setMediaServerGroups(result.groups)"))
         assertTrue(vm.contains("if (!providersChanged) sourcePublicationBridge.currentGroups(request)"))
-        assertTrue(vm.contains("SourceListModel.displayGroups(raw + servers, ctx)"))
+        assertTrue(vm.contains("val displayContext = lastCtx?.takeIf { it.requestGeneration == request.generation } ?: ctx"))
+        assertTrue(vm.contains("val visible = SourceListModel.displayGroups(raw + servers, displayContext)"))
         for (sideEffect in listOf(".resolve(", ".play(", ".selections(", ".refreshSources(", ".serverOriginal(")) {
             assertFalse(helper.contains(sideEffect))
         }
