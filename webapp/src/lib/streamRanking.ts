@@ -64,6 +64,41 @@ export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
 
 // ---- Quality text parsing ----------------------------------------------------------------------
 
+interface ReleaseText {
+  name?: string;
+  title?: string;
+  description?: string;
+  filename?: string;
+  hasLink: boolean;
+  hasHash: boolean;
+  archive: boolean;
+  measures: string;
+  instant?: boolean;
+  score?: number;
+  type?: SourceType;
+}
+
+const releasesByRow = new WeakMap<Stream, ReleaseText>();
+
+// A list can ask for the same release during filtering, Watch, sorting and row display.
+// Capture only ranking inputs. A changed file or newly resolved link needs fresh facts.
+function releaseText(s: Stream): ReleaseText {
+  const { name, title, description } = s;
+  const filename = s.behaviorHints?.filename;
+  const hasLink = !!s.url, hasHash = !!s.infoHash;
+  const archive = !hasLink && hasHash && hasArchive(s);
+  const old = releasesByRow.get(s);
+  if (old && old.name === name && old.title === title && old.description === description &&
+    old.filename === filename && old.hasLink === hasLink && old.hasHash === hasHash && old.archive === archive) {
+    return old;
+  }
+  const measures = withoutTemplates(lowerText([name, title, description, filename], "\0"));
+  const entry = { name, title, description, filename, hasLink, hasHash, archive,
+    measures };
+  releasesByRow.set(s, entry);
+  return entry;
+}
+
 /** Read the same release text for display, ranking, eligibility and the picker.
  *  Real file extensions must survive for the browser's container checks. */
 function qualityText(s: Stream): string {
@@ -97,7 +132,7 @@ function bounded(text: string, pattern: string): boolean {
 
 // A line break can wrap one field's measurement. A different field starts a new claim.
 function measurementText(s: Stream): string {
-  return withoutTemplates(reportedText(s, "\0"));
+  return releaseText(s).measures;
 }
 
 const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, LABELLED_SEEDERS];
@@ -184,6 +219,11 @@ function sizeGB(t: string): number {
 
 /** Whether this stream plays instantly (an explicit add-on cache marker, or a plain url). */
 function isCached(s: Stream, text: string): boolean {
+  const facts = releaseText(s);
+  return facts.instant ??= hasCacheSignal(s, text);
+}
+
+function hasCacheSignal(s: Stream, text: string): boolean {
   if (!cacheMarker(text) && (!s.url || s.infoHash)) return false;
   // Positive claims require real release text. An explicit refusal, even in
   // a leaked formatter, must veto the bonus, inferred type and instant pick.
@@ -202,17 +242,15 @@ function cacheMarker(text: string): boolean {
 
 // ---- Scoring -----------------------------------------------------------------------------------
 
-const scoreCache = new WeakMap<Stream, number>();
-
 /** The apps' fake quality sink: larger than the top source type's weight plus the whole quality spread. */
 const IMPLAUSIBLE_SIZE_SINK = 100_000;
 
 /** Base quality score: resolution + source class + HDR + size + audio + cached, best-first. */
 export function score(s: Stream): number {
-  const cached = scoreCache.get(s);
-  if (cached !== undefined) return cached;
-  const t = qualityText(s);
-  const measures = measurementText(s);
+  const facts = releaseText(s);
+  if (facts.score !== undefined) return facts.score;
+  const measures = facts.measures;
+  const t = measures.replaceAll("\0", " ");
   const height = resolution(measures);
   let value = height === 2160 ? 4000 : height ?? 100;
   value += releaseClass(t).points;
@@ -228,7 +266,7 @@ export function score(s: Stream): number {
   // A file far too small for the resolution it states sinks below every real source, whatever its type, as on
   // the apps, so Watch never picks a doubted 4K file over a real 1080p one.
   if (implausibleForResolution(measures, height)) value -= IMPLAUSIBLE_SIZE_SINK;
-  scoreCache.set(s, value);
+  facts.score = value;
   return value;
 }
 
@@ -241,16 +279,12 @@ const DEBRID_CODE_RE = new RegExp(`(?<![a-z0-9])(${DEBRID_CODES})(?![a-z0-9])\\s
 const DEBRID_INSTANT_RE = new RegExp(`\\(instant\\s+(${DEBRID_CODES})\\)`, "u");
 // Service names in the release text. A word match, not a URL check: "put.io" is a name here.
 const DEBRID_SERVICE_NAME_RE = /debrid|premiumize|torbox|offcloud|pikpak|put\.io/;
-const typeCache = new WeakMap<Stream, SourceType>();
 
 /** The source type a stream ranks under. The same grammar as the Apple and Android apps
  *  (StreamRanking.sourceType), without their media-server tier, which the web has no source for. */
 export function sourceTypeOf(s: Stream): SourceType {
-  const known = typeCache.get(s);
-  if (known) return known;
-  const type = classify(s, qualityText(s));
-  typeCache.set(s, type);
-  return type;
+  const facts = releaseText(s);
+  return facts.type ??= classify(s, qualityText(s));
 }
 
 function classify(s: Stream, t: string): SourceType {

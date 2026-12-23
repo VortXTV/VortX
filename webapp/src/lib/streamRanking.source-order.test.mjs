@@ -40,6 +40,47 @@ test("counting playable rows agrees with ranking without reading quality or orde
   assert.equal(ranking.countPlayableStreams([]), 0);
 });
 
+test("Watch, source type and the displayed resolution follow edits to the same source", () => {
+  const row = { name: "Release", title: "Colour test", behaviorHints: { filename: "Film.720p.mp4" } };
+  function compare() {
+    const fresh = { ...row, behaviorHints: { ...row.behaviorHints } };
+    assert.equal(ranking.qualityLabel(row), ranking.qualityLabel(fresh));
+    assert.equal(ranking.resolutionOf(row), ranking.resolutionOf(fresh));
+    assert.equal(ranking.score(row), ranking.score(fresh));
+    assert.equal(sourceTypeOf(row), sourceTypeOf(fresh));
+  }
+  compare();
+  row.behaviorHints.filename = "Film.2160p.mp4";
+  compare();
+  row.infoHash = "1".repeat(40);
+  compare();
+  row.rarUrls = null;
+  compare();
+  delete row.rarUrls;
+  row.url = "https://media.invalid/file.mp4";
+  compare();
+  delete row.infoHash;
+  compare();
+  row.name = "Usenet";
+  compare();
+  row.title = "Colour test REMUX";
+  compare();
+  row.description = "Dolby Atmos";
+  compare();
+});
+
+test("an edited cache denial takes effect for an existing link and can be removed", () => {
+  const row = { name: "[RD+]", url: "https://media.invalid/clip.mp4", title: "Movie 1080p" };
+  const initial = ranking.score(row);
+  assert.equal(ranking.linkAvailability(row), "Instant per add-on");
+  row.description = "{cache: false}";
+  assert.equal(ranking.linkAvailability(row), null);
+  assert.equal(ranking.score(row), initial - 8000);
+  delete row.description;
+  assert.equal(ranking.linkAvailability(row), "Instant per add-on");
+  assert.equal(ranking.score(row), initial);
+});
+
 test("streams are classified into the saved source types", () => {
   assert.equal(sourceTypeOf(debrid), "debrid");
   assert.equal(sourceTypeOf(usenet), "usenet");
