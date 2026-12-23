@@ -298,11 +298,8 @@ export async function openDetail(
   }
   if (link) landLink(state, state.meta, link, series);
   // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
-  if (state.openEpisode) {
-    void loadStreams(type, state.openEpisode.id);
-  } else if (!series) {
-    void loadStreams(type, id);
-  }
+  const sourceId = state.openEpisode?.id ?? (series ? null : id);
+  if (sourceId !== null) void loadStreams(type, sourceId);
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   if (!kids && grant) {
     state.similarCurrent = metadataCurrent;
@@ -311,7 +308,8 @@ export async function openDetail(
     });
   }
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
-  render();
+  // loadStreams already drew the pending state. Keep its controls and focus in place.
+  if (sourceId === null) render();
 }
 
 /** Losing rows can make two seasons look adjacent. Let the viewer choose what comes next. */
@@ -690,11 +688,12 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.listingCurrent = undefined;
   state.backups = undefined;
   cancelFollowUps(owner);
-  render();
+  if (!sourcesCurrent(owner)) return false;
   const episode = owner.openEpisode;
   const active = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
     current() && !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current());
   const request = owner.loading = findStreams(owner, type, id, episode, active, watched, refind);
+  render();
   const groups = await request.promise;
   if (state !== owner || token !== streamReqToken || owner.loading !== request ||
       (owner.episodeChoice && !owner.episodeChoice.current())) return false;

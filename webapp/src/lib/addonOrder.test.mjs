@@ -3481,3 +3481,42 @@ test("Detail close cancels the backup read after a prepared Next becomes current
   }
   assert.equal(episodePlays.length, 1);
 });
+
+test("Detail starts admitted movie requests before its single loading draw", async t => {
+  const draws = recordEpisodeRenders(t);
+  const read = globalThis.fetch, release = Promise.withResolvers(), starts = [];
+  t.after(() => { release.resolve(); globalThis.fetch = read; });
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/stream/")) {
+      starts.push(draws.length);
+      await release.promise;
+    }
+    return read(url, init);
+  };
+  await openDetail(host, base, "movie", "tt123", null);
+  assert.match(draws[0], /Loading/);
+  assert.deepEqual(starts, [1, 1, 1]);
+  assert.equal(draws.length, 2);
+  assert.match(draws[1], /Finding the best source/);
+  assert.equal(find('[data-action="play-best"]'), null);
+  release.resolve();
+  await tick();
+  assert.ok(find('[data-action="play-best"]'));
+  assert.equal(starts.length, 3);
+});
+
+for (const outcome of ["missing", "replaced"]) {
+  test("Detail waits for movie metadata approval when the title is " + outcome, async () => {
+    wait("alpha");
+    if (outcome === "missing") customMeta = { type: "movie", id: "tt999", name: "Other" };
+    const opened = openDetail(host, base, "movie", "tt123", null);
+    await tick();
+    assert.deepEqual(streamHosts(), []);
+    if (outcome === "replaced") closeDetail();
+    await finish("alpha");
+    await opened;
+    await tick();
+    assert.deepEqual(streamHosts(), []);
+    assert.equal(find('[data-action="play-best"]'), null);
+  });
+}
