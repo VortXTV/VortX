@@ -289,6 +289,7 @@ fun DetailScreen(
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
+    val usenetWait by viewModel.usenetWatchWait.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
@@ -795,6 +796,9 @@ fun DetailScreen(
                         primaryEpisode = viewModel.primaryEpisode(),
                         watchEnabled = viewModel.bestSource() != null && !resolving,
                         resolving = resolving,
+                        stopWaiting = usenetWait?.takeIf { resolving }?.let { wait ->
+                            { viewModel.stopWaitingForUsenet(wait); Unit }
+                        },
                         sourcesOpen = sourcesOpen,
                         hasServerCopies = hasServerCopies,
                         launchPlayerChoices = launchPlayerChoices,
@@ -1535,6 +1539,7 @@ private fun ActionsCluster(
     primaryEpisode: Pair<Episode, Boolean>?,
     watchEnabled: Boolean,
     resolving: Boolean,
+    stopWaiting: (() -> Unit)?,
     sourcesOpen: Boolean,
     hasServerCopies: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
@@ -1555,6 +1560,7 @@ private fun ActionsCluster(
     onTrailerLanguage: (String) -> Unit,
 ) {
     val watchLabel = when {
+        stopWaiting != null -> "Preparing Usenet…"
         resolving -> "Starting…"
         primaryEpisode != null -> {
             val (video, isResume) = primaryEpisode
@@ -1594,6 +1600,9 @@ private fun ActionsCluster(
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         ) {
+            if (stopWaiting != null) {
+                Chip(label = "Stop waiting", stateDescription = "Preparing Usenet", selected = false, onClick = stopWaiting)
+            }
             DetailPlayerChoiceChip(
                 choices = launchPlayerChoices,
                 selected = launchEnginePreference,

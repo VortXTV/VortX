@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -622,10 +623,17 @@ private fun TvDetailContent(
                 Spacer(Modifier.height(TvDimens.rowGap))
 
                 val resolving = playback is Playback.Resolving
+                val manualWait by viewModel.usenetWatchWait.collectAsStateWithLifecycle()
+                val usenetWait = manualWait?.takeIf { resolving }
                 val isResume = ((detail.libraryItem?.timeOffsetMs) ?: 0L) > 0L
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TvPlayButton(
-                        label = if (resolving) "Starting…" else if (isResume) "Resume" else "Watch",
+                        label = when {
+                            usenetWait != null -> "Usenet…"
+                            resolving -> "Starting…"
+                            isResume -> "Resume"
+                            else -> "Watch"
+                        },
                         enabled = hasSources && !resolving,
                         onClick = { beginPlayback { viewModel.playBest() } },
                         focusRequester = playFocus,
@@ -666,6 +674,34 @@ private fun TvDetailContent(
                             modifier = Modifier.height(28.dp).width(28.dp),
                         )
                     }
+                }
+
+                if (usenetWait != null) {
+                    Spacer(Modifier.height(VortXTheme.spacing.sm))
+                    val stopFocus = remember { FocusRequester() }
+                    LaunchedEffect(usenetWait) {
+                        withFrameNanos { }
+                        if (viewModel.usenetWatchWait.value === usenetWait && viewModel.isRouteAdmissionCurrent()) {
+                            runCatching { stopFocus.requestFocus() }
+                        }
+                    }
+                    TvFilterChip(
+                        label = "Stop waiting",
+                        stateDescription = "Preparing Usenet",
+                        modifier = Modifier.focusRequester(stopFocus),
+                        idleAlpha = VortXGlass.sourceFillAlpha,
+                        selected = false,
+                        onClick = {
+                            if (viewModel.stopWaitingForUsenet(usenetWait) && focusRestoreEpisodeId == null) {
+                                scope.launch {
+                                    withFrameNanos { }
+                                    if (viewModel.playback.value is Playback.Idle && viewModel.isRouteAdmissionCurrent()) {
+                                        runCatching { playFocus.requestFocus() }
+                                    }
+                                }
+                            }
+                        },
+                    )
                 }
 
                 com.vortx.android.party.WatchPartyDetailActions(

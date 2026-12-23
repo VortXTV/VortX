@@ -294,6 +294,21 @@ internal class PlaybackResolveFence {
     var attemptGeneration = 0L
         private set
     @Volatile private var activeLease: Lease? = null
+        set(value) {
+            field = value
+            if (manualUsenet.value !== value) manualUsenet.value = null
+        }
+
+    // A Stop button belongs to one manual Watch, even across two taps on the same source.
+    private val manualUsenet = MutableStateFlow<Lease?>(null)
+    val usenetWait = manualUsenet.asStateFlow()
+
+    fun allowStop(lease: Lease) {
+        if (activeLease === lease) manualUsenet.value = lease
+    }
+
+    fun stopWaiting(lease: Lease, stop: () -> Unit): Boolean =
+        manualUsenet.value === lease && retireIfOwned(lease, stop)
 
     fun begin(request: SourceRequestFence.Token, admission: () -> Boolean = { true }): Lease =
         Lease(request, ++attemptGeneration, admission).also { activeLease = it }
@@ -957,6 +972,7 @@ class DetailViewModel(
     private val cacheCheckGate = CacheCheckGenerationGate()
     private var playbackResolveJob: Job? = null
     private val playbackResolveFence = PlaybackResolveFence()
+    internal val usenetWatchWait = playbackResolveFence.usenetWait
     private var profileReloadJob: Job? = null
     private val watchlistStore = WatchlistStore.shared(app)
     val watchlisted: StateFlow<Boolean> = watchlistStore.items
@@ -2138,6 +2154,16 @@ class DetailViewModel(
     private fun retireRejectedPlaybackResolve(lease: PlaybackResolveFence.Lease) {
         playbackResolveFence.retireIfOwned(lease) {
             if (_playback.value is Playback.Resolving) _playback.value = Playback.Idle
+        }
+    }
+
+    internal fun stopWaitingForUsenet(lease: PlaybackResolveFence.Lease): Boolean {
+        if (_playback.value !is Playback.Resolving) return false
+        return playbackResolveFence.stopWaiting(lease) {
+            val pending = playbackResolveJob
+            playbackResolveJob = null
+            _playback.value = Playback.Idle
+            pending?.cancel()
         }
     }
 
@@ -3796,6 +3822,7 @@ class DetailViewModel(
         val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request, admission)
+        if (userPlay && best.isUsenet) playbackResolveFence.allowStop(resolveLease)
         val playAdmission = selectedProviderPlay(best.takeIf { userPlay && repo is NativeCatalogRepository && !isLivePlayback() }) {
             providerPlayAdmission(userPlay || delayedPlay != null, actionOwner) {
                 canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)
