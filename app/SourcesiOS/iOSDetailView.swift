@@ -2818,8 +2818,9 @@ struct iOSDetailView: View {
     /// picker, a **Sources** button (scrolls to the grouped per-add-on list below), and **Add to Library**,
     /// plus the trailer chip when one exists. Wraps onto a second line on a narrow phone.
     private func watchNow(scrollToSources: @escaping () -> Void) -> AnyView {
-        let (groups, displayedBest) = rankedMovie()
+        let (groups, rankedBest) = rankedMovie()
         let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchMovieEarly ? $0 : nil }
+        let displayedBest = earlyWatch?.stream ?? rankedBest
         let primaryReady = displayedBest != nil && (sourceList.isSettled || earlyWatch != nil)
         let sourceTotal = groups.reduce(0) { $0 + $1.streams.count }
         // FlowLayout so the action chips wrap to a new line on a narrow phone instead of compressing into
@@ -2844,7 +2845,10 @@ struct iOSDetailView: View {
                         watchEarlyMovie(displayedBest, offer: earlyWatch)
                     } else if sourceList.isSettled {
                         Task {
-                            guard sourceList.isSettled else { return }
+                            guard sourceList.isSettled, let displayedBest, movieBest == displayedBest else {
+                                moviePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+                                return
+                            }
                             await playMovie(explicitSourceChoice: true)
                         }
                     }
@@ -2939,7 +2943,7 @@ struct iOSDetailView: View {
                 shareChip
             }
             // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
-            if movieReady, let s = movieBest, let reason = StreamRanking.pickReason(s) {
+            if movieReady, let s = displayedBest, let reason = StreamRanking.pickReason(s) {
                 Text("Picked for \(reason)")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
@@ -3933,7 +3937,9 @@ struct iOSDetailView: View {
         }
         // A4b: no longer gated on `meta != nil`, a hub-opened title with nil/mismatched Cinemeta meta still
         // has a resolved best stream (off the same groups the list renders) and plays off its seed identity.
-        guard !preparing, let proposedStream = movieBest else { return }
+        // The separate direct offer was admitted with its exact add-on and headers.
+        // Automatic playback and Resume still use the original ranked release.
+        guard !preparing, let proposedStream = earlyStream ?? movieBest else { return }
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
         }
@@ -4007,10 +4013,8 @@ struct iOSDetailView: View {
             moviePlaybackMessage = "The saved link could not be refreshed. Choose a source to play."
             return
         }
-        // Resolve only the source shown on the button. A failed attempt must not start a second one.
-        // The model's published groups ARE StreamRanking.rankedGroups over the same inputs (and `stream`
-        // above is the model's `best`, so candidates and best stay consistent); re-ranking 1000+ streams
-        // synchronously on the main thread here was a press-time stall for no gain.
+        // Resolve only the source shown on the button, from the same published groups.
+        // A failed attempt must not start a second one.
         let candidates = rankedMovie().groups.flatMap(\.streams)
         let selection: DebridCoordinator.WatchResolution
         if stream.mediaServerPlaybackURL == nil {
@@ -4133,11 +4137,11 @@ struct iOSDetailView: View {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        guard trackerChoiceIsCurrent() else { return }
         let prime = ref == nil
         if earlyOrigin != nil {
             guard await playbackOwner.isCurrent(), !Task.isCancelled, movieCurrent() else { return }
         }
+        guard trackerChoiceIsCurrent() else { return }
         if stream.mediaServerPlaybackURL == nil {
             if prime && movieAttempt == nil { primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime } else { core.loadEnginePlayer(for: stream) }
         }
@@ -6598,9 +6602,13 @@ struct iOSEpisodeStreams: View {
     }
 
     private var canWatchEpisodeEarly: Bool {
-        lastBinge == nil && !autoPlayOnAppear && randomPickPlayIntent == nil && playbackQueueToken == nil &&
-            initialStartAtSeconds == nil && initialTraktNextEpisodeOffer == nil && initialContinueWatchingIntent == nil &&
-            !WatchPartyLobby.shared.isPartyPage(watchPartyPage)
+        guard lastBinge == nil, !autoPlayOnAppear, randomPickPlayIntent == nil, playbackQueueToken == nil,
+              initialStartAtSeconds == nil, initialTraktNextEpisodeOffer == nil, initialContinueWatchingIntent == nil,
+              !WatchPartyLobby.shared.isPartyPage(watchPartyPage) else { return false }
+        let target = PlaybackMeta(libraryId: meta.id, videoId: shownVideo.id, type: "series",
+            name: meta.name, poster: shownVideo.thumbnail ?? meta.poster, season: shownVideo.season, episode: shownVideo.episode)
+        return (core.engineResumeSeconds(for: target) ?? profiles.resumeOffset(for: target)) < 1 &&
+            sourceList.watchCanSkipRenewal(for: meta.id, episodeID: shownVideo.id)
     }
 
     private func watchEpisode(_ candidates: [CoreStream], best: CoreStream, earlyWatch: SourceListModel.EarlyWatch?) {
@@ -6635,8 +6643,8 @@ struct iOSEpisodeStreams: View {
     /// The hero uses the same displayed source and resolution path as the source list.
     private var episodePrimaryAction: some View {
         let groups = rankedEpisode()
-        let best = sourceList.best
         let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchEpisodeEarly ? $0 : nil }
+        let best = earlyWatch?.stream ?? sourceList.best
         let loading = !sourceList.isSettled && earlyWatch == nil
         return Button {
             guard let best, canAttemptEpisodePlayback(best) else { return }
@@ -6761,7 +6769,7 @@ struct iOSEpisodeStreams: View {
             onLaunchEnginePreferenceChange: { launchEnginePreference = $0 },
             playAuto: { stream, url in Task { await play(stream, url: url, explicit: false) } },
             playBest: { candidates, best in watchEpisode(candidates, best: best, earlyWatch: earlyWatch) },
-            bestStream: sourceList.best,
+            bestStream: earlyWatch?.stream ?? sourceList.best,
             resolutionTiers: sourceList.tiers,
             sessionAudioLanguages: sourceList.sessionAudioLanguages,
             onSessionAudioLanguageChange: { sourceList.sessionAudioLanguages = $0 },

@@ -3916,7 +3916,7 @@ struct CoreStreamList: View {
                     }
                     .buttonStyle(ChipButtonStyle())
                 }
-                if let best {
+                if let best = earlyWatch?.stream ?? best {
                     // Keep the button focusable while loading. A press always names the displayed row.
                     HStack(spacing: Theme.Space.sm) {
                         Button {
@@ -4136,7 +4136,7 @@ struct CoreStreamList: View {
                 }
             }
 
-            if let best {
+            if let best = earlyWatch?.stream ?? best {
                 // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
                 if let reason = StreamRanking.pickReason(best) {
                     Text("Picked for \(reason)")

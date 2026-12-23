@@ -1695,6 +1695,77 @@ enum StreamRanking {
         return languages.isEmpty || languages.contains { advertisesAudio(stream, language: $0) }
     }
 
+    /// Only an explicit fresh Watch can offer this link. Keep the ranked winner,
+    /// the manual list, saved releases and unattended selection unchanged.
+    static func orderedWatchLink(in groups: [CoreStreamSourceGroup], insteadOf first: CoreStream?,
+                                 preferences: WorkerPreferences, continuity: String?, pin: ResolvedPin?,
+                                 sticky: (addon: String?, bingeGroup: String?)?,
+                                 manualOnlyGroups: Set<String>, providerPenalty: (String) -> Bool) -> CoreStream? {
+        guard preferences.source.useAddonOrder, pin == nil, sticky == nil, continuity == nil,
+              let first, first.isUsenet, first.installedServiceID == nil,
+              releaseVerdict(first, in: preferences.releases) == nil, !isCachedSource(first),
+              let minimum = watchHeight(qualityText(first)) else { return nil }
+        let grade = sourceGrade(qualityText(first))
+        let tags = Set(flavorTags(first)).subtracting([grade?.displayTag, "Cached"].compactMap { $0 })
+        var languages = Set(audioLanguageCodes(first))
+        if qualityText(first).contains("audio") {
+            languages.formUnion(audioAliases.keys.filter { advertisesAudio(first, language: $0) })
+        }
+        let preferred = canonicalAudioLanguagePreference(preferences.audioLanguages)
+        // Reject obviously unrelated labels before the complete technical-tag and
+        // subtitle checks. A labelled Audio field may carry short aliases.
+        let requiredTokens = languages.map { langTokens[$0] ?? [] }
+        let preferredTokens = preferred.flatMap { langTokens[$0] ?? [] }
+        for group in groups where !manualOnlyGroups.contains(group.id) && !providerPenalty(group.addon) {
+            for stream in group.streams {
+                guard let raw = stream.url, stream.archive == nil, stream.vortxProvider == nil,
+                      stream.installedServiceID == nil, stream.communityPlaybackGrant == nil,
+                      stream.mediaServerPlaybackURL == nil, stream.ytId == nil,
+                      stream.nzbUrl == nil, stream.nzbUrls?.isEmpty != false else { continue }
+                let text = qualityText(stream)
+                guard let height = watchHeight(text), height >= minimum,
+                      text.contains("audio") || (requiredTokens.allSatisfy { $0.contains(where: text.contains) } &&
+                        (preferred.isEmpty || preferredTokens.contains(where: text.contains))),
+                      grade.map({ (sourceGrade(text)?.bonus ?? Int.min) >= $0.bonus }) ?? true,
+                      let url = URL(string: raw), url.host?.isEmpty == false, url.user == nil, url.password == nil,
+                      let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                      !["nzb", "torrent"].contains(url.pathExtension.lowercased()),
+                      !deniesInstant(stream, text), isCached(stream, text), sourceType(stream, text) != .usenet,
+                      junkClass(text) == nil, !implausibleForResolution(text),
+                      (tags.isEmpty || tags.isSubset(of: flavorTags(stream))), !preferences.indexerRefused(stream),
+                      languages.allSatisfy({ advertisesAudio(stream, language: $0) }),
+                      preferred.isEmpty || preferred.contains(where: { languages.contains($0) || advertisesAudio(stream, language: $0) }),
+                      stream.isPlaybackCandidate else { continue }
+                return stream
+            }
+        }
+        return nil
+    }
+
+    /// Mixed-height labels may describe a pack or contradict the actual filename.
+    /// Unlike a sort key, a replacement needs one unambiguous advertised height.
+    private static func watchHeight(_ text: String) -> Int? {
+        let label = resolutionText(text)
+        var value: Int?
+        var conflict = false
+        heightPattern?.enumerateMatches(in: label, range: NSRange(label.startIndex..., in: label)) { match, _, stop in
+            guard let match, let digits = Range(match.range(at: 1), in: label),
+                  let height = Int(label[digits]), heights.contains(height) || height == 360 || height == 240 else { return }
+            // A small explicit file height vetoes an advertised upgrade even when
+            // that height is outside the normal Quality menu.
+            if height < 480 || (value != nil && value != height) {
+                conflict = true
+                stop.pointee = true
+            }
+            value = height
+        }
+        if conflict { return nil }
+        if boundedMatch(label, "4k") || boundedMatch(label, "uhd") {
+            return value == nil || value == 2160 ? 2160 : nil
+        }
+        return value
+    }
+
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
     /// ranking with no binge override, stickyAuthoritative=false. Existing UI and
     /// binge/preload entry points retain their richer live policy unchanged.

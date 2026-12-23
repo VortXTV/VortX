@@ -39,7 +39,71 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
     }
 
+    private static func watchInAddonOrder() throws {
+        let link = "https://indexer.example/item.nzb"
+        let pending = try usenet("Film 1080p English", link)
+        let unavailable = try direct("Film 2160p English [RD download]", "https://cdn.example/not-yet")
+        let lower = try direct("Film 720p English", "https://cdn.example/small")
+        let wrongAudio = try direct("Film 2160p French", "https://cdn.example/french")
+        let immediate = try direct("Film 1080p English [RD+]", "https://cdn.example/current")
+        let later = try direct("Film 2160p English", "https://cdn.example/later")
+        let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
+                                                      audioLanguages: ["en"], isKids: false)
+        func offer(_ links: [CoreStream], first: CoreStream? = nil,
+                   continuity: String? = nil, sticky: String? = nil, pin: ResolvedPin? = nil,
+                   manual: Bool = false, unhealthy: Bool = false) -> CoreStream? {
+            let groups = [CoreStreamSourceGroup(id: "nzb", addon: "Index", streams: [first ?? pending]),
+                          CoreStreamSourceGroup(id: "files", addon: "Files", streams: links)]
+            let excluded: Set<String> = manual ? ["files"] : []
+            let (rows, pick, _, _) = StreamRanking.capturedPresentation(groups, preferences: current,
+                continuity: continuity, pin: pin, sticky: sticky.map { ($0, nil) },
+                providerPenalty: { unhealthy && $0 == "Files" }, debridCachedHashes: [],
+                manualOnlyGroups: excluded)
+            precondition(rows.map(\.streams) == groups.map(\.streams) && pick == (first ?? pending))
+            let ready = StreamRanking.orderedWatchLink(in: rows, insteadOf: pick, preferences: current,
+                continuity: continuity, pin: pin, sticky: sticky.map { ($0, nil) },
+                manualOnlyGroups: excluded, providerPenalty: { unhealthy && $0 == "Files" })
+            return ready ?? pick
+        }
+        check(offer([unavailable, lower, wrongAudio, immediate, later]) == immediate,
+              "fresh Watch offers the first ready match without changing manual order or unattended choices")
+        let cached = try usenet("Film 1080p English [RD+]", link)
+        check(offer([lower, wrongAudio, unavailable]) == pending && offer([later], first: cached) == cached,
+              "Watch respects a positive cache marker and never silently downgrades")
+        check(offer([later], manual: true) == pending && offer([later], unhealthy: true) == pending,
+              "manual-only and failing providers never replace a choice for Watch")
+        let pin = ResolvedPin(pin: SourcePin(addon: "Index", quality: "1080p", flavor: "", bingeGroup: nil), scope: .entry)
+        check(offer([later], pin: pin) == pending && offer([later], sticky: "Index") == pending &&
+              offer([later], continuity: "1080p") == pending && offer([later], first: immediate) == immediate,
+              "pins, series memory, continuity and the first linked release stay authoritative")
+        let rich = try usenet("Film 2160p REMUX DV HDR10 Atmos 7.1 English 44 GB", link)
+        for label in ["2160p WEB-DL SDR English 200 MB", "2160p REMUX DV HDR10 Atmos 7.1 English 200 MB",
+                      "2160p WEB-DL DV HDR10 Atmos 7.1 English", "2160p REMUX HDR10 Atmos 7.1 English",
+                      "2160p REMUX DV Atmos 7.1 English", "2160p REMUX DV HDR10 AAC 7.1 English",
+                      "2160p REMUX DV HDR10 Atmos 5.1 English", "2160p 720p REMUX DV HDR10 Atmos 7.1 English",
+                      "4K 1080p REMUX DV HDR10 Atmos 7.1 English"] {
+            let downgraded = try direct("Film " + label, "https://cdn.example/wrong")
+            check(offer([downgraded], first: rich) == rich, "keep known quality over " + label)
+        }
+        for (title, filename) in [("1080p", "360p"), ("240p", "1080p"), ("1080p", "640x360"),
+                                  ("320x240", "1080p"), ("1080p", "240p"), ("360p", "1080p")] {
+            let conflict = try JSONDecoder().decode(CoreStream.self, from: Data(
+                #"{"url":"https://cdn.example/file","name":"Film \#(title) English","behaviorHints":{"filename":"Film.\#(filename).English.mp4"}}"#.utf8))
+            check(offer([conflict]) == pending, "a conflicting \(title) and \(filename) pair cannot replace Watch")
+        }
+        let equal = try direct("Film 4K REMUX DV HDR10 Atmos 7.1 English 43 GB", "https://cdn.example/movie.mkv")
+        check(offer([equal], first: rich) == equal, "comparable release can skip archive preparation")
+        let unknown = try usenet("Film", link)
+        let archive = try direct("Film 1080p English", link)
+        let dual = try usenet("Film 1080p English French", link)
+        check(offer([immediate], first: unknown) == unknown && offer([archive]) == pending &&
+              offer([immediate], first: dual) == dual, "unknown height, descriptor and missing language are not comparable")
+        check(!StreamRanking.canWatchWhileLoading(immediate, preferences: current, debridCachedHashes: []),
+              "direct results alone do not bypass add-on order during collection")
+    }
+
     static func main() throws {
+        try watchInAddonOrder()
         let suite = "usenet-release-memory-tests"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)

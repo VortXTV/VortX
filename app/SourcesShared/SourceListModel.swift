@@ -339,8 +339,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         fileprivate let profile: UUID?
         fileprivate let viewer: CredentialScopeRegistry.Capture
         fileprivate let audioLanguages: [String]
-        fileprivate let stream: CoreStream
+        let stream: CoreStream
         fileprivate let origin: SourceOrigin
+        // A settled, fresh Watch may offer a ready link in place of a raw NZB.
+        fileprivate var replacing: CoreStream? = nil
     }
     private let watchOwner = UUID()
     private var earlyWatch: EarlyWatch?
@@ -356,9 +358,19 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         return CredentialScopeRegistry.shared.isCurrent(offer.viewer)
     }
 
+    private func stillUnconfirmed(_ descriptor: CoreStream) -> Bool {
+        guard let cache = debridCache?.confirmedCacheSnapshot else { return false }
+        return !descriptor.usenetURLs.contains(where: cache.usenetURLs.contains)
+    }
+
     /// Capture the displayed choice in the button closure, before the task can yield.
     var earlyWatchOffer: EarlyWatch? {
-        guard !isSettled, let earlyWatch, earlyWatch.signature == publishedSignature, owns(earlyWatch) else { return nil }
+        guard let earlyWatch, earlyWatch.signature == publishedSignature, owns(earlyWatch) else { return nil }
+        if let original = earlyWatch.replacing {
+            guard isSettled, original == best, stillUnconfirmed(original) else { return nil }
+            return earlyWatch
+        }
+        guard !isSettled else { return nil }
         if let pendingSignature {
             guard generation == earlyWatch.generation &+ 1,
                   pendingSignature.isNativeUpdate(of: earlyWatch.signature) else { return nil }
@@ -379,7 +391,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// A last reply can invalidate the displayed rank between rendering Watch and
     /// receiving its tap. Join at most one normal rebuild. Never select raw rows.
     func awaitEarlyWatchRank(_ offer: EarlyWatch, pin: ResolvedPin?) async {
-        guard !Task.isCancelled, publishedSignature == offer.signature, owns(offer),
+        guard !Task.isCancelled, offer.replacing == nil, publishedSignature == offer.signature, owns(offer),
               core?.streamsEpoch != offer.signature.streamsEpoch,
               let live = currentPlaybackSignature(context: livePlaybackContext(pin: pin)),
               live.isNativeUpdate(of: offer.signature) else { return }
@@ -396,9 +408,14 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         guard !Task.isCancelled, pendingSignature == nil, owns(offer),
               let current = earlyWatch, current.generation == generation, owns(current),
               current.signature == publishedSignature, current.origin == offer.origin,
-              current.stream == stream, stream == offer.stream, stream == best,
+              current.stream == stream, stream == offer.stream, current.replacing == offer.replacing,
               current.audioLanguages == offer.audioLanguages else { return nil }
-        if generation == offer.generation {
+        if let original = current.replacing {
+            guard isSettled, generation == offer.generation, current.signature == offer.signature,
+                  best == original, stillUnconfirmed(original) else { return nil }
+        } else if stream != best {
+            return nil
+        } else if generation == offer.generation {
             guard !isSettled, current.signature == offer.signature else { return nil }
         } else {
             guard generation == offer.generation &+ 1,
@@ -954,11 +971,18 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let sample = comparison
             // Require a unique native add-on occurrence. Leave complete-set decisions to
             // the normal path for server versions, title fallbacks and remembered releases.
-            let watchOrigin = rankedBest.flatMap { stream -> SourceOrigin? in
-                guard (!settlement.isSettled || followsEarlyWatch), !serverSettlement.isUnsettled,
-                      ctx.titleMatchThreshold == 0, ctx.continuity == nil, sticky == nil,
-                      StreamRanking.canWatchWhileLoading(stream, preferences: workerPreferences,
-                          debridCachedHashes: cachedHashes),
+            // Compute a separate, labelled choice for an explicit fresh Watch. Leave the
+            // complete-set winner used by Resume, Live, downloads and auto-play alone.
+            let alternative = settlement.isSettled && !serverSettlement.isUnsettled && ctx.titleMatchThreshold == 0
+                ? StreamRanking.orderedWatchLink(in: ranked, insteadOf: rankedBest, preferences: workerPreferences,
+                    continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
+                    manualOnlyGroups: manualOnlyGroups, providerPenalty: providerPenalty) : nil
+            let watchStream = alternative ?? rankedBest
+            let watchOrigin = watchStream.flatMap { stream -> SourceOrigin? in
+                guard !serverSettlement.isUnsettled, ctx.titleMatchThreshold == 0, ctx.continuity == nil, sticky == nil,
+                      alternative != nil || ((!settlement.isSettled || followsEarlyWatch) &&
+                          StreamRanking.canWatchWhileLoading(stream, preferences: workerPreferences,
+                              debridCachedHashes: cachedHashes)),
                       let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
                       origin.engineBase != nil, !providerPenalty(origin.addon),
                       SourceOrigin.current(for: stream, clicked: origin, groups: ranked) == origin else { return nil }
@@ -1029,11 +1053,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.pendingSignature = nil
                 publicationOwner.publishedSignature = signature
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
-                if let watchOrigin, let rankedBest {
+                if let watchOrigin, let watchStream {
                     publicationOwner.earlyWatch = EarlyWatch(generation: gen, owner: publicationOwner.watchOwner,
                         metaID: ctx.metaId, episodeID: ctx.streamId, signature: signature, profile: lookupProfile,
                         viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages,
-                        stream: rankedBest, origin: watchOrigin)
+                        stream: watchStream, origin: watchOrigin, replacing: alternative == nil ? nil : rankedBest)
                 } else {
                     publicationOwner.earlyWatch = nil
                 }

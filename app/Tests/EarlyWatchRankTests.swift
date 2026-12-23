@@ -6,6 +6,7 @@ import Foundation
 private enum UsenetIndexerRefusals { typealias Snapshot = Int }
 private struct CoreStream: Equatable {
     var url = "https://media.invalid/movie.mp4"
+    var usenetURLs: [String] = []
     var headers = ["Accept": "video/mp4"]
 }
 private struct SourceOrigin: Equatable {
@@ -65,6 +66,11 @@ private typealias ResolvedPin = Int
         // PRODUCTION_TV_OBSERVER
     }
 
+    struct Cache {
+        var usenetURLs = Set<String>()
+        var confirmedCacheSnapshot: Cache { self }
+    }
+    var debridCache: Cache? = Cache()
     var context = Context()
     var core: Bridge? = Bridge()
     var generation = 4
@@ -91,15 +97,16 @@ private typealias ResolvedPin = Int
         pendingSignature = currentPlaybackSignature(context: 0)
         generation &+= 1
     }
-    func publish(settled: Bool = false, stream: CoreStream = CoreStream(), origin: SourceOrigin? = SourceOrigin()) {
+    func publish(settled: Bool = false, stream: CoreStream = CoreStream(), origin: SourceOrigin? = SourceOrigin(),
+                 replacing: CoreStream? = nil) {
         isSettled = settled
-        best = stream
+        best = replacing ?? stream
         let signature = pendingSignature ?? currentPlaybackSignature(context: 0)!
         pendingSignature = nil
         publishedSignature = signature
         earlyWatch = origin.map { EarlyWatch(generation: generation, owner: watchOwner, metaID: context.metaId,
             episodeID: context.streamId, signature: signature, profile: ProfileStore.shared.activeID,
-            viewer: CredentialScopeRegistry.shared.epoch, audioLanguages: ["en"], stream: stream, origin: $0) }
+            viewer: CredentialScopeRegistry.shared.epoch, audioLanguages: ["en"], stream: stream, origin: $0, replacing: replacing) }
         selectionUpdates.published()
     }
     func accepts(_ offer: EarlyWatch, pin: ResolvedPin? = nil) -> Bool {
@@ -117,6 +124,23 @@ private typealias ResolvedPin = Int
 
 @main @MainActor private enum EarlyWatchRankTests {
     static func main() async {
+        let fresh = Page()
+        let nzb = "https://index.invalid/movie.nzb"
+        let original = CoreStream(url: "", usenetURLs: [nzb])
+        fresh.publish(settled: true, replacing: original)
+        let ready = fresh.earlyWatchOffer!
+        precondition(fresh.best == original && fresh.accepts(ready) && !fresh.accepts(ready, pin: 1))
+        fresh.debridCache?.usenetURLs.insert(nzb)
+        precondition(fresh.earlyWatchOffer == nil && !fresh.accepts(ready))
+        fresh.debridCache?.usenetURLs.removeAll()
+        fresh.update()
+        precondition(!fresh.accepts(ready))
+        fresh.publish(settled: true, replacing: original)
+        precondition(!fresh.accepts(ready) && fresh.accepts(fresh.earlyWatchOffer!))
+        let changed = fresh.earlyWatchOffer!
+        fresh.best = CoreStream()
+        precondition(fresh.earlyWatchOffer == nil && !fresh.accepts(changed))
+
         let immediate = Page(), offer = immediate.start()
         await immediate.awaitEarlyWatchRank(offer, pin: nil)
         precondition(immediate.accepts(offer) && immediate.scanCount == 0)
