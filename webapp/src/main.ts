@@ -15,6 +15,7 @@ import { initCardMenu } from "./lib/cardmenu";
 import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
 import {
   discoverTypes,
+  disposeDiscover,
   loadDiscover,
   loadMoreDiscover,
   renderDiscoverShell,
@@ -140,8 +141,9 @@ async function renderRoute(route: Route): Promise<void> {
   // Stop the Home featured-hero rotation before painting any route; the Home case re-arms it. Without
   // this the rotation interval keeps firing against a detached DOM after the user navigates away.
   disposeFeatured();
-  // Detail can cover a still-mounted Search. Retire its reads before starting the next route.
+  // Detail can cover still-mounted lists. Free their readers before starting the next route.
   disposeSearch();
+  disposeDiscover();
 
   switch (route.name) {
     case "home": {

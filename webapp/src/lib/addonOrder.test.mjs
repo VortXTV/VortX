@@ -54,7 +54,7 @@ const vault = await import("./vault.ts");
 vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
-const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
+const { disposeDiscover, renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
 const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
@@ -3330,7 +3330,7 @@ async function openingAtBoot(t, route) {
   const env = {
     el: () => host, closeDetail, hashFor, activeScope: profiles.activeScope,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
-    markActiveNav: noop, disposeFeatured: noop, disposeSearch, liveChannelLookup: noop,
+    markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
     parseRoute: () => ({ ...route }),
     onRouteChange: fn => { notify = fn; fn({ ...route }); },
@@ -3751,3 +3751,73 @@ for (const scenario of ["torrent then direct", "same provider", "two torrents"])
     assert.equal(episodePlays.length, 0);
   });
 }
+
+test("Discover readers release superseded catalogues and let Detail reach Watch", async t => {
+  const { selectDiscoverCatalog } = await import("../views/discover.ts");
+  const list = ["First", "Second", "Third", "Fourth"].map(name => make(name));
+  allow(list);
+  renderDiscoverShell(host, list, "movie");
+  const held = holdCatalogs(t, () => true);
+  const reads = [loadDiscover(list, "movie")];
+  await tick();
+  for (const addon of list.slice(1)) {
+    reads.push(selectDiscoverCatalog(addon.transportUrl + "|movie|" + addon.manifest.name));
+    await tick();
+  }
+  assert.equal(held.calls.length, 4);
+  assert.deepEqual(held.calls.map(x => x.signal.aborted), [true, true, true, false]);
+  const app = await openingAtBoot(t, { name: "detail", type: "movie", id: "tt123" });
+  await app.finish(0, list);
+  await app.boot;
+  assert.ok(held.calls.every(x => x.signal.aborted));
+  assert.ok(find('[data-action="play-best"]'));
+  await Promise.all(reads);
+  held.release();
+  await tick();
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("Discover readers retire a pending Load more when the grid is replaced", async t => {
+  show([A]);
+  renderDiscoverShell(host, [A], "movie");
+  await loadDiscover([A], "movie");
+  const held = holdCatalogs(t, path => path.includes("skip="));
+  const old = find('[data-action="discover-more"]');
+  const page = loadMoreDiscover(old);
+  await tick();
+  assert.equal(held.calls.length, 1);
+  assert.equal(held.calls[0].signal.aborted, false);
+  renderDiscoverShell(host, [A], "movie");
+  assert.ok(held.calls[0].signal.aborted);
+  await page;
+  await loadDiscover([A], "movie");
+  await loadMoreDiscover(old);
+  assert.equal(held.calls.length, 1);
+  assert.ok(find("#discover-grid").querySelector("a.poster"));
+  assert.doesNotMatch(find("#discover-grid").innerHTML, /alpha-more/);
+  held.release();
+  await loadMoreDiscover(find('[data-action="discover-more"]'));
+  assert.match(find("#discover-grid").innerHTML, /alpha-more/);
+});
+
+test("Discover readers ignore old catalogue chips below Detail without changing Back", async t => {
+  const { selectDiscoverCatalog } = await import("../views/discover.ts");
+  const list = [make("Rails"), make("Shorts")];
+  allow(list);
+  renderDiscoverShell(host, list, "movie");
+  await loadDiscover(list, "movie");
+  const key = list[1].transportUrl + "|movie|Shorts";
+  const app = await openingAtBoot(t, { name: "detail", type: "movie", id: "tt123" });
+  await app.finish(0, list);
+  await app.boot;
+  const reads = () => requests.filter(([, path]) => path.includes("/catalog/")).map(([id]) => id);
+  assert.deepEqual(reads(), ["rails"]);
+  await selectDiscoverCatalog(key);
+  assert.deepEqual(reads(), ["rails"]);
+  closeDetail();
+  renderDiscoverShell(host, list, "movie");
+  await loadDiscover(list, "movie");
+  assert.deepEqual(reads(), ["rails", "rails"]);
+  await selectDiscoverCatalog(key);
+  assert.deepEqual(reads(), ["rails", "rails", "shorts"]);
+});

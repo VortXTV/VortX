@@ -49,6 +49,7 @@ let reqToken = 0;
 interface CatState {
   ref: CatalogRef;
   pages: ReturnType<typeof catalogPages>;
+  controller: AbortController;
   grid: HTMLElement;
   token: number;
   canPreview: () => boolean;
@@ -57,9 +58,16 @@ interface CatState {
 }
 let cat: CatState | null = null;
 
+export function disposeDiscover(): void {
+  const previous = cat;
+  cat = null;
+  previous?.controller.abort();
+  dismissDiscoverPreview();
+}
+
 /** Render the Discover shell: featured hero + type chips + catalog chips + an empty grid. */
 export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: string): void {
-  dismissDiscoverPreview();
+  disposeDiscover();
   curAddons = addonOrder(addons, "catalog", "discover").addons;
   curType = type;
   const refs = catalogsForType(curAddons, type);
@@ -107,14 +115,13 @@ export async function loadDiscover(addons: Addon[], type: string): Promise<void>
 
 /** Fetch the selected catalog's first page into the grid (+ featured hero + Load more). */
 async function loadSelectedCatalog(): Promise<void> {
-  dismissDiscoverPreview();
+  disposeDiscover();
   const token = ++reqToken;
   const order = addonOrder(curAddons, "catalog", "discover");
   const refs = catalogsForType(order.addons, curType);
   const ref = refs.find((r) => catalogKey(r) === curKey) ?? refs[0];
   const grid = document.getElementById("discover-grid");
   const wrap = document.getElementById("discover-more-wrap");
-  cat = null;
   if (grid) mountFeatured([]);
   if (!grid || !ref) {
     if (grid) grid.innerHTML = `<p class="muted">No catalogs for this type. Add a catalog add-on.</p>`;
@@ -127,7 +134,7 @@ async function loadSelectedCatalog(): Promise<void> {
     ? addonOrder([ref.addon], "catalog") : null;
   const route = globalThis.location?.hash;
   const state: CatState = {
-    ref, grid, pages: catalogPages(ref), token,
+    ref, grid, pages: catalogPages(ref), token, controller: new AbortController(),
     canPreview: previewAccess(ref.addon.transportUrl),
     // The default Discover URL may render a different first available type. previewAccess
     // checks the original route independently, including changes before the next render.
@@ -144,7 +151,7 @@ async function loadSelectedCatalog(): Promise<void> {
 
 /** Select a catalog chip (no route change): update the selection + reload its grid. */
 export async function selectDiscoverCatalog(key: string): Promise<void> {
-  if (!key || key === curKey) return;
+  if (!cat?.current() || !key || key === curKey) return;
   curKey = key;
   document
     .querySelectorAll<HTMLElement>(".catalog-switch .chip")
@@ -157,7 +164,7 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   const state = cat;
   if (action && !document.getElementById("discover-more-wrap")?.contains(action)) return;
   if (!state) return;
-  const fresh = await state.pages.read(state.current);
+  const fresh = await state.pages.read(state.current, state.controller.signal);
   if (state !== cat || state.token !== reqToken || state.grid !== document.getElementById("discover-grid")) return;
   const { grid, pages } = state;
   const wrap = document.getElementById("discover-more-wrap");
