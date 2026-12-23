@@ -1196,6 +1196,51 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun metadataUsesFreshSavedAndPlaybackStateFromTheReturningOwner() = runBlocking {
+        val runtime = Runtime()
+        val transport = Transport()
+        catalogFixture(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val id = "tt-fixture"
+            val episode = "$id:1:2"
+            transport.observeRequest = {
+                val handle = runtime.values.keys.single()
+                val state = JSONObject(runtime.values.getValue(handle))
+                state.getJSONObject("libraries").getJSONObject("owner").getJSONArray("items")
+                    .put(JSONObject().put("kind", "standard").put("type", "series").put("id", id).put("name", "Saved"))
+                runtime.values[handle] = state.toString()
+                runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                    .put("continueWatching", JSONArray().put(JSONObject().put("metaId", id).put("videoId", episode)
+                        .put("offsetMs", 42_000).put("durationMs", 60_000)))
+                    .put("watchedVideoIdsByTitle", JSONObject().put(id, JSONArray(listOf("$id:1:1"))))
+                    .put("watchedTitles", JSONObject())
+            }
+            val before = runtime.stateReads
+            val detail = repo.meta(MediaType.SERIES, id).getOrThrow()
+            val saved = checkNotNull(detail.libraryItem)
+            assertTrue(saved.savedToLibrary)
+            assertEquals(episode, saved.videoId)
+            assertEquals(42_000L, saved.timeOffsetMs)
+            assertEquals(setOf("$id:1:1"), detail.watchedVideoIds)
+            assertEquals("One opening read and one current presentation after the fetch", 2, runtime.stateReads - before)
+        }
+    }
+
+    @Test fun metadataCannotPublishWhenTheActiveProfileChangesDuringFetch() = runBlocking {
+        val runtime = Runtime()
+        val transport = Transport()
+        catalogFixture(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            transport.observeRequest = {
+                val handle = runtime.values.keys.single()
+                runtime.values[handle] = JSONObject(runtime.values.getValue(handle)).put("activeProfileId", "guest").toString()
+            }
+            assertTrue(repo.meta(MediaType.SERIES, "tt-fixture").isFailure)
+            assertEquals(0, runtime.playbackReads)
+            assertNull(repo.peekMeta(MediaType.SERIES, "tt-fixture"))
+        }
+    }
+
     @Test fun providerReceiptsDoNotRebuildTheAccountForEveryLeg() = runBlocking {
         val runtime = Runtime()
         open(runtime).use { session ->

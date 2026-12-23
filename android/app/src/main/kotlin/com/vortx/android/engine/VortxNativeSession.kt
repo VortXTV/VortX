@@ -1548,6 +1548,11 @@ internal class VortxNativeSession private constructor(
         resolveCurrent(JSONObject().put("kind", "installed_addons").put("profileId", profileId))
     }
 
+    /** The detail read has already captured the library. Resolve only this admitted profile's playback. */
+    internal fun detailPlayback(owner: VortxNativeOwner): JSONObject = withSourceOwner(owner) {
+        resolveCurrent(JSONObject().put("kind", "profile_playback").put("profileId", owner.profileID))
+    }
+
     internal fun playbackResumeMs(owner: VortxNativeOwner, videoID: String): Long = withSourceOwner(owner) {
         val reply = resolveCurrent(JSONObject().put("kind", "resume_point").put("id", videoID))
         check(reply.getString("kind") == "resume_point") { "Native resume projection unavailable" }

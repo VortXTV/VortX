@@ -1092,7 +1092,8 @@ internal class NativeCatalogRepository(
         }, read)
     }
     private fun playback(read: VortxNativeRead, captured: VortxNativeSession = session()): JSONObject = captured.resolve(
-        JSONObject().put("kind", "profile_playback").put("profileId", read.owner.profileID), read.owner).also {
+        JSONObject().put("kind", "profile_playback").put("profileId", read.owner.profileID), read.owner).checkedPlayback(read)
+    private fun JSONObject.checkedPlayback(read: VortxNativeRead): JSONObject = also {
         check(it.getString("kind") == "profile_playback" && it.getString("profileId") == read.owner.profileID) { "Native playback projection unavailable" }
     }
     override suspend fun continueWatchingSnapshot(expectedOwner: ContinueWatchingOwner) = attempt {
@@ -1483,7 +1484,9 @@ internal class NativeCatalogRepository(
                 remainingPeerMs = ::remainingPeerMs) { update, ticket ->
                 lastPages = update.pages
                 lastTicket = ticket
-                session.publish("meta", read.owner, update.pages, ticket) {
+                // Keep the provider batch's current-owner and receipt checks. Only the final
+                // description needs a fresh copy of the library and resume state.
+                session.publishIfLatestReceipt<Unit>("meta", owner, update.pages, ticket) publish@{
                     caller.ensureActive()
                     check(stationCurrent() && sessionProvider() === session) { "Native account changed" }
                     // Receipts are in installation order, not arrival order. A later high-priority
@@ -1511,15 +1514,17 @@ internal class NativeCatalogRepository(
                         val rows = supplementalEpisodes(first, peer)
                         if (remainingPeerMs() != 0L) choices = rows
                     }
-                }
+                } ?: error("Native request superseded")
             }
             val ticket = requireNotNull(lastTicket)
-            session.publish("meta", read.owner, lastPages, ticket) {
+            session.publishIfLatestReceipt("meta", owner, lastPages, ticket) {
+                val latest = session.read()
+                check(latest.owner == owner && session.retainsMetaTicket(owner, ticket)) { "Native owner changed" }
                 val detail = checkNotNull(primary) {
                     val fallback = "Native metadata unavailable or blocked"
                     if (restricted) fallback else lastPages.flatMap { it.groups }.resourceFailureMessage(fallback)
                 }
-                val result = decorate(detail, session.read())
+                val result = decorate(detail, latest)
                 caller.ensureActive()
                 check(stationCurrent() && sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
                 if (station?.exclusive != true) synchronized(this@NativeCatalogRepository) { detailCache[type to id] = read.owner to detail }
@@ -1528,7 +1533,7 @@ internal class NativeCatalogRepository(
                     if (PlaybackOwnerEpoch.isCurrent(mount) && session.retainsMetaTicket(owner, ticket) && stillAllowed())
                         approved else emptyList()
                 }
-            }
+            } ?: error("Native request superseded")
         }
     }
 
@@ -2300,7 +2305,7 @@ internal class NativeCatalogRepository(
     }
     private fun decorate(detail: MetaDetail, read: VortxNativeRead, provisional: Boolean = false): MetaDetail {
         val saved = savedItems(read).firstOrNull { it.id == detail.id && it.type == detail.type }
-        val playback = playback(read)
+        val playback = session().detailPlayback(read.owner).checkedPlayback(read)
         val watched = playback.getJSONObject("watchedVideoIdsByTitle").optJSONArray(detail.id)?.strings()?.toSet().orEmpty()
         val resume = playback.getJSONArray("continueWatching").objects().find { it.getString("metaId") == detail.id }
         val display = if (!provisional) detail else {
