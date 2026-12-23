@@ -730,6 +730,35 @@ import os
         let meta: [String: Any] = ["request": ["base": a,
             "path": ["resource": "meta", "type": "movie", "id": "synthetic-title"]],
             "content": ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie", "name": "Synthetic"]]]
+        func inlineMovie(_ embedded: [[String: Any]], ordinary: [[String: Any]] = [],
+                         metadata: [[String: Any]]? = nil, selectedStream: Bool = false) throws -> String? {
+            let path = ["resource": "meta", "type": "movie", "id": "synthetic-title"]
+            var selection: [String: Any] = ["metaPath": path]
+            if selectedStream { selection["streamPath"] = ["resource": "stream", "type": "movie", "id": "synthetic-title"] }
+            let wire: [String: Any] = ["selected": selection, "metaItems": metadata ?? [meta],
+                "streams": ordinary, "metaStreams": embedded]
+            let decoded = try JSONDecoder().decode(CoreMetaDetails.self, from: JSONSerialization.data(withJSONObject: wire))
+            return AddonPublicationProbe.emptyInlineMovieID(in: decoded)
+        }
+        let emptyInline = [group(a, [])]
+        check(try inlineMovie(emptyInline) == "synthetic-title", "empty inline movie needs its first ordinary lookup")
+        check(try inlineMovie([group(a, [row])]) == nil, "usable inline movie stays immediately playable")
+        check(try inlineMovie(emptyInline, selectedStream: true) == nil, "an already selected ordinary path cannot repeat")
+        var peer = meta
+        peer["content"] = ["type": "Loading"]
+        check(try inlineMovie(emptyInline, metadata: [meta, peer]) == nil, "a sibling metadata request can still supply inline links")
+        peer["content"] = ["type": "Err"]
+        check(try inlineMovie(emptyInline, metadata: [meta, peer]) == "synthetic-title", "last sibling failure releases empty inline lookup")
+        check(try inlineMovie(emptyInline + [group(b, [row])]) == nil, "a late usable inline link prevents the ordinary lookup")
+        for status in ["Loading", "Err", "Ready"] {
+            var existing = group(a, [])
+            if status != "Ready" { existing["content"] = ["type": status] }
+            check(try inlineMovie(emptyInline, ordinary: [existing]) == nil, "ordinary \(status) is never reissued")
+        }
+        var redirect = meta
+        redirect["content"] = ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie",
+            "name": "Synthetic", "behaviorHints": ["defaultVideoId": "tt999"]]]
+        check(try inlineMovie(emptyInline, metadata: [redirect]) == nil, "default video corrections keep the normal route")
         // The same installation can supply embedded rows and a separate stream response.
         // Only later exact repeats disappear. Existing duplicates and response order survive.
         let torrent: [String: Any] = ["infoHash": String(repeating: "a", count: 40), "fileIdx": 4]

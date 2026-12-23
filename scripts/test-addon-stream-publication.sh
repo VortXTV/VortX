@@ -192,6 +192,8 @@ if (guarded) {
   const sourceContract = contractHelper.exports.frameSourceContracts(core,
     read('app/SourcesShared/VortxNativeCoreFacade.swift'), helper.exports.exact, slices);
   if (sourceContract.ok !== true) throw Error('Current frame source contract failed: ' + JSON.stringify(sourceContract));
+  if (ref === 'working-tree' || core.includes('static func emptyInlineMovieID('))
+    declarations.push('extension CoreBridge {\n' + block(core, 'static func emptyInlineMovieID(') + '\n}');
   fs.writeFileSync(out + '/ProductionPublication.swift',
     'import Foundation\nimport CoreFoundation\nimport Combine\nimport os\n'
     + declarations.join('\n') + '\n' + extracted.source);

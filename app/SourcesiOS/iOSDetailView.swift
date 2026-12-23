@@ -1223,6 +1223,9 @@ struct iOSDetailView: View {
             refreshLanguageChips()
             requestAutoPlayIfReady()
         }
+        .onValueChange(of: CoreBridge.emptyInlineMovieID(in: core.metaDetails)) { readyID in
+            if readyID == metaRequestID { loadMovieStreamsIfNeeded() }
+        }
         .onValueChange(of: meta?.videos?.count) { _ in requestAutoPlayIfReady() }
         .onValueChange(of: movieReady) { _ in requestAutoPlayIfReady() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -3146,13 +3149,14 @@ struct iOSDetailView: View {
         let metaResident = meta != nil
         guard metaResident || metaRequestID.hasPrefix("tt") else { return }
         let streamId = movieStreamId
-        // Either surface counts as resident: meta-embedded streams (metaStreams, #122) are keyed by the
-        // same stream path id, and their presence means the engine already selected this id.
+        // Keep every ordinary response and usable inline source. Only a confirmed empty
+        // inline-only movie can still need its first ordinary request.
         let details = core.metaDetails
         let hasStreams = details?.selected?.metaPath.id == metaRequestID
             && details?.selected?.metaPath.type == effectiveType
             && details?.allStreamGroups.contains { $0.request.path.id == streamId } == true
-        guard !hasStreams else { return }
+        guard !hasStreams || (liveChannelPage == nil && streamId == metaRequestID
+            && core.canLoadEmptyInlineMovie(streamId)) else { return }
         // Dispatch under the AUTHORITATIVE type (meta.type when resident), NOT the hub's TMDB movie/tv guess,
         // so a TV-movie / mini-series / anime the hub mis-typed still matches the add-on that indexes it. Log
         // a correction so a device/sim test can spot any residual (e.g. meta that never resolved under the guess).

@@ -3755,6 +3755,34 @@ final class CoreBridge: ObservableObject {
         metaDetails?.metaResolution(for: requestedID)
     }
 
+    /// An empty inline array is not an ordinary stream response. Wait for sibling metadata
+    /// before replacing the selection so a late inline link or corrected ID always wins.
+    static func emptyInlineMovieID(in details: CoreMetaDetails?) -> String? {
+        guard let details, let selected = details.selected, selected.streamPath == nil,
+              selected.liveProvider == nil, selected.metaPath.resource == "meta", selected.metaPath.type == "movie",
+              details.streams.isEmpty, let inline = details.metaStreams, !inline.isEmpty else { return nil }
+        let id = selected.metaPath.id
+        guard !id.isEmpty, !id.hasPrefix("tt"), inline.allSatisfy({
+            $0.request.path.resource == "stream" && $0.request.path.type == "movie"
+                && $0.request.path.id == id && $0.content?.ready?.isEmpty == true
+        }), let movie = details.appleCWTerminalFullMeta(for: id),
+           movie.type == "movie", movie.behaviorHints?.hasScheduledVideos != true,
+           (movie.videos?.count ?? 0) <= 1 else { return nil }
+        if let video = movie.behaviorHints?.defaultVideoId, !video.isEmpty, video != id { return nil }
+        return id
+    }
+
+    @MainActor func canLoadEmptyInlineMovie(_ id: String) -> Bool {
+        guard Self.emptyInlineMovieID(in: metaDetails) == id, !hasNoStreamAddon,
+              let intent = ownedMetadataIntent, intent.refresh == nil, let selection = ownedMetadataSelection,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+              let value = intent.owner.facade.metadataSnapshot(expected: selection),
+              value["selected"]?["metaPath"]?["id"] == .string(id), value["selected"]?["streamPath"] == .null,
+              value["streams"] == .array([]), !VortxResourceProjection.hasStreamRows(value),
+              value["metaStreams"]?.array?.isEmpty == false else { return false }
+        return value["metaItems"]?.array?.allSatisfy { $0["content"]?["type"] != .string("Loading") } == true
+    }
+
     @MainActor
     func canonicalReadyMetaTarget(for requestedID: String) -> (id: String, type: String)? {
         guard let details = metaDetails,

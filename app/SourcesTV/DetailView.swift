@@ -385,6 +385,9 @@ struct DetailView: View {
             if let m = fencedMeta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadFinancials(); loadReleaseDates() }
             refreshLanguageChips()
         }
+        .onChange(of: CoreBridge.emptyInlineMovieID(in: core.metaDetails), initial: false) { _, readyID in
+            if readyID == metaRequestID { loadMovieStreamsIfNeeded() }
+        }
         .onChange(of: core.streamsEpoch, initial: false) { _, _ in
             refreshLanguageChips()   // recompute the "Also available in" chips as more sources answer
         }
@@ -861,13 +864,14 @@ struct DetailView: View {
         let metaResident = fencedMeta != nil
         guard metaResident || metaRequestID.hasPrefix("tt") else { return }
         let streamId = movieStreamId
-        // Either surface counts as resident: meta-embedded streams (metaStreams, #122) are keyed by the
-        // same stream path id, and their presence means the engine already selected this id.
+        // Keep every ordinary response and usable inline source. Only a confirmed empty
+        // inline-only movie can still need its first ordinary request.
         let details = core.metaDetails
         let hasStreams = details?.selected?.metaPath.id == metaRequestID
             && details?.selected?.metaPath.type == effectiveType
             && details?.allStreamGroups.contains { $0.request.path.id == streamId } == true
-        guard !hasStreams else { return }
+        guard !hasStreams || (liveChannelPage == nil && streamId == metaRequestID
+            && core.canLoadEmptyInlineMovie(streamId)) else { return }
         if effectiveType != type {
             VXProbe.log(
                 "detail",
