@@ -417,6 +417,13 @@ enum EpisodeSourceCollection {
         for (request, reply) in answered {
             guard let result = reply?.group, !result.streams.isEmpty else { continue }
             let index = request.providerIndex, source = request.source
+            // A short reply costs less to scan than to index. For larger replies start from an
+            // empty group on first contact so duplicates within that reply are removed too.
+            if result.streams.count > 16 {
+                let prior = groups[index] ?? CoreStreamSourceGroup(id: source.base, addon: source.name, streams: [])
+                groups[index] = prior.appendingDistinct(result.streams)
+                continue
+            }
             var streams = groups[index]?.streams ?? []
             for stream in result.streams where !streams.contains(stream) { streams.append(stream) }
             groups[index] = CoreStreamSourceGroup(id: source.base, addon: source.name, streams: streams)

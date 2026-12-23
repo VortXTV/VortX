@@ -3,10 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
 episode_test_dir=$(mktemp -d app/build/episode-source-isolation.XXXXXX)
-# Compile the production exact-origin check against the collector fixture's stream model.
+# Exercise the production group merge, stream hints and exact-origin check against the fixture's streams.
 {
   echo 'import Foundation'
-  sed -n '/^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
+  sed -n '/^struct CoreStreamBehaviorHints:/,/^}$/p
+          /^struct CoreProxyHeaders:/,/^}$/p
+          /^struct CoreStreamSourceGroup:/,/^}$/p
+          /^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
 } > "$episode_test_dir/SourceOrigin.swift"
 xcrun swiftc --version
 xcodebuild -version
