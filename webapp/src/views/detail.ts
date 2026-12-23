@@ -98,6 +98,7 @@ interface SourceListSnapshot {
 interface DetailLookup extends StreamLookup {
   cancel: () => void;
   advance: () => void;
+  desktopReady: () => void;
 }
 
 interface DetailState {
@@ -599,6 +600,35 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
     finish([match]);
     controller.abort();
   };
+  // The desktop server can finish starting between two replies. Retain only the first
+  // eligible group and recheck the live filters before publishing it, without refetching.
+  let waitingTorrent: StreamGroup | undefined;
+  const preview = (group: StreamGroup) => {
+    if (controller.signal.aborted || !owner.streamsLoading || owner.groups.length || !current() || !order.current()) return;
+    const startingDesktop = desktop.isDesktop() && !desktop.torrentsAvailable();
+    // A malformed pack must not claim the first preview and cancel providers still in flight on click.
+    if (desktop.isDesktop() && group.streams.some(isTorrent)) {
+      const movie = torrentMovie(owner), meta = owner.meta;
+      const target = !meta || meta.id !== owner.id || isSchedule(meta) ? null : movie ? { movie } :
+        episode && !live && isSeries(type) && isSeries(meta.type) ? { episode } : null;
+      const streams = group.streams.filter(row => !isTorrent(row) || (target && desktop.canCheckTorrent(row, target)));
+      if (!streams.length) return;
+      if (streams.length !== group.streams.length) group = { ...group, streams };
+    }
+    const [filtered] = applyStreamFilters([group], getSettings(), sourcePreferences());
+    if (!filtered.streams.some(row => isPlayable(row) && !declaresProtection(row))) {
+      if (!waitingTorrent && startingDesktop &&
+          filtered.streams.some(row => isTorrent(row) && !declaresProtection(row))) waitingTorrent = group;
+      return;
+    }
+    waitingTorrent = undefined;
+    // Keep Watch bound to the displayed direct choice if its provider also returned a torrent.
+    // The complete listing will include both when it replaces this preview.
+    if (startingDesktop) group = { ...group, streams: group.streams.filter(row => !isTorrent(row)) };
+    owner.groups = [group];
+    owner.listingCurrent = order.current;
+    renderProviderUpdate();
+  };
   const onGroup = (group: StreamGroup, pending: number) => {
     // The last reply of a complete search already has a final, ordered result to publish.
     if (!pending && !order.backups?.selected.size) return;
@@ -610,12 +640,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       return;
     }
     // Paint once, then again at completion. Do not re-rank the growing list for each reply.
-    if (!owner.streamsLoading || owner.groups.length || !current() || !order.current()) return;
-    const [filtered] = applyStreamFilters([group], getSettings(), sourcePreferences());
-    if (!filtered.streams.some(row => isPlayable(row) && !declaresProtection(row))) return;
-    owner.groups = [group];
-    owner.listingCurrent = order.current;
-    renderProviderUpdate();
+    preview(group);
   };
   const read: typeof fetchStreams = (providers, kind, target, listing) =>
     fetchStreams(providers, kind, target, {
@@ -626,7 +651,10 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   if (watchedInstallation && order.addons.length > 1) {
     request.promise = Promise.race([request.promise, new Promise<StreamGroup[]>(resolve => { finish = resolve; })]);
   }
-  return Object.assign(request, { cancel: () => controller.abort(), advance });
+  const desktopReady = () => {
+    if (waitingTorrent && desktop.torrentsAvailable() && request.current()) preview(waitingTorrent);
+  };
+  return Object.assign(request, { cancel: () => controller.abort(), advance, desktopReady });
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
@@ -839,9 +867,12 @@ onMarkChange(retireChangedMarks);
 /** Re-rank the current listing when the desktop server becomes available. Keep the
  *  episode, filters and search selection, without a route change or another lookup. */
 export function refreshDesktopSources(): void {
-  if (!hostEl || !state?.sourcesCurrent?.() || !state.listingCurrent?.() || state.streamsLoading ||
-      (state.episodeChoice && !state.episodeChoice.current()) ||
-      !state.groups.some(group => group.streams.some(isTorrent))) return;
+  if (!hostEl || !state?.sourcesCurrent?.() || (state.episodeChoice && !state.episodeChoice.current())) return;
+  if (state.streamsLoading) {
+    state.loading?.desktopReady();
+    return;
+  }
+  if (!state.listingCurrent?.() || !state.groups.some(group => group.streams.some(isTorrent))) return;
   if (hostEl.querySelector(".trailer-overlay")) {
     state.desktopRefreshAfterTrailer = true;
     return;

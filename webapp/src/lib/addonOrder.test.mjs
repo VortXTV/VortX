@@ -56,7 +56,7 @@ const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
 const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, bindSearchForm, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
-const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
 const host = document.body.appendChild(document.createElement("main"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -591,6 +591,166 @@ async function film() {
   await tick();await tick();
 }
 const allBackups = () => find('[data-action="all-backups"]');
+
+async function coldDesktop(t, fields = {}, episode = false, additional = []) {
+  const desktop = await import("./desktop.ts");
+  const location = globalThis.location, bridge = Promise.withResolvers(), commands = [];
+  globalThis.location = { ...location, origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { invoke: async command => {
+    commands.push(command);
+    return command === "server_base_url" ? bridge.promise : null;
+  } } };
+  const ready = desktop.primeTorrentServer();
+  globalThis.episodePlays = [];
+  wait("bravo", "charlie");
+  let opened;
+  t.after(async () => {
+    closeDetail();
+    bridge.resolve(null);
+    await ready;
+    await finish("bravo", "charlie");
+    await opened;
+    delete globalThis.__TAURI__;
+    globalThis.location = location;
+    assert.deepEqual(commands, ["server_base_url"]);
+  });
+  streamReply = id => Response.json({ streams: id === "alpha"
+    ? [{ name: "Movie 1080p", infoHash: "a".repeat(40), fileIdx: 0, ...fields }, ...additional] : [direct(id)] });
+  if (episode) {
+    await openDetail(host, base, "series", "tt123", null);
+    opened = handleDetailClick(find('[data-action="open-episode"]'));
+    await tick();
+  } else await film();
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  if (!additional.length) assert.equal(find('[data-action="play-best"]'), null);
+  return async (supported = true) => {
+    bridge.resolve({ contract: 1, base: "http://127.0.0.1:48223",
+      methods: supported ? ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] : [] });
+    assert.equal(await ready, supported);
+    refreshDesktopSources();
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(requests.some(([, path]) => path.endsWith("/create")), false);
+    assert.equal(episodePlays.length, 0);
+  };
+}
+
+for (const [reason, fields, episode] of [
+  ["bad hash", { infoHash: "bad" }],
+  ["negative index", { fileIdx: -1 }],
+  ["out-of-range index", { fileIdx: 4096 }],
+  ["movie sample", { behaviorHints: { filename: "sample.mkv" } }],
+  ["missing episode index", { fileIdx: undefined }, true],
+  ["wrong episode", { behaviorHints: { filename: "Show.S01E02.mkv" } }, true],
+]) {
+  test("desktop preview leaves the next provider eligible after " + reason, async t => {
+    const wake = await coldDesktop(t, fields, episode);
+    await wake();
+    assert.equal(!!find('[data-action="play-best"]'), false);
+    await finish("bravo");
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    assert.equal(find('[data-action="play-stream"]')?.dataset.base, B.transportUrl);
+    assert.match(host.textContent, /Still finding more sources/);
+    assert.equal(episodePlays.length, 0);
+  });
+}
+
+for (const episode of [false, true]) {
+  test("desktop preview allows a checkable " + (episode ? "episode" : "unindexed movie"), async t => {
+    const wake = await coldDesktop(t, episode ? { fileIdx: 1 } : { fileIdx: undefined }, episode);
+    await wake();
+    assert.ok(find('[data-action="play-best"]'));
+    assert.match(host.textContent, /Still finding more sources/);
+  });
+}
+
+test("desktop cold start exposes the waiting torrent before a slow sibling without starting it", async t => {
+  const wake = await coldDesktop(t);
+  await wake();
+  assert.ok(find('[data-action="play-best"]'));
+  assert.match(host.textContent, /Still finding more sources/);
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.equal(find('[data-action="play-stream"]')?.dataset.base, A.transportUrl);
+  await finish("charlie", "bravo");
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(a => a.transportUrl));
+  assert.doesNotMatch(host.textContent, /Still finding/);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("desktop cold start checks the chosen file only on a click and keeps conflicting quality behind confirmation", async t => {
+  const wake = await coldDesktop(t);
+  await wake();
+  const original = globalThis.fetch, checks = [], infoHash = "a".repeat(40);
+  globalThis.fetch = async (url, init) => {
+    if (!url.endsWith("/create")) return original(url, init);
+    checks.push([url, init.method]);
+    const response = Response.json({ infoHash, files: [{ name: "Movie.720p.mp4", length: 1000000 }] });
+    return Object.defineProperty(response, "url", { value: url });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(find('[data-action="play-stream"]'));
+  assert.deepEqual(checks, [[`http://127.0.0.1:48223/${infoHash}/create`, "POST"]]);
+  await finish("bravo", "charlie");
+  const confirm = find('[data-action="choose-movie-file"]');
+  assert.ok(confirm);
+  await handleDetailClick(find('[data-action="cancel-torrent-file"]'));
+  assert.equal(find('[data-action="choose-movie-file"]'), null);
+  await handleDetailClick(confirm);
+  assert.equal(checks.length, 1);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("desktop preview keeps the visible direct choice when the same provider also offers a torrent", async t => {
+  const { getSettings, updateSettings } = await import("./settings.ts");
+  const prior = getSettings().sourceOrder;
+  updateSettings({ sourceOrder: ["torrent", "debrid", "usenet", "direct"] });
+  t.after(() => updateSettings({ sourceOrder: prior }));
+  const directMovie = { name: "Film 720p", url: "https://media.invalid/alpha.mp4" };
+  const wake = await coldDesktop(t, {}, false, [directMovie]);
+  const watch = find('[data-action="play-best"]');
+  assert.ok(watch);
+  assert.match(watch.textContent, /720p/);
+  await wake();
+  assert.equal(find('[data-action="play-best"]'), watch);
+  await handleDetailClick(watch);
+  assert.equal(requests.some(([, path]) => path.endsWith("/create")), false);
+  assert.equal(episodePlays[0]?.fallbacks[0], directMovie.url);
+});
+
+test("desktop cold start retains a direct preview selected while another provider is pending", async t => {
+  const wake = await coldDesktop(t);
+  await finish("bravo");
+  const watch = find('[data-action="play-best"]');
+  assert.ok(watch);
+  await wake();
+  assert.equal(find('[data-action="play-best"]'), watch);
+  await handleDetailClick(watch);
+  await finish("charlie");
+  assert.equal(episodePlays.length, 1);
+  assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  assert.equal(requests.some(([, path]) => path.endsWith("/create")), false);
+});
+
+for (const reason of ["Back", "profile switch", "removed add-on", "failed capability", "new filter", "protected reply"]) {
+  test("desktop cold start cannot publish a waiting torrent after " + reason, async t => {
+    const wake = await coldDesktop(t, reason === "protected reply" ? { drm: true } : {});
+    if (reason === "Back") closeDetail();
+    if (reason === "removed add-on") allow([B, C]);
+    if (reason === "profile switch") {
+      saved.set(selected, "two");
+      window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+    }
+    if (reason === "new filter") {
+      const { getSettings, updateSettings } = await import("./settings.ts");
+      const prior = getSettings().directLinksOnly;
+      updateSettings({ directLinksOnly: true });
+      t.after(() => updateSettings({ directLinksOnly: prior }));
+    }
+    await wake(reason !== "failed capability");
+    assert.equal(find('[data-action="play-best"]'), null);
+    assert.equal(find('[data-action="toggle-sources"]'), null);
+  });
+}
 
 test("the first useful stream can play before the last response and late arrivals cannot replace its listing", async () => {
   globalThis.episodePlays = [];
