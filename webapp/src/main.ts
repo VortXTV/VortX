@@ -6,7 +6,7 @@ import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
-import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { adoptWatchPath, hashFor, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
@@ -44,6 +44,8 @@ import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 
 let addons: Addon[] = [];
 let addonReloadGeneration = 0;
+// A sync reload can open Detail before the first manifest read lets us subscribe to the router.
+let startup: { detail?: { generation: number; hash: string; scope: string } } | undefined = {};
 
 const APP_SHELL = `
   <a class="skip-link" href="#main">Skip to content</a>
@@ -98,6 +100,7 @@ function setDetailVisible(visible: boolean): void {
   if (!host) return;
   host.classList.toggle("active", visible);
   if (!visible) {
+    if (startup) startup.detail = undefined;
     host.innerHTML = "";
     closeDetail();
   }
@@ -190,6 +193,7 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
+      if (startup) startup.detail = { generation: addonReloadGeneration, hash: hashFor(route), scope: activeScope() };
       await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id));
       return;
     }
@@ -424,13 +428,15 @@ async function start(): Promise<void> {
   const generation = ++addonReloadGeneration;
   const initialAddons = await loadInstalledAddons();
   if (generation === addonReloadGeneration) addons = initialAddons;
-  // Registering routing immediately emits the current route. A newer sync reload may already
-  // have rendered it and started playback while the original boot load was pending.
-  let initialRouteNotification = true;
   onRouteChange((route) => {
-    const preservePlayback = initialRouteNotification && isPlayerOpen();
-    initialRouteNotification = false;
-    if (!preservePlayback) void renderRoute(route);
+    // Consume this only for the router's synchronous first notification. Real navigation always wins.
+    const initial = startup;
+    startup = undefined;
+    if (initial && isPlayerOpen()) return;
+    const detail = initial?.detail;
+    if (detail && route.name === "detail" && detail.generation === addonReloadGeneration &&
+        detail.scope === activeScope() && detail.hash === hashFor(route)) return;
+    void renderRoute(route);
   });
 }
 

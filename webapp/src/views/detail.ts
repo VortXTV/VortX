@@ -117,6 +117,7 @@ interface DetailState {
   streamsLoading: boolean;
   loading?: DetailLookup;
   retrying?: Set<StreamGroup>;
+  followUps?: AbortController;
   // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
@@ -540,7 +541,7 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH,
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
   cancelTorrentCheck(s);
-  s.retrying = undefined;
+  cancelFollowUps(s);
   s.torrentRejected = false;
   s.protectionHeld = false;
   s.backups = undefined;
@@ -574,8 +575,17 @@ function rememberSourceOutcome(stream: Stream | undefined, outcome: SourceOutcom
   else if (countsAgainstLink(outcome.code, isWebReady(stream), browserOnline())) webReleaseMemory.recordFailure(stream);
 }
 
+// Once the main listing settles, retries and deferred backups still occupy provider slots.
+// Cancel them together when this listing is retired. A prepared episode owns its own reads.
+function cancelFollowUps(owner: DetailState): void {
+  owner.followUps?.abort();
+  owner.followUps = undefined;
+  owner.retrying = undefined;
+}
+
 function cancelLookups(owner: DetailState | null): void {
   if (!owner) return;
+  cancelFollowUps(owner);
   owner.loading?.cancel();
   owner.loading = undefined;
   owner.preparing?.request.cancel();
@@ -653,7 +663,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   };
   const read: typeof fetchStreams = (providers, kind, target, listing) =>
     fetchStreams(providers, kind, target, {
-      current: listing?.current ?? current, refind, foreground, signal: controller.signal, watchedInstallation,
+      current: listing?.current ?? current, refind, foreground, signal: listing?.signal ?? controller.signal, watchedInstallation,
       movieVideoID: listing?.movieVideoID,
       onGroup: order.addons.length > 1 ? onGroup : undefined,
     });
@@ -679,7 +689,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.groups = [];
   state.listingCurrent = undefined;
   state.backups = undefined;
-  state.retrying = undefined;
+  cancelFollowUps(owner);
   render();
   const episode = owner.openEpisode;
   const active = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
@@ -743,7 +753,8 @@ async function retryProvider(node: HTMLElement): Promise<boolean> {
   node.setAttribute("aria-disabled", "true");
   node.textContent = `Checking ${group.addonName}…`;
   const hint = movieVideoID(owner.type, owner.id, owner.meta, episode, !!owner.liveChannel);
-  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current, movieVideoID: hint });
+  const { signal } = owner.followUps ??= new AbortController();
+  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current, movieVideoID: hint, signal });
   if (token !== streamReqToken || !owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
   if (!current()) {
     hostEl?.querySelector("[data-provider-issues]")?.remove();
@@ -773,7 +784,8 @@ async function showBackups(node: HTMLElement): Promise<boolean> {
   const current = () => state === owner && token === streamReqToken && owner.backups === pending &&
     owner.openEpisode === episode && !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()) &&
     pending.current();
-  const groups = await pending.load(owner.groups, current);
+  const { signal } = owner.followUps ??= new AbortController();
+  const groups = await pending.load(owner.groups, current, signal);
   if (state !== owner || token !== streamReqToken || owner.backups !== pending || !hostEl) return true;
   if (!sourcesCurrent(owner)) return true;
   if (isPlayerOpen() || desktop.nativePlaybackOwned()) {
@@ -846,7 +858,6 @@ function sourcesCurrent(owner: DetailState): boolean {
     hostEl?.querySelector(".hero-actions")?.remove();
   }
   owner.renderedSources = undefined;
-  owner.retrying = undefined;
   hostEl?.querySelector("[data-provider-issues]")?.remove();
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   hostEl?.querySelector(".stream-panel")?.remove();
@@ -2295,7 +2306,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     owner.loading?.cancel();
     owner.loading = undefined;
     owner.streamsLoading = false;
-    owner.retrying = undefined;
+    cancelFollowUps(owner);
     if (owner.backups) owner.backups.busy = false;
     if (preview) {
       // Avoid ranking and drawing the entire open source list again inside the click.
@@ -2783,7 +2794,7 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   if (ready.request.more && !ready.request.more.sufficient()) return false;
   owner.prepared = null;
   streamReqToken++; // an older lookup must not replace these
-  owner.retrying = undefined;
+  cancelFollowUps(owner);
   owner.groups = ready.groups;
   owner.listingCurrent = ready.request.current;
   owner.backups = ready.request.more;
@@ -2802,7 +2813,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (!lookup && owner.prepared?.episodeId !== episodeId) return refresh();
   const token = ++streamReqToken;
   owner.streamsLoading = true;
-  owner.retrying = undefined;
+  cancelFollowUps(owner);
   owner.sourcePage = new SourcePage();
   owner.groups = [];
   render();
@@ -2829,7 +2840,8 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (more && !more.sufficient()) {
     if (!active()) return false;
     if (!fresh()) return refresh();
-    groups = await more.load(groups, () => active() && fresh());
+    const { signal } = owner.followUps ??= new AbortController();
+    groups = await more.load(groups, () => active() && fresh(), signal);
     if (!active()) return false;
     if (!fresh()) return refresh();
     more = groups.some(group => group.streams.length && !ready.groups.includes(group)) ? undefined : { ...more, retry: true };

@@ -7,7 +7,9 @@ const desktop = await import("./desktop.ts");
 
 // Exercise the real boot sequence and IPC. No renderer, local server or accounts.
 const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
-const boot = stripTypeScriptTypes(main.slice(main.indexOf("async function start()"), main.lastIndexOf("void start();")));
+const boot = stripTypeScriptTypes(
+  main.slice(main.indexOf("let addons: Addon[]"), main.indexOf("const APP_SHELL =")) +
+  main.slice(main.indexOf("async function start()"), main.lastIndexOf("void start();")));
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const base = "http://127.0.0.1:48223";
 const ready = { contract: 1, base, methods: ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] };
@@ -37,7 +39,7 @@ function page() {
     refreshDesktopSources: () => { changes++; },
   };
   const start = Function(...Object.keys(deps),
-    "let addonReloadGeneration = 0, addons = [];\n" + boot + "\nreturn start;")(...Object.values(deps));
+    boot + "\nreturn start;")(...Object.values(deps));
   const started = start();
   return { window, started, rendered, reloads, liveChange: () => liveChange(), changeAccount: () => authority?.(), changes: () => changes };
 }

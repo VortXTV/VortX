@@ -13,7 +13,7 @@ import { webReleaseMemory } from "./usenetReleaseMemory";
 export interface BackupSearch {
   current: () => boolean;
   sufficient: () => boolean;
-  load: (latest: StreamGroup[], current: () => boolean) => Promise<StreamGroup[]>;
+  load: (latest: StreamGroup[], current: () => boolean, signal?: AbortSignal) => Promise<StreamGroup[]>;
   busy?: boolean;
   retry?: boolean;
 }
@@ -84,8 +84,8 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
   const roles = order.backups;
   const activeOwner = () => current() && order.current();
   const hint = movieVideoID(type, id, meta, episode, live);
-  const query = (providers: Addon[], valid: () => boolean) =>
-    read(providers, type, id, { current: valid, movieVideoID: hint });
+  const query = (providers: Addon[], valid: () => boolean, signal?: AbortSignal) =>
+    read(providers, type, id, { current: valid, movieVideoID: hint, signal });
   const all = () => ({ current: order.current, promise: query(order.addons, activeOwner) });
   if (!roles?.selected.size || !meta || live || isSchedule(meta) ||
       (episode ? type !== "series" || episode.id !== id : type !== "movie" || meta.id !== id || meta.videos?.length)) return all();
@@ -102,10 +102,10 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
       if (!current() || !order.current()) return [];
       const sufficient = () => checks() && enough(groups, roles.needed, episode, watched) && checks();
       // Manual retries may have recovered a primary or backup since this wave was deferred.
-      const load = async (latest: StreamGroup[], valid: () => boolean) => {
+      const load = async (latest: StreamGroup[], valid: () => boolean, signal?: AbortSignal) => {
         const ready = new Set(latest.filter(group => group.streams.length).map(group => group.transportUrl));
         const pending = backups.filter(addon => !ready.has(addon.transportUrl));
-        return merge(active, latest, await query(pending, valid));
+        return merge(active, latest, await query(pending, valid, signal));
       };
       if (sufficient() && roles.current()) {
         request.more = { current: roles.current, sufficient, load };

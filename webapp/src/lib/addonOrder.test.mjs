@@ -3310,3 +3310,174 @@ test("Movie fallback shares the initial deadline and cannot revive obsolete or m
   assert.equal(late.issue, "Request timed out");
   assert.deepEqual(late.streams, []);
 });
+
+// Run the real reload, route paint and initial router subscription with out-of-order manifest replies.
+async function openingAtBoot(t, route) {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const { readFileSync } = await import("node:fs");
+  const { hashFor } = await import("./router.ts");
+  const source = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const part = (start, end) => {
+    const from = source.indexOf(start), to = source.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    return source.slice(from, to);
+  };
+  const declarations = part("let addons: Addon[]", "const APP_SHELL =") +
+    part("function setDetailVisible(", "/** Wire the search box:");
+  const endOfStart = part("  const generation = ++addonReloadGeneration;\n  const initialAddons", "\n}\n\nvoid start();");
+  const noop = () => {}, loads = [], renders = [];
+  let notify, playing = false;
+  const env = {
+    el: () => host, closeDetail, hashFor, activeScope: profiles.activeScope,
+    disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
+    markActiveNav: noop, disposeFeatured: noop, liveChannelLookup: noop,
+    isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
+    parseRoute: () => ({ ...route }),
+    onRouteChange: fn => { notify = fn; fn({ ...route }); },
+    loadInstalledAddons: () => { const gate = Promise.withResolvers(); loads.push(gate); return gate.promise; },
+    openDetail: (...args) => { renders.push(args[3]); return openDetail(...args); },
+  };
+  const code = stripTypeScriptTypes(declarations + "\nasync function boot() {\n" + endOfStart + "\n}");
+  const app = Function(...Object.keys(env), code + "\nreturn { reloadAddonsAndRender, boot };")(...Object.values(env));
+  const boot = app.boot();
+  t.after(() => { for (const gate of loads) gate.resolve([]); });
+  return {
+    renders, reload: () => app.reloadAddonsAndRender(true),
+    async finish(index, providers = [A]) { loads[index].resolve(providers); await tick(); await tick(); },
+    notify: () => notify({ ...route }), play: () => { playing = true; }, boot,
+  };
+}
+
+test("Detail startup keeps the sync render when the older boot read finishes last", async t => {
+  const route = { name: "detail", type: "movie", id: "tt123" };
+  const app = await openingAtBoot(t, route);
+  const sync = app.reload();
+  await app.finish(1);
+  await sync;
+  const reads = () => requests.filter(([,path]) => /\/(meta|stream)\//.test(path)).map(([id,path]) => [id, path.split("/")[2]]);
+  assert.deepEqual(reads(), [["alpha","meta"], ["alpha","stream"]]);
+  await app.finish(0, [B]);
+  await app.boot;
+  assert.deepEqual(reads(), [["alpha","meta"], ["alpha","stream"]]);
+  assert.ok(find('[data-action="play-best"]'));
+  app.notify();
+  await tick();
+  assert.equal(app.renders.length, 2, "a later route notification remains effective");
+});
+
+for (const change of ["link", "profile", "generation", "playback", "no reload"]) {
+  test("Detail startup checks " + change + " at router registration", async t => {
+    const route = { name: "detail", type: "movie", id: "tt123" };
+    const app = await openingAtBoot(t, route);
+    if (change !== "no reload") {
+      const sync = app.reload();
+      await app.finish(1);
+      await sync;
+    }
+    if (change === "link") route.startSeconds = 42;
+    if (change === "profile") saved.set(selected, "two");
+    if (change === "generation") void app.reload();
+    if (change === "playback") app.play();
+    await app.finish(0);
+    await app.boot;
+    assert.equal(app.renders.length, change === "playback" || change === "no reload" ? 1 : 2);
+    if (change === "generation") await app.finish(2);
+  });
+}
+
+function holdManualReads(t) {
+  const original = globalThis.fetch, gate = Promise.withResolvers(), held = [], reloads = [];
+  t.after(() => { gate.resolve(); globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    if (!new URL(url).pathname.includes("/stream/")) return original(url, init);
+    if (init.cache === "reload") {
+      reloads.push(init.signal);
+      return original(url, init);
+    }
+    const { signal } = init;
+    held.push(signal);
+    await Promise.race([gate.promise, new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    })]);
+    return Response.json({ streams: [direct("stale")] });
+  };
+  return { held, reloads, release: gate.resolve };
+}
+
+test("Detail Refresh releases all four manual retry slots before a stalled provider replies", async t => {
+  const list = [...base, make("Delta")];
+  allow(list);
+  streamReply = () => new Response("", { status: 503 });
+  await openDetail(host, list, "movie", "tt123", null);
+  await tick();
+  const { held, reloads, release } = holdManualReads(t);
+  const retries = list.map((_, index) => handleDetailClick(retrySource(index)));
+  await tick();
+  assert.equal(held.length, 4);
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  const refresh = handleDetailClick(find('[data-action="refresh-sources"]'));
+  try {
+    await tick();
+    assert.equal(reloads.length, 4, "every fresh request started while the retired requests were blocked");
+    assert.ok(held.every(signal => signal.aborted));
+    assert.ok(reloads.every(signal => !signal.aborted));
+  } finally {
+    release();
+    await Promise.all([...retries, refresh]);
+  }
+  assert.ok(find('[data-action="play-best"]'));
+  assert.equal(retrySource(0), null);
+});
+
+for (const retire of ["Refresh", "close", "Watch"]) {
+  test("Detail " + retire + " cancels the active manual backup read", async t => {
+    globalThis.episodePlays = [];
+    useBackups();
+    await film();
+    const { held, reloads, release } = holdManualReads(t);
+    const pendingRead = handleDetailClick(allBackups());
+    try {
+      await tick();
+      assert.equal(held.length, 1);
+      if (retire === "close") closeDetail();
+      else if (retire === "Refresh") await handleDetailClick(find('[data-action="refresh-sources"]'));
+      else await handleDetailClick(find('[data-action="play-best"]'));
+      assert.ok(held[0].aborted);
+      assert.equal(reloads.length, retire === "Refresh" ? 2 : 0);
+      assert.equal(episodePlays.length, retire === "Watch" ? 1 : 0);
+    } finally {
+      release();
+      await pendingRead;
+    }
+  });
+}
+
+test("Detail close cancels the backup read after a prepared Next becomes current", async t => {
+  useBackups(1);
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  play.onPrepareNextEpisode();
+  await tick();
+  await tick();
+  assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  play.onSourceOutcome(direct("alpha", 1).url, { kind: "failed" });
+  const { held, release } = holdManualReads(t);
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(held.length, 1);
+    assert.equal(held[0].aborted, false);
+    closeDetail();
+    assert.ok(held[0].aborted);
+  } finally {
+    release();
+    await tick();
+  }
+  assert.equal(episodePlays.length, 1);
+});
