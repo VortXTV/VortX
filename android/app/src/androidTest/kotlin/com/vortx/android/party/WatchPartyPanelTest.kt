@@ -2,6 +2,7 @@ package com.vortx.android.party
 
 import android.os.Build
 import android.view.KeyEvent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -15,6 +16,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import com.vortx.android.player.findActivity
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -24,6 +28,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -133,10 +139,12 @@ class WatchPartyPanelTest {
         remoteMode()
         var exited = false
         var left = false
+        var canvas = Color.Unspecified
         compose.setContent {
             CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
                 VortXTheme(useProfileTheme = false) {
-                    Box(Modifier.width(960.dp).height(540.dp)) {
+                    canvas = VortXTheme.colors.canvas
+                    Box(Modifier.width(960.dp).height(540.dp).background(Color.White)) {
                         TvPartyRoomContent(
                             role = "You’re the host · 2 joined", back = "Back to video",
                             onBack = { exited = true }, onLeave = { left = true }, onBreak = {},
@@ -160,13 +168,49 @@ class WatchPartyPanelTest {
             compose.onAllNodes(hasText("Back to video") and isFocused()).fetchSemanticsNodes().size == 1
         }
         val back = compose.onNodeWithText("Back to video").assertIsDisplayed().assertIsFocused()
-        assertTrue(back.fetchSemanticsNode().boundsInRoot.height >= 48)
+        val bounds = back.fetchSemanticsNode().boundsInRoot
+        assertTrue(bounds.height >= 48)
+        // A bright frame behind the room must not bleed into the gap beside Back.
+        val pixels = compose.onRoot().captureToImage().toPixelMap()
+        assertEquals(canvas.toArgb(), pixels[bounds.left.toInt() - 20, bounds.center.y.toInt()].toArgb())
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("Back to video", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertEquals(Color.White, layouts.single().layoutInput.style.color)
         back.remoteSelect()
         compose.runOnIdle { assertTrue(exited && !left); assertTrue(requests.isEmpty()) }
+    }
+
+    @Test fun tvRoomWaitsForRemoteInputBeforeRequestingBackFocus() {
+        remote = true
+        input.setInTouchMode(true)
+        input.waitForIdleSync()
+        lateinit var root: android.view.View
+        compose.setContent {
+            root = LocalView.current
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false, oled = true) {
+                    Box(Modifier.width(960.dp).height(540.dp)) {
+                        TvPartyRoomContent(
+                            role = "Host", back = "Back to video", onBack = {}, onLeave = {},
+                            onBreak = {}, titleContent = {}, controls = {},
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Back to video").assertIsDisplayed()
+        compose.waitUntil(timeoutMillis = 3_000) {
+            compose.runOnIdle { root.hasWindowFocus() && root.isInTouchMode }
+        }
+        remoteMode()
+        compose.waitUntil(timeoutMillis = 3_000) {
+            compose.onAllNodes(hasText("Back to video") and isFocused()).fetchSemanticsNodes().size == 1
+        }
+        input.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
+        compose.waitForIdle()
+        compose.onNodeWithText("Leave party").assertIsFocused()
+        compose.runOnIdle { assertTrue(requests.isEmpty()) }
     }
 
     @OptIn(ExperimentalTestApi::class)
