@@ -85,6 +85,7 @@ import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlayerLoadDiagnostics
 import com.vortx.android.player.PlayerProgressSnapshot
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
@@ -605,6 +606,19 @@ internal fun nativeDebridResumeRef(
         url = winner.ref.url,
         savedAtMs = savedAtMs,
     )
+}
+
+/** A direct add-on URL cannot spend a provider write. Keep the repository's normal playback checks. */
+internal inline fun selectedProviderPlay(source: StreamSource?, capture: () -> (() -> Boolean)?): (() -> Boolean)? {
+    if (source == null || source.sourceInstallation == null || source.nativePlaybackToken.isNullOrBlank() ||
+        source.isMediaServer || source.vortxProvider != null || !SourceWarmer.canStageLocally(source)) return capture()
+    val host = source.url?.let(PlayerLoadDiagnostics::hostOf)?.trimEnd('.') ?: return capture()
+    // Classify names syntactically on tap. Leave literals and local endpoints on the original path.
+    val suffix = host.substringAfterLast('.')
+    if ('.' !in host || ':' in host || suffix.length < 2 || !suffix.all { it in 'a'..'z' } ||
+        suffix == "local" || suffix == "localhost" || suffix == "internal" || suffix == "lan" ||
+        host == "home.arpa" || host.endsWith(".home.arpa")) return capture()
+    return null
 }
 
 internal suspend fun <T> resolvePlaybackChoice(
@@ -2935,10 +2949,12 @@ class DetailViewModel(
                 selection?.accepts(source) != false && (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
                 preparedAdmission?.invoke() != false
         }
-        val playAdmission = providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }
-            ?: randomPlay?.takeIf { randomAdmission != null }?.let { grant ->
-                { grant() && canPublishPlaybackResolve(resolveLease) }
-            }
+        val playAdmission = selectedProviderPlay(source.takeIf { manualPick && repo is NativeCatalogRepository && !isLivePlayback() }) {
+            providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }
+                ?: randomPlay?.takeIf { randomAdmission != null }?.let { grant ->
+                    { grant() && canPublishPlaybackResolve(resolveLease) }
+                }
+        }
         playbackResolveJob = viewModelScope.launch(providerRetry ?: kotlin.coroutines.EmptyCoroutineContext) {
             if (!canPublishPlaybackResolve(resolveLease)) {
                 retireRejectedPlaybackResolve(resolveLease)
@@ -3659,8 +3675,10 @@ class DetailViewModel(
         val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request, admission)
-        val playAdmission = providerPlayAdmission(userPlay || delayedPlay != null, actionOwner) {
-            canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)
+        val playAdmission = selectedProviderPlay(best.takeIf { userPlay && repo is NativeCatalogRepository && !isLivePlayback() }) {
+            providerPlayAdmission(userPlay || delayedPlay != null, actionOwner) {
+                canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)
+            }
         }
         playbackResolveJob = viewModelScope.launch {
             if (!isActionOwnerCurrent(actionOwner) || !canPublishPlaybackResolve(resolveLease)) {
