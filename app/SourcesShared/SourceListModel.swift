@@ -68,7 +68,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// Computed once per off-main rebuild so the detail bodies stop re-ranking on every body eval.
     @Published private var publishedTiers: [String] = []
     /// Best playable stream per resolution label (forward-compat: the player's resolution dropdown).
-    /// Computed alongside `tiers` on the same off-main pass.
+    /// Published with the tiers when scoring finishes, using the same snapshot as the rows.
     @Published private var publishedResolutionOptions: [(label: String, stream: CoreStream)] = []
     /// Published in the same main-actor transaction as the ranked rows it describes. Auto-pick reads this
     /// receipt instead of independently polling one subset of contributors.
@@ -200,6 +200,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     deinit {
+        qualityWork?.cancel()
         quickFilterWork?.cancel()
         waitingExpiryTask?.cancel()
     }
@@ -220,6 +221,34 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedIdentity == outputIdentity(for: context) ? publishedSettlement : .waiting
     }
     var isSettled: Bool { settlement.isSettled }
+
+    /// Score the first add-on-ordered menu after Watch is available. This task cannot publish a
+    /// selection or change settlement. Every rebuild, re-find and page retirement cancels it.
+    private func prepareQualityMenu(tiers: [String],
+                                    options: @escaping @Sendable () -> [(label: String, stream: CoreStream)],
+                                    current: @escaping @MainActor @Sendable () -> Bool) {
+        let gen = generation
+        guard let signature = publishedSignature else { return }
+        qualityWork = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let choices = options()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled, let self, generation == gen,
+                      publishedSignature == signature, pendingSignature == nil else { return }
+                qualityWork = nil
+                guard current() else {
+                    // Inputs can change and revert before the coalesced rebuild. Even an identical
+                    // signature needs another pass when this batch never received its menu.
+                    publishedSignature = nil
+                    trigger.send()
+                    return
+                }
+                publishedResolutionOptions = choices
+                publishedTiers = tiers
+            }
+        }
+    }
 
     // BEGIN RANDOM PLAY SOURCE RECEIPT
     struct PlaybackReceipt: Equatable {
@@ -473,7 +502,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var context = Context()
     private var subscriptions: Set<AnyCancellable> = []
     private let trigger = PassthroughSubject<Void, Never>()
-    private var generation = 0
+    private var qualityWork: Task<Void, Never>?
+    private var generation = 0 {
+        didSet {
+            qualityWork?.cancel()
+            qualityWork = nil
+        }
+    }
 
     /// A stable per-instance discriminator for the shared health log ONLY. When two SourceListModel instances
     /// exist for one title (a detail page re-created while the old one is still tearing down), their
@@ -836,6 +871,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // worker entry accepts only these checked values, never a TaskLocal
         // branch that can fall back to a live actor/profile singleton.
         let prefsSnapshot = SourcePreferences.shared.snapshot()
+        // The first add-on-ordered list can start playback before its menu is scored.
+        // Keep existing menus populated as later providers arrive.
+        let canDeferQuality = prefsSnapshot.useAddonOrder && groups.isEmpty
         let workerPreferences = StreamRanking.WorkerPreferences(
             source: prefsSnapshot,
             audioLanguages: TrackPreferences.$audioLanguagesOverride.withValue(ctx.sessionAudioLanguages) {
@@ -902,7 +940,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 orderRows = nil
             }
             var comparison: SourceOrderComparison.Batch?
-            let (ranked, rankedBest, rankedTiers, rankedResOpts) =
+            let (ranked, rankedBest, rankedTiers, prepareQuality) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
@@ -930,6 +968,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 return origin
             }
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
+            let deferQuality = canDeferQuality && streamCount > 1 && !rankedTiers.isEmpty
+            let rankedResOpts = deferQuality ? [] : prepareQuality()
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
@@ -1002,7 +1042,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)
                 publicationOwner.publishedBest = rankedBest
-                publicationOwner.publishedTiers = rankedTiers
+                publicationOwner.publishedTiers = deferQuality ? [] : rankedTiers
                 publicationOwner.publishedResolutionOptions = rankedResOpts
                 if publicationOwner.publishedSettlement != settlement {
                     let pending = auxiliarySettlement.filter { $0 == .pending }.count
@@ -1016,6 +1056,15 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 if settlement == .settledAll {
                     publicationOwner.settlementDeadlineTask?.cancel()
                     publicationOwner.settlementDeadlineTask = nil
+                }
+                if deferQuality, publicationOwner.generation == gen {
+                    publicationOwner.prepareQualityMenu(tiers: rankedTiers, options: prepareQuality) { [weak publicationOwner] in
+                        guard let model = publicationOwner, model.context == ctx,
+                              let core = model.core, ObjectIdentifier(core) == originalCoreIdentity,
+                              ProfileStore.shared.activeID == lookupProfile,
+                              CredentialScopeRegistry.shared.isCurrent(lookupViewer) else { return false }
+                        return signature == model.currentPlaybackSignature(context: model.livePlaybackContext(pin: ctx.pin))
+                    }
                 }
                 if let sample, let comparisonOwner, let comparisonTarget {
                     SourceOrderComparison.start(sample, mode: comparisonOwner.mode, current: { [weak publicationOwner] in

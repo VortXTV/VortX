@@ -60,7 +60,7 @@ struct VortxCABI: VortxRuntimeABI {
                 sample = Trial.Input(groups: admitted, ranked: eligible, cachedHashes: cached, episode: episode)
             })
         precondition(before.0 == after.0 && before.1 == after.1 && before.2 == after.2)
-        precondition(before.3.elementsEqual(after.3, by: { $0.label == $1.label && $0.stream == $1.stream }))
+        precondition(before.3().elementsEqual(after.3(), by: { $0.label == $1.label && $0.stream == $1.stream }))
         return sample
     }
 

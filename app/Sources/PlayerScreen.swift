@@ -16126,7 +16126,7 @@ struct PlayerScreen: View {
         let groups = currentSourceGroups
         if groups.isEmpty { return [Row(label: "Loading sources…", isHeader: true)] }
         var rs: [Row] = []
-        if !StreamRanking.resolutionOptions(groups).isEmpty {
+        if StreamRanking.hasResolutionOption(groups) {
             rs.append(Row(label: "Quality", detail: "›",
                           accessibilityHint: "Choose a quality and keep the current playback position") {
                 openPanel(.quality)

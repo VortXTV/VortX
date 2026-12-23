@@ -52,7 +52,19 @@ import Combine
     var publishedSettlement = Settlement.waiting
     var pendingSignature: Int?
     var publishedSignature: Int? = 1
-    var generation = 0
+    private(set) var publishedTiers: [String] = []
+    private(set) var publishedResolutionOptions: [(label: String, stream: CoreStream)] = []
+    func scoreMenu(_ stream: CoreStream) -> Task<Void, Never> {
+        let page = context
+        let capture = CredentialScopeRegistry.shared.current
+        prepareQualityMenu(tiers: ["4K"], options: {
+            precondition(!Thread.isMainThread)
+            return [("4K", stream)]
+        }, current: { [weak self] in
+            self?.context == page && CredentialScopeRegistry.shared.isCurrent(capture)
+        })
+        return qualityWork!
+    }
     let trigger = PassthroughSubject<Void, Never>()
     func resetSettlementDeadline(for identity: Int) {}
     // PRODUCTION_LIFECYCLE
@@ -81,6 +93,46 @@ import Combine
         checks += 1
         if !condition { failures += 1; print("FAIL \(message)") }
     }
+    static func testQualityMenu(_ stream: CoreStream) async {
+        let current = Lifecycle()
+        let work = current.scoreMenu(stream)
+        check(current.publishedTiers.isEmpty, "Quality stays hidden while choices are being scored")
+        await work.value
+        check(current.publishedTiers == ["4K"] && current.publishedResolutionOptions.first?.stream == stream,
+              "ready menu uses this page's choices")
+
+        let refreshed = Lifecycle()
+        let retired = refreshed.scoreMenu(stream)
+        refreshed.beginRefresh()
+        await retired.value
+        check(retired.isCancelled && refreshed.publishedTiers.isEmpty && refreshed.publishedResolutionOptions.isEmpty,
+              "same-page re-find retires delayed choices")
+        let newer = Lifecycle()
+        let outdated = newer.scoreMenu(stream)
+        newer.publishedSignature = 2
+        await outdated.value
+        check(newer.publishedSignature == 2 && newer.publishedTiers.isEmpty && newer.publishedResolutionOptions.isEmpty,
+              "old menu cannot replace a newer source list")
+
+        let changed = Lifecycle()
+        var retries = 0
+        let observation = changed.trigger.sink { retries += 1 }
+        let stale = changed.scoreMenu(stream)
+        changed.context += 1
+        await stale.value
+        changed.context -= 1
+        withExtendedLifetime(observation) {
+            check(retries == 1 && changed.publishedSignature == nil && changed.publishedTiers.isEmpty,
+                  "a reverted change cannot suppress the retry of an incomplete menu")
+        }
+        let revoked = Lifecycle()
+        let denied = revoked.scoreMenu(stream)
+        CredentialScopeRegistry.shared.current = UUID()
+        await denied.value
+        check(revoked.publishedResolutionOptions.isEmpty && revoked.publishedTiers.isEmpty,
+              "viewer changes discard delayed choices")
+    }
+
     static func testLifecycle(_ index: Policy.Index, hash: String) async {
         let model = Lifecycle()
         model.install(index)
@@ -162,6 +214,7 @@ import Combine
                 return .init(id: "slot-\(g)", addon: "Source", streams: rows)
             }
         }.value
+        await testQualityMenu(ranked[0].streams[0])
         for iteration in 1...3 {
             let probe = TagProbe()
             let start = DispatchTime.now().uptimeNanoseconds

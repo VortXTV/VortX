@@ -4003,35 +4003,37 @@ struct CoreStreamList: View {
 
                     // The visible quality dropdown, two levels: resolution tier first (4K / 1080p /
                     // 720p / Others), then the flavors inside it (Dolby Vision · Remux, HDR · Atmos, …).
-                    Button { randomPlayIntent?.revoke(); showQualityPicker = true } label: {
-                        Label("Quality", systemImage: "chevron.up.chevron.down")
-                    }
-                    .buttonStyle(ChipButtonStyle())
-                    .confirmationDialog("Pick a quality", isPresented: $showQualityPicker, titleVisibility: .visible) {
-                        ForEach(sourceList.tiers, id: \.self) { tier in
-                            Button(tier) {
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 250_000_000)   // let level 1 dismiss first
-                                    qualityTier = tier
+                    if !sourceList.tiers.isEmpty {
+                        Button { randomPlayIntent?.revoke(); showQualityPicker = true } label: {
+                            Label("Quality", systemImage: "chevron.up.chevron.down")
+                        }
+                        .buttonStyle(ChipButtonStyle())
+                        .confirmationDialog("Pick a quality", isPresented: $showQualityPicker, titleVisibility: .visible) {
+                            ForEach(sourceList.tiers, id: \.self) { tier in
+                                Button(tier) {
+                                    Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 250_000_000)   // let level 1 dismiss first
+                                        qualityTier = tier
+                                    }
                                 }
                             }
                         }
-                    }
-                    .background {
-                        Color.clear.confirmationDialog(qualityTier ?? "",
-                                                       isPresented: Binding(get: { qualityTier != nil },
-                                                                            set: { if !$0 { qualityTier = nil } }),
-                                                       titleVisibility: .visible) {
-                            if let tier = qualityTier {
-                                ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
-                                    Button(option.label) { play(option.stream, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) }
+                        .background {
+                            Color.clear.confirmationDialog(qualityTier ?? "",
+                                                           isPresented: Binding(get: { qualityTier != nil },
+                                                                                set: { if !$0 { qualityTier = nil } }),
+                                                           titleVisibility: .visible) {
+                                if let tier = qualityTier {
+                                    ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
+                                        Button(option.label) { play(option.stream, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) }
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // Session audio-language filter: one level (Auto + the curated language list). Picking a
-                    // language re-ranks the list so releases carrying that audio float up; Auto = profile pref.
+                        // Session audio-language filter: one level (Auto + the curated language list). Picking a
+                        // language re-ranks the list so releases carrying that audio float up; Auto = profile pref.
+                    }
                     Button { randomPlayIntent?.revoke(); showAudioLanguagePicker = true } label: {
                         Label("Audio", systemImage: "captions.bubble")
                     }

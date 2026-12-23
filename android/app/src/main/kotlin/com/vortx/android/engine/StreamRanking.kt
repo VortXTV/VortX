@@ -108,11 +108,26 @@ object StreamRanking {
         return live + dead
     }
 
-    /// The first playable row in list order that is not known to be missing, else the first playable row.
-    private fun firstPlayable(groups: List<StreamGroup>, releases: UsenetReleaseMemory.Snapshot): StreamSource? {
-        val pairs = playablePairs(groups)
-        return pairs.firstOrNull { releaseVerdict(it.stream, releases) != UsenetReleaseMemory.Verdict.DEAD }?.stream
-            ?: pairs.firstOrNull()?.stream
+    /// With add-on order the first eligible live row is final unless a later pin could win.
+    /// Keep the original first playable row as fallback when every eligible release is missing.
+    private fun firstInAddonOrder(
+        groups: List<StreamGroup>,
+        prefs: SourcePrefsSnapshot,
+        pin: ResolvedPin?,
+        releases: UsenetReleaseMemory.Snapshot,
+    ): StreamSource? {
+        var firstPlayable: StreamSource? = null
+        var firstLive: StreamSource? = null
+        for (group in groups) for (stream in group.streams) {
+            if (!stream.isFeatureCandidate || isNonVideo(stream) || !passesUserFilters(stream, prefs)) continue
+            if (pin != null && SourcePinStore.matches(stream, group.pinOrigin, pin)) return stream
+            if (firstPlayable == null) firstPlayable = stream
+            if (firstLive == null && releaseVerdict(stream, releases) != UsenetReleaseMemory.Verdict.DEAD) {
+                if (pin == null) return stream
+                firstLive = stream
+            }
+        }
+        return firstLive ?: firstPlayable
     }
 
     // ---- Public ranking entry points ----
@@ -166,11 +181,8 @@ object StreamRanking {
         pin: ResolvedPin? = null,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
     ): StreamSource? {
+        if (prefs.useAddonOrder) return firstInAddonOrder(groups, prefs, pin, releases)
         val filtered = applyUserFilters(groups, prefs)
-        if (prefs.useAddonOrder) {
-            if (pin != null) firstPinned(filtered, pin)?.let { return it }
-            return firstPlayable(filtered, releases)
-        }
         return playablePairs(filtered)
             .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.pinOrigin, pin) + releaseSink(it.stream, releases) }
             ?.stream
@@ -196,17 +208,13 @@ object StreamRanking {
             return rankedCandidates(groups, continuity, binge, pin, sticky, providerPenalty, prefs, releases,
                 keepInstantSource, automaticBinge).firstOrNull()
         }
-        val filtered = applyUserFilters(groups, prefs)
-        if (prefs.useAddonOrder) {
-            if (pin != null) firstPinned(filtered, pin)?.let { return it }
-            return firstPlayable(filtered, releases)
-        }
         val hasHint = !continuity.isNullOrEmpty()
         val hasBinge = !binge.isNullOrEmpty()
         val hasSticky = !sticky?.addon.isNullOrEmpty() || !sticky?.bingeGroup.isNullOrEmpty()
-        if (!hasHint && !hasBinge && pin == null && !hasSticky && providerPenalty == null) {
-            return best(filtered, prefs, pin, releases)
+        if (prefs.useAddonOrder || (!hasHint && !hasBinge && pin == null && !hasSticky && providerPenalty == null)) {
+            return best(groups, prefs, pin, releases)
         }
+        val filtered = applyUserFilters(groups, prefs)
         return playablePairs(filtered).maxByOrNull {
             score(it.stream, prefs) +
                 callerBonuses(it.stream, it.addon, continuity, binge, sticky) +
@@ -1400,8 +1408,7 @@ object StreamRanking {
         // Source type is the top-level key (15000-spaced tier weight, from the user's typeOrder).
         val type = sourceType(source, text, cached)
         score += prefs.tierWeight(type)
-        // Provider offset: a small INTRA-tier nudge (neutral 0 today), kept for parity with the future hook.
-        score += providerOffset(provider(text))
+        // Provider weighting is neutral. Only classify a service when a caller needs its identity.
         // Raw torrents live or die by swarm health; a dead swarm sinks, a hot one earns a capped tiebreak.
         if (type == SourceType.TORRENT) {
             seederCount(text)?.let { seeders ->

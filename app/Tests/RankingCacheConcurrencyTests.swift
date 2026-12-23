@@ -16,8 +16,8 @@ enum TrackPreferences {
 
 private func prefs(order: [SourceType] = SourceType.allCases, prefer: [String] = [],
                    avoid: [String] = [], behavior: String = "hide", regex: NSRegularExpression? = nil,
-                   regexMode: Bool = false) -> SourcePreferences.Snapshot {
-    SourcePreferences.Snapshot(useAddonOrder: false, typeOrder: order, noFiltersActive: false,
+                   regexMode: Bool = false, addonOrder: Bool = false) -> SourcePreferences.Snapshot {
+    SourcePreferences.Snapshot(useAddonOrder: addonOrder, typeOrder: order, noFiltersActive: false,
         keywordsAreRegex: regexMode, excludeRegex: regex, includeRegex: nil,
         excludeTerms: avoid, includeTerms: [], preferTerms: prefer, avoidBehavior: behavior,
         autoPickBest: false, safetyMode: "off", instantOnly: false, hideDeadTorrents: false,
@@ -96,6 +96,46 @@ private func require(_ condition: @autoclosure () -> Bool, _ name: String) {
                 "unknown release remains while denied matching and judged mismatching rows stay excluded")
         require(presented([matchingDenied, mismatchAllowed], threshold: 0).map(\.url) == [mismatchAllowed.url],
                 "off preserves ordinary source admission")
+        let french = try stream(#"{"url":"https://fixture.invalid/fr","name":"Film 2026 1080p WEB French"}"#)
+        let frenchCopy = try stream(#"{"url":"https://fixture.invalid/second","name":"Film 2026 1080p WEB French"}"#)
+        let trailer = try stream(#"{"ytId":"demo"}"#)
+        let group = CoreStreamSourceGroup(id: "mixed", addon: "Test", streams: [base, french, frenchCopy])
+        let trailerGroup = CoreStreamSourceGroup(id: "separate", addon: "Trailer", streams: [trailer])
+        require(!StreamRanking.hasResolutionOption([]) && !StreamRanking.hasResolutionOption([trailerGroup])
+                && StreamRanking.hasResolutionOption([trailerGroup, group]),
+                "player shows Quality for a single playable tier, excluding trailer-only results")
+        let ordered = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true), audioLanguages: ["fr"], isKids: false)
+        let result = StreamRanking.capturedPresentation([group], preferences: ordered, continuity: nil,
+            pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        require(result.0 == [group] && result.1 == base && result.2 == ["1080p"],
+                "add-on order and Watch do not depend on preparing a Quality choice")
+        let menu = result.3
+        let delayed = await Task.detached {
+            SourcePreferences.readingOverride.withValue(prefs(prefer: ["english"])) {
+                TrackPreferences.$audioLanguagesOverride.withValue(["en"]) { menu() }
+            }
+        }.value
+        require(delayed.count == 1 && delayed.first?.stream == french,
+                "deferred menu uses captured audio and the first equally ranked file despite another active preference")
+        let freshMenu = SourcePreferences.readingOverride.withValue(plain) {
+            TrackPreferences.$audioLanguagesOverride.withValue(["en"]) { StreamRanking.resolutionOptions([group]) }
+        }
+        require(freshMenu.first?.stream == base, "player uses its own audio choice after the file-score memo is warm")
+
+        func row(_ name: String) throws -> CoreStream {
+            let data = try JSONEncoder().encode(["name": name, "url": "https://fixture.invalid/tag"])
+            return try JSONDecoder().decode(CoreStream.self, from: data)
+        }
+        let ordinary = try row("🎬 Film 1080p")
+        let combining = try row("🎬 Film 1080p dts\u{0301}")
+        let repeated = try row("🎬 Film 1080p dts\u{0301} dts")
+        let diagnostic = try row("⚡ No results found")
+        let decorated = try row("⚡ No results found\u{0301}")
+        require(score(combining, plain) == score(ordinary, plain) && score(repeated, plain) == score(ordinary, plain) + 6,
+                "literal prefilter preserves Character boundaries and later valid release tags")
+        require(StreamRanking.isNonVideo(diagnostic) && !StreamRanking.isNonVideo(decorated),
+                "diagnostic prefilter preserves Character boundaries")
+
         let baseline = score(base, plain)
         // Task.detached does not inherit the caller's task locals. Install the captured
         // snapshot inside its synchronous scope, then verify nested and final restoration.
