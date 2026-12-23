@@ -14,8 +14,14 @@ import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.ui.UiState
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -28,6 +34,101 @@ class SourceIndexPublicationBridgeTest {
     private val ordinary = group("ordinary-1", "Configured add-on", "https://addon.invalid/manifest.json")
     private val ordinaryNamedSingularity = group("own-1", "Singularity", "https://own-addon.invalid/manifest.json")
     private val pooled = group("pooled-1", "Singularity", SourceIndexClient.GROUP_ID)
+
+    @Test fun emptyAssemblyFromBeforeAReplyCannotClearItsRowsOrItsQualityMenu() {
+        val bridge = SourceIndexPublicationBridge()
+        val fence = SourceRequestFence("profile")
+        val request = fence.begin("profile", "movie")
+        val ctx = SourceListModel.Context(requestGeneration = request.generation, streamId = request.targetId)
+        val original = StreamRanking.reading()
+        try {
+            val empty = SourceListModel.assemble(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), ctx)
+            assertNull(bridge.rowsAheadOfAssembly(request, empty, listOf(ordinary)))
+            val rows = bridge.accept(request, "current", listOf(ordinary))
+            assertSame(rows, bridge.rowsAheadOfAssembly(request, empty, rows))
+            val options = checkNotNull(bridge.playerQualityOptions(request, empty, rows))
+            assertFalse(options.isInitialized())
+            assertSame(ordinary.streams.single(), options.value.single().second)
+            assertNull(bridge.rowsAheadOfAssembly(request, empty.copy(groups = rows), rows))
+
+            val filtered = SourceListModel.assemble(rows, emptyList(), emptyList(), emptyList(), emptyList(),
+                ctx.copy(disabledAddons = setOf(ordinary.addon)))
+            assertTrue(filtered.groups.isEmpty())
+            assertNull(bridge.rowsAheadOfAssembly(request, filtered, rows))
+            assertTrue(checkNotNull(bridge.playerQualityOptions(request, filtered, rows)).value.isEmpty())
+            bridge.accept(request, "next", emptyList())
+            assertNull(bridge.rowsAheadOfAssembly(request, empty, rows))
+            bridge.accept(request, "pool", listOf(pooled))
+            bridge.revoke("pool")
+            assertNull(bridge.rowsAheadOfAssembly(request, empty, rows))
+            bridge.accept(request, "last", rows)
+            assertNull(bridge.rowsAheadOfAssembly(fence.begin("profile", "movie"), empty, rows))
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun earlyQualityChoicesKeepRequestPreferencesWhenAnotherTitleAssembles() {
+        val bridge = SourceIndexPublicationBridge()
+        val request = SourceRequestFence("profile").begin("profile", "movie")
+        val first = source("first", "Provider").copy(title = "Movie 1080p WEB")
+        val second = source("second", "Provider").copy(title = "Movie 1080p WEB alternate")
+        val rows = listOf(ordinary.copy(streams = listOf(first, second)))
+        val ctx = SourceListModel.Context(
+            requestGeneration = request.generation, streamId = request.targetId,
+            prefs = SourcePrefsSnapshot.DEFAULT.copy(preferTerms = listOf("alternate")),
+        )
+        val original = StreamRanking.reading()
+        try {
+            val empty = SourceListModel.assemble(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), ctx)
+            bridge.accept(request, "current", rows)
+            StreamRanking.installReading(SourcePrefsSnapshot.DEFAULT)
+            val options = checkNotNull(bridge.playerQualityOptions(request, empty, rows))
+            assertFalse(options.isInitialized())
+            assertSame(second, options.value.single().second)
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun retainingEarlyRowsAppliesLivePoolRevocationBeforeTheNotificationArrives() {
+        var active = true
+        val bridge = SourceIndexPublicationBridge { active }
+        val request = SourceRequestFence("profile").begin("profile", "movie")
+        val state = SourceListState(requestGeneration = request.generation, streamId = request.targetId)
+        val rows = bridge.accept(request, "mix", listOf(ordinary, pooled))
+        assertSame(rows, bridge.rowsAheadOfAssembly(request, state, rows))
+        active = false
+        assertEquals(listOf(ordinary), bridge.rowsAheadOfAssembly(request, state, rows))
+        val options = checkNotNull(bridge.playerQualityOptions(request, state, rows))
+        assertSame(ordinary.streams.single(), options.value.single().second)
+    }
+
+    @Test fun queuedMovieReceivesTheLatestVisibleRowsBeforeItsFirstDraw() = runTest {
+        val request = SourceRequestFence("profile").begin("profile", "movie")
+        val first = UiState.Success(listOf(ordinary))
+        val refreshed = UiState.Success(listOf(ordinary.copy(streams = listOf(ordinary.streams.single().copy(id = "new")))))
+        val replies = directMovieReplies()
+        // Subscribe now, then hold delivery until both offers have run on the same dispatcher turn.
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(1_000) { replies.first() } }
+        assertTrue(replies.tryEmit(request to first))
+        assertTrue(replies.tryEmit(request to refreshed))
+        val (token, visible) = waiting.await()
+        assertSame(request, token)
+        assertSame(refreshed, visible)
+        assertTrue(replies.replayCache.isEmpty())
+    }
+
+    @Test fun laterWatchDoesNotReceiveAnEarlierMovieReply() = runTest {
+        val fence = SourceRequestFence("profile")
+        val replies = directMovieReplies()
+        val visible = UiState.Success(listOf(ordinary))
+        replies.tryEmit(fence.begin("profile", "old") to visible)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(1_000) { replies.first() } }
+        val current = fence.begin("profile", "new")
+        assertTrue(replies.tryEmit(current to visible))
+        assertSame(current, waiting.await().first)
+    }
 
     @Test fun directMovieWakeRequiresAllSourcesAndNoPendingPool() {
         val ready = StreamLoadUpdate(listOf(ordinary), 1, 1, terminal = false, selectionReady = true, sourcePublicationId = "movie")

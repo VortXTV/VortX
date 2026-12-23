@@ -121,6 +121,7 @@ import com.vortx.android.torbox.TorBoxSearchSource
 import com.vortx.android.communityjs.CommunityJsProviderSource
 import com.vortx.android.ui.UiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -331,6 +332,14 @@ internal fun Episode.debridEpisodeForResolve(): DebridResolver.Episode? {
     return DebridResolver.Episode(season, episode)
 }
 
+// A refresh can replace the visible rows before the collector runs. Only the newest
+// pending notification can match those rows. Never replay it to a later Watch request.
+internal fun directMovieReplies() =
+    MutableSharedFlow<Pair<SourceRequestFence.Token, UiState<List<StreamGroup>>>>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
 /** Only a complete, ordinary direct-link list can wake an already queued movie before the next draw. */
 internal fun StreamLoadUpdate.isDirectMovieReply(poolActive: (String) -> Boolean): Boolean {
     if (!selectionReady || timedOut || selectionOnly || loaded != total || total <= 0 || sourcePublicationId == null) return false
@@ -521,6 +530,18 @@ internal class SourceIndexPublicationBridge(
         return withoutPool(groups, refreshed.revoked)
     }
 
+    // A rebuild started before the first reply can finish after its rows are already on screen.
+    // A rebuild that actually saw raw groups can still legitimately filter every row out.
+    fun rowsAheadOfAssembly(
+        request: SourceRequestFence.Token,
+        state: com.vortx.android.engine.SourceListState,
+        displayed: List<StreamGroup>?,
+    ): List<StreamGroup>? {
+        if (state.hadRawGroups || state.groups.isNotEmpty() || displayed.isNullOrEmpty()) return null
+        if (currentGroups(request).isNullOrEmpty()) return null
+        return visibleGroups(request, displayed)
+    }
+
     /** Freeze the same visible rows and preferences at handoff. Only a menu needs the fallback scan. */
     fun playerQualityOptions(
         request: SourceRequestFence.Token?,
@@ -528,10 +549,10 @@ internal class SourceIndexPublicationBridge(
         groups: List<StreamGroup>?,
     ): Lazy<List<Pair<String, StreamSource>>>? {
         request ?: return null
-        if (state.requestGeneration == request.generation && state.streamId == request.targetId &&
-            !isRevoked(request)
-        ) {
-            return state.playerQualities
+        if (state.requestGeneration == request.generation && state.streamId == request.targetId) {
+            // The empty build already captured this request's ranking preferences.
+            rowsAheadOfAssembly(request, state, groups)?.let { return state.qualitiesFor(it) }
+            if (!isRevoked(request)) return state.playerQualities
         }
         val visible = visibleGroups(request, groups ?: return null)
         val prefs = StreamRanking.reading()
@@ -910,10 +931,7 @@ class DetailViewModel(
     private val sourceSwitchCommitGate = PlayerSourceSwitchCommitGate()
     private var sourceLoadJob: Job? = null
     private var automaticEpisodeBudget: Pair<SourceRequestFence.Token, EpisodeResolutionBudget>? = null
-    // No replay. A later intent must use the regular visible source list.
-    private val directMovieReply = MutableSharedFlow<Pair<SourceRequestFence.Token, UiState<List<StreamGroup>>>>(
-        extraBufferCapacity = 1,
-    )
+    private val directMovieReply = directMovieReplies()
     private val sourceSettlement = MutableStateFlow(EpisodeSourceSettlement())
     private val partySettlement = MutableStateFlow<SourceRequestFence.Token?>(null)
     internal val partySettled = partySettlement.asStateFlow()
@@ -1655,7 +1673,9 @@ class DetailViewModel(
                     ) &&
                     sourceRequestFence.accepts(token, sourceSticky.currentProfileId())
                 ) {
-                    val visible = sourcePublicationBridge.visibleGroups(token, st.groups)
+                    val displayed = (_streams.value as? UiState.Success)?.data
+                    val visible = sourcePublicationBridge.rowsAheadOfAssembly(token, st, displayed)
+                        ?: sourcePublicationBridge.visibleGroups(token, st.groups)
                     _streams.value = UiState.Success(visible)
                     waitingForServerRank?.let { showServerProgress(it) }
                     val access = comparisonAccess

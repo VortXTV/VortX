@@ -484,6 +484,7 @@ class SourceListModel(
                 groups = ranked,
                 best = best,
                 qualityPrefs = SourceListState.QualityPrefs(ctx.prefs),
+                hadRawGroups = raw.isNotEmpty(),
                 requestGeneration = ctx.requestGeneration,
                 streamId = ctx.streamId,
                 releases = releases,
@@ -622,6 +623,7 @@ data class SourceListState(
     /// so a label-only change (nothing reordered) is still a new state. A snapshot is one instance per memory
     /// revision, so an unchanged memory keeps the state equal.
     val releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
+    internal val hadRawGroups: Boolean = false,
 ) {
     // Recompiled regexes can have different identities. Use the same preference key as the ranker so
     // equivalent snapshots stay equal without evaluating either menu during StateFlow publication.
@@ -634,7 +636,8 @@ data class SourceListState(
     }
 
     val tiers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { StreamRanking.tiers(groups) }
-    internal val playerQualities = qualityPrefs.options(groups)
+    internal fun qualitiesFor(visible: List<StreamGroup>) = qualityPrefs.options(visible)
+    internal val playerQualities = qualitiesFor(groups)
     val resolutionOptions: List<Pair<String, StreamSource>> get() = playerQualities.value
 }
 
