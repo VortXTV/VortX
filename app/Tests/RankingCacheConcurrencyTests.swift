@@ -41,7 +41,33 @@ private func require(_ condition: @autoclosure () -> Bool, _ name: String) {
 }
 
 @main enum RankingCacheConcurrencyTests {
+    private static func rankedLanguageBoundaries() throws {
+        // Canonically equivalent text, different literal ASCII boundaries for the language matcher.
+        let first = "1080p 中文\u{E9}", second = "1080p 中文e\u{301}"
+        let rows = try (0..<128).map { index in
+            let description = index == 0 ? first : (index == 64 ? second : "480p \(index)")
+            let fields = ["name": "2024", "description": description, "url": "https://fixture.invalid/\(index)"]
+            return try JSONDecoder().decode(CoreStream.self, from: JSONEncoder().encode(fields))
+        }
+        let policy = prefs()
+        let worker = StreamRanking.WorkerPreferences(source: policy, audioLanguages: ["en"], isKids: false)
+        let group = CoreStreamSourceGroup(id: "labels", addon: "Test", streams: rows)
+        var batch: [Int] = []
+        let result = StreamRanking.capturedPresentation([group], preferences: worker, continuity: nil,
+            pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [], orderRows: { scores, counts in
+                precondition(counts == [rows.count])
+                batch = scores
+                return nil
+            })
+        require(batch.count == rows.count && batch[0] < batch[64] &&
+                batch == rows.map { score($0, policy, language: ["en"]) },
+                "a large score batch keeps original order, distinct language boundaries and captured preferences")
+        require(result.0.first?.streams.first?.url == rows[64].url && result.1?.url == rows[64].url,
+                "the sorted list and automatic pick agree after large-batch scoring")
+    }
+
     static func main() async throws {
+        try rankedLanguageBoundaries()
         let base = try stream(#"{"url":"https://fixture.invalid/movie","name":"Film 2026 1080p WEB English"}"#)
         let plain = prefs(), preferred = prefs(prefer: ["web"])
         func immediate(_ row: CoreStream, _ snapshot: SourcePreferences.Snapshot, language: [String] = ["en"]) -> Bool {

@@ -45,6 +45,30 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        // The digest identifies the exact bytes submitted, even if Swift considers two paths equal.
+        for reverse in [false, true] {
+            let path = "https://indexer.example/\(reverse)/"
+            let unavailable = path + "\u{E9}.nzb", otherPath = path + "e\u{301}.nzb"
+            let missing = try usenet("Film 2160p", unavailable)
+            let available = try usenet("Film 1080p", otherPath)
+            let filler = try usenet("Film 480p", path + "spare.nzb")
+            let local = UsenetReleaseMemory(defaults: defaults)
+            local.recordDead(nzbURLs: [unavailable], postHash: nil)
+            let snapshot = local.snapshot()
+            var mixed = [CoreStream](repeating: filler, count: 128)
+            mixed[reverse ? 64 : 0] = missing
+            mixed[reverse ? 0 : 64] = available
+            let worker = StreamRanking.WorkerPreferences(source: prefs(), audioLanguages: [], isKids: false,
+                                                         releases: snapshot)
+            let (listed, picked, _, _) = StreamRanking.capturedPresentation(
+                [.init(id: "index", addon: "Test", streams: mixed)], preferences: worker, continuity: nil, pin: nil,
+                sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+            check(StreamRanking.releaseVerdict(missing, in: snapshot) == .dead &&
+                  StreamRanking.releaseVerdict(available, in: snapshot) == nil &&
+                  listed.first?.streams.last == missing && picked == available,
+                  "a missing NZB does not demote a byte-distinct path in either half of a large group")
+        }
+
         let deadLink = "https://indexer.example/api?t=get&id=dead&apikey=KEY"
         let playedLink = "https://indexer.example/api?t=get&id=played&apikey=KEY"
         let dead = try usenet("Film 2026 2160p REMUX DV Atmos", deadLink)

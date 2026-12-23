@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 /// A non-reversible reference scoped to the viewer. Never save a configured transport URL.
 enum PlaybackInstallation {
@@ -101,15 +102,39 @@ enum StreamRanking {
     /// and one score() runs ~15 patterns; a long stream list re-ranked per render meant
     /// thousands of regex compilations per pass (the 0.2.45 sluggishness). Patterns compile
     /// once, and each stream's parsed text and final score are memoized.
+    // ICU tags depend on the original scalars at word boundaries. Swift String equality
+    // alone would let canonically equivalent spellings share the wrong score.
+    private struct RankText: Hashable, Sendable {
+        let text: String
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            var a = lhs.text, b = rhs.text
+            return a.withUTF8 { first in
+                b.withUTF8 { second in
+                    first.count == second.count &&
+                        (first.baseAddress == second.baseAddress || first.elementsEqual(second))
+                }
+            }
+        }
+
+        func hash(into hasher: inout Hasher) {
+            var value = text
+            value.withUTF8 { bytes in
+                hasher.combine(bytes.count)
+                hasher.combine(bytes: UnsafeRawBufferPointer(bytes))
+            }
+        }
+    }
+
     private struct TextKey: Hashable, Sendable {
-        let name: String?
-        let description: String?
-        let filename: String?
+        let name: RankText?
+        let description: RankText?
+        let filename: RankText?
 
         init(_ stream: CoreStream) {
-            name = stream.name
-            description = stream.description
-            filename = stream.behaviorHints?.filename
+            name = stream.name.map(RankText.init)
+            description = stream.description.map(RankText.init)
+            filename = stream.behaviorHints?.filename.map(RankText.init)
         }
     }
 
@@ -184,6 +209,29 @@ enum StreamRanking {
         let reportedCached: Bool
     }
     private static let fileScoreCache = RankingMemo<ScoreStreamKey, FileScore>(capacity: 4_096)
+
+    // Allow one large, cold group to use a second core. Other requests never wait for that slot.
+    private static let scoringSlot = OSAllocatedUnfairLock()
+    private static func rowScores(_ rows: [CoreStream], score: @Sendable (CoreStream) -> Int) -> [Int] {
+        guard rows.count >= 128, !Task.isCancelled,
+              fileScoreCache.existingValue(for: ScoreStreamKey(rows[rows.count / 2])) == nil,
+              ProcessInfo.processInfo.activeProcessorCount >= 4,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              ProcessInfo.processInfo.thermalState == .nominal else { return rows.map(score) }
+
+        // Only the immutable row scores run concurrently. Preserve the input order for ties,
+        // the engine order callback, pins, and the final pick.
+        return scoringSlot.withLockIfAvailable {
+            let halves = OSAllocatedUnfairLock(initialState: [[Int]](repeating: [], count: 2))
+            DispatchQueue.concurrentPerform(iterations: 2) { side in
+                let mid = rows.count / 2
+                let range = side == 0 ? 0..<mid : mid..<rows.count
+                let chunk = rows[range].map(score)
+                halves.withLock { $0[side] = chunk }
+            }
+            return halves.withLock { $0[0] + $0[1] }
+        } ?? rows.map(score)
+    }
 
     private static func regex(_ pattern: String) -> NSRegularExpression? {
         regexCache.value(for: pattern) { try? NSRegularExpression(pattern: pattern) }
@@ -1323,7 +1371,7 @@ enum StreamRanking {
         if s.vortxProvider != nil { return .mediaServer }
         // Usenet first: a debrid service's usenet results carry the same service code.
         if hasTag(text, "usenet") || hasTag(text, "nzb") || hasTag(text, "easynews")
-            || text.contains("📰") { return .usenet }
+            || hasTag(text, "📰") { return .usenet }
         // Resolved torrent = debrid/cached, detected STRUCTURALLY (add-on-agnostic). A RAW torrent has an
         // infoHash and NO url; once a debrid/cached service resolves it, the stream gains a direct `url`
         // while keeping the original infoHash. So url + infoHash together means "a torrent a service already
@@ -1332,6 +1380,9 @@ enum StreamRanking {
         // text is not in the grammar below: every add-on / user config writes those tags differently, so the
         // structural signal is the reliable one. Raw torrents (url == nil) still fall to .torrent below.
         if s.url != nil, s.infoHash != nil { return .debrid }
+        // A reported hit already settles a non-torrent after the media server and Usenet checks.
+        let torrent = s.isTorrent
+        if !torrent, reportedCached() { return .debrid }
         // Bracketed service tag with any cache suffix: [RD+], [AD⚡], [TB⏳], [PM download],
         // [RD⬇], [RD C]/[RD U] (kodi forms), [RD🔄].
         if matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)([+⚡⏳⬇🔄]|\s+download|\s+[cu])?\]"#) {
@@ -1348,14 +1399,7 @@ enum StreamRanking {
             || hasTag(text, "offcloud") || hasTag(text, "pikpak") || hasTag(text, "put.io") {
             return .debrid
         }
-        if s.isTorrent { return .torrent }
-        // A non-torrent stream that advertises a cache marker is a resolved/cached link from a
-        // debrid-like service whose name/tag we didn't recognise above. Rank it debrid-equivalent
-        // rather than DIRECT (tier weight 0, below raw torrents), the exact "played a torrent over
-        // my cached debrid" failure when a new add-on uses a tag form not in the grammar. Plain
-        // direct HTTP streams from add-ons do not carry cache markers, so this won't catch them.
-        if reportedCached() { return .debrid }
-        return .direct
+        return torrent ? .torrent : .direct
     }
 
     /// Known debrid / usenet services detected from the stream text. Foundation for a future
@@ -1697,18 +1741,28 @@ enum StreamRanking {
         let ranked: [CoreStreamSourceGroup]
         if prefs.useAddonOrder { ranked = knownDeadLast(groups, in: releases) }
         else {
-            func value(_ stream: CoreStream, _ group: CoreStreamSourceGroup) -> Int {
+            @Sendable func baseScore(_ stream: CoreStream) -> Int {
                 score(stream, debridCachedHashes: debridCachedHashes,
                       preferredAudioLanguages: audio, preferences: scorePreferences)
-                    + releaseSink(stream, in: releases)
+            }
+            func adjustment(_ stream: CoreStream, _ group: CoreStreamSourceGroup) -> Int {
+                releaseSink(stream, in: releases)
                     + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin)
             }
             // Submit one batch of scores after filtering. Manual ordering and auto-pick stay independent.
             var scores: [Int] = []
             var order: [Int]?
-            if let orderRows, (2...4096).contains(groups.reduce(0) { $0 + $1.streams.count }) {
-                scores = groups.flatMap { group in group.streams.map { value($0, group) } }
-                order = orderRows(scores, groups.map { $0.streams.count })
+            let count = groups.reduce(0) { $0 + $1.streams.count }
+            if (2...4096).contains(count), orderRows != nil || count >= 128 {
+                scores = groups.flatMap { group in
+                    var values = rowScores(group.streams, score: baseScore)
+                    // Release history and pin lookups stay in provider order.
+                    for (i, stream) in group.streams.enumerated() {
+                        values[i] += adjustment(stream, group)
+                    }
+                    return values
+                }
+                order = orderRows?(scores, groups.map { $0.streams.count })
             }
             var offset = 0
             ranked = groups.map { group in
@@ -1719,7 +1773,7 @@ enum StreamRanking {
                 }
                 var scored: [(stream: CoreStream, score: Int, index: Int)] = []
                 for (index, stream) in group.streams.enumerated() {
-                    scored.append((stream, scores.isEmpty ? value(stream, group) : scores[offset + index], index))
+                    scored.append((stream, scores.isEmpty ? baseScore(stream) + adjustment(stream, group) : scores[offset + index], index))
                 }
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
                 return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: scored.map(\.stream))
@@ -2514,9 +2568,9 @@ enum StreamRanking {
             guard let field, field.utf8.contains(123) else { return false }
             return matches(field, #"(?i)\{\s*(?:uncached|not[ ._-]+cached)\s*\}"#)
         }) { return true }
-        return text.contains("⏳") || text.contains("⬇") || text.contains("🎟") || text.contains("❌")
+        return hasTag(text, "⏳") || hasTag(text, "⬇") || hasTag(text, "🎟") || hasTag(text, "❌")
             || boundedMatch(text, #"(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|available|ready)|cached[\s:=._()\[\]-]+false"#)
-            || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#)
+            || (text.utf8.contains(91) && matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#))
     }
 
     private static func advertisesCache(_ text: String) -> Bool {
@@ -2525,9 +2579,9 @@ enum StreamRanking {
         // (after the year/resolution marker, so a title word does not force it), "🎫" ticket.
         // The "+" plus tag only counts bound to a known service code inside brackets; a bare "+]"
         // substring occurs in ordinary release names and would misclassify them as cached.
-        text.contains("⚡") || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]"#)
+        hasTag(text, "⚡") || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]"#)
             || matches(text, #"instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])"#)
-            || boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
+            || boundedMatch(technicalTags(text), "cached") || hasTag(text, "🎫")
     }
 }
 

@@ -763,15 +763,17 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     private final class DigestCache: @unchecked Sendable {
         private let lock = NSLock()
-        private var keys: [String: String] = [:]
+        // Cache the same bytes we digest. Two canonically equivalent URL paths may be different files.
+        private var keys: [Data: String] = [:]
 
         func key(_ url: String) -> String {
-            if let known = lock.withLock({ keys[url] }) { return known }
-            let digest = SHA256.hash(data: Data(url.utf8))
+            let bytes = Data(url.utf8)
+            if let known = lock.withLock({ keys[bytes] }) { return known }
+            let digest = SHA256.hash(data: bytes)
             let key = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
             lock.withLock {
                 if keys.count >= 4_096 { keys.removeAll(keepingCapacity: true) }
-                keys[url] = key
+                keys[bytes] = key
             }
             return key
         }
