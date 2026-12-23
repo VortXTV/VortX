@@ -2807,7 +2807,7 @@ struct iOSDetailView: View {
     /// plus the trailer chip when one exists. Wraps onto a second line on a narrow phone.
     private func watchNow(scrollToSources: @escaping () -> Void) -> AnyView {
         let (groups, displayedBest) = rankedMovie()
-        let earlyWatch = earlyMovieWatchGeneration
+        let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchMovieEarly ? $0 : nil }
         let primaryReady = displayedBest != nil && (sourceList.isSettled || earlyWatch != nil)
         let sourceTotal = groups.reduce(0) { $0 + $1.streams.count }
         // FlowLayout so the action chips wrap to a new line on a narrow phone instead of compressing into
@@ -2828,12 +2828,11 @@ struct iOSDetailView: View {
             // Width-capped per platform (heroCtaMaxWidth) so it doesn't span the whole Mac window (#6).
             heroPrimaryRow {
                 Button {
-                    Task {
-                        if let earlyWatch {
-                            guard earlyMovieWatchGeneration == earlyWatch, let displayedBest,
-                                  let origin = sourceList.admittedEarlyWatchOrigin(displayedBest, generation: earlyWatch, pin: sourcePin) else { return }
-                            await playMovie(explicitSourceChoice: true, earlyOrigin: origin)
-                        } else if sourceList.isSettled {
+                    if let earlyWatch, let displayedBest {
+                        watchEarlyMovie(displayedBest, offer: earlyWatch)
+                    } else if sourceList.isSettled {
+                        Task {
+                            guard sourceList.isSettled else { return }
                             await playMovie(explicitSourceChoice: true)
                         }
                     }
@@ -3606,12 +3605,28 @@ struct iOSDetailView: View {
         !sourceList.isSettled
     }
 
-    private var earlyMovieWatchGeneration: Int? {
-        guard let generation = sourceList.earlyWatchGeneration(checkingRenewalFor: moviePlaybackMeta.libraryId),
-              effectiveType == "movie", !autoPlayOnAppear, randomPickPlayIntent == nil, playbackQueueToken == nil,
-              initialResumeSeconds == nil, initialTraktNextEpisodeOffer == nil, initialContinueWatchingIntent == nil,
-              !WatchPartyLobby.shared.isPartyPage(watchPartyPage), movieResumeSeconds == nil else { return nil }
-        return generation
+    private var canWatchMovieEarly: Bool {
+        effectiveType == "movie" && !autoPlayOnAppear && randomPickPlayIntent == nil && playbackQueueToken == nil &&
+            initialResumeSeconds == nil && initialTraktNextEpisodeOffer == nil && initialContinueWatchingIntent == nil &&
+            !WatchPartyLobby.shared.isPartyPage(watchPartyPage) && movieResumeSeconds == nil &&
+            sourceList.watchCanSkipRenewal(for: moviePlaybackMeta.libraryId)
+    }
+
+    private func watchEarlyMovie(_ displayedBest: CoreStream, offer: SourceListModel.EarlyWatch) {
+        guard !preparing, presentation == nil else { return }
+        cancelPendingQuickWatch()
+        let scope = captureQuickWatchScope(titleType: "movie")
+        quickWatchTask = Task {
+            await sourceList.awaitEarlyWatchRank(offer, pin: sourcePin)
+            guard quickWatchScopeIsCurrent(scope), !preparing else { return }
+            quickWatchTask = nil
+            guard canWatchMovieEarly,
+                  let origin = sourceList.admittedEarlyWatchOrigin(displayedBest, offer: offer, pin: sourcePin) else {
+                moviePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+                return
+            }
+            await playMovie(explicitSourceChoice: true, earlyOrigin: origin, earlyStream: displayedBest)
+        }
     }
 
     /// Automatic and secondary actions wait for a settled best stream. A4b: this is NO LONGER gated
@@ -3889,7 +3904,8 @@ struct iOSDetailView: View {
         resumeSuggestion: AcceptedTrackerResume? = nil,
         explicitSourceChoice: Bool = false,
         quickWatchScope: CinemaQuickWatchScope? = nil,
-        earlyOrigin: SourceOrigin? = nil
+        earlyOrigin: SourceOrigin? = nil,
+        earlyStream: CoreStream? = nil
     ) async {
         guard initialTraktNextEpisodeOffer == nil else { return }
         if resumeSuggestion == nil { trackerPlaybackTask?.cancel() }
@@ -3927,7 +3943,10 @@ struct iOSDetailView: View {
         }
         let stream = automatic.stream
         let movieOrigin = SourceOrigin.current(for: stream, clicked: earlyOrigin, groups: sourceList.groups)
-        guard earlyOrigin == nil || movieOrigin != nil else { return }
+        guard earlyOrigin == nil || (movieOrigin != nil && stream == earlyStream) else {
+            moviePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+            return
+        }
         let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie", providerBase: movieOrigin?.engineBase)
         // Resume renews the saved source without starting a replacement transfer.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
@@ -6566,23 +6585,37 @@ struct iOSEpisodeStreams: View {
         .frame(width: width, alignment: .leading)
     }
 
-    private var earlyEpisodeWatchGeneration: Int? {
-        guard let generation = sourceList.earlyWatchGeneration, lastBinge == nil,
-              !autoPlayOnAppear, randomPickPlayIntent == nil, playbackQueueToken == nil,
-              initialStartAtSeconds == nil, initialTraktNextEpisodeOffer == nil, initialContinueWatchingIntent == nil,
-              !WatchPartyLobby.shared.isPartyPage(watchPartyPage) else { return nil }
-        return generation
+    private var canWatchEpisodeEarly: Bool {
+        lastBinge == nil && !autoPlayOnAppear && randomPickPlayIntent == nil && playbackQueueToken == nil &&
+            initialStartAtSeconds == nil && initialTraktNextEpisodeOffer == nil && initialContinueWatchingIntent == nil &&
+            !WatchPartyLobby.shared.isPartyPage(watchPartyPage)
     }
 
-    private func watchEpisode(_ candidates: [CoreStream], best: CoreStream, earlyWatch: Int?) {
-        Task {
-            if let earlyWatch {
-                guard earlyEpisodeWatchGeneration == earlyWatch,
-                      let origin = sourceList.admittedEarlyWatchOrigin(best, generation: earlyWatch, pin: sourcePin) else { return }
-                await playBest(candidates, labeledBest: best, explicitSourceChoice: true, earlyOrigin: origin)
-            } else if sourceList.isSettled {
+    private func watchEpisode(_ candidates: [CoreStream], best: CoreStream, earlyWatch: SourceListModel.EarlyWatch?) {
+        guard let earlyWatch else {
+            Task {
+                guard sourceList.isSettled else { return }
                 await playBest(candidates, labeledBest: best, explicitSourceChoice: true)
             }
+            return
+        }
+        guard !preparing, presentation == nil else { return }
+        didAutoPick = true
+        cancelPendingAutoPick()
+        let target = shownVideo, generation = episodeTargetGeneration
+        let scope = captureQuickWatchScope(for: target)
+        autoPickTask = Task {
+            await sourceList.awaitEarlyWatchRank(earlyWatch, pin: sourcePin)
+            guard !preparing, quickWatchScopeIsCurrent(scope),
+                  episodeTargetIsCurrent(target, generation: generation, quickWatchScope: scope) else { return }
+            autoPickTask = nil
+            guard canWatchEpisodeEarly, canAttemptEpisodePlayback(best),
+                  let origin = sourceList.admittedEarlyWatchOrigin(best, offer: earlyWatch, pin: sourcePin) else {
+                episodePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+                return
+            }
+            await playBest(sourceList.groups.flatMap(\.streams), labeledBest: best,
+                           explicitSourceChoice: true, earlyOrigin: origin)
         }
     }
 
@@ -6591,7 +6624,7 @@ struct iOSEpisodeStreams: View {
     private var episodePrimaryAction: some View {
         let groups = rankedEpisode()
         let best = sourceList.best
-        let earlyWatch = earlyEpisodeWatchGeneration
+        let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchEpisodeEarly ? $0 : nil }
         let loading = !sourceList.isSettled && earlyWatch == nil
         return Button {
             guard let best, canAttemptEpisodePlayback(best) else { return }
@@ -6637,7 +6670,7 @@ struct iOSEpisodeStreams: View {
     /// + isSuspended) so this hidden episode list stops re-rendering behind the video; it restores on close.
     private func sourceListView(width: CGFloat, heroOwnsPrimaryPlay: Bool = false) -> some View {
         let suspended = presentation != nil
-        let earlyWatch = earlyEpisodeWatchGeneration
+        let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchEpisodeEarly ? $0 : nil }
         let target = PlaybackMeta(libraryId: meta.id, videoId: shownVideo.id, type: "series",
                                   name: meta.name, poster: shownVideo.thumbnail ?? meta.poster,
                                   season: shownVideo.season, episode: shownVideo.episode)
@@ -6690,7 +6723,7 @@ struct iOSEpisodeStreams: View {
             },
             states: !suspended && sourceList.isSettled ? core.streamAddonStates(forStreamId: shownVideo.id) : [],
             sourcesSettled: sourceList.isSettled,
-            earlyWatchGeneration: earlyWatch,
+            earlyWatchGeneration: earlyWatch?.generation,
             continuity: rememberedQuality,
             pinContext: pinContext,
             cachedHashes: debridCache.cachedHashes,
@@ -7070,6 +7103,10 @@ struct iOSEpisodeStreams: View {
             meta: episodeMeta, explicit: false, needsChoice: mediaServers.needsVersionChoice(labeledBest)),
             mediaServers.admits(automatic.stream, for: mediaServerTarget) else {
             episodePlaybackMessage = String(localized: "Choose a server version from Sources.")
+            return
+        }
+        guard earlyOrigin == nil || automatic.stream == labeledBest else {
+            episodePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
             return
         }
         let labeledBest = automatic.stream

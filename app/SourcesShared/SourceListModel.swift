@@ -301,47 +301,89 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
     /// An explicit Watch press can use one already displayed direct link. This never
     /// grants a playback receipt, changes settlement or authorizes unattended playback.
-    private struct EarlyWatch {
+    struct EarlyWatch {
         let generation: Int
-        let profile: UUID?
-        let viewer: CredentialScopeRegistry.Capture
-        let audioLanguages: [String]
+        fileprivate let owner: UUID
+        fileprivate let metaID: String
+        fileprivate let episodeID: String?
+        fileprivate let signature: Signature
+        fileprivate let profile: UUID?
+        fileprivate let viewer: CredentialScopeRegistry.Capture
+        fileprivate let audioLanguages: [String]
+        fileprivate let stream: CoreStream
+        fileprivate let origin: SourceOrigin
     }
+    private let watchOwner = UUID()
     private var earlyWatch: EarlyWatch?
 
-    var earlyWatchGeneration: Int? {
-        guard let earlyWatch, earlyWatch.generation == generation,
-              earlyWatch.profile == ProfileStore.shared.activeID, pendingSignature == nil,
-              publishedIdentity == outputIdentity(for: context),
+    private func owns(_ offer: EarlyWatch) -> Bool {
+        guard offer.owner == watchOwner, offer.metaID == context.metaId, offer.episodeID == context.streamId,
+              offer.profile == ProfileStore.shared.activeID, publishedIdentity == outputIdentity(for: context),
               let selected = core?.metaDetails?.selected, selected.liveProvider == nil,
               selected.metaPath.id == context.metaId,
               selected.metaPath.type == (context.streamId == nil ? "movie" : "series"),
               selected.streamPath?.type == selected.metaPath.type,
-              selected.streamPath?.id == (context.streamId ?? context.metaId),
-              CredentialScopeRegistry.shared.isCurrent(earlyWatch.viewer) else { return nil }
-        return generation
+              selected.streamPath?.id == (context.streamId ?? context.metaId) else { return false }
+        return CredentialScopeRegistry.shared.isCurrent(offer.viewer)
+    }
+
+    /// Capture the displayed choice in the button closure, before the task can yield.
+    var earlyWatchOffer: EarlyWatch? {
+        guard !isSettled, let earlyWatch, earlyWatch.signature == publishedSignature, owns(earlyWatch) else { return nil }
+        if let pendingSignature {
+            guard generation == earlyWatch.generation &+ 1,
+                  pendingSignature.isNativeUpdate(of: earlyWatch.signature) else { return nil }
+        } else if generation != earlyWatch.generation { return nil }
+        return earlyWatch
     }
 
     /// Movie Watch and tvOS episode Watch may renew an older request. Check the
     /// active profile both when displaying the button and when admitting its tap.
-    func earlyWatchGeneration(checkingRenewalFor libraryID: String, episodeID: String? = nil) -> Int? {
-        guard let generation = earlyWatchGeneration else { return nil }
-        if let entry = LastStreamStore.entry(for: libraryID, profileID: ProfileStore.shared.activeID),
-           SourceSettlementPolicy.savedSourceMayOverrideWatch(
-                service: entry.debridService, infoHash: entry.infoHash, url: entry.url,
-                blockedTorrent: PlaybackSettings.torrentsDisabled && entry.torrent == true,
-                savedVideoID: entry.videoId, episodeID: episodeID) { return nil }
-        return generation
+    func watchCanSkipRenewal(for libraryID: String, episodeID: String? = nil) -> Bool {
+        guard let entry = LastStreamStore.entry(for: libraryID, profileID: ProfileStore.shared.activeID) else { return true }
+        return !SourceSettlementPolicy.savedSourceMayOverrideWatch(
+            service: entry.debridService, infoHash: entry.infoHash, url: entry.url,
+            blockedTorrent: PlaybackSettings.torrentsDisabled && entry.torrent == true,
+            savedVideoID: entry.videoId, episodeID: episodeID)
     }
 
-    func admittedEarlyWatchOrigin(_ stream: CoreStream, generation: Int, pin: ResolvedPin?) -> SourceOrigin? {
-        guard !Task.isCancelled, earlyWatchGeneration == generation, stream == best, let signature = publishedSignature,
-              signature == currentPlaybackSignature(context: livePlaybackContext(pin: pin)) else { return nil }
+    /// A last reply can invalidate the displayed rank between rendering Watch and
+    /// receiving its tap. Join at most one normal rebuild. Never select raw rows.
+    func awaitEarlyWatchRank(_ offer: EarlyWatch, pin: ResolvedPin?) async {
+        guard !Task.isCancelled, publishedSignature == offer.signature, owns(offer),
+              core?.streamsEpoch != offer.signature.streamsEpoch,
+              let live = currentPlaybackSignature(context: livePlaybackContext(pin: pin)),
+              live.isNativeUpdate(of: offer.signature) else { return }
+        if generation == offer.generation, pendingSignature == nil { rebuild() }
+        guard generation == offer.generation &+ 1, pendingSignature == live else { return }
+        for await _ in selectionUpdates.observe(timeout: .milliseconds(600)) {
+            guard !Task.isCancelled, generation == offer.generation &+ 1, pendingSignature == live else { return }
+        }
+    }
+
+    /// Even a settled replacement must still admit the exact displayed direct
+    /// stream, with its original headers and unique installation. No substitutions.
+    func admittedEarlyWatchOrigin(_ stream: CoreStream, offer: EarlyWatch, pin: ResolvedPin?) -> SourceOrigin? {
+        guard !Task.isCancelled, pendingSignature == nil, owns(offer),
+              let current = earlyWatch, current.generation == generation, owns(current),
+              current.signature == publishedSignature, current.origin == offer.origin,
+              current.stream == stream, stream == offer.stream, stream == best,
+              current.audioLanguages == offer.audioLanguages else { return nil }
+        if generation == offer.generation {
+            guard !isSettled, current.signature == offer.signature else { return nil }
+        } else {
+            guard generation == offer.generation &+ 1,
+                  current.signature.isNativeUpdate(of: offer.signature) else { return nil }
+        }
+        if isSettled {
+            guard playbackReceipt(pin: pin) != nil else { return nil }
+        } else {
+            guard current.signature == currentPlaybackSignature(context: livePlaybackContext(pin: pin)) else { return nil }
+        }
         let languages = TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
             TrackPreferences.current.audioLanguages
         }
-        guard earlyWatch?.audioLanguages == languages else { return nil }
-        return SourceOrigin.current(for: stream, clicked: nil, groups: groups)
+        return current.audioLanguages == languages ? current.origin : nil
     }
 
     // MARK: Context (the view-owned ranking inputs, set from body, equality-guarded)
@@ -370,7 +412,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// O(1) rebuild signature: epochs + one hash. Equal signature = the published output is already
     /// correct, skip the whole assembly.
     fileprivate struct Signature: Equatable {
-        let streamsEpoch: Int
+        var streamsEpoch: Int
         let torboxEpoch: Int
         let searchOwner: UUID?
         let singularityEpoch: Int
@@ -383,6 +425,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let settlementDeadlineExpired: Bool
         let refusals: UsenetIndexerRefusals.Snapshot
         let inputsHash: Int
+
+        func isNativeUpdate(of original: Self) -> Bool {
+            guard streamsEpoch != original.streamsEpoch else { return false }
+            var normalized = self
+            normalized.streamsEpoch = original.streamsEpoch
+            return normalized == original
+        }
     }
 
     /// Capture the viewer before the worker hop. Read the complete saved
@@ -702,6 +751,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         pendingSignature = signature
         generation &+= 1
         let gen = generation
+        let followsEarlyWatch = !isSettled && earlyWatch.map {
+            gen == $0.generation &+ 1 && signature.isNativeUpdate(of: $0.signature)
+        } == true
         let retainsQuickFilters = quickFilterIdentity == outputIdentity(for: ctx)
             && quickFilterProfileID == ProfileStore.shared.activeID
             && quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true
@@ -864,16 +916,19 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let sample = comparison
             // Require a unique native add-on occurrence. Leave complete-set decisions to
             // the normal path for server versions, title fallbacks and remembered releases.
-            let earlyWatch = !settlement.isSettled && !serverSettlement.isUnsettled
-                && ctx.titleMatchThreshold == 0 && ctx.continuity == nil && sticky == nil
-                && rankedBest.map { stream in
-                    guard StreamRanking.canWatchWhileLoading(stream, preferences: workerPreferences,
-                              debridCachedHashes: cachedHashes),
-                          let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
-                          origin.engineBase != nil, !providerPenalty(origin.addon) else { return false }
-                    guard let pin = ctx.pin else { return true }
-                    return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
-                } == true
+            let watchOrigin = rankedBest.flatMap { stream -> SourceOrigin? in
+                guard (!settlement.isSettled || followsEarlyWatch), !serverSettlement.isUnsettled,
+                      ctx.titleMatchThreshold == 0, ctx.continuity == nil, sticky == nil,
+                      StreamRanking.canWatchWhileLoading(stream, preferences: workerPreferences,
+                          debridCachedHashes: cachedHashes),
+                      let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
+                      origin.engineBase != nil, !providerPenalty(origin.addon),
+                      SourceOrigin.current(for: stream, clicked: origin, groups: ranked) == origin else { return nil }
+                if let pin = ctx.pin, !SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin) {
+                    return nil
+                }
+                return origin
+            }
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
@@ -934,8 +989,14 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.pendingSignature = nil
                 publicationOwner.publishedSignature = signature
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
-                publicationOwner.earlyWatch = earlyWatch ? EarlyWatch(generation: gen, profile: lookupProfile,
-                    viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages) : nil
+                if let watchOrigin, let rankedBest {
+                    publicationOwner.earlyWatch = EarlyWatch(generation: gen, owner: publicationOwner.watchOwner,
+                        metaID: ctx.metaId, episodeID: ctx.streamId, signature: signature, profile: lookupProfile,
+                        viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages,
+                        stream: rankedBest, origin: watchOrigin)
+                } else {
+                    publicationOwner.earlyWatch = nil
+                }
                 // Only the first rows and final ordinary reply bypass the 250 ms window.
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
                 publicationOwner.publishedGroups = ranked

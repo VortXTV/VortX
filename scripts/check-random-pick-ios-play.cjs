@@ -145,8 +145,9 @@ function contract(text) {
   need(playMovie.includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }') &&
     method(episode, 'play').includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }'), 'rejected attempt closes its own lease and prime');
   need(playMovie.includes('primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime') && method(episode, 'play').includes('attemptPrime = torrentPrime'), 'cleanup captures only its own prime, never a newer manual task');
-  need(movie.includes('await playMovie(explicitSourceChoice: true, earlyOrigin: origin)') &&
+  need(movie.includes('await playMovie(explicitSourceChoice: true, earlyOrigin: origin, earlyStream: displayedBest)') &&
     playMovie.includes('SourceOrigin.current(for: stream, clicked: earlyOrigin, groups: sourceList.groups)') &&
+    playMovie.includes('guard earlyOrigin == nil || (movieOrigin != nil && stream == earlyStream) else') &&
     playMovie.includes('guard earlyOrigin == nil else { return }\n            let (url, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)'),
     'early Watch retains the displayed origin and cannot renew a different request');
   const fallback = playMovie.slice(playMovie.indexOf('let prime = ref == nil'));
@@ -205,7 +206,8 @@ const mutations = [
   ['attemptPrime?.cancel()', '// rejected prime retained', 'obsolete prime keeps retrying'],
   ['primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime', 'primePlayback(stream, origin: earlyOrigin)', 'cleanup cannot identify its own prime'],
   ['primePlayback(stream, origin: earlyOrigin)', 'primePlayback(stream)', 'early movie drops the displayed provider at engine bind'],
-  ['playMovie(explicitSourceChoice: true, earlyOrigin: origin)', 'playMovie(explicitSourceChoice: true)', 'early movie forgets the tapped origin'],
+  ['playMovie(explicitSourceChoice: true, earlyOrigin: origin, earlyStream: displayedBest)', 'playMovie(explicitSourceChoice: true)', 'early movie forgets the tapped origin'],
+  ['movieOrigin != nil && stream == earlyStream', 'movieOrigin != nil', 'early movie swaps the displayed stream'],
   ['if sourceList.playbackReceipt(pin: sourcePin) != nil { break }', 'if randomPickPlayIntent == nil || sourceList.playbackReceipt(pin: sourcePin) != nil { break }', 'ordinary episode auto-pick accepts stale settlement'],
   ['let receipt = sourceList.playbackReceipt(pin: sourcePin), let best = sourceList.best,', 'sourceList.isSettled, let best = sourceList.best,', 'episode timeout accepts stale settlement'],
   ['guard await playbackOwner.isCurrent(), !Task.isCancelled, movieCurrent() else { return }\n        }\n        guard !Task.isCancelled else', 'guard movieCurrent() else { return }\n        }\n        guard !Task.isCancelled else', 'early movie misses account change during resume'],

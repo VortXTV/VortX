@@ -3611,13 +3611,11 @@ struct CoreStreamList: View {
         return secs >= 1 ? secs : nil
     }
 
-    private var earlyWatchGeneration: Int? {
-        guard !isLive, let meta,
-              let generation = sourceList.earlyWatchGeneration(checkingRenewalFor: meta.libraryId, episodeID: episodeStreamId),
-              !autoPlayOnAppear, randomPlayIntent == nil, playbackQueueToken == nil,
+    private var canWatchEarly: Bool {
+        guard !isLive, let meta, !autoPlayOnAppear, randomPlayIntent == nil, playbackQueueToken == nil,
               initialStartAtSeconds == nil, initialTraktNextEpisodeOffer == nil, initialContinueWatchingIntent == nil,
-              !WatchPartyLobby.shared.isPartyPage(watchPartyPage), resumeSeconds == nil else { return nil }
-        return generation
+              !WatchPartyLobby.shared.isPartyPage(watchPartyPage), resumeSeconds == nil else { return false }
+        return sourceList.watchCanSkipRenewal(for: meta.libraryId, episodeID: episodeStreamId)
     }
 
     /// The runtime used to turn Trakt's playback PERCENT into a timecode. Prefers the engine's real
@@ -3851,7 +3849,7 @@ struct CoreStreamList: View {
         // Only an explicit Watch press can use an eligible partial result. Downloads, secondary
         // actions and automatic playback keep their complete-set requirement.
         let watchReady = sourceList.isSettled
-        let earlyWatch = earlyWatchGeneration
+        let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchEarly ? $0 : nil }
         let primaryReady = watchReady || earlyWatch != nil
         let actionState = TVDetailActionState(
             isLive: isLive,
@@ -4938,14 +4936,19 @@ struct CoreStreamList: View {
         explicitSourceChoice: Bool = true,
         fromStart: Bool = false,
         resumeSuggestion: AcceptedTrackerResume? = nil,
-        earlyWatch: Int? = nil
+        earlyWatch: SourceListModel.EarlyWatch? = nil
     ) {
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
         guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
+        // Manual Watch owns this tap even if the final rank changes during admission.
         if explicitSourceChoice { didAutoPick = true }
         sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
+        let target = episodeStreamId, generation = episodeTargetGeneration
+        let stillCurrent = earlyWatch == nil ? nil : sourceHandoff.activate {
+            presenter.request == nil && targetIsCurrent(videoID: target, generation: generation)
+        }
         let proposedStart = proposedInitialStart(
             fromStart: fromStart,
             resumeSuggestion: resumeSuggestion
@@ -4953,13 +4956,19 @@ struct CoreStreamList: View {
         let task = Task {
             let earlyOrigin: SourceOrigin?
             if let earlyWatch {
-                guard earlyWatchGeneration == earlyWatch,
-                      let origin = sourceList.admittedEarlyWatchOrigin(best, generation: earlyWatch, pin: sourcePin) else { return }
+                guard let stillCurrent, stillCurrent() else { return }
+                await sourceList.awaitEarlyWatchRank(earlyWatch, pin: sourcePin)
+                guard !Task.isCancelled, stillCurrent() else { return }
+                guard canWatchEarly,
+                      let origin = sourceList.admittedEarlyWatchOrigin(best, offer: earlyWatch, pin: sourcePin) else {
+                    sourcePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+                    return
+                }
                 earlyOrigin = origin
             } else { earlyOrigin = nil }
             await playBestResolving(
                 best,
-                in: groups,
+                in: earlyOrigin == nil ? groups : sourceList.groups,
                 fromStart: fromStart,
                 explicitSourceChoice: explicitSourceChoice,
                 startProposal: proposedStart, trackerResume: resumeSuggestion,
@@ -5027,6 +5036,10 @@ struct CoreStreamList: View {
             meta: meta, explicit: false, needsChoice: mediaServers.needsVersionChoice(best)),
             mediaServers.admits(automatic.stream, for: mediaServerTarget) else {
             sourcePlaybackMessage = String(localized: "Choose a server version from Sources.")
+            return
+        }
+        guard earlyOrigin == nil || automatic.stream == best else {
+            sourcePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
             return
         }
         let best = automatic.stream
