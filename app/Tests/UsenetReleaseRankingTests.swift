@@ -30,7 +30,7 @@ private func usenet(_ name: String, _ link: String) throws -> CoreStream {
     try JSONDecoder().decode(CoreStream.self, from: Data(#"{"nzbUrl":"\#(link)","name":"\#(name)"}"#.utf8))
 }
 private func direct(_ name: String, _ link: String) throws -> CoreStream {
-    try JSONDecoder().decode(CoreStream.self, from: Data(#"{"url":"\#(link)","name":"\#(name)"}"#.utf8))
+    try JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: ["url": link, "name": name]))
 }
 
 @main @MainActor enum UsenetReleaseRankingTests {
@@ -51,7 +51,9 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
                                                       audioLanguages: ["en"], isKids: false)
         func offer(_ links: [CoreStream], first: CoreStream? = nil,
                    continuity: String? = nil, sticky: String? = nil, pin: ResolvedPin? = nil,
-                   manual: Bool = false, unhealthy: Bool = false) -> CoreStream? {
+                   manual: Bool = false, unhealthy: Bool = false, audio: String = "en") -> CoreStream? {
+            let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
+                                                          audioLanguages: [audio], isKids: false)
             let groups = [CoreStreamSourceGroup(id: "nzb", addon: "Index", streams: [first ?? pending]),
                           CoreStreamSourceGroup(id: "files", addon: "Files", streams: links)]
             let excluded: Set<String> = manual ? ["files"] : []
@@ -67,6 +69,45 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         }
         check(offer([unavailable, lower, wrongAudio, immediate, later]) == immediate,
               "fresh Watch offers the first ready match without changing manual order or unattended choices")
+        let labelled = try direct("Film 1080p [RD+] Audio: fr+eng", "https://cdn.example/dual")
+        let subtitle = try direct("Film 1080p [RD+] Audio: fr Subtitles: eng", "https://cdn.example/subs")
+        check(offer([immediate], audio: "en-GB") == immediate && offer([immediate], audio: "eng") == immediate,
+              "a regional or three-letter preference still matches a full language name")
+        check(offer([subtitle, labelled]) == labelled && offer([labelled], audio: "ja") == pending,
+              "short codes require an audio field and the preferred track")
+        check(offer([subtitle, immediate], audio: "fr") == pending && offer([labelled], audio: "fra") == labelled,
+              "the replacement preserves both the original audio and a different preferred language")
+        for separator in ["\nSubtitles: ", " | Subs: ", " CC=", " • SDH："] {
+            let french = try direct("Film 1080p [RD+] French\(separator)English", "https://cdn.example/fr")
+            let english = try direct("Film 1080p [RD+] English\(separator)French", "https://cdn.example/en")
+            check(offer([french, english], audio: "en-GB") == english &&
+                  offer([french], audio: "eng") == pending && offer([english], audio: "fra") == pending,
+                  "a following subtitle field cannot supply missing audio or hide the spoken language")
+        }
+        let translated = try direct("Film 1080p [RD+] Audio: fr Subtitles: English", "https://cdn.example/translated")
+        check(offer([translated]) == pending, "a French audio code and English subtitles cannot replace English")
+        for captions in ["Dutch, English", "pt-BR, English", "Dutch | English", "NL\nEnglish"] {
+            let foreign = try direct("Film 1080p [RD+] French | Subs: \(captions)", "https://cdn.example/foreign")
+            check(offer([foreign], audio: "en-GB") == pending && offer([foreign]) == pending,
+                  "unknown or regional subtitle names cannot expose English as spoken audio")
+        }
+        let original = try direct("Film 1080p [RD+] English | Subs: Dutch, French", "https://cdn.example/original")
+        let laterAudio = try direct("Film 1080p [RD+] CC: Dutch, French | Audio: eng", "https://cdn.example/later-audio")
+        check(offer([original], audio: "en-GB") == original && offer([laterAudio]) == laterAudio &&
+              offer([laterAudio], audio: "fr") == pending, "explicit audio survives before and after a subtitle list")
+        for row in ["Audio: fr | English Subtitles: Yes", "French | Subs [English]",
+                    "French\nSubtitles English", "French | CC English", "Audio: FRA English Subs = on"] {
+            let captionOnly = try direct("Film 1080p [RD+] \(row)", "https://cdn.example/captions")
+            check(offer([captionOnly]) == pending && offer([captionOnly], audio: "en-GB") == pending,
+                  "a status or unmarked caption list is not English audio")
+        }
+        for field in ["Audio ENG + FRA", "Audio_ENG/FRA", "Audio-ENG,FRE", "Audio.ENG & FR", "Audio: EN | FR"] {
+            let dual = try usenet("Film 1080p Subs: ita | \(field)", link)
+            let dualFile = try direct("Film 1080p [RD+] Subs: ita | \(field)", "https://cdn.example/after")
+            check(offer([immediate], first: dual) == dual && offer([dualFile], first: dual) == dualFile &&
+                  offer([dualFile], audio: "fr") == dualFile && offer([dualFile], audio: "it") == pending,
+                  "audio codes following subtitles remain required on both releases")
+        }
         let cached = try usenet("Film 1080p English [RD+]", link)
         check(offer([lower, wrongAudio, unavailable]) == pending && offer([later], first: cached) == cached,
               "Watch respects a positive cache marker and never silently downgrades")

@@ -1174,8 +1174,7 @@ enum StreamRanking {
         }) { return true }
         // Isolated ISO codes can be release groups. Require an explicit audio
         // field, still present after removing any subtitle lists.
-        guard let aliases = audioAliases[code], tags.contains("audio") else { return false }
-        let field = #"audio[ .:_=-]+(?:\#(audioCode)[ \t]*[+/,&|][ \t]*){0,11}(?:\#(aliases))"#
+        guard tags.contains("audio"), let field = audioFields[code] else { return false }
         return boundedMatch(raw, field) && boundedMatch(tags, field)
     }
 
@@ -1186,14 +1185,28 @@ enum StreamRanking {
 
     private static let audioCode = "(?:" + audioAliases.values.sorted().joined(separator: "|") + ")"
 
+    private static let audioFields = audioAliases.mapValues { aliases in
+        #"audio[ .:_=-]+(?:\#(audioCode)[ \t]*[+/,&|][ \t]*){0,11}(?:\#(aliases))"#
+    }
+
     private static let subtitleLabelPattern: String = {
         let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
         let languages = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
         let separator = #"[^\p{L}\p{N}]+"#
-        let list = languages + "(?:" + separator + languages + "){0,11}"
         let trailingList = languages + #"(?:\s*[,/+&|]\s*"# + languages + "){0,11}"
         let label = #"(?:subtitles?|subs?|cc|sdh|captions?|hardsubs?)"#
-        return #"(?<![\p{L}\p{N}])(?:"# + trailingList + separator + label + "|" + label + separator + list + #")(?![\p{L}\p{N}])"#
+        let assignment = #"\s*[:=：＝]\s*+"#
+        let end = #"(?![\p{L}\p{N}])"#
+        // "English Subs" and "English Subs: Yes" are both captions. In
+        // "French | Subs: English" the divider starts a separate field.
+        let suffix = trailingList + separator + label + "(?!" + assignment + ")"
+        let adjacent = trailingList + #"[^\p{L}\p{N}|·•\r\n]+"# + label
+        let status = adjacent + "(?=" + assignment + "(?!" + languages + end + "))"
+        // Unknown names and regional codes can occur anywhere in a caption list.
+        // Only an explicit new audio field establishes audio after a subtitle label.
+        let marker = "(?:" + suffix + "|" + status + "|" + label + ")" + end
+        let audio = #"(?<![\p{L}\p{N}])audio(?:\s*[:=：＝]|[ .:_=-]+"# + languages + end + ")"
+        return #"(?<![\p{L}\p{N}])"# + marker + #"(?s:.*?)(?="# + audio + #"|\z)"#
     }()
 
     private static func withoutSubtitleLabels(_ text: String) -> String {
@@ -1711,11 +1724,8 @@ enum StreamRanking {
         if qualityText(first).contains("audio") {
             languages.formUnion(audioAliases.keys.filter { advertisesAudio(first, language: $0) })
         }
-        let preferred = canonicalAudioLanguagePreference(preferences.audioLanguages)
-        // Reject obviously unrelated labels before the complete technical-tag and
-        // subtitle checks. A labelled Audio field may carry short aliases.
-        let requiredTokens = languages.map { langTokens[$0] ?? [] }
-        let preferredTokens = preferred.flatMap { langTokens[$0] ?? [] }
+        let preferred = canonicalAudioLanguagePreference(preferences.audioLanguages).map(AudioLanguagePolicy.canonical)
+        let needsPreference = !preferred.isEmpty && languages.isDisjoint(with: preferred)
         for group in groups where !manualOnlyGroups.contains(group.id) && !providerPenalty(group.addon) {
             for stream in group.streams {
                 guard let raw = stream.url, stream.archive == nil, stream.vortxProvider == nil,
@@ -1723,9 +1733,15 @@ enum StreamRanking {
                       stream.mediaServerPlaybackURL == nil, stream.ytId == nil,
                       stream.nzbUrl == nil, stream.nzbUrls?.isEmpty != false else { continue }
                 let text = qualityText(stream)
+                // Reject unrelated Audio fields before inspecting every release. A possible
+                // language still has to pass the full audio and subtitle checks below.
+                func couldAdvertise(_ code: String) -> Bool {
+                    if langTokens[code]?.contains(where: text.contains) == true { return true }
+                    guard text.contains("audio"), let field = audioFields[code] else { return false }
+                    return boundedMatch(streamTechnicalTags(stream), field)
+                }
                 guard let height = watchHeight(text), height >= minimum,
-                      text.contains("audio") || (requiredTokens.allSatisfy { $0.contains(where: text.contains) } &&
-                        (preferred.isEmpty || preferredTokens.contains(where: text.contains))),
+                      languages.allSatisfy(couldAdvertise), !needsPreference || preferred.contains(where: couldAdvertise),
                       grade.map({ (sourceGrade(text)?.bonus ?? Int.min) >= $0.bonus }) ?? true,
                       let url = URL(string: raw), url.host?.isEmpty == false, url.user == nil, url.password == nil,
                       let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
@@ -1734,7 +1750,7 @@ enum StreamRanking {
                       junkClass(text) == nil, !implausibleForResolution(text),
                       (tags.isEmpty || tags.isSubset(of: flavorTags(stream))), !preferences.indexerRefused(stream),
                       languages.allSatisfy({ advertisesAudio(stream, language: $0) }),
-                      preferred.isEmpty || preferred.contains(where: { languages.contains($0) || advertisesAudio(stream, language: $0) }),
+                      !needsPreference || preferred.contains(where: { advertisesAudio(stream, language: $0) }),
                       stream.isPlaybackCandidate else { continue }
                 return stream
             }
