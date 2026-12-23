@@ -1693,6 +1693,83 @@ test("catalogue and stream readers share four slots and a retired queued owner s
 
 const retrySource = index => find(`[data-action="retry-provider"][data-provider="${index}"]`);
 
+test("leaving Home releases four blocked rails for Detail and retires the queued rail", async t => {
+  const list = [...base, make("Delta"), make("Echo")];
+  allow(list);
+  const original = globalThis.fetch, gate = Promise.withResolvers(), signals = [];
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/catalog/")) {
+      const { signal } = init;
+      signals.push(signal);
+      await Promise.race([gate.promise, new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      })]);
+    }
+    return original(url, init);
+  };
+  const board = loadBoard(list, renderBoardShell(host, list));
+  try {
+    assert.equal(signals.length, 4);
+    disposeFeatured();
+    await film();
+    assert.ok(find('[data-action="play-best"]'), "Watch is available before any old Home reply");
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  } finally {
+    gate.resolve();
+    await board;
+    await tick();
+  }
+  assert.equal(signals.length, 4);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("replacing Home cancels its stalled body without cancelling another reader of the same catalogue", async t => {
+  const { catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch, gate = Promise.withResolvers(), signals = [];
+  t.after(() => { disposeFeatured(); globalThis.fetch = original; });
+  let body, cancelled = false;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/catalog/")) {
+      signals.push(init.signal);
+      if (signals.length === 1) return new Response(new ReadableStream({
+        start(controller) { body = controller; },
+        cancel() { cancelled = true; },
+      }));
+      if (signals.length === 2) await gate.promise;
+    }
+    return original(url, init);
+  };
+  const first = loadBoard([A], renderBoardShell(host, [A]));
+  const other = catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true);
+  try {
+    await tick();
+    await loadBoard([A], renderBoardShell(host, [A]));
+    assert.equal(cancelled, true);
+    assert.deepEqual(signals.map(signal => signal.aborted), [true, false, false]);
+  } finally {
+    if (!cancelled) body.close();
+    gate.resolve();
+    await first;
+  }
+  assert.equal((await other).length, 2);
+  assert.match(find("#rail-body-0").innerHTML, /alpha/);
+});
+
+test("an aborted catalogue read leaves the same page available for retry", async () => {
+  const { catalogPages } = await import("./addon.ts");
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  const controller = new AbortController();
+  const read = cursor.read(() => true, controller.signal);
+  controller.abort();
+  assert.equal(await read, null);
+  assert.equal(cursor.failed, false);
+  assert.equal((await cursor.read(() => true)).length, 2);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+});
+
 test("a foreground listing takes the next free reader ahead of a waiting catalogue without increasing the cap", async t => {
   const { catalogPages } = await import("./addon.ts");
   const original = globalThis.fetch;

@@ -148,7 +148,12 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   if (!current()) { retire(); return; }
   order.layout?.bind(current, railTitle);
   const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current, () => order.bound), retire);
-  releaseBoard = board.dispose;
+  // Retire this board's queued and active rails immediately. Detail may still share its metadata.
+  const rails = new AbortController();
+  releaseBoard = () => {
+    rails.abort();
+    board.dispose();
+  };
   await Promise.all(
     refs.map(async (ref, i) => {
       const body = document.getElementById(`rail-body-${i}`);
@@ -162,7 +167,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       async function advance(pressed?: HTMLButtonElement) {
         if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
         if (!pending.length) {
-          const rows = await pages.read(mounted);
+          const rows = await pages.read(mounted, rails.signal);
           if (!rows || !mounted()) return;
           const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
           if (!painted && metas.length) board.offer(i, metas);

@@ -370,8 +370,8 @@ export function catalogPages(ref: CatalogRef, query?: string) {
     get failed() { return !!issue; },
     get issue() { return issue; },
     label: `${ref.addon.manifest.name} · ${ref.def.type}`,
-    async read(mounted: () => boolean): Promise<MetaItem[] | null> {
-      const current = () => mounted() && ref.addon.transportUrl === transportUrl &&
+    async read(mounted: () => boolean, signal?: AbortSignal): Promise<MetaItem[] | null> {
+      const current = () => !signal?.aborted && mounted() && ref.addon.transportUrl === transportUrl &&
         ref.def.type === type && ref.def.id === id && allowed();
       if (loading || done || !current()) return null;
       loading = true;
@@ -379,7 +379,8 @@ export function catalogPages(ref: CatalogRef, query?: string) {
       if (query !== undefined) extra.search = query;
       if (skip) extra.skip = skip;
       try {
-        const data = await resourceJson<CatalogResponse>(catalogUrl(ref, Object.keys(extra).length ? extra : undefined), current);
+        const url = catalogUrl(ref, Object.keys(extra).length ? extra : undefined);
+        const data = await resourceJson<CatalogResponse>(url, current, { signal });
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         const cards = catalogCards(data.metas);
