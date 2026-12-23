@@ -12,13 +12,13 @@ import { createFakeDom } from "./fixtures/fakeDom.mjs";
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
     export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing);
-    export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
-  "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});globalThis.detailFixture.onPlay?.();};
+    export const fetchSimilar=async()=>[]; export const fetchSubtitles=async(...args)=>globalThis.detailFixture.subtitles?.(...args)??[];`,
+  "../lib/player": `export const play=async(url,title,options)=>{const f=globalThis.detailFixture;f.token++;f.open=true;f.played.push({url,title,options});f.onPlay?.();};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
-    export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
+    export const close=()=>{const f=globalThis.detailFixture;f.token++;f.closed+=1;f.open=false;}; export const isPlayerOpen=()=>!!globalThis.detailFixture?.open;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const installedUrls=()=>[];
+  "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>{const scope=globalThis.detailFixture.account;return ()=>scope===globalThis.detailFixture.account};
     export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
@@ -1009,6 +1009,73 @@ test("Detail vetoes animation upscaling from original range evidence without cha
       if (label.includes("HLG")) assert.ok(!options.sourcePresentation(url).pills.includes("HLG"));
     } finally { closeDetail(); }
   }
+});
+
+test("direct and HLS playback start before subtitle discovery, with one listing shared across mirrors", async t => {
+  t.after(closeDetail);
+  for (const extension of ["mp4", "m3u8"]) {
+    const file = id => ({ ...proved(id, "1080p English cached"), infoHash: "a".repeat(40), fileIdx: 2,
+      url: `https://media.invalid/${id}.${extension}` });
+    const f = fixture(() => [addon("a", file("first"), file("mirror"))]);
+    const events = [], pending = deferred();
+    f.onPlay = () => events.push("play");
+    f.subtitles = (_addons, type, id) => { events.push([type, id]); return pending.promise; };
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", { videoId: "tt7:1:1" });
+    const started = action("play-best");
+    assert.deepEqual(events, ["play"], "the click enters the media sink first");
+    await started;
+    assert.deepEqual(events, ["play", ["series", "tt7:1:1"]]);
+    const { options } = f.played[0];
+    assert.equal(options.fallbacks.length, 2);
+    const tracks = [{ id: "one", lang: "en", url: "https://subs.invalid/one.vtt" }];
+    pending.resolve(tracks);
+    for (const _url of options.fallbacks) assert.equal(await options.subtitles, tracks);
+    assert.equal(events.length, 2);
+    closeDetail();
+  }
+});
+
+test("a retired play settles its subtitle listing without sending the episode to an add-on", async t => {
+  t.after(closeDetail);
+  for (const change of ["account", "title", "close", "replacement", "nested play"]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    const requests = [];
+    f.subtitles = (_addons, _type, id) => { requests.push(id); return []; };
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", { videoId: "tt7:1:1" });
+    if (change === "account") f.onPlay = () => f.account++;
+    if (change === "title") f.onPlay = closeDetail;
+    if (change === "nested play") f.onPlay = () => f.token++;
+    const started = action("play-best");
+    if (change === "close") closePlayer();
+    if (change === "replacement") f.token++;
+    await started;
+    assert.deepEqual(await f.played[0].options.subtitles, []);
+    assert.deepEqual(requests, [], change);
+    closeDetail();
+  }
+});
+
+test("subtitle discovery rechecks the installed providers after the movie starts", async t => {
+  const transportUrl = "https://provider.invalid/manifest.json";
+  const installed = { transportUrl, manifest: { name: "Fixture", id: "fixture", resources: ["stream", "subtitles"] } };
+  const f = fixture(id => [addon(transportUrl, row(id, "Film 1080p"))]);
+  f.meta = async id => ({ type: "movie", name: "Film", id });
+  f.installed = [transportUrl];
+  localStorage.setItem("vortx.web.addons.v1", JSON.stringify(f.installed));
+  t.after(() => { closeDetail(); localStorage.removeItem("vortx.web.addons.v1"); });
+  const requests = [];
+  f.subtitles = (providers, type, id) => { requests.push([providers, type, id]); return []; };
+  await openDetail(newHost(), [installed], "movie", "tt8"); await flush();
+  await action("play-best");
+  assert.deepEqual(requests, [[[installed], "movie", "tt8"]]);
+  const started = action("play-best");
+  f.installed = [];
+  await started;
+  assert.equal(f.played.length, 2);
+  assert.deepEqual(await f.played[1].options.subtitles, []);
+  assert.equal(requests.length, 1);
 });
 
 test("declining online timings or changing viewer synchronously inside Play prevents a lookup", async t => {

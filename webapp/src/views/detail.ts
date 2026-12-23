@@ -501,30 +501,36 @@ function continuityGroups(groups = state?.groups ?? []): RankedGroup[] {
  *  order. Every stream list, the auto-pick, and the quality picker route through this so settings apply
  *  everywhere consistently. */
 function rankedFiltered(snapshot: ReleaseSnapshot = releases(), effects?: UnknownEffects): RankedGroup[] {
-  const settings = getSettings();
-  return rankedGroups(filteredGroups(effects), settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
+  return rankForList(filteredGroups(effects), snapshot);
 }
 
-/** Every playable source, ranked the same way, before the Streams filters. */
-function rankedUnfiltered(snapshot: ReleaseSnapshot): RankedGroup[] {
-  if (!state) return [];
+function rankForList(groups: StreamGroup[], snapshot: ReleaseSnapshot): RankedGroup[] {
   const settings = getSettings();
-  return rankedGroups(state.groups, settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
+  return rankedGroups(groups, settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
 }
 
 const streamCount = (groups: readonly RankedGroup[]): number => groups.reduce((n, g) => n + g.streams.length, 0);
 
 /** The groups the source list offers before its own filters: the filtered ones, or every playable source while
  *  the viewer has asked to see the ones their filters hide. */
-function listedGroups(snapshot: ReleaseSnapshot): RankedGroup[] {
-  return state?.showFiltered ? rankedUnfiltered(snapshot) : rankedFiltered(snapshot);
+function listedGroups(snapshot: ReleaseSnapshot, slot?: number): RankedGroup[] {
+  if (!state) return [];
+  const groups = state.showFiltered ? state.groups : filteredGroups();
+  if (slot === undefined) return rankForList(groups, snapshot);
+  // Ranking drops groups without playable rows. Search and quick filters preserve
+  // the remaining slots even when empty, so only the clicked group needs ranking.
+  for (const group of groups) {
+    if (state.sourceFilter !== null && group.transportUrl !== state.sourceFilter) continue;
+    if (group.streams.some(isPlayable) && slot-- === 0) return rankForList([group], snapshot);
+  }
+  return [];
 }
 
 /** What the source list shows after the query, range and codec filters. A row's add-on and index
  *  point into this projection, so a click resolves against the same one the viewer saw. The order (Best, Size,
  *  Seeders) only rearranges rows and never changes an index. */
-function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH): readonly RankedGroup[] {
-  const listed = searchSourceGroups(listedGroups(snapshot), query);
+function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH, slot?: number): readonly RankedGroup[] {
+  const listed = searchSourceGroups(listedGroups(snapshot, slot), query);
   return state ? new SourceQuickFilterIndex(listed).matchingGroups(state.quickFilters) : listed;
 }
 
@@ -1505,7 +1511,7 @@ function sourceRules(s: ReturnType<typeof getSettings>): string {
  *  the chosen order, across add-ons. */
 function sourceList(filtered: RankedGroup[]): string {
   if (!state) return "";
-  const listed = state.showFiltered ? rankedUnfiltered(shownReleases()) : filtered;
+  const listed = state.showFiltered ? rankForList(state.groups, shownReleases()) : filtered;
   const savedCount = streamCount(filtered);
   const total = state.showFiltered ? streamCount(listed) : countPlayableStreams(state.groups);
   const settings = getSettings();
@@ -2434,6 +2440,10 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     current() && !!owner && owner.id === meta.id && owner.type === meta.type &&
     ((meta.type === "movie" && !episode) ||
       (meta.type === "series" && !!episode && episode.season !== undefined && episode.episode !== undefined));
+  // Let the element or HLS loader start in this gesture before contacting subtitle
+  // providers. Mirrors reuse this one promise, even if the first source fails early.
+  // play() claims the next token synchronously. A nested play or close can advance it again before play() returns.
+  const subtitleTarget = meta && { addons, type: meta.type, id: episode?.id ?? meta.id, token: currentPlayToken() + 1 };
   const playing = play(stream.url, title, {
     preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
     skipTimingPending: readTiming,
@@ -2451,7 +2461,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
           resumeId: episode?.id ?? meta.id,
         }
       : undefined,
-    subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
+    subtitles: subtitleTarget ? Promise.resolve().then(() => {
+      if (subtitleTarget.token !== currentPlayToken() || !isPlayerOpen() || !current() || !owner || owner.meta !== meta ||
+          owner.groups !== groupsAtPlay || owner.streamsLoading || !owner.sourcesCurrent?.() || !owner.listingCurrent?.()) return [];
+      return fetchSubtitles(subtitleTarget.addons, subtitleTarget.type, subtitleTarget.id);
+    }) : undefined,
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
     subtitleChoiceCurrent,
     streamSubtitles: subtitleChoiceCurrent && groupsAtPlay ? (url, indexed) => {
@@ -2963,9 +2977,7 @@ async function playStreamRow(node: HTMLElement): Promise<boolean> {
   const selected = snapshot.visible[slot];
   const stream = selected?.streams[index];
   if (!stream || selected.base !== node.dataset.base) return true;
-  const filter = state.sourceFilter;
-  const current = displayedGroups(shownReleases(), state.sourceSearch)
-    .filter((group) => filter === null || group.base === filter)[slot];
+  const [current] = displayedGroups(shownReleases(), state.sourceSearch, slot);
   if (current?.base !== selected.base || current.streams[index] !== stream) {
     render();
     return true;
