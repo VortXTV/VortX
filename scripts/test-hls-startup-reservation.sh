@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p app/build
-fixture_dir=$(mktemp -d app/build/hls-startup-reservation.XXXXXX)
+build_dir=${HLS_STARTUP_FIXTURE_ROOT:-app/build}
+mkdir -p "$build_dir"
+fixture_dir=$(mktemp -d "$build_dir/hls-startup-reservation.XXXXXX")
 fixture=app/Tests/HLSStartupReservationTests.swift
 server=app/Sources/Player/VortXRemuxHLSServer.swift
 policy=app/Sources/Player/VortXRemuxProducerLeadPolicy.swift
@@ -24,6 +25,13 @@ fi
   sed -n '/^    func reportPlaybackPosition(/,/^    private func playbackSegmentID(/p' "$server" | sed '$d'
   sed -n '/^    private func retireStartupProducerReservation(/,/^    \/\/\/ Updates the lead gate/p' "$server" | sed '$d'
   sed -n '/^    private func refreshProducerLeadGate(/,/^    private func producerDidPublish(/p' "$server" | sed '$d'
+  if [[ ${1:-} != --baseline ]]; then
+    grep -Fq 'guard let publication = waitForMount(wakeOnSegment: true, {' "$server"
+    sed -n '/^    private var masterWaiters:/p' "$server"
+    sed -n '/^    private func producerDidPublish(/,/^    func invalidate()/p' "$server" | sed '$d'
+    sed -n '/^    private func waitForMount</,/^    private func remainingMountBudget(/p' "$server" | sed '$d'
+    sed -n '/^    private func remainingMountBudget(/,/^    }/p' "$server"
+  fi
   sed -n '/^    private func prepareMasterPublication(/,/^    private func logStartupCohortTimeout(/p' "$server" | sed '$d'
   sed -n '/^    private func topologyMatches(/,/^    \/\/\/ Both video variants render/p' "$server" | sed '$d'
   sed -n '/^    private func pollPreparedReadiness(/,/^    \/\/\/ F3:/p' "$server" | sed '$d'
