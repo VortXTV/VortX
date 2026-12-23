@@ -68,6 +68,63 @@ extension UsenetNodeClient {
         #endif
     }
 
+    #if NZB_OPERATION_FIXTURE && !NZB_WARM_CAPTURE_BASELINE
+    static func checkDirectResolution(_ check: (Bool, String) -> Void) async {
+        let cache = FixtureEvidenceCache()
+        let coordinator = CoordinatorFixture()
+        var direct = FixtureStream(usenetURLs: [], usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        direct.url = "https://fixture.invalid/direct.m3u8"
+        let watch = await coordinator.resolveFirstPlayable(candidates: [direct], cachedHashes: [],
+            labeledBest: direct, confirmedService: nil, permitsProviderCreate: false)
+        let stale = await coordinator.resolveFirstPlayable(candidates: [], cachedHashes: [],
+            labeledBest: direct, confirmedService: nil, permitsProviderCreate: false)
+        check(watch.permitsFallback && !stale.permitsFallback, "Watch still requires the labelled direct row")
+        for manual in [false, true] {
+            let ref = await coordinator.resolvedPlaybackRef(for: direct, providerEvidence: cache.providerEvidence(for: direct),
+                                                             permitsProviderCreate: manual)
+            check(ref == nil, "direct URL remains the player's input for " + (manual ? "manual selection" : "Watch"))
+        }
+        let entries = await coordinator.resolverEntries
+        print("Direct selection: 2 requests, \(entries) coordinator entries, \(cache.snapshotReads) provider snapshots")
+        check(entries == 0 && cache.snapshotReads == 0, "direct selection avoids provider snapshots and coordinator work")
+
+        var torrent = direct
+        torrent.url = nil
+        torrent.infoHash = "CACHED"
+        let evidence = cache.providerEvidence(for: torrent)
+        _ = await coordinator.resolvedPlaybackRef(for: torrent, providerEvidence: evidence)
+        let torrentEntries = await coordinator.resolverEntries
+        check(evidence?.service == .torBox && torrentEntries == entries + 1,
+              "cached torrent retains its exact provider and enters the resolver")
+        _ = await coordinator.resolvedPlaybackRef(for: direct, providerEvidence: evidence)
+        check(await coordinator.resolverEntries == torrentEntries, "mismatched evidence stays rejected at admission")
+
+        func checkBound(_ label: String, _ bind: (inout FixtureStream) -> Void) async {
+            var bound = direct
+            bind(&bound)
+            let before = await coordinator.resolverEntries
+            let evidence = cache.providerEvidence(for: bound)
+            let ref = await coordinator.resolvedPlaybackRef(for: bound, providerEvidence: evidence)
+            let after = await coordinator.resolverEntries
+            check(evidence == nil && ref == nil && after == before + 1, label + " retains normal checks")
+        }
+        await checkBound("mixed URL and hash") { $0.infoHash = "cached" }
+        await checkBound("installed service") { $0.installedServiceID = InstalledDebridAccess.unresolved }
+        await checkBound("server edition") { $0.mediaServerSelectionID = UUID() }
+        await checkBound("server route") { $0.mediaServerPlaybackURL = URL(string: "https://fixture.invalid/server") }
+        await checkBound("provider") { $0.vortxProvider = "jsplugin:fixture" }
+        await checkBound("community grant") { $0.communityPlaybackGrant = UUID() }
+        await checkBound("indexer evidence") { $0.indexerEvidence = .init(scope: Data(), provider: Data(), link: Data()) }
+        let beforeCancel = await coordinator.resolverEntries
+        let cancelled = await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await coordinator.resolvedPlaybackRef(for: direct)
+        }.value
+        let afterCancel = await coordinator.resolverEntries
+        check(cancelled == nil && afterCancel == beforeCancel + 1, "cancelled direct selection keeps the cancellation check")
+    }
+    #endif
+
     static func main() async throws {
         var failed = 0
         var passed = 0
@@ -75,6 +132,9 @@ extension UsenetNodeClient {
             if value { passed += 1; print("PASS " + name) }
             else { failed += 1; print("FAIL " + name) }
         }
+        #if NZB_OPERATION_FIXTURE && !NZB_WARM_CAPTURE_BASELINE
+        await checkDirectResolution(check)
+        #endif
         #if !NZB_OPERATION_BASELINE
         let gib: Int64 = 1024 * 1024 * 1024
         check(UsenetDiskAllowance.bytes(stored: nil, freeDisk: 100 * gib) == nil,

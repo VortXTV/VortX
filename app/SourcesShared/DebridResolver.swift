@@ -2747,6 +2747,12 @@ extension DebridCoordinator {
                              permitsProviderCreate: Bool = false,
                              permitsUsenetFallbackCreate: Bool = false,
                              usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
+        // Both resolver branches require a missing URL. A plain direct row needs no provider
+        // owner or actor round trip. Keep bound sources and cancellation on the checked path.
+        if stream.url != nil, stream.infoHash == nil, providerEvidence == nil,
+           stream.installedServiceID == nil, stream.vortxProvider == nil, stream.communityPlaybackGrant == nil,
+           stream.mediaServerSelectionID == nil, stream.mediaServerPlaybackURL == nil, stream.indexerEvidence == nil,
+           !Task.isCancelled { return nil }
         let nativeOwner = providerEvidence?.owner ?? UsenetLocalResolver.captureNativeOwner()
         let revision = DebridKeys.shared.revision
         guard providerEvidence?.admits(stream, revision: revision) != false else { return nil }
@@ -3247,7 +3253,9 @@ final class DebridCacheAwareness: ObservableObject {
     }
 
     func providerEvidence(for stream: CoreStream) -> DebridProviderEvidence? {
-        providerSnapshot.evidence(for: stream)
+        // Only a torrent can match DebridProviderSnapshot.evidence. Avoid capturing an unused owner.
+        guard stream.isTorrent else { return nil }
+        return providerSnapshot.evidence(for: stream)
     }
 
     func confirmedService(for stream: CoreStream) -> DebridService? {

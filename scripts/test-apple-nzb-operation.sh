@@ -49,10 +49,14 @@ else
     sed -n '/^    @TaskLocal static var submissionOwner:/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' '}'
     sed -n '/^enum Keychain {/,/^}/p' app/Tests/DebridPlayAuthorityTests.swift
-    printf '%s\n' 'extension FixtureStream { var infoHash: String? { nil }; var isTorrent: Bool { false }'
+    printf '%s\n' 'extension FixtureStream {'
     sed -n '/^    struct IndexerEvidence: /,/^    }/p' app/SourcesShared/CoreModels.swift
     printf '%s\n' '}'
     sed -n '/^struct DebridProviderEvidence:/,/^}/p' app/SourcesShared/DebridResolver.swift
+    sed -n '/^struct DebridProviderSnapshot:/,/^}/p' app/SourcesShared/DebridResolver.swift
+    printf '%s\n' 'extension FixtureEvidenceCache {'
+    sed -n '/^    func providerEvidence(for stream:/,/^    }/p' app/SourcesShared/DebridResolver.swift
+    printf '%s\n' '}'
     sed -n '/^enum DebridSubmissionReceipt {/,/^}/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' 'actor CoordinatorFixture {' \
       'static let resolveTimeout: Duration = .seconds(5)' \
@@ -96,9 +100,12 @@ else
       sed -n '/    @MainActor func recoverUsenetPlayback(/,/^    }/p' app/SourcesShared/DebridResolver.swift
       sed -n '/    @MainActor func resolvedPlaybackRef(/,/^    }/p' app/SourcesShared/DebridResolver.swift
       sed -n '/    private func warmNativeUsenet(/,/^    }/p' app/SourcesShared/DebridResolver.swift
-      sed -n '/    private func resolvePlaybackRef(/,/        let selectionEpisode = episode.map/p' app/SourcesShared/DebridResolver.swift | sed '$d'
-      printf '%s\n' 'let selectionEpisode = episode; let nzb = stream.usenetURLs[0]' \
-        'if true {' 'var nativeFallbackOwner: UsenetLocalResolver.NativeOwner?'
+      # Count entry on the coordinator actor, before installed-service and scoped resolution.
+      printf '%s\n' 'private(set) var resolverEntries = 0'
+      sed -n '/    private func resolvePlaybackRef(/,/        let selectionEpisode = episode.map/p' app/SourcesShared/DebridResolver.swift \
+        | sed '$d; s/^        let origin = stream.installedServiceID$/        resolverEntries += 1; let origin = stream.installedServiceID/'
+      printf '%s\n' 'let selectionEpisode = episode'
+      sed -n '/^        if stream.url == nil,$/,/^            var nativeFallbackOwner: UsenetLocalResolver.NativeOwner?/p' app/SourcesShared/DebridResolver.swift
       sed -n '/            let ownsNativeAttempt = /,/            let usenetRevision = latestCredentialRevision/p' \
         app/SourcesShared/DebridResolver.swift \
         | sed '/^[[:space:]]*#else$/,/^[[:space:]]*#endif$/d; /^[[:space:]]*#if/d; /^[[:space:]]*#endif/d'
