@@ -55,7 +55,7 @@ vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
 const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
-const { renderSearchShell, bindSearchForm, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
+const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
 const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
 const host = document.body.appendChild(document.createElement("main"));
@@ -3330,7 +3330,7 @@ async function openingAtBoot(t, route) {
   const env = {
     el: () => host, closeDetail, hashFor, activeScope: profiles.activeScope,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
-    markActiveNav: noop, disposeFeatured: noop, liveChannelLookup: noop,
+    markActiveNav: noop, disposeFeatured: noop, disposeSearch, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
     parseRoute: () => ({ ...route }),
     onRouteChange: fn => { notify = fn; fn({ ...route }); },
@@ -3520,3 +3520,125 @@ for (const outcome of ["missing", "replaced"]) {
     assert.equal(find('[data-action="play-best"]'), null);
   });
 }
+
+function holdCatalogs(t, shouldHold) {
+  const original = globalThis.fetch, release = Promise.withResolvers(), calls = [];
+  t.after(async () => {
+    release.resolve();
+    globalThis.fetch = original;
+    await tick();
+  });
+  globalThis.fetch = async (url, init) => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/catalog/") && shouldHold(pathname)) {
+      const { signal } = init;
+      calls.push({ hostname, pathname, signal });
+      await Promise.race([release.promise, new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      })]);
+    }
+    return original(url, init);
+  };
+  return { calls, release: release.resolve };
+}
+
+test("Search readers retire the old grid and let a new result reach Watch before stalled replies", async t => {
+  const page = deferredSearch(t);
+  const held = holdCatalogs(t, path => path.includes("search=first") || !path.includes("/movie/"));
+  page.invoke(220);
+  await tick();
+  const first = held.calls.slice();
+  page.input.value = "second";
+  page.input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  await tick();
+  assert.ok(find("#search-grid").querySelector("a.poster"));
+  assert.ok(first.length > 0 && first.every(x => x.signal.aborted));
+  assert.ok(held.calls.some(x => x.pathname.includes("search=second") && !x.signal.aborted));
+  const app = await openingAtBoot(t, { name: "detail", type: "movie", id: "tt123" });
+  await app.finish(0, base);
+  await app.boot;
+  assert.ok(find('[data-action="play-best"]'));
+  assert.ok(held.calls.every(x => x.signal.aborted));
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  held.release();
+  await tick();
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("Search readers share typed pages, preserve catalogue order and keep the grid after blur", async t => {
+  const page = deferredSearch(t);
+  const held = holdCatalogs(t, () => true);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(held.calls.map(x => x.hostname), ["alpha.invalid", "bravo.invalid", "charlie.invalid"]);
+  page.input.dispatchEvent(new FakeEvent("blur"));
+  page.invoke(150);
+  assert.ok(held.calls.every(x => !x.signal.aborted));
+  held.release();
+  await tick();
+  assert.equal(find("#search-suggest").hidden, true);
+  assert.equal(find("#search-grid").querySelectorAll("a.poster").length, 4);
+  assert.equal(held.calls.length, 3);
+});
+
+test("Search readers do not ask providers twice for typeahead and the same grid", async t => {
+  const page = deferredSearch(t);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(requests.map(([name]) => name), ["alpha", "bravo", "charlie"]);
+  assert.match(find("#search-suggest").textContent, /alpha.*bravo/s);
+  assert.doesNotMatch(find("#search-suggest").textContent, /charlie/);
+  assert.match(find("#search-grid").textContent, /charlie/);
+  await loadMoreSearch();
+  assert.ok(requests.slice(3).every(([, path]) => path.endsWith("&skip=2.json")));
+  assert.equal(requests.length, 6);
+});
+
+test("Search readers cancel focused suggestions separately from active grid or paging reads", async t => {
+  const { hideSuggestions } = await import("../views/search.ts");
+  renderSearchShell(host, "sample");
+  await loadSearch(base, "sample");
+  const held = holdCatalogs(t, () => true);
+  const next = loadMoreSearch();
+  const hint = updateSearchSuggestions(base, "example");
+  assert.equal(held.calls.length, 4);
+  hideSuggestions();
+  assert.deepEqual(held.calls.map(x => x.signal.aborted), [false, false, false, true]);
+  const replacement = loadSearch(base, "second", false);
+  assert.ok(held.calls.every(x => x.signal.aborted));
+  held.release();
+  await Promise.all([next, hint, replacement]);
+  assert.doesNotMatch(find("#search-grid").innerHTML, /alpha-more/);
+  assert.equal(find("#search-suggest").hidden, true);
+  assert.equal(held.calls.filter(x => x.pathname.includes("search=example")).length, 1);
+});
+
+test("Search readers cancel a cleared typed query with no stale cards or paging actions", async t => {
+  const page = deferredSearch(t);
+  const held = holdCatalogs(t, () => true);
+  page.invoke(220);
+  page.input.value = " ";
+  page.input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  assert.ok(held.calls.length > 0 && held.calls.every(x => x.signal.aborted));
+  held.release();
+  await tick();
+  assert.doesNotMatch(find("#search-grid").innerHTML, /Searching for|a class="poster/);
+  assert.equal(find("#search-more-wrap").textContent, "");
+});
+
+test("Search readers ignore pending timers and input from a retained form below Detail", async t => {
+  const page = deferredSearch(t);
+  const { disposeSearch } = await import("../views/search.ts");
+  disposeSearch?.();
+  page.invoke(220);
+  location.hash = "#/detail/movie/tt123";
+  page.input.dispatchEvent(new FakeEvent("focus"));
+  page.input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(requests, []);
+  assert.equal(location.hash, "#/detail/movie/tt123");
+});

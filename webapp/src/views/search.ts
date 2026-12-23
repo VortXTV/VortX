@@ -30,6 +30,9 @@ export function renderSearchShell(host: HTMLElement, query: string): void {
     </div>`;
 }
 
+// Detail may leave the old form in the DOM underneath its overlay.
+let formRevision = 0;
+
 /** Live search and typeahead share the same form, viewer and installed add-ons.
  * A queued timer from a replaced form must never use its replacement's providers. */
 export function bindSearchForm(getAddons: () => Addon[], submit: (query: string) => void): void {
@@ -37,13 +40,14 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   const input = document.getElementById("search-input") as HTMLInputElement | null;
   if (!form || !input) return;
   const addons = getAddons(), viewer = addonOrder(addons, "search").current;
-  const mounted = () => document.getElementById("search-form") === form &&
+  const binding = ++formRevision;
+  const mounted = () => binding === formRevision && document.getElementById("search-form") === form &&
     document.getElementById("search-input") === input && getAddons() === addons && viewer();
   let timer = 0, revision = 0;
   const cancel = () => {
     window.clearTimeout(timer);
     revision++;
-    suggestToken++;
+    cancelSuggestions();
   };
   const defer = (ms: number, perform: () => void) => {
     if (!mounted()) return;
@@ -69,8 +73,7 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
       } catch {
         /* hash routing still works without replaceState */
       }
-      void updateSearchSuggestions(addons, q);
-      if (q) void loadSearch(addons, q, false);
+      void queryCatalogs(addons, q, { suggest: true });
     });
   });
   input.addEventListener("focus", () => {
@@ -88,9 +91,8 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
 }
 
 // A repeated provider page ends only that source. Merge titles across sources separately.
-let searchReqToken = 0;
 interface SearchPaging {
-  token: number;
+  controller: AbortController;
   query: string;
   refs: ReturnType<typeof catalogPages>[];
   seen: Set<string>;
@@ -99,6 +101,17 @@ interface SearchPaging {
   grid: HTMLElement;
 }
 let paging: SearchPaging | null = null;
+
+function cancelGrid(): void {
+  paging?.controller.abort();
+  paging = null;
+}
+
+export function disposeSearch(): void {
+  formRevision++;
+  cancelGrid();
+  hideSuggestions();
+}
 
 // Keep one searchable catalogue per type. An explicit order decides both which one and which
 // results come first, without sending a query to any additional provider.
@@ -113,7 +126,7 @@ function searchOrder(addons: Addon[], query?: string) {
 async function fetchPage(p: SearchPaging, retry: boolean, action?: HTMLElement): Promise<MetaItem[]> {
   const active = p.refs.filter((page, index) => !page.done && page.failed === retry &&
     (!retry || !action || action.dataset.provider === String(index)));
-  const results = await Promise.all(active.map(page => page.read(p.current)));
+  const results = await Promise.all(active.map(page => page.read(p.current, p.controller.signal)));
   if (!p.current()) return [];
   return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
@@ -130,27 +143,41 @@ function moreButton(p: SearchPaging): string {
 /** Run the search and STREAM merged results in as each catalog responds (fast add-ons like Cinemeta
  *  paint in well under a second instead of waiting on the slowest one), with Load more. `record` adds
  *  the query to recent searches; the debounced as-you-type path passes false so it doesn't spam them. */
-export async function loadSearch(addons: Addon[], query: string, record = true): Promise<void> {
-  const token = ++searchReqToken;
+export function loadSearch(addons: Addon[], query: string, record = true): Promise<void> {
+  return queryCatalogs(addons, query, { record });
+}
+
+async function queryCatalogs(addons: Addon[], query: string, { record, suggest }: { record?: boolean; suggest?: boolean }): Promise<void> {
+  cancelGrid();
   const grid = document.getElementById("search-grid");
   const wrap = document.getElementById("search-more-wrap");
-  if (!grid || !query.trim()) return;
+  if (!grid) return;
+  if (!query.trim()) {
+    grid.innerHTML = recentChips();
+    if (wrap) wrap.innerHTML = "";
+    if (suggest) void updateSearchSuggestions(addons, "");
+    return;
+  }
   if (record) addRecentSearch(query);
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
   const { refs, custom, current } = searchOrder(addons, query);
   const route = globalThis.location?.hash;
   const p: SearchPaging = {
-    token,
+    controller: new AbortController(),
     query,
     refs: refs.map(ref => catalogPages(ref, query)),
     seen: new Set<string>(),
     loading: true,
-    current: () => token === searchReqToken && document.getElementById("search-grid") === grid &&
+    current: () => paging === p && document.getElementById("search-grid") === grid &&
       globalThis.location?.hash === route && current(),
     grid,
   };
   paging = p;
+  // The typed query has already selected and ordered these exact catalogues. Reuse the
+  // same first pages for suggestions. Hiding the panel must leave the grid running.
+  const pages = p.refs.map(ref => ref.read(p.current, p.controller.signal));
+  if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current });
   if (!refs.length) {
     grid.innerHTML = searchOrder(addons).refs.length
       ? `<p class="muted">Your add-ons don’t accept this query. Try a different search.</p>`
@@ -164,8 +191,8 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   const ready = new Map<number, MetaItem[]>();
   let next = 0;
   await Promise.all(
-    p.refs.map(async (r, index) => {
-      const metas = await r.read(p.current);
+    pages.map(async (page, index) => {
+      const metas = await page;
       if (!metas || !p.current()) return;
       ready.set(custom ? index : next, metas);
       const fresh: MetaItem[] = [];
@@ -197,11 +224,11 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
 export async function loadMoreSearch(retry = false, action?: HTMLElement): Promise<void> {
   const p = paging;
   if (action && !document.getElementById("search-more-wrap")?.contains(action)) return;
-  if (!p || p.loading || p.token !== searchReqToken || document.getElementById("search-grid") !== p.grid || !p.current()) return;
+  if (!p || p.loading || document.getElementById("search-grid") !== p.grid || !p.current()) return;
   p.loading = true;
   const fresh = await fetchPage(p, retry, action);
   p.loading = false;
-  if (p !== paging || p.token !== searchReqToken || !p.current()) return; // a new query superseded this page
+  if (p !== paging || !p.current()) return; // a new query superseded this page
   if (document.getElementById("search-grid") !== p.grid) return;
   if (fresh.length) {
     if (!p.grid.querySelector("a.poster")) p.grid.innerHTML = "";
@@ -218,21 +245,31 @@ export async function loadMoreSearch(retry = false, action?: HTMLElement): Promi
 // few TITLE matches from a quick single-catalog lookup. Distinct from the full streaming results in the
 // grid below: this lets you jump straight to a title's Detail or repeat a recent query while typing.
 
-let suggestToken = 0;
+interface SearchPreview {
+  pages: Promise<MetaItem[] | null>[];
+  current: () => boolean;
+}
+
+let suggestions: AbortController | undefined;
+function cancelSuggestions(): void {
+  suggestions?.abort();
+  suggestions = undefined;
+}
 
 /** Top title suggestions for `query` from the first one or two searchable catalogs (fast; suggestions do
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
-async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, limit = 6): Promise<MetaItem[] | null> {
+async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, signal: AbortSignal,
+  preview?: SearchPreview, limit = 6): Promise<MetaItem[] | null> {
   const { refs, current: owner } = searchOrder(addons, query);
   const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();
   const out: MetaItem[] = [];
-  for (const ref of refs.slice(0, 2)) {
+  for (const [index, ref] of refs.slice(0, 2).entries()) {
     if (!current()) return null;
     let metas: MetaItem[] = [];
     try {
-      metas = await fetchSearchPage(ref, query, 0, current);
+      metas = preview ? (await preview.pages[index] ?? []) : await fetchSearchPage(ref, query, 0, current, signal);
     } catch {
       metas = [];
     }
@@ -273,16 +310,16 @@ function paintSuggest(html: string): void {
 
 /** Hide + clear the suggestions panel (on submit, escape, blur, or navigation). */
 export function hideSuggestions(): void {
-  suggestToken++;
+  cancelSuggestions();
   paintSuggest("");
 }
 
 /** Update the typeahead for the current input value: matching recents paint immediately, title
- *  suggestions append once the quick lookup resolves (token-guarded against stale responses). Empty
+ *  suggestions append once the quick lookup resolves (guarded against stale responses). Empty
  *  query shows recent searches only. The caller debounces calls so we do not fetch on every keystroke. */
-export async function updateSearchSuggestions(addons: Addon[], query: string): Promise<void> {
+export async function updateSearchSuggestions(addons: Addon[], query: string, preview?: SearchPreview): Promise<void> {
   const q = query.trim();
-  const token = ++suggestToken;
+  cancelSuggestions();
   const recents = recentSearches().filter(
     (r) => r.toLowerCase() !== q.toLowerCase() && (!q || r.toLowerCase().includes(q.toLowerCase())),
   );
@@ -291,8 +328,11 @@ export async function updateSearchSuggestions(addons: Addon[], query: string): P
   if (!q) return;
   const panel = document.getElementById("search-suggest");
   if (!panel) return;
-  const titles = await fetchSuggestions(addons, q, () => token === suggestToken && document.getElementById("search-suggest") === panel);
-  if (!titles || token !== suggestToken || document.getElementById("search-suggest") !== panel) return; // a newer keystroke superseded this lookup
+  const controller = suggestions = new AbortController();
+  const mounted = () => !controller.signal.aborted && document.getElementById("search-suggest") === panel &&
+    (!preview || preview.current());
+  const titles = await fetchSuggestions(addons, q, mounted, controller.signal, preview);
+  if (!titles || !mounted()) return;
   paintSuggest(recentHtml + titles.map(titleRow).join(""));
 }
 

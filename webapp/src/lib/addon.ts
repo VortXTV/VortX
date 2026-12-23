@@ -527,12 +527,12 @@ export function searchableRefs(addons: Addon[], types: string[], query?: string)
 
 /** Fetch one searchable catalog's page of results for `query`, with an optional `skip` for paging.
  *  Validated + empty on failure, so one bad add-on never breaks the merged results grid. */
-export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0, current = () => true): Promise<MetaItem[]> {
+export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0, current = () => true, signal?: AbortSignal): Promise<MetaItem[]> {
   if (!acceptsCatalog(ref.def, "search", query) || !acceptsOffset(ref.def, skip)) return [];
   const extra: Record<string, string | number> = { search: query };
   if (skip > 0) extra.skip = skip;
   try {
-    const data = await resourceJson<CatalogResponse>(catalogUrl(ref, extra), current);
+    const data = await resourceJson<CatalogResponse>(catalogUrl(ref, extra), current, { signal });
     return catalogCards(data.metas);
   } catch {
     return [];

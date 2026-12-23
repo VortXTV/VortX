@@ -20,7 +20,7 @@ import {
   renderDiscoverShell,
   selectDiscoverCatalog,
 } from "./views/discover";
-import { bindSearchForm, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
+import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
@@ -140,6 +140,8 @@ async function renderRoute(route: Route): Promise<void> {
   // Stop the Home featured-hero rotation before painting any route; the Home case re-arms it. Without
   // this the rotation interval keeps firing against a detached DOM after the user navigates away.
   disposeFeatured();
+  // Detail can cover a still-mounted Search. Retire its reads before starting the next route.
+  disposeSearch();
 
   switch (route.name) {
     case "home": {
