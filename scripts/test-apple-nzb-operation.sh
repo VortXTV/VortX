@@ -71,6 +71,7 @@ else
       'var latestCredentialRevision: UInt64 { 0 }' \
       'func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool { CredentialScopeRegistry.shared.isCurrent(capture) }' \
       'func runProvider<T: Sendable>(capture: CredentialScopeRegistry.Capture, revision: UInt64, operation: @Sendable () async throws -> T) async throws -> T { do { return try await operation() } catch { await failureGate?.wait(); throw error } }'
+    sed -n '/^    static func shouldRecordProviderFailure(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private final class UsenetAttempt {$/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private func claimSubmission(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private func continuingOwner(/,/^    }/p' app/SourcesShared/DebridResolver.swift
@@ -124,6 +125,7 @@ else
     fi
   } > "$nzb_operation_dir/resolver.swift"
   additional_sources=("$nzb_operation_dir/resolver.swift" app/Tests/AppleNZBOwnerFixture.swift
+    app/SourcesShared/PlaybackPreparationState.swift
     app/SourcesShared/InstalledDebridAccess.swift app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift
     app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/UsenetIndexerRefusals.swift
     app/SourcesShared/UsenetPlaybackDiagnostics.swift app/SourcesShared/UsenetReleaseMemory.swift

@@ -2031,6 +2031,7 @@ actor DebridCoordinator {
     /// Owned by one explicit tap. Another tap for the same enclosure cannot overwrite its
     /// outcome, and the coordinator never needs to keep a credential-bearing URL as a key.
     private final class UsenetAttempt {
+        var onProgress: (@Sendable (PlaybackPreparationState.Step) -> Void)?
         var reason: String?
         var cloudWithheld = false
     }
@@ -2416,6 +2417,11 @@ actor DebridCoordinator {
         return DebridService.allCases.compactMap { resolvers[$0] }.first
     }
 
+    static func shouldRecordProviderFailure(_ error: Error) -> Bool {
+        !Task.isCancelled && !(error is CancellationError) && (error as? URLError)?.code != .cancelled
+            && (error as? DebridError) != .sessionChanged
+    }
+
     /// Record a real provider failure into the shared circuit breaker, skipping the two app-side races that
     /// are not the provider's fault: a cancelled resolve (the caller moved on, e.g. the user backed out or a
     /// faster candidate already won) and a session/capture change (`.sessionChanged`, a different account or
@@ -2423,7 +2429,7 @@ actor DebridCoordinator {
     private func recordBreakerFailure(
         _ error: Error, provider: String, sourceID: String, phase: ProviderCircuitBreaker.Phase
     ) async {
-        guard !(error is CancellationError), (error as? DebridError) != .sessionChanged else { return }
+        guard Self.shouldRecordProviderFailure(error) else { return }
         await ProviderCircuitBreaker.shared.recordFailure(
             provider: provider, sourceID: sourceID, phase: phase, reason: breakerReason(for: error)
         )
@@ -2559,7 +2565,9 @@ extension DebridCoordinator {
                                        episode: DebridEpisode? = nil,
                                        titleID: String? = nil,
                                        torBoxCachedUsenetURLs: Set<String>? = nil,
-                                       wait: TorBoxUsenetWait? = nil) async -> ExplicitUsenetResolution {
+                                       wait: TorBoxUsenetWait? = nil,
+                                       tapOwner: UsenetLocalResolver.NativeOwner? = nil,
+                                       onProgress: (@Sendable (PlaybackPreparationState.Step) -> Void)? = nil) async -> ExplicitUsenetResolution {
         // Every way out ends the wait, so no row keeps showing it: the viewer's own providers played it, TorBox was
         // never asked, the account changed. The board keeps a final word TorBox already gave.
         defer { wait?.onUpdate(.ended) }
@@ -2582,9 +2590,18 @@ extension DebridCoordinator {
             return .unsupported("NZB playback needs an encrypted Usenet login, a supported add-on or a TorBox account. Edit paused logins in Usenet settings.")
             #endif
         }
-        // One owner for the whole tap, so the own-provider retry below never runs under a later owner.
-        let nativeOwner = await UsenetLocalResolver.captureNativeOwner()
+        // A queued Watch may run after SwiftUI has already switched accounts.
+        let nativeOwner: UsenetLocalResolver.NativeOwner
+        if let tapOwner {
+            guard !Task.isCancelled, await tapOwner.forUsenet().isCurrent(), !Task.isCancelled else {
+                return .failed("NZB playback was cancelled.")
+            }
+            nativeOwner = tapOwner
+        } else {
+            nativeOwner = await UsenetLocalResolver.captureNativeOwner()
+        }
         let attempt = UsenetAttempt()
+        attempt.onProgress = onProgress
         // The tapped row's TorBox cached marker sends it straight to TorBox. It is not a cache gate
         // (`confirmedUsenetURLs` stays nil), so an uncached row keeps every route, and a failure TorBox can
         // fix may start one TorBox download for this NZB.
@@ -2895,6 +2912,7 @@ extension DebridCoordinator {
                                                                        in: UsenetNodeClient.Selection.residentEpisodeNumbers())
                         }
                     }
+                    attempt?.onProgress?(.usenet)
                     let local = try await runProvider(capture: usenetCapture, revision: usenetRevision) {
                         try await UsenetLocalResolver.resolveRouted(
                             nzbURLs: stream.usenetURLs, servers: stream.servers ?? [],
@@ -2997,6 +3015,7 @@ extension DebridCoordinator {
             let fallbackOwner = nativeFallbackOwner ?? nativeOwner
             // A waiting viewer gets the wait's own limit (TorBox's job keeps the authority on progress), plus room
             // to mint the link once it is ready. Everyone else keeps the caller's bounded deadline.
+            attempt?.onProgress?(resumingCloudJob ? .existingDownload : .checkingTorBox)
             let cloudDeadline = usenetWait.map { Swift.max(usenetResolveTimeout, $0.limit + .seconds(30)) } ?? usenetResolveTimeout
             let started = Date()
             let result = await withTaskGroup(of: DebridPlaybackRef?.self) { group in
@@ -3149,11 +3168,15 @@ extension DebridCoordinator {
     func resolveFirstPlayable(candidates: [CoreStream], episode: DebridEpisode? = nil,
                               cachedHashes: Set<String>, cachedUsenetURLs: Set<String> = [],
                               labeledBest: CoreStream, confirmedService: DebridService?,
-                              permitsProviderCreate: Bool) async -> WatchResolution {
+                              permitsProviderCreate: Bool,
+                              tapOwner: UsenetLocalResolver.NativeOwner? = nil) async -> WatchResolution {
         guard !Task.isCancelled, candidates.contains(labeledBest) else { return .stopped }
         guard labeledBest.url == nil else { return .unattempted }
-        let captured = UsenetLocalResolver.captureNativeOwner()
+        let captured = tapOwner ?? UsenetLocalResolver.captureNativeOwner()
         let owner = labeledBest.usenetURLs.isEmpty ? captured : captured.forUsenet()
+        if tapOwner != nil {
+            guard await owner.isCurrent(), !Task.isCancelled else { return .stopped }
+        }
         let revision = DebridKeys.shared.revision
         let available: Bool
         if !labeledBest.usenetURLs.isEmpty {

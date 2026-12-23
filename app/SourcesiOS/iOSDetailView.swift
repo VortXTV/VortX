@@ -2862,7 +2862,7 @@ struct iOSDetailView: View {
                             Text(movieLabel(ready: primaryReady))
                             // #11: the selected source's spec line rides inside the CTA (resolution ·
                             // DV/HDR · flavor · size), so one glance says WHAT Play will play.
-                            if primaryReady, let s = displayedBest, let detail = primarySourceDetail(s) {
+                            if !preparing, primaryReady, let s = displayedBest, let detail = primarySourceDetail(s) {
                                 Text(detail)
                                     .font(Theme.Typography.label)
                                     .foregroundStyle(Theme.Palette.onAccent.opacity(0.82))
@@ -2880,6 +2880,14 @@ struct iOSDetailView: View {
             // resume position exists. Plays the SAME best stream from 0:00 without clearing the stored resume
             // point (the primary Resume still seeks to the saved position). Hidden for a fresh title (nothing
             // to restart) and while sources are still resolving.
+            if preparation.canStopWaiting, let attempt = preparation.owner {
+                Button { preparation.stopWaiting(for: attempt) } label: {
+                    Label("Stop waiting", systemImage: "stop.circle")
+                }
+                .buttonStyle(ChipButtonStyle())
+                .accessibilityHint("Stops waiting here. A download already started on TorBox can continue.")
+            }
+
             if movieReady, movieResumeSeconds != nil {
                 Button { Task { await playMovie(fromStart: true, explicitSourceChoice: true) } } label: {
                     Label("Play from start", systemImage: "arrow.counterclockwise")
@@ -2943,7 +2951,7 @@ struct iOSDetailView: View {
                 shareChip
             }
             // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
-            if movieReady, let s = displayedBest, let reason = StreamRanking.pickReason(s) {
+            if !preparing, movieReady, let s = displayedBest, let reason = StreamRanking.pickReason(s) {
                 Text("Picked for \(reason)")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
@@ -3742,7 +3750,7 @@ struct iOSDetailView: View {
         if revokingRandomPlay { randomPickPlayIntent?.revoke() }
         randomPickSourceReceipt = nil
         quickWatchRouteGeneration &+= 1
-        let hadTask = quickWatchTask != nil
+        let hadTask = quickWatchTask != nil || preparation.canStopWaiting
         quickWatchTask?.cancel()
         quickWatchTask = nil
         if hadTask { preparation.cancel() }
@@ -3846,7 +3854,7 @@ struct iOSDetailView: View {
     }
 
     private func movieLabel(ready: Bool) -> String {
-        if preparing { return String(localized: "Finding the best source…") }
+        if preparing { return preparation.step.label }
         if ready {
             // A saved resume position turns the primary into "Resume · 1:03" (playback already seeks there);
             // a fresh title keeps "Watch". The source spec now rides on the CTA's detail line (#11).
@@ -3923,7 +3931,7 @@ struct iOSDetailView: View {
         earlyOrigin: SourceOrigin? = nil,
         earlyStream: CoreStream? = nil
     ) async {
-        guard initialTraktNextEpisodeOffer == nil else { return }
+        guard initialTraktNextEpisodeOffer == nil, !preparation.canStopWaiting else { return }
         if resumeSuggestion == nil { trackerPlaybackTask?.cancel() }
         guard resumeSuggestion == nil || (!Task.isCancelled && presentation == nil &&
             resumeSuggestion?.isCurrent(for: moviePlaybackMeta) == true) else { return }
@@ -4016,14 +4024,40 @@ struct iOSDetailView: View {
         // Resolve only the source shown on the button, from the same published groups.
         // A failed attempt must not start a second one.
         let candidates = rankedMovie().groups.flatMap(\.streams)
+        let explicitUsenet = stream.isUsenet && explicitSourceChoice
+        @MainActor func watchIsCurrent() -> Bool {
+            !Task.isCancelled && presentation == nil && route == quickWatchRouteGeneration
+                && preparation.owner == preparingAttempt && initialContinueWatchingIntent?.isCurrent() != false
+                && trackerChoiceIsCurrent()
+        }
+        if stream.isUsenet { preparation.report(.usenet, for: preparingAttempt) }
         let selection: DebridCoordinator.WatchResolution
-        if stream.mediaServerPlaybackURL == nil {
-            selection = await DebridCoordinator.shared.resolveFirstPlayable(
+        @MainActor func resolveSelection() async -> DebridCoordinator.WatchResolution {
+            return await DebridCoordinator.shared.resolveFirstPlayable(
                 candidates: candidates, cachedHashes: debridCache.cachedHashes,
                 cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: stream,
-                confirmedService: debridCache.confirmedService(for: stream), permitsProviderCreate: explicitSourceChoice)
-        } else {
+                confirmedService: debridCache.confirmedService(for: stream), permitsProviderCreate: explicitSourceChoice,
+                tapOwner: explicitUsenet ? playbackOwner : nil)
+        }
+        if stream.mediaServerPlaybackURL != nil {
             selection = .unattempted
+        } else if explicitUsenet, stream.usenetURLs.contains(where: debridCache.cachedUsenetURLs.contains) {
+            // A previously cached NZB can need a fresh local check, too.
+            let request = Task { @MainActor () -> DebridCoordinator.WatchResolution in
+                guard await playbackOwner.isCurrent(), watchIsCurrent() else { return .stopped }
+                return await resolveSelection()
+            }
+            preparation.allowStop(for: preparingAttempt) { request.cancel() }
+            selection = await withTaskCancellationHandler {
+                await request.value
+            } onCancel: { request.cancel() }
+            guard !request.isCancelled, await playbackOwner.isCurrent(), watchIsCurrent() else {
+                selection.winner?.ref.nativeUsenetLease?.close()
+                return
+            }
+            preparation.report(.opening, for: preparingAttempt)
+        } else {
+            selection = await resolveSelection()
         }
         if let win = selection.winner {
             var didTransferPlayback = false
@@ -4031,6 +4065,7 @@ struct iOSDetailView: View {
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
+            guard !explicitUsenet || watchIsCurrent() else { return }
             guard trackerChoiceIsCurrent() else { return }
             core.loadEnginePlayer(for: win.stream)
             let pm = moviePlaybackMeta
@@ -4043,6 +4078,7 @@ struct iOSDetailView: View {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
             guard !Task.isCancelled, await playbackOwner.isCurrent(),
+                  !explicitUsenet || watchIsCurrent(),
                   initialContinueWatchingIntent?.isCurrent() != false,
                   trackerChoiceIsCurrent(),
                   let admittedResume = initialResumeGate.admit(
@@ -4061,7 +4097,8 @@ struct iOSDetailView: View {
                                                 playbackQueueToken: playbackQueueToken))
             return
         }
-        guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent() else { return }
+        guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent(),
+              !explicitUsenet || watchIsCurrent() else { return }
         guard selection.permitsFallback else {
             if let quickWatchScope, !quickWatchScopeIsCurrent(quickWatchScope) { return }
             moviePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
@@ -4070,10 +4107,35 @@ struct iOSDetailView: View {
         let permitsUncachedResolution = explicitSourceChoice && canResolveMovieWithoutURL(stream)
         let ref: DebridPlaybackRef?
         if stream.isUsenet && explicitSourceChoice {
+            guard watchIsCurrent() else { return }
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=movie \(UsenetPlaybackDiagnostics.routes(stream))")
-            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
-                for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            // Stop waiting cancels just this request. A job already acknowledged by
+            // the provider remains available to a later explicit retry.
+            let cached = debridCache.cachedUsenetURLs
+            let request = Task { @MainActor () -> DebridCoordinator.ExplicitUsenetResolution? in
+                guard await playbackOwner.isCurrent(), watchIsCurrent() else { return nil }
+                return await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                    for: stream, titleID: id, torBoxCachedUsenetURLs: cached,
+                    tapOwner: playbackOwner, onProgress: { step in
+                        Task { @MainActor in
+                            if preparation.canStopWaiting, preparation.step != .opening {
+                                preparation.report(step, for: preparingAttempt)
+                            }
+                        }
+                    })
+            }
+            preparation.allowStop(for: preparingAttempt) { request.cancel() }
+            let result = await withTaskCancellationHandler {
+                await request.value
+            } onCancel: { request.cancel() }
+            guard let result else { return }
+            guard !request.isCancelled, await playbackOwner.isCurrent(), watchIsCurrent() else {
+                if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
+                DiagnosticsLog.log("usenet", "explicit play surface=movie dropped reason=wait_ended")
+                return
+            }
+            preparation.report(.opening, for: preparingAttempt)
             DiagnosticsLog.log("usenet", "explicit play surface=movie \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else {
@@ -4141,6 +4203,9 @@ struct iOSDetailView: View {
         if earlyOrigin != nil {
             guard await playbackOwner.isCurrent(), !Task.isCancelled, movieCurrent() else { return }
         }
+        if explicitUsenet {
+            guard await playbackOwner.isCurrent(), watchIsCurrent() else { return }
+        }
         guard trackerChoiceIsCurrent() else { return }
         if stream.mediaServerPlaybackURL == nil {
             if prime && movieAttempt == nil { primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime } else { core.loadEnginePlayer(for: stream) }
@@ -4156,6 +4221,9 @@ struct iOSDetailView: View {
         )
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
+        }
+        if explicitUsenet {
+            guard await playbackOwner.isCurrent(), watchIsCurrent() else { return }
         }
         if earlyOrigin != nil {
             guard await playbackOwner.isCurrent(), !Task.isCancelled, movieCurrent() else { return }
@@ -4242,6 +4310,7 @@ struct iOSDetailView: View {
         defer { torBoxWaits.finished(torBoxWait) }
         let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
         defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
+        if let preparingAttempt, stream.isUsenet { preparation.report(.usenet, for: preparingAttempt) }
         let movieOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie", providerBase: movieOrigin?.engineBase)
         let movieRoute = quickWatchRouteGeneration
@@ -6653,7 +6722,7 @@ struct iOSEpisodeStreams: View {
             HStack(spacing: Theme.Space.sm) {
                 if loading || preparing { ProgressView().tint(Theme.Palette.onAccent) }
                 else { Image(systemName: "play.fill") }
-                Text(preparing ? String(localized: "Preparing…") : loading ? String(localized: "Finding sources…") :
+                Text(preparing ? preparation.step.label : loading ? String(localized: "Finding sources…") :
                      best.map { String(localized: "Watch in \(StreamRanking.watchLabel($0))") } ?? String(localized: "No sources available"))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
@@ -6744,6 +6813,7 @@ struct iOSEpisodeStreams: View {
             states: !suspended && sourceList.isSettled ? core.streamAddonStates(forStreamId: shownVideo.id) : [],
             sourcesSettled: sourceList.isSettled,
             earlyWatchGeneration: earlyWatch?.generation,
+            watchPreparation: preparing ? preparation.step : nil,
             continuity: rememberedQuality,
             pinContext: pinContext,
             cachedHashes: debridCache.cachedHashes,
@@ -6968,6 +7038,7 @@ struct iOSEpisodeStreams: View {
         defer { torBoxWaits.finished(torBoxWait) }
         let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
         defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
+        if let preparingAttempt, stream.isUsenet { preparation.report(.usenet, for: preparingAttempt) }
         let ep = debridHint(for: target)
         let resolverOnly = canResolveEpisodeWithoutURL(stream, target: target)
         let permitsUncachedResolution = EpisodePlaybackIdentity.mayResolveUncachedTorrentPick(
@@ -7137,6 +7208,7 @@ struct iOSEpisodeStreams: View {
         }
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let preparingAttempt = preparation.begin()
+        if labeledBest.isUsenet { preparation.report(.usenet, for: preparingAttempt) }
         let ep = debridHint(for: target)
         let selection: DebridCoordinator.WatchResolution
         if let ep {
@@ -8224,6 +8296,7 @@ struct iOSSourceList: View {
     var states: [CoreBridge.StreamAddonState] = []
     var sourcesSettled = false                         // complete contributor set or explicit bounded deadline
     var earlyWatchGeneration: Int? = nil
+    var watchPreparation: PlaybackPreparationState.Step? = nil
     var continuity: String? = nil                       // remembered quality signature → same-quality Watch-in pick
     var pinContext: SourcePinContext? = nil             // title context for the per-row pin source menu/badge (#15)
     /// Raw-torrent infoHashes the user's debrid account has cached, lowercased, for the per-row "Cached"
@@ -8738,7 +8811,12 @@ struct iOSSourceList: View {
                         else if let url = best.playableURL(isEpisode: isEpisode) { (playAuto ?? play)(best, url) }
                         else if canResolveWithoutURL(best) { playUnresolvedSource?(best, nil, nil) }
                     } label: {
-                        if waitingForWatch {
+                        if let watchPreparation {
+                            HStack(spacing: Theme.Space.sm) {
+                                ProgressView().tint(Theme.Palette.onAccent)
+                                Text(watchPreparation.label)
+                            }
+                        } else if waitingForWatch {
                             HStack(spacing: Theme.Space.sm) {
                                 ProgressView().tint(Theme.Palette.onAccent)
                                     #if os(macOS)
@@ -8753,7 +8831,7 @@ struct iOSSourceList: View {
                         }
                     }
                     .buttonStyle(PrimaryActionStyle())
-                    .disabled(waitingForWatch)
+                    .disabled(waitingForWatch || watchPreparation != nil)
                     #if os(macOS)
                     .opacity(waitingForWatch ? 0.84 : 1)
                     #else
@@ -9374,6 +9452,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.unresolvedTorrentResolutionAvailable == rhs.unresolvedTorrentResolutionAvailable
             && lhs.sourcesSettled == rhs.sourcesSettled
             && lhs.earlyWatchGeneration == rhs.earlyWatchGeneration
+            && lhs.watchPreparation == rhs.watchPreparation
             && lhs.showsPrimaryControls == rhs.showsPrimaryControls
             && lhs.showsPrimaryPlayButton == rhs.showsPrimaryPlayButton
             && lhs.retryServerSelection == rhs.retryServerSelection

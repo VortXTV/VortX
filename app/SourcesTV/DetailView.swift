@@ -3525,6 +3525,7 @@ struct CoreStreamList: View {
     @State private var sourcePlaybackMessage: String?
     @StateObject private var movieFiles = MovieFileChooser()
     @State private var usenetResolutionInFlight = false
+    @State private var watchPreparation = PlaybackPreparationState()
     /// The TorBox waits this page began for explicit NZB plays; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var hasSeatedFocus = false      // one-shot: seat focus on Watch Now once, then leave the user alone
@@ -3907,6 +3908,8 @@ struct CoreStreamList: View {
                         let videoID = episodeStreamId
                         downloadLaunchID = launchID
                         sourceHandoff.retire()
+                        trackerPlaybackTask?.cancel()
+                        watchPreparation.cancel()
                         randomPlayIntent?.revoke()
                         presenter.presentDownloaded(copy, core: core, stillCurrent: {
                             downloadLaunchID == launchID && targetIsCurrent(videoID: videoID, generation: generation)
@@ -3924,7 +3927,12 @@ struct CoreStreamList: View {
                                 playBest(best, in: groups, earlyWatch: earlyWatch)
                             }
                         } label: {
-                            if primaryReady {
+                            if watchPreparation.isActive {
+                                HStack(spacing: Theme.Space.sm) {
+                                    ProgressView().tint(Theme.Palette.onAccent)
+                                    Text(watchPreparation.step.label)
+                                }
+                            } else if primaryReady {
                                 // watchLabel derives from the EXACT stream this button plays, so it can never
                                 // promise a quality it doesn't deliver. A saved resume position turns the
                                 // lead-in into "Resume · 1:03" (playback already seeks there).
@@ -3940,7 +3948,7 @@ struct CoreStreamList: View {
                             }
                         }
                         .buttonStyle(PrimaryActionStyle())
-                        .opacity(primaryReady ? 1 : 0.55)
+                        .opacity(primaryReady || watchPreparation.isActive ? 1 : 0.55)
                         .focused($watchFocused)   // FIX H: target of the page's default focus
                     }
                 } else if loadingAddons {
@@ -4333,10 +4341,14 @@ struct CoreStreamList: View {
         }
         .onChange(of: meta?.libraryId, initial: false) { _, _ in
             sourceHandoff.retire()
+            trackerPlaybackTask?.cancel()
+            watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
         .onChange(of: episodeStreamId, initial: false) { _, _ in
             sourceHandoff.retire()
+            trackerPlaybackTask?.cancel()
+            watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
@@ -4385,6 +4397,7 @@ struct CoreStreamList: View {
             sourceRefreshPlaybackGate.reset()
             trackerPlaybackTask?.cancel()
             trackerPlaybackTask = nil
+            watchPreparation.cancel()
             cancelSourceContribution(reason: "detail disappeared")
             leaveTorBoxWaits()
         }
@@ -4509,6 +4522,7 @@ struct CoreStreamList: View {
     private var isEpisodePlayback: Bool { episodeStreamId != nil }
 
     private func targetIsCurrent(videoID: String?, generation: Int, randomAttempt: RandomPlayAttempt? = nil) -> Bool {
+        guard !Task.isCancelled else { return false }
         if let randomAttempt {
             guard !Task.isCancelled, presenter.request == nil,
                   randomAttempt.intent.accepts(randomAttempt.claim, core: core, profiles: profiles,
@@ -4871,6 +4885,7 @@ struct CoreStreamList: View {
         guard liveChoiceIsCurrent(stream, origin: sourceOrigin),
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         didAutoPick = true
+        downloadLaunchID = nil
         sourceHandoff.retire()
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         trackerPlaybackTask?.cancel()
@@ -4933,8 +4948,8 @@ struct CoreStreamList: View {
     }
 
     private func trackerChoiceIsCurrent(_ choice: AcceptedTrackerResume?) -> Bool {
-        guard let choice else { return true }
-        return !Task.isCancelled && presenter.request == nil && choice.isCurrent(for: meta)
+        guard !Task.isCancelled, presenter.request == nil else { return false }
+        return choice?.isCurrent(for: meta) ?? true
     }
 
     /// Watch resolves the exact ranked source once. The ordinary path remains available
@@ -4951,6 +4966,8 @@ struct CoreStreamList: View {
         resumeSuggestion: AcceptedTrackerResume? = nil,
         earlyWatch: SourceListModel.EarlyWatch? = nil
     ) {
+        guard !watchPreparation.isActive else { return }
+        downloadLaunchID = nil
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
         guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
@@ -4966,7 +4983,17 @@ struct CoreStreamList: View {
             fromStart: fromStart,
             resumeSuggestion: resumeSuggestion
         )
+        let attempt = explicitSourceChoice ? watchPreparation.begin() : nil
+        if let attempt, best.isUsenet { watchPreparation.report(.usenet, for: attempt) }
         let task = Task {
+            defer {
+                if let attempt, watchPreparation.owner == attempt {
+                    watchPreparation.finish(attempt)
+                    trackerPlaybackTask = nil
+                }
+            }
+            guard !Task.isCancelled, presenter.request == nil,
+                  targetIsCurrent(videoID: target, generation: generation) else { return }
             let earlyOrigin: SourceOrigin?
             if let earlyWatch {
                 guard let stillCurrent, stillCurrent() else { return }
@@ -4988,7 +5015,7 @@ struct CoreStreamList: View {
                 earlyOrigin: earlyOrigin
             )
         }
-        trackerPlaybackTask = resumeSuggestion == nil ? nil : task
+        trackerPlaybackTask = explicitSourceChoice ? task : nil
     }
 
     private func proposedInitialStart(
