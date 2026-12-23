@@ -857,6 +857,64 @@ test("a primary result is usable while backups run, and changing viewer retires 
   assert.equal(find('[data-action="toggle-sources"]'), null);
 });
 
+// Reading the final DOM alone misses an intermediate page built with the last episode's rows.
+function recordEpisodeRenders(t) {
+  const draws = [];
+  const property = Object.getOwnPropertyDescriptor(dom.FakeElement.prototype, "innerHTML");
+  Object.defineProperty(host, "innerHTML", {
+    configurable: true, get: property.get,
+    set(html) {
+      draws.push(html);
+      property.set.call(this, html);
+    },
+  });
+  t.after(() => { delete host.innerHTML; });
+  return draws;
+}
+
+test("opening an episode goes straight to loading without drawing an empty result first", async t => {
+  await openDetail(host, base, "series", "tt123", null);
+  await tick();
+  const draws = recordEpisodeRenders(t);
+  wait("alpha", "bravo", "charlie");
+  const opened = handleDetailClick(find('[data-action="open-episode"]'));
+  try {
+    assert.equal(draws.some(html => html.includes("No playable sources")), false);
+    assert.equal(draws.length, 1);
+    assert.match(draws[0], /Finding the best source/);
+  } finally {
+    await finish("alpha", "bravo", "charlie");
+    await opened;
+  }
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const prepared of [false, true]) {
+  test((prepared ? "pending" : "cold") + " Next never draws a new episode with the previous episode's Watch choice", async t => {
+    globalThis.episodePlays = [];
+    streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+    await openDetail(host, base, "series", "tt123", null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play] = episodePlays;
+    play.continuity.measured(1920, 1080);
+    requests.length = 0;
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (prepared) { play.onPrepareNextEpisode(); await tick(); }
+      const draws = recordEpisodeRenders(t);
+      play.onNextEpisode();
+      assert.equal(draws.some(html => html.includes('data-action="play-best"')), false);
+      assert.equal(draws.length, 1);
+      assert.match(draws[0], /Finding the best source/);
+      assert.equal(episodePlays.length, 1);
+    } finally { await finish("alpha", "bravo", "charlie"); }
+    assert.equal(episodePlays.length, 2);
+    assert.equal(episodePlays[1].fallbacks[0], direct("alpha", 2).url);
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  });
+}
+
 for (const preparing of [false, true]) {
   test((preparing ? "pending" : "cold") + " Next can use the watched installation before unrelated providers finish", async () => {
     globalThis.episodePlays = [];
@@ -880,6 +938,132 @@ for (const preparing of [false, true]) {
     assert.equal(episodePlays[1].subtitleChoiceCurrent(), true);
   });
 }
+
+async function watchFirstEpisode() {
+  globalThis.episodePlays = [];
+  streamReply = id => Response.json({ streams: [direct(id, 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  assert.equal(play.fallbacks[0], direct("alpha", 1).url);
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  streamReply = id => Response.json({ streams: [direct(id, 2)] });
+  return play;
+}
+
+for (const prepared of [false, true]) {
+  test("the six-minute preload uses the watched reply " +
+    (prepared ? "already received while the rest load" : "as soon as it arrives"), async () => {
+    const play = await watchFirstEpisode();
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (prepared) {
+        play.onPrepareNextEpisode();
+        await finish("alpha");
+      }
+      let offer;
+      const reading = play.onPreloadNextEpisode().then(value => { offer = value; });
+      if (!prepared) await finish("alpha");
+      await tick();
+      assert.equal(offer?.url, direct("alpha", 2).url);
+      assert.ok(offer.current());
+      assert.equal(episodePlays.length, 1);
+      await reading;
+      if (prepared) {
+        await finish("bravo", "charlie");
+        assert.ok(offer.current(), "the final ordered result retains that object");
+      }
+      let validAtHandoff;
+      episodePlays.push = function (options) {
+        validAtHandoff = offer.current();
+        return Array.prototype.push.call(this, options);
+      };
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays.length, 2);
+      assert.ok(validAtHandoff, "the actual transfer can take the waiting video");
+      assert.equal(episodePlays[1].preloadedRow, offer.row);
+      assert.equal(episodePlays[1].fallbacks[0], offer.url);
+      assert.equal(offer.current(), false);
+      if (prepared) {
+        assert.equal(episodePlays[1].onShowSources(), true);
+        assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(a => a.transportUrl));
+      }
+    } finally { await finish("alpha", "bravo", "charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  });
+}
+
+test("a matched preload cannot survive a profile change or a higher decoded floor", async () => {
+  for (const profile of [false, true]) {
+    const play = await watchFirstEpisode();
+    wait("bravo", "charlie");
+    try {
+      let offer;
+      void play.onPreloadNextEpisode().then(value => { offer = value; });
+      await tick();
+      assert.ok(offer?.current());
+      if (profile) saved.set(selected, "two");
+      else play.continuity.measured(3840, 2160);
+      assert.equal(offer.current(), false);
+    } finally { await finish("bravo", "charlie"); }
+    assert.equal(episodePlays.length, 1);
+    closeDetail();
+  }
+});
+
+test("early preload waits for the exact installation and rejects changed, protected and lower releases", async () => {
+  for (const mismatch of [
+    { name: "720p English H.264 AAC" }, { drm: "widevine" }, { behaviorHints: { bingeGroup: "different" } },
+    { url: direct("alpha", 1).url }, { behaviorHints: { bingeGroup: "same", notWebReady: true } },
+  ]) {
+    const play = await watchFirstEpisode();
+    streamReply = id => Response.json({ streams: [{ ...direct(id, 2), ...(id === "alpha" ? mismatch : {}) }] });
+    wait("alpha", "charlie");
+    try {
+      let offer;
+      const reading = play.onPreloadNextEpisode().then(value => { offer = value; });
+      await tick();
+      assert.equal(offer, undefined, "bravo alone is ineligible");
+      await finish("alpha");
+      assert.ok(!offer);
+      await finish("charlie");
+      await reading;
+      assert.equal(offer, null);
+      assert.equal(episodePlays.length, 1);
+    } finally { await finish("alpha", "charlie"); }
+    closeDetail();
+  }
+});
+
+test("preload still waits for the configured primary wave with backup providers", async () => {
+  useBackups(1);
+  const play = await watchFirstEpisode();
+  wait("charlie");
+  try {
+    let offer;
+    const reading = play.onPreloadNextEpisode().then(value => { offer = value; });
+    await tick();
+    assert.equal(offer, undefined);
+    await finish("charlie");
+    await reading;
+    assert.ok(offer?.current());
+    assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  } finally { await finish("charlie"); }
+});
+
+test("leaving Detail retires pending preload and a later reply with the same URL", async () => {
+  const play = await watchFirstEpisode();
+  wait("alpha", "charlie");
+  const reading = play.onPreloadNextEpisode();
+  await tick();
+  closeDetail();
+  await finish("alpha", "charlie");
+  assert.equal(await reading, null);
+  assert.equal(episodePlays.length, 1);
+});
 
 test("Next gives the watched installation a slot even behind four slow providers", async () => {
   const last = make("Echo"), list = [...base, make("Delta"), last];

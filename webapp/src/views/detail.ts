@@ -95,7 +95,10 @@ interface SourceListSnapshot {
   hidden: number;
 }
 
+type WatchedReply = { group: StreamGroup; at: number };
+
 interface DetailLookup extends StreamLookup {
+  watchedReply?: Promise<WatchedReply>;
   cancel: () => void;
   advance: () => void;
   desktopReady: () => void;
@@ -590,6 +593,11 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   const live = !!episode && owner.liveEpisodes.has(episode);
   const watchedInstallation = watched && episode && type === "series" && !live && owner.meta &&
     !isSchedule(owner.meta) && !order.backups?.selected.size ? watched()?.installedAt : undefined;
+  // An installation returns one complete group. Only it can supply a matching release.
+  // Wake an explicit preload request without completing the listing or cancelling other providers.
+  let notify: ((reply: WatchedReply) => void) | undefined;
+  const watchedReply = watchedInstallation && !foreground && order.addons.length > 1
+    ? new Promise<WatchedReply>(resolve => { notify = resolve; }) : undefined;
   let match: StreamGroup | undefined;
   let finish: ((groups: StreamGroup[]) => void) | undefined;
   const advance = () => {
@@ -635,6 +643,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
     if (watched) {
       if (watchedInstallation?.(group.transportUrl)) {
         match = group;
+        notify?.({ group, at: Date.now() });
         advance();
       }
       return;
@@ -654,7 +663,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   const desktopReady = () => {
     if (waitingTorrent && desktop.torrentsAvailable() && request.current()) preview(waitingTorrent);
   };
-  return Object.assign(request, { cancel: () => controller.abort(), advance, desktopReady });
+  return Object.assign(request, { cancel: () => controller.abort(), advance, desktopReady, watchedReply });
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
@@ -2614,10 +2623,15 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
         !owner.liveEpisodes.has(next) && nextEpisode(episode) === next;
       if (!current() || !active() || !watched?.height) return null;
       prepareNextEpisode(owner, next, () => token === currentPlayToken() && ownsProfile(), () => automatic() ? watched : null);
-      const lookup = owner.preparing;
-      if (lookup?.episodeId === next.id) await lookup.promise;
-      const ready = owner.prepared;
-      if (!ready || ready.episodeId !== next.id || !current() || !active()) return null;
+      const lookup = owner.preparing?.episodeId === next.id ? owner.preparing : null;
+      let early: WatchedReply | undefined;
+      if (lookup?.request.watchedReply) {
+        early = await Promise.race([lookup.request.watchedReply, lookup.promise.then(() => undefined)]);
+      } else if (lookup) await lookup.promise;
+      const ready = early && lookup && owner.preparing === lookup
+        ? { episodeId: next.id, groups: [early.group], at: early.at, request: lookup.request } : owner.prepared;
+      if (!ready || ready.episodeId !== next.id || (lookup && ready.request !== lookup.request) ||
+          !current() || !active()) return null;
       const eligible = () => ready.request.current() && preparedFresh(ready.at, Date.now()) &&
         (!ready.request.more || ready.request.more.sufficient());
       if (!eligible()) return null;
@@ -2630,10 +2644,18 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       const { height, floor } = watched;
       const retained = () => state === owner && token === currentPlayToken() && !audioChanged &&
         owner.sourcesCurrent !== undefined && watched?.height === height && watched.floor === floor && allowAutomaticPlayback();
-      return { row, url, episodeId: next.id, retained, current: () =>
-        active() && eligible() && row.url === url && nextStream(ready.groups, watched) === row &&
-        ((owner.openEpisode === episode && owner.prepared === ready) ||
-         (owner.openEpisode === next && owner.groups === ready.groups)) };
+      const listed = () => {
+        if (owner.openEpisode === next) return owner.groups;
+        if (owner.openEpisode !== episode) return undefined;
+        if (owner.prepared?.request === ready.request) return owner.prepared.groups;
+        return early && lookup && owner.preparing === lookup ? ready.groups : undefined;
+      };
+      return { row, url, episodeId: next.id, retained, current: () => {
+        if (!active() || !eligible() || row.url !== url) return false;
+        const groups = listed();
+        return !!groups && (groups === ready.groups || !!early && groups.includes(early.group)) &&
+          nextStream(groups, watched) === row;
+      } };
     } : undefined,
     onSourceOutcome: (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
@@ -2964,8 +2986,8 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   owner.pickerTier = null;
   liftBingeHold(owner);
   resetListSession(owner);
+  // The loader clears the old episode's choices and draws the pending state synchronously.
   if (!usePreparedStreams(owner, episode.id)) {
-    render();
     if (!await loadEpisodeStreams(owner, episode.id, current, watched ?? (() => null))) return;
   }
   // Closing or replacing the player cancels autoplay even when the episode page stayed open.
@@ -3059,7 +3081,6 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   state.pickerTier = null;
   liftBingeHold(state);
   resetListSession(state);
-  render();
   await loadStreams(state.type, episode.id);
   return true;
 }
