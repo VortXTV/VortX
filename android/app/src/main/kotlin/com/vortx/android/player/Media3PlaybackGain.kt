@@ -5,9 +5,11 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Build
+import android.os.Looper
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioOutput
@@ -16,15 +18,34 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import java.nio.ByteBuffer
 
-/** Use the stock renderer and output factory. Intercept only final, decoded local PCM writes. */
+/** Stock renderers with single-sample sidecar support and gain on final decoded local PCM writes. */
 @UnstableApi
 internal class Media3PlaybackGain(
     context: Context,
     private val gain: PlaybackGain,
     private val routedAudio: Media3RoutedAudio,
 ) : DefaultRenderersFactory(context) {
+    @Suppress("DEPRECATION")
+    override fun buildTextRenderers(
+        context: Context,
+        output: TextOutput,
+        outputLooper: Looper,
+        extensionRendererMode: Int,
+        out: ArrayList<Renderer>,
+    ) {
+        val first = out.size
+        super.buildTextRenderers(context, output, outputLooper, extensionRendererMode, out)
+        // Each external subtitle has its own data source and headers. SingleSampleMediaSource sends
+        // raw text, which Media3 now rejects unless enabled here. Extracted cues keep their normal path.
+        for (index in first until out.size) {
+            (out[index] as? TextRenderer)?.experimentalSetLegacyDecodingEnabled(true)
+        }
+    }
+
     override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enablePlaybackParameters: Boolean): AudioSink {
         val factory = AudioTrackAudioOutputProvider.Builder(context).build()
         val provider = object : AudioOutputProvider by factory {
