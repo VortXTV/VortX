@@ -226,6 +226,34 @@ test("a load gets its grace: a source that never starts is not left in its first
   assert.equal(current().src, CHAIN[2]);
 }));
 
+test("a stalled Detail start returns to Sources once without switching an unmeasured release", withClock(async () => {
+  for (const action of ["wait", "pause", "retire", "disable"]) {
+    let currentOwner = true, retry = true;
+    const choices = [];
+    await player.play(CHAIN[0], "Movie", {
+      fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, badSourceAutoRetry: () => retry,
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => currentOwner, automatic: () => true,
+        measured() { assert.fail("no picture yet"); }, audioChanged() {}, choose(reason) { choices.push(reason); } },
+    });
+    const first = current();
+    first.duration = NaN;
+    stallFor(44);
+    assert.deepEqual(choices, []);
+    if (action === "pause") first.pause();
+    if (action === "retire") currentOwner = false;
+    if (action === "disable") retry = false;
+    stallFor(1);
+    await settle();
+    const expected = action === "wait" ? ["stall"] : [];
+    assert.deepEqual(choices, expected, action);
+    stallFor(60);
+    assert.deepEqual(choices, expected, action);
+    assert.equal(current(), first);
+    assert.equal(first.src, CHAIN[0]);
+    player.close();
+  }
+}));
+
 test("a seek is a new load with its own grace", withClock(async () => {
   await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
   const first = current();

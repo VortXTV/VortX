@@ -156,7 +156,7 @@ interface DetailState {
   preparing: { episodeId: string; promise: Promise<StreamGroup[] | null>; request: DetailLookup } | null;
   // The next episode did not start on its own because no source was as good as the one watched: its sources are
   // listed with a note until the viewer acts.
-  bingeHeld: boolean;
+  bingeHeld: boolean | "stall";
   torrentRejected: boolean;
   protectionHeld?: boolean;
   torrentCheck?: { controller: AbortController; path?: string; movies?: desktop.CheckedTorrentFile[];
@@ -203,6 +203,7 @@ export async function openDetail(
   dismissBadges?.();
   dismissBadges = null;
   retireBadges();
+  removePageStatus();
   // A second navigation to this title can subscribe before the old page detaches.
   if (state) cancelTorrentCheck(state);
   cancelLookups(state);
@@ -839,6 +840,7 @@ async function refreshStreams(): Promise<boolean> {
   cancelTorrentCheck(state);
   state.torrentRejected = false;
   state.protectionHeld = false;
+  if (state.bingeHeld === "stall") liftBingeHold(state);
   const targetId = state.openEpisode?.id ?? state.id;
   await loadStreams(state.type, targetId, undefined, undefined, true);
   return true;
@@ -877,6 +879,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   dismissBadges = null;
   retireBadges();
   owner.sourcesCurrent = undefined;
+  removePageStatus();
   if (owner.backups || hostEl?.querySelector('[data-action="toggle-sources"]')) {
     owner.backups = undefined;
     hostEl?.querySelector(".hero-actions")?.remove();
@@ -1514,7 +1517,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
   if (state.protectionHeld) return `<p class="stream-note" role="status">${PROTECTED_SOURCE_NOTE}</p>`;
   if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
   if (state.bingeHeld && !state.streamsLoading && !qualityHeld(groups)) {
-    return `<p class="stream-note playback-failure">${BINGE_HELD_NOTE}</p>`;
+    return `<p class="stream-note playback-failure">${heldNote(state)}</p>`;
   }
   if (!groups.length && !state.streamsLoading) {
     if (state.groups.length && state.groups.every(group => group.issue || group.streams.every(hasArchive))) return "";
@@ -1542,6 +1545,12 @@ function qualityHeld(groups: RankedGroup[]): boolean {
 
 const PROTECTED_SOURCE_NOTE = "This protected source is unavailable here. Choose another source.";
 const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Try again or choose another source.";
+
+function heldNote(owner: DetailState): string {
+  return owner.bingeHeld === "stall"
+    ? "This source stopped loading. Pick another below or refresh sources."
+    : BINGE_HELD_NOTE;
+}
 
 /** Why the next episode is waiting on the viewer (see playNextPick). */
 const BINGE_HELD_NOTE =
@@ -2635,9 +2644,9 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       measured: (width, height) => {
         if (current() && token === currentPlayToken()) watched = reanchor(identity, width, height, watched);
       },
-      choose: () => {
+      choose: reason => {
         if (!current() || token !== currentPlayToken()) return;
-        if (resumeAt === undefined || watched) return holdSources(owner);
+        if (resumeAt === undefined || watched) return holdSources(owner, false, reason);
         // The alternate file could not resume. Keep the original search, filters and page.
         closePlayer();
         if (!current() || !owner.sourcesCurrent?.()) return;
@@ -2909,7 +2918,7 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
   holdSources(owner, unresolved);
 }
 
-function holdSources(owner: DetailState, unresolved: boolean | "protected" = false): void {
+function holdSources(owner: DetailState, unresolved: boolean | "protected" = false, reason?: "stall"): void {
   if (state !== owner) return;
   owner.torrentRejected = unresolved === true;
   owner.protectionHeld = unresolved === "protected";
@@ -2925,7 +2934,7 @@ function holdSources(owner: DetailState, unresolved: boolean | "protected" = fal
   owner.quickMenu = null;
   owner.pickerOpen = false;
   owner.sourcePage = new SourcePage();
-  owner.bingeHeld = true;
+  owner.bingeHeld = reason ?? true;
   owner.sourceListMode = "held";
   if (keepPlaying) {
     // Next can be pressed during playback. Keep its controls and focus, and make the guidance
@@ -2943,7 +2952,7 @@ function holdSources(owner: DetailState, unresolved: boolean | "protected" = fal
   // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
   if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
   if (!owner.protectionHeld) announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
-    qualityHeld(rankedFiltered(shownReleases())) ? QUALITY_HELD_NOTE : BINGE_HELD_NOTE);
+    qualityHeld(rankedFiltered(shownReleases())) ? QUALITY_HELD_NOTE : heldNote(owner));
 }
 
 /** The next episode is no longer held: its note leaves the page, and the read-out a screen reader could still
@@ -2965,10 +2974,11 @@ const PAGE_STATUS_DELAY_MS = 100;
 /** Read `message` out through the page's status region. */
 function announceOnPage(message: string): void {
   clearPageStatus();
+  const owner = state;
   const region = pageStatus?.isConnected ? pageStatus : addPageStatus();
   pageStatusTimer = setTimeout(() => {
     pageStatusTimer = null;
-    region.textContent = message;
+    if (state === owner && owner?.sourcesCurrent?.()) region.textContent = message;
   }, PAGE_STATUS_DELAY_MS);
 }
 

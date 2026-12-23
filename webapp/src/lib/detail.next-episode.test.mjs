@@ -110,6 +110,66 @@ function statusRegion() {
   return dom.document.body.children.find((node) => node.getAttribute("role") === "status" && node.getAttribute("aria-live") === "polite") ?? null;
 }
 
+test("Watch skips NZB-only results and explains a stalled movie separately from next-episode matching", async () => {
+  const source = row("film", "Usenet 1080p WEB-DL");
+  const archive = { name: "Usenet 2160p", nzbUrl: "https://index.invalid/film.nzb" };
+  const f = fixture(() => [addon("a", archive, source)]);
+  f.meta = async id => ({ id, type: "movie", name: "Harbour" });
+  const host = newHost();
+  const message = "This source stopped loading. Pick another below or refresh sources.";
+  try {
+    await openDetail(host, [], "movie", "tt9"); await flush();
+    await action("play-best");
+    assert.equal(f.played.length, 1);
+    assert.equal(f.played[0].url, source.url);
+    assert.deepEqual(f.played[0].options.fallbacks, [source.url]);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      f.played[0].options.continuity.choose("stall");
+      assert.equal(f.closed, 1);
+      assert.ok(host.innerHTML.includes(message));
+      assert.ok(!host.innerHTML.includes(HELD_NOTE));
+      assert.match(host.innerHTML, /data-action="refresh-sources"/);
+      assert.equal(dom.document.activeElement, host.querySelector('[data-action="play-stream"]'));
+      mock.timers.tick(100);
+      assert.equal(statusRegion().textContent, message);
+    } finally {
+      mock.timers.reset();
+    }
+    await action("refresh-sources"); await flush();
+    assert.equal(f.calls("tt9"), 2);
+    assert.ok(!host.innerHTML.includes(message));
+    assert.equal(statusRegion().textContent, "");
+    assert.equal(f.played.length, 1);
+  } finally {
+    closeDetail();
+  }
+});
+
+test("a queued source warning expires with its title or profile", async () => {
+  for (const change of ["title", "account"]) {
+    const f = fixture(id => [addon("a", row(id, "Usenet 1080p WEB-DL"))]);
+    try {
+      await watchEpisode(newHost(), 1);
+      mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        f.played[0].options.continuity.choose("stall");
+        const pending = statusRegion();
+        assert.ok(pending);
+        if (change === "title") await openDetail(newHost(), [], "series", series.id);
+        else f.account++;
+        mock.timers.tick(100);
+        assert.equal(pending.textContent, "", change);
+        assert.equal(statusRegion()?.textContent ?? "", "");
+      } finally {
+        mock.timers.reset();
+      }
+    } finally {
+      closeDetail();
+    }
+  }
+});
+
 /** The player reports a source's first frame, with its decoded picture. */
 function firstFrame(f, at, width, height) {
   const { url, options } = f.played[at];
