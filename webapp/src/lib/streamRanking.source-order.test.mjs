@@ -100,6 +100,38 @@ const FILTERS_OFF = {
   minResolution: 0, hideUnknownResolution: false, preferredAudioOnly: false, audioLang: "en", preferKeywords: "",
 };
 const titled = (title) => ({ url: `https://media.invalid/${encodeURIComponent(title)}.mp4`, title });
+
+test("the unsorted Watch pool selects the exact ranked row under the same checks", () => {
+  const a = { ...usenet, title: "Film 1080p IMAX", behaviorHints: { proxyHeaders: { request: { Referer: "a" } } } };
+  const b = { ...a, behaviorHints: { proxyHeaders: { request: { Referer: "b" } } } };
+  const mixed = [
+    { ...groups[0], streams: [{ ytId: "clip" }, { infoHash: "f".repeat(40) }, { ...a, zipUrls: [] }] },
+    { ...groups[0], streams: [titled("Film 2160p HEVC DTS"), a, b, debrid, titled("Film 480p")] },
+    { ...groups[0], transportUrl: "other", streams: [titled("Film 1080p"), usenet, titled("Film IMAX"), { ...a }] },
+  ];
+  const dead = predicate => ({ isEmpty: false, verdict: s => predicate(s) ? "dead" : "played" });
+  const memory = [undefined, dead(s => s === a || s === debrid), dead(() => true)];
+  for (const filters of [{}, { hideWords: "imax" }, { minResolution: 1080, hideUnknownResolution: true }]) {
+    const filtered = applyStreamFilters(mixed, { ...FILTERS_OFF, ...filters });
+    for (const snapshot of memory) {
+      const pool = ranking.playableGroups(filtered, snapshot);
+      assert.equal(pool.length, 2);
+      for (const keep of [false, true]) for (const order of [undefined, debridFirst, usenetFirst])
+        for (const words of ["", "imax"]) {
+          const displayed = rankedGroups(filtered, keep, order, snapshot, words);
+          for (const guard of [false, true]) {
+            const admit = groups => guard
+              ? groups.map(g => ({ ...g, streams: g.streams.filter(ranking.automaticQualityAllowed) })) : groups;
+            const expected = admit(displayed), unsorted = admit(pool);
+            for (const cap of [0, 360, 720, 1080]) for (const current of [snapshot, undefined]) {
+              const pick = groups => pickPreferred(groups, cap, order, current, words);
+              assert.equal(pick(unsorted), pick(expected), "same object even for tied URLs and changed verdicts");
+            }
+          }
+        }
+    }
+  }
+});
 const kept = (streams, patch) =>
   applyStreamFilters([{ transportUrl: "a", addonName: "A", streams }], { ...FILTERS_OFF, ...patch })[0].streams.map((s) => s.title);
 

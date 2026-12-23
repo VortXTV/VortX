@@ -19,6 +19,7 @@ import {
   isWebReady,
   linkAvailability,
   pickPreferred,
+  playableGroups,
   playbackFallbacks,
   rankedGroups,
   releaseLabel,
@@ -497,11 +498,9 @@ function continuityGroups(groups = state?.groups ?? []): RankedGroup[] {
     ({ base: transportUrl, addon: addonName, streams })));
 }
 
-/** The filtered groups, ranked - honoring the "Use add-on ranking order" setting and the saved source-type
- *  order. Every stream list, the auto-pick, and the quality picker route through this so settings apply
- *  everywhere consistently. */
-function rankedFiltered(snapshot: ReleaseSnapshot = releases(), effects?: UnknownEffects): RankedGroup[] {
-  return rankForList(filteredGroups(effects), snapshot);
+/** Only visible lists and the quality picker need the full display order. */
+function rankedFiltered(snapshot: ReleaseSnapshot = releases()): RankedGroup[] {
+  return rankForList(filteredGroups(), snapshot);
 }
 
 function rankForList(groups: StreamGroup[], snapshot: ReleaseSnapshot): RankedGroup[] {
@@ -1153,7 +1152,9 @@ function offerBadges(host: HTMLElement): void {
 /** Count only playable sources. Neither the query nor "Show anyway" changes Watch. */
 function titleSources() {
   const effects = { before: 0, after: 0, quality: 0, size: 0, audio: 0 };
-  const groups = rankedFiltered(shownReleases(), effects);
+  const filtered = filteredGroups(effects);
+  const groups = state?.pickerOpen || state?.sourceListMode
+    ? rankForList(filtered, shownReleases()) : playableGroups(filtered);
   const local = sourcePreferences();
   const missing = [
     getSettings().hideUnknownResolution && `quality ${effects.quality}`,
@@ -1368,7 +1369,7 @@ function refreshPrimaryWords(): void {
   const button = hostEl?.querySelector<HTMLElement>('[data-action="play-best"]');
   const label = button?.querySelector<HTMLElement>("span");
   if (!button || !label) return;
-  const top = watchPick(rankedFiltered(shownReleases()), shownReleases());
+  const top = watchPick(playableGroups(filteredGroups()), shownReleases());
   if (!top) return;
   const words = primaryWords(top);
   label.textContent = words.text;
@@ -2944,7 +2945,9 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
 async function playBest(): Promise<boolean> {
   if (!state) return true;
   // Honor the user's preferred-quality cap (Settings): the best stream at or under it, else the absolute best.
-  const top = watchPick(rankedFiltered(), releases());
+  // Keep the release order at the press, then recheck live verdicts when picking.
+  const snapshot = releases();
+  const top = watchPick(playableGroups(filteredGroups(), snapshot), releases());
   if (top) await playStream(top);
   else render(); // A newly enabled check may have retired the displayed choice.
   return true;

@@ -335,6 +335,21 @@ export function releaseLabel(s: Stream, releases: ReleaseSnapshot = EMPTY_RELEAS
   }
 }
 
+/** Preserve provider and row order for a single pick. The winner scan scores eligible
+ *  rows itself and keeps the first on a tie, just like the stable display sort. */
+export function playableGroups(groups: readonly StreamGroup[], releases: ReleaseSnapshot = EMPTY_RELEASES): RankedGroup[] {
+  const result: RankedGroup[] = [];
+  for (const group of groups) {
+    const streams = group.streams.filter(isPlayable);
+    if (streams.length) result.push({
+      base: group.transportUrl,
+      addon: group.addonName,
+      streams: knownDeadLast(streams, releases),
+    });
+  }
+  return result;
+}
+
 /** Group the add-on stream responses into playable, per-add-on, best-first ranked groups. When
  *  `keepAddonOrder` is set (the "Use add-on ranking order" setting), the add-on's own order is preserved
  *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first, then quality
@@ -346,22 +361,17 @@ export function rankedGroups(
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
 ): RankedGroup[] {
+  if (keepAddonOrder) return playableGroups(groups, releases);
   const prefer = preferWords(preferKeywords);
-  const ranked: RankedGroup[] = [];
-  for (const group of groups) {
-    const playable = group.streams.filter(isPlayable);
-    if (!playable.length) continue;
-    const scored = playable.map((stream, index) => ({
+  const ranked = playableGroups(groups);
+  for (const group of ranked) {
+    const scored = group.streams.map((stream, index) => ({
       stream,
       index,
-      s: keepAddonOrder ? 0 : rankScore(stream, sourceOrder, prefer),
+      s: rankScore(stream, sourceOrder, prefer),
     }));
     scored.sort((a, b) => (a.s !== b.s ? b.s - a.s : a.index - b.index));
-    ranked.push({
-      base: group.transportUrl,
-      addon: group.addonName,
-      streams: knownDeadLast(scored.map((x) => x.stream), releases),
-    });
+    group.streams = knownDeadLast(scored.map((x) => x.stream), releases);
   }
   return ranked;
 }
@@ -481,7 +491,17 @@ export function best(
 }
 
 function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: readonly string[] = []): Stream {
-  return pool.reduce((b, s) => (rankScore(s, sourceOrder, prefer) > rankScore(b, sourceOrder, prefer) ? s : b));
+  let winner = pool[0];
+  if (pool.length === 1) return winner;
+  let top = rankScore(winner, sourceOrder, prefer);
+  for (let i = 1; i < pool.length; i++) {
+    const value = rankScore(pool[i], sourceOrder, prefer);
+    if (value > top) {
+      top = value;
+      winner = pool[i];
+    }
+  }
+  return winner;
 }
 
 /** A stream's advertised resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare

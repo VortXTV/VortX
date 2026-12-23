@@ -365,6 +365,32 @@ async function withSettings(patch, run) {
   try { await run(); } finally { delete globalThis.detailSettings; closeDetail(); }
 }
 
+test("Watch draws and rechecks the winner without sorting providers until a list opens", async () => {
+  await withSettings({ useAddonOrder: false, preferredQuality: 1080 }, async () => {
+    const groups = Array.from({ length: 16 }, (_, i) => titled("p" + i, ["Film 720p", "Film 1080p", "Film 2160p"]));
+    const f = fixture(movie, async () => groups);
+    const host = new Element();
+    f.ranked = [];
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.match(host.innerHTML, /Watch · 1080p/);
+    assert.match(host.innerHTML, /Sources · 48/);
+    assert.deepEqual(f.ranked, [], "a closed panel needs only a count and one winner");
+    globalThis.detailSettings.hideWords = "1080p";
+    await action("play-best");
+    assert.equal(f.played[0].url, groups[0].streams[0].url, "current filters and the first provider break the tie");
+    assert.deepEqual(f.ranked, [], "Watch does not sort the listing again");
+    await action("toggle-sources");
+    assert.deepEqual(f.ranked, groups.map(g => g.transportUrl));
+    assert.equal(rowIds(host.innerHTML)[0], "p0/0");
+    await playRow(host, "p0", 0);
+    assert.equal(f.played[1].url, groups[0].streams[2].url, "the open list keeps its normal ranked order");
+    await action("toggle-sources");
+    f.ranked = [];
+    await action("toggle-picker");
+    assert.deepEqual(f.ranked, groups.map(g => g.transportUrl));
+  });
+});
+
 test("a row click ranks only the selected provider even in a long settled listing", async () => {
   await withSettings({ useAddonOrder: false }, async () => {
     const groups = Array.from({ length: 16 }, (_, i) => titled("p" + i, ["Film 720p", "Film 1080p"]));
