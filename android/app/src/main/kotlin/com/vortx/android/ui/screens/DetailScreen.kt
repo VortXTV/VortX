@@ -82,6 +82,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
@@ -207,6 +209,32 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+// Both signals use the same live one-shot owner. Never queue a second play on a redraw.
+@Composable
+internal fun AutoWatchWhenReady(
+    viewModel: DetailViewModel,
+    metaState: UiState<MetaDetail>,
+    streamsState: UiState<List<StreamGroup>>,
+    resolving: Boolean,
+    onAutoWatchConsumed: () -> Boolean,
+    play: () -> Unit,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    val tryPlay by rememberUpdatedState {
+        val current = viewModel.playback.value
+        if (current !is Playback.Resolving && current !is Playback.Ready &&
+            viewModel.meta.value is UiState.Success && viewModel.bestSource() != null && onAutoWatchConsumed()
+        ) play()
+    }
+    LaunchedEffect(viewModel, metaState, streamsState, resolving, serverProgress?.pending) {
+        if (!resolving && metaState is UiState.Success) tryPlay()
+    }
+    LaunchedEffect(viewModel, lifecycle) {
+        if (viewModel.awaitDirectMovieReply() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) tryPlay()
+    }
+}
 
 internal data class ResolvedDetailPlayback(
     val playable: Playable,
@@ -703,11 +731,10 @@ fun DetailScreen(
 
     // Quick View deliberately delegates to the ordinary ranked source path. The request is consumed before
     // dispatch so recomposition, an arriving source group, or returning from the player cannot launch twice.
-    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
-        if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
-        if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+    if (autoWatch) {
+        AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed) {
+            beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+        }
     }
 
     // Tablet (and any wide window): season posters and a grid of episode cards, the approved detail design.

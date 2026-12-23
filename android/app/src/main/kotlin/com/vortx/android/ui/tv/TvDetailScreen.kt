@@ -75,6 +75,7 @@ import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
+import com.vortx.android.ui.screens.AutoWatchWhenReady
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
@@ -290,11 +291,10 @@ fun TvDetailScreen(
 
     // Consume before dispatch; the immutable request admission also stays attached to the resolver.
     val resolving = playback is Playback.Resolving
-    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
-        if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
-        if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+    if (autoWatch) {
+        AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed) {
+            beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+        }
     }
 
     val colors = VortXTheme.colors

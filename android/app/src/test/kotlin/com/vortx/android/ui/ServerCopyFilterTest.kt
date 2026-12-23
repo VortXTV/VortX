@@ -101,9 +101,11 @@ class ServerCopyFilterTest {
             assertTrue(detail.contains("selectedEpisodeId, streamsState)"))
             assertTrue(detail.contains("viewModel.play(source)"))
             assertTrue("Retry must remain a foreground-only source action", detail.contains("ServerLookupNotices("))
-            assertTrue("Quick Watch rechecks a completed server lookup even if the rows do not change",
-                detail.contains("resolving, serverProgress?.pending)"))
+            assertTrue(detail.contains("AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed)"))
         }
+        val watcher = phone.substringAfter("internal fun AutoWatchWhenReady(").substringBefore("internal data class ResolvedDetailPlayback")
+        assertTrue("Quick Watch rechecks a completed server lookup even if the rows do not change",
+            watcher.contains("resolving, serverProgress?.pending)"))
         assertTrue(phone.contains("state = pickerState"))
         assertTrue(tv.contains("streamsState = pickerState"))
         for (picker in listOf(phone, list)) {

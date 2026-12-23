@@ -29,6 +29,34 @@ class SourceIndexPublicationBridgeTest {
     private val ordinaryNamedSingularity = group("own-1", "Singularity", "https://own-addon.invalid/manifest.json")
     private val pooled = group("pooled-1", "Singularity", SourceIndexClient.GROUP_ID)
 
+    @Test fun directMovieWakeRequiresAllSourcesAndNoPendingPool() {
+        val ready = StreamLoadUpdate(listOf(ordinary), 1, 1, terminal = false, selectionReady = true, sourcePublicationId = "movie")
+        // Optional metadata can still be pending when the last ordinary stream group arrives.
+        assertTrue(ready.isDirectMovieReply { false })
+        assertTrue(ready.copy(terminal = true).isDirectMovieReply { false })
+        assertFalse(ready.isDirectMovieReply { it == "movie" })
+        for (partial in listOf(
+            ready.copy(selectionReady = false), ready.copy(selectionOnly = true), ready.copy(timedOut = true),
+            ready.copy(total = 2), ready.copy(loaded = 0, total = 0), ready.copy(sourcePublicationId = null),
+            ready.copy(groups = emptyList()), ready.copy(groups = listOf(ordinary.copy(streams = emptyList()))),
+            ready.copy(groups = listOf(ordinary, ordinaryNamedSingularity)), ready.copy(groups = listOf(pooled)),
+        )) assertFalse(partial.isDirectMovieReply { false })
+    }
+
+    @Test fun mixedDirectGroupsKeepTheUsualWatchPath() {
+        val row = ordinary.streams.single()
+        fun snapshot(second: StreamSource) = StreamLoadUpdate(
+            listOf(ordinary.copy(streams = listOf(row, second))), 1, 1, terminal = true, sourcePublicationId = "movie",
+        )
+        assertTrue(snapshot(row.copy(url = "http://fixture.invalid/m")).isDirectMovieReply { false })
+        for (other in listOf(
+            row.copy(url = null), row.copy(url = "magnet:fixture"), row.copy(isMediaServer = true),
+            row.copy(isTorrent = true), row.copy(infoHash = "fixture"), row.copy(communityJsTransport = true),
+            row.copy(usenetKnownHash = "fixture"), row.copy(nzbUrl = "nzb"), row.copy(nzbUrls = listOf("nzb")), row.copy(usenetServers = listOf("fixture")),
+            row.copy(externalUrl = "fixture"), row.copy(ytId = "fixture"), row.copy(archive = StreamSource.Archive(0, null, listOf(256L))),
+        )) assertFalse(snapshot(other).isDirectMovieReply { false })
+    }
+
     @Test fun qualityFallbackDefersTheScanButKeepsTheRowsAndPreferencesAtHandoff() {
         val bridge = SourceIndexPublicationBridge()
         val request = SourceRequestFence("profile").begin("profile", "episode-1")

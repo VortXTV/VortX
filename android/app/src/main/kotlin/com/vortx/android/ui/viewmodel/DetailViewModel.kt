@@ -122,6 +122,7 @@ import com.vortx.android.communityjs.CommunityJsProviderSource
 import com.vortx.android.ui.UiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
@@ -328,6 +329,20 @@ internal fun MetaDetail.acceptsEpisodeChoice(current: MetaDetail?, episode: Epis
 internal fun Episode.debridEpisodeForResolve(): DebridResolver.Episode? {
     if (season < 0 || episode <= 0) return null
     return DebridResolver.Episode(season, episode)
+}
+
+/** Only a complete, ordinary direct-link list can wake an already queued movie before the next draw. */
+internal fun StreamLoadUpdate.isDirectMovieReply(poolActive: (String) -> Boolean): Boolean {
+    if (!selectionReady || timedOut || selectionOnly || loaded != total || total <= 0 || sourcePublicationId == null) return false
+    val group = groups.singleOrNull() ?: return false
+    // The repository can still append a pool match after ordinary add-on work is complete.
+    if (group.base == SourceIndexClient.GROUP_ID || group.streams.isEmpty() || poolActive(sourcePublicationId)) return false
+    return group.streams.all { row ->
+        !row.isMediaServer && !row.communityJsTransport && !row.isTorrent && row.infoHash == null &&
+            row.archive == null && row.ytId == null && row.externalUrl == null &&
+            row.nzbUrl == null && row.nzbUrls.isEmpty() && row.usenetServers.isEmpty() && row.usenetKnownHash == null &&
+            row.url?.let { it.startsWith("https://") || it.startsWith("http://") } == true
+    }
 }
 
 /** The eventual batch still checks visible rows and each installation's live permissions. */
@@ -895,6 +910,10 @@ class DetailViewModel(
     private val sourceSwitchCommitGate = PlayerSourceSwitchCommitGate()
     private var sourceLoadJob: Job? = null
     private var automaticEpisodeBudget: Pair<SourceRequestFence.Token, EpisodeResolutionBudget>? = null
+    // No replay. A later intent must use the regular visible source list.
+    private val directMovieReply = MutableSharedFlow<Pair<SourceRequestFence.Token, UiState<List<StreamGroup>>>>(
+        extraBufferCapacity = 1,
+    )
     private val sourceSettlement = MutableStateFlow(EpisodeSourceSettlement())
     private val partySettlement = MutableStateFlow<SourceRequestFence.Token?>(null)
     internal val partySettled = partySettlement.asStateFlow()
@@ -2326,6 +2345,10 @@ class DetailViewModel(
                     showServerProgress(progress?.copy(pending = progress.pending || !update.selectionReady,
                         canRetry = progress.canRetry && update.terminal))
                     if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
+                    if (type == MediaType.MOVIE && directMovieReply.subscriptionCount.value > 0 && progress == null &&
+                        servers.isEmpty() && displayRaw.isNotEmpty() && ctx.prefs.useAddonOrder && ctx.pin == null &&
+                        update.isDirectMovieReply(repo::isSourcePoolPublicationCurrent)
+                    ) directMovieReply.tryEmit(request to _streams.value)
                     // Smart Source Selection auto-pick (viewer opt-in, once per episode tap): play the
                     // best-ranked source of the FRESH raw groups straight away. Ranked directly (not via
                     // [bestSource]) because the assembly coalescer may still hold the previous episode's
@@ -3658,6 +3681,22 @@ class DetailViewModel(
     fun playBest(fromStart: Boolean = false) {
         clearRandomEpisodePick()
         playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart }, userPlay = true)
+    }
+
+    // An optional contributor, linked source, or newer publication stays on the normal path.
+    internal suspend fun awaitDirectMovieReply(): Boolean {
+        if (type != MediaType.MOVIE || liveStation != null || choosingDownloadSource) return false
+        directMovieReply.first { (request, visible) ->
+            visible === _streams.value && request === sourceRequestFence.currentToken() &&
+                _serverProgress.value == null && !pendingAutoPick && currentPin() == null &&
+                currentAssembledBest(sourceModel.state.value, request) == null &&
+                torbox.settlement.value.let { it.settled && it.requestGeneration == request.generation } &&
+                singularity.settlement.value.let { it.settled && it.requestGeneration == request.generation } &&
+                torbox.streams.value.isEmpty() && singularity.streams.value.isEmpty() &&
+                communityJs.settled.value && communityJs.groups.value.isEmpty() &&
+                sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) && isRouteAdmissionCurrent()
+        }
+        return true
     }
 
     /** A queued Library Play carries its immutable route/profile witness into the real resolver. */
