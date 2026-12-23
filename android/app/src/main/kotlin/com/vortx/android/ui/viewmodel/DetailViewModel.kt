@@ -547,17 +547,23 @@ internal class SourceIndexPublicationBridge(
         request: SourceRequestFence.Token?,
         state: com.vortx.android.engine.SourceListState,
         groups: List<StreamGroup>?,
+        prefs: com.vortx.android.sources.SourcePrefsSnapshot? = null,
     ): Lazy<List<Pair<String, StreamSource>>>? {
         request ?: return null
-        if (state.requestGeneration == request.generation && state.streamId == request.targetId) {
+        if (state.requestGeneration == request.generation && state.streamId == request.targetId &&
+            state.rankedForAudio(prefs)) {
             // The empty build already captured this request's ranking preferences.
             rowsAheadOfAssembly(request, state, groups)?.let { return state.qualitiesFor(it) }
             if (!isRevoked(request)) return state.playerQualities
         }
         val visible = visibleGroups(request, groups ?: return null)
-        val prefs = StreamRanking.reading()
+        val snapshot = prefs ?: StreamRanking.reading()
         // A menu opened during preparation must not wait on a worker holding a lazy lock.
-        return lazy(LazyThreadSafetyMode.PUBLICATION) { StreamRanking.resolutionOptions(visible, prefs) }
+        return lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val eligible = if (snapshot.preferredAudioOnly && !state.rankedForAudio(snapshot))
+                StreamRanking.applyUserFilters(visible, snapshot) else visible
+            StreamRanking.resolutionOptions(eligible, snapshot)
+        }
     }
 
     fun recordDecoration(request: SourceRequestFence.Token, groups: List<StreamGroup>): List<StreamGroup> {
@@ -932,6 +938,10 @@ class DetailViewModel(
     private var sourceLoadJob: Job? = null
     private var automaticEpisodeBudget: Pair<SourceRequestFence.Token, EpisodeResolutionBudget>? = null
     private val directMovieReply = directMovieReplies()
+    // Only a mounted, manually browsed screen opts in. A queue or Quick Watch needs the
+    // description first because an add-on may embed a higher-ranked release there.
+    internal var browsingMovie = false
+    private var movieCard: NativeCatalogRepository.MovieCard? = null
     private val sourceSettlement = MutableStateFlow(EpisodeSourceSettlement())
     private val partySettlement = MutableStateFlow<SourceRequestFence.Token?>(null)
     internal val partySettled = partySettlement.asStateFlow()
@@ -1666,6 +1676,7 @@ class DetailViewModel(
                     token != null &&
                     st.requestGeneration == token.generation &&
                     st.streamId == token.targetId &&
+                    st.rankedForAudio(lastCtx?.prefs) &&
                     (_serverProgress.value == null || sourceModel.matchesSourceInputs(st)) &&
                     acceptsDetailSourceSelection(
                         DetailSourceSelectionRevision(st.requestGeneration, _sourceAudioLanguageHint.value),
@@ -1971,7 +1982,13 @@ class DetailViewModel(
             } else {
                 fun current() = sourceRequestFence.accepts(token, sourceSticky.currentProfileId()) &&
                     metaId == id && isRouteAdmissionCurrent()
-                val accepted = movieOpening.collect(META_WATCHDOG_MS) { detail, updates ->
+                val preview = routeName?.takeUnless { it.isBlank() || it == id }?.let { name ->
+                    NativeCatalogRepository.MoviePreview(name, allowed = {
+                        // Release matching needs the approved title and year before freezing the ranking context.
+                        browsingMovie && current() && sourcePrefs.titleMatchThreshold == 0 && !MediaServerRepository.hasServers
+                    }) { movieCard = it }
+                }
+                val accepted = movieOpening.collect(META_WATCHDOG_MS, preview) { detail, updates ->
                     if (!current()) return@collect
                     publishMeta(detail ?: placeholderMeta())
                     // This batch is already running. Servers activated during metadata
@@ -2236,6 +2253,8 @@ class DetailViewModel(
         sourceModel.setRawGroups(emptyList())
 
         val detail = (_meta.value as? UiState.Success)?.data
+        // The final settlement can arrive after the description has replaced the card.
+        val openedWithMovieCard = detail != null && movieCard?.detail === detail
         // [metaId] is the route id, or the `tt` a non-`tt` catalog id was recovered to (see
         // [loadMetaWithRecovery]), so a recovered title's sources fan out on the resolved `tt`.
         val imdb = metaId.takeIf { it.startsWith("tt") && liveStation?.exclusive != true }
@@ -2316,9 +2335,22 @@ class DetailViewModel(
                     episodeId == _selectedEpisodeId.value &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 ) {
+                    movieCard?.let { card ->
+                        if ((_meta.value as? UiState.Success)?.data !== card.detail) movieCard = null
+                        else if (isRouteAdmissionCurrent()) card.update(update)?.let { verified ->
+                            movieCard = null
+                            publishMeta(verified)
+                        }
+                    }
                     val progress = (repo as? NativeCatalogRepository)?.serverProgress(update.sourcePublicationId)
                     val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
-                    val providersChanged = progress == null || providers != previousProviders
+                    // A description-only receipt must not replace ranked rows, cache badges
+                    // or local contributions with the earlier, unchanged add-on response.
+                    val sameMovieRows = openedWithMovieCard && progress == null && sourcesReady &&
+                        update.sourcePublicationId != null && _streams.value is UiState.Success &&
+                        sourcePublicationBridge.publicationId(request) == update.sourcePublicationId &&
+                        providers == previousProviders
+                    val providersChanged = if (progress == null) !sameMovieRows else providers != previousProviders
                     val raw = if (update.selectionOnly) {
                         // A deadline releases the current choice. Keep the latest cache decorations
                         // and never reintroduce revoked rows or run a second cache probe.
@@ -2336,7 +2368,8 @@ class DetailViewModel(
                     // Immediate paint and the once-latched Smart Source pick share the same captured
                     // admission/title-match policy as the coalescer. Keep [raw] for model/capture/cache:
                     // contribution capture intentionally precedes viewer-only display filtering.
-                    val displayRaw = SourceListModel.displayGroups(raw, ctx)
+                    val displayContext = lastCtx?.takeIf { it.requestGeneration == request.generation } ?: ctx
+                    val displayRaw = SourceListModel.displayGroups(raw, displayContext)
                     if (!update.selectionOnly) {
                         if (progress?.addonsUnavailable == true && raw.isEmpty() && servers.isEmpty()) {
                             // Retain the ordinary add-on error alongside any recoverable server.
@@ -2346,13 +2379,13 @@ class DetailViewModel(
                             // Paint the first admitted rows. Later contributions go through the coalescer
                             // so a server answer never replaces an already-ranked list with bare add-ons.
                             if (!sourcesReady) {
-                                val visible = SourceListModel.displayGroups(raw + servers, ctx)
+                                val visible = SourceListModel.displayGroups(raw + servers, displayContext)
                                 if (visible.isNotEmpty() || update.terminal) {
                                     sourcesReady = true
                                     _streams.value = UiState.Success(visible)
                                 }
                             }
-                        } else if (displayRaw.isNotEmpty() || update.terminal) {
+                        } else if (!sameMovieRows && (displayRaw.isNotEmpty() || update.terminal)) {
                             sourcesReady = true
                             _streams.value = UiState.Success(displayRaw)
                         }
@@ -2841,9 +2874,13 @@ class DetailViewModel(
         // repaint the list after the viewer has selected a new one.  Keep the current groups visible while
         // the coalesced SourceListModel rebuilds against the new context.
         val previousRequest = sourceRequestFence.currentToken()
-        if (_serverProgress.value?.pending == true && previousRequest != null &&
+        val awaitingDescription = movieCard?.let { card ->
+            card.detail === (_meta.value as? UiState.Success)?.data && sourceLoadJob?.isActive == true &&
+                lastCtx?.requestGeneration == previousRequest?.generation
+        } == true
+        if ((_serverProgress.value?.pending == true || awaitingDescription) && previousRequest != null &&
             sourceRequestFence.accepts(previousRequest, sourceSticky.currentProfileId()) && lastCtx != null) {
-            // This changes ranking only. Keep the exact pending file request and never refetch it.
+            // A language change only reorders rows. Keep the pending file or description lookup alive.
             retireAutomaticSourcePick()
             _sourceAudioLanguageHint.value = normalized
             sourceSelectionRevision = DetailSourceSelectionRevision(previousRequest.generation, normalized)
@@ -4110,10 +4147,14 @@ class DetailViewModel(
         val groups = sourcePublicationBridge.visibleGroups(request, (_streams.value as? UiState.Success)?.data.orEmpty())
         val assembled = sourceModel.state.value.let { state ->
             // The coalescer may still hold its pre-invalidation best until the raw-input rebuild lands.
-            if (sourcePublicationBridge.isRevoked(request)) state.copy(best = null) else state
+            if (sourcePublicationBridge.isRevoked(request) || !state.rankedForAudio(lastCtx?.prefs))
+                state.copy(best = null) else state
         }
         val ranked = bestSourceForCurrentRequest(assembled, request, groups) { currentGroups ->
-            currentGroups.takeIf { it.isNotEmpty() }?.let {
+            val context = lastCtx
+            val eligible = if (context?.prefs?.preferredAudioOnly == true && !assembled.rankedForAudio(context.prefs))
+                SourceListModel.displayGroups(currentGroups, context) else currentGroups
+            eligible.takeIf { it.isNotEmpty() }?.let {
                 StreamRanking.best(
                     currentGroups,
                     continuity = lastCtx?.continuity,
@@ -4682,6 +4723,7 @@ class DetailViewModel(
             sourceRequestFence.currentToken(),
             sourceModel.state.value,
             (_streams.value as? UiState.Success)?.data,
+            lastCtx?.prefs,
         )
 
     /** The exact source whose resolved [Playable] is currently mounted in the player. */

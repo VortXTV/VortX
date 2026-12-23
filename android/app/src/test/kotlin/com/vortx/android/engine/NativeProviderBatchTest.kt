@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.last
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -1126,6 +1127,212 @@ class NativeProviderBatchTest {
                 assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
                 job.cancelAndJoin()
                 assertTrue(transport.heldCancelled.await(1, TimeUnit.SECONDS))
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `changing language while ranking excludes English only sources from Quality`() {
+        val request = com.vortx.android.sources.SourceRequestFence("p").begin("p", null)
+        val bridge = com.vortx.android.ui.viewmodel.SourceIndexPublicationBridge()
+        val english = com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(
+            preferredAudioOnly = true, audioLanguages = listOf("en"))
+        val french = english.copy(audioLanguages = listOf("fr"))
+        val old = com.vortx.android.model.StreamSource("1", "A", "2160p WEB-DL English", url = "https://example.invalid/1")
+        val both = old.copy(id = "2", title = "1080p WEB-DL English French", url = "https://example.invalid/2")
+        val rows = bridge.accept(request, "batch", listOf(com.vortx.android.model.StreamGroup("A", listOf(old, both))))
+        val state = SourceListState(rows, old, SourceListState.QualityPrefs(english), request.generation)
+        assertEquals(setOf("1", "2"), checkNotNull(bridge.playerQualityOptions(request, state, rows, english))
+            .value.map { it.second.id }.toSet())
+        assertEquals(listOf("2"), checkNotNull(bridge.playerQualityOptions(request, state, rows, french))
+            .value.map { it.second.id })
+    }
+
+    @Test fun `coalesced releases distinguish a new audio choice even on the original request`() {
+        val defaults = com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT
+        val french = defaults.copy(audioLanguages = listOf("fr", "ja"))
+        val state = SourceListState(requestGeneration = 7L, qualityPrefs = SourceListState.QualityPrefs(french))
+        assertTrue(state.rankedForAudio(french.copy()))
+        assertFalse(state.rankedForAudio(french.copy(audioLanguages = listOf("ja", "fr"))))
+        assertFalse(state.rankedForAudio(defaults))
+    }
+
+    @Test fun `settled movie sources can play before metadata and keep one owner resume and title`() = runBlocking {
+        val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+        val delegate = NativeSearchBatchTest.Runtime()
+        val title = "tt1234567"
+        val reads = AtomicInteger()
+        val runtime = object : VortxRuntimeBindings by delegate {
+            override fun resolve(handle: Long, request: String): String {
+                if (JSONObject(request).getString("kind") == "resume_point") {
+                    return JSONObject().put("kind", "resume_point").put("resume", JSONObject().put("offsetMs", 125_000)).toString()
+                }
+                val raw = delegate.resolve(handle, request)
+                if (JSONObject(request).getString("kind") != "profile_playback") return raw
+                reads.incrementAndGet()
+                return JSONObject(raw).put("continueWatching", JSONArray().put(JSONObject().put("metaId", title)
+                    .put("videoId", title).put("name", "Recorded title").put("poster", "https://example.invalid/poster")
+                    .put("offsetMs", 123_000).put("durationMs", 500_000))).toString()
+            }
+        }
+        movieSession(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening(title, "owner"))
+            var shows = 0
+            var replacements = 0
+            var token: String? = null
+            var card: NativeCatalogRepository.MovieCard? = null
+            var mounted: PlaybackContext? = null
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { card = it }
+            try {
+                withTimeout(3_000L) {
+                    assertTrue(opening.collect(8_000L, preview) { detail, updates ->
+                        shows++
+                        assertEquals("Recorded title", detail?.name)
+                        assertEquals(123_000L, detail?.libraryItem?.timeOffsetMs)
+                        assertNull(repo.peekMeta(MediaType.MOVIE, title))
+                        updates.collect updates@{ update ->
+                            card?.update?.invoke(update)?.let { fresh ->
+                                replacements++
+                                assertEquals("Fixture", fresh.name)
+                                assertEquals(123_000L, fresh.libraryItem?.timeOffsetMs)
+                                card = null
+                            }
+                            val row = update.groups.flatMap { it.streams }.singleOrNull() ?: return@updates
+                            if (token == null) {
+                                token = checkNotNull(row.nativePlaybackToken)
+                                assertTrue(update.selectionReady)
+                                assertFalse(update.terminal)
+                                val playable = repo.resolve(row, null).getOrThrow()
+                                assertEquals(125_000L, playable.startPositionMs)
+                                val opened = playable.playbackContext
+                                mounted = opened
+                                assertEquals(title, opened?.contentId)
+                                assertEquals("Recorded title", opened?.title)
+                                assertEquals("https://example.invalid/poster", opened?.poster)
+                                transport.release.countDown()
+                            } else assertEquals(token, row.nativePlaybackToken)
+                            if (update.terminal) {
+                                val late = repo.resolve(row, null).getOrThrow()
+                                assertEquals(125_000L, late.startPositionMs)
+                                assertEquals("Fixture", late.playbackContext?.title)
+                                assertEquals("Recorded title", mounted?.title)
+                                assertEquals("https://example.invalid/poster", mounted?.poster)
+                            }
+                        }
+                    })
+                }
+                assertNotNull(token)
+                assertEquals(1, shows)
+                assertEquals(1, replacements)
+                assertEquals(1, reads.get())
+                assertEquals(2, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `title matching or a failed status read keeps early movie rows behind the approved description`() = runBlocking {
+        for (match in listOf(true, false)) {
+            val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+            val delegate = NativeSearchBatchTest.Runtime()
+            val reads = AtomicInteger()
+            val reached = CompletableDeferred<Unit>()
+            val runtime = object : VortxRuntimeBindings by delegate {
+                override fun resolve(handle: Long, request: String): String {
+                    if (JSONObject(request).getString("kind") == "profile_playback" && reads.incrementAndGet() == 1 && !match) {
+                        reached.complete(Unit)
+                        return JSONObject().put("kind", "error").toString()
+                    }
+                    return delegate.resolve(handle, request)
+                }
+            }
+            movieSession(transport, runtime = runtime).use { session ->
+                val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+                var shows = 0
+                val preview = NativeCatalogRepository.MoviePreview("Catalogue", {
+                    if (match) reached.complete(Unit)
+                    !match
+                }) {
+                    fail("No provisional card was displayed")
+                }
+                val job = launch {
+                    assertTrue(opening.collect(5_000L, preview) { detail, updates ->
+                        shows++
+                        assertEquals("Fixture", detail?.name)
+                        updates.collect { }
+                    })
+                }
+                try {
+                    withTimeout(2_000L) { reached.await() }
+                    assertEquals(0, shows)
+                } finally { transport.release.countDown() }
+                withTimeout(2_000L) { job.join() }
+                assertEquals(1, shows)
+                assertEquals(2, transport.calls.get())
+            }
+        }
+    }
+
+    @Test fun `leaving the early movie closes held metadata and cannot enrich a replacement`() = runBlocking {
+        val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+            val first = CompletableDeferred<Unit>()
+            var card: NativeCatalogRepository.MovieCard? = null
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { card = it }
+            val job = launch {
+                opening.collect(6_000L, preview) { detail, updates ->
+                    assertEquals("Catalogue", detail?.name)
+                    updates.collect { update ->
+                        assertNull(checkNotNull(card).update(update))
+                        if (update.groups.isNotEmpty()) first.complete(Unit)
+                    }
+                }
+            }
+            try {
+                withTimeout(2_000L) { first.await() }
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                job.cancelAndJoin()
+                assertTrue(transport.heldCancelled.await(1, TimeUnit.SECONDS))
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `re-find can finish the same provisional title but a retired batch and profile cannot`() = runBlocking {
+        val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val title = "tt1234567"
+            val opening = checkNotNull(repo.movieOpening(title, "owner"))
+            val first = CompletableDeferred<com.vortx.android.data.StreamLoadUpdate>()
+            lateinit var card: NativeCatalogRepository.MovieCard
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { card = it }
+            val job = launch {
+                opening.collect(6_000L, preview) { _, updates ->
+                    updates.collect { if (it.groups.isNotEmpty()) first.complete(it) }
+                }
+            }
+            try {
+                val old = withTimeout(2_000L) { first.await() }
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                assertNull(card.update(old))
+                job.cancel()
+                val replacement = withTimeout(2_000L) {
+                    repo.streamUpdates(MediaType.MOVIE, title, forceRefresh = true).last()
+                }
+                assertNotEquals(old.sourcePublicationId, replacement.sourcePublicationId)
+                assertEquals("Fixture", card.update(replacement)?.name)
+                assertNull(card.update(old))
+                transport.release.countDown()
+                job.join()
+                assertNull(card.update(old))
+                assertEquals("Fixture", card.update(replacement)?.name)
+                for (target in listOf("guest", "owner")) {
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", target)))
+                    assertNull(card.update(replacement))
+                }
+                val other = repo.streamUpdates(MediaType.MOVIE, title, forceRefresh = true).last()
+                assertNull(card.update(other))
+                assertEquals(6, transport.calls.get())
             } finally { transport.release.countDown() }
         }
     }

@@ -194,6 +194,10 @@ fun TvDetailScreen(
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
+    DisposableEffect(viewModel, autoWatch) {
+        viewModel.browsingMovie = !autoWatch
+        onDispose { viewModel.browsingMovie = false }
+    }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()

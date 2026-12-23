@@ -281,6 +281,10 @@ fun DetailScreen(
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
     onPartyTitle: ((MetaItem) -> Unit)? = null,
 ) {
+    DisposableEffect(viewModel, autoWatch) {
+        viewModel.browsingMovie = !autoWatch
+        onDispose { viewModel.browsingMovie = false }
+    }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()

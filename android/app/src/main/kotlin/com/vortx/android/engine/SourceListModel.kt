@@ -630,12 +630,15 @@ data class SourceListState(
     class QualityPrefs internal constructor(private val prefs: SourcePrefsSnapshot) {
         override fun equals(other: Any?) = other is QualityPrefs && prefs.cacheTag == other.prefs.cacheTag
         override fun hashCode() = prefs.cacheTag.hashCode()
+        internal fun matchesAudio(current: SourcePrefsSnapshot) = prefs.audioLanguages == current.audioLanguages
         internal fun options(groups: List<StreamGroup>) = lazy(LazyThreadSafetyMode.PUBLICATION) {
             StreamRanking.resolutionOptions(groups, prefs)
         }
     }
 
     val tiers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { StreamRanking.tiers(groups) }
+    // A pending native lookup may span several language choices on the same request.
+    internal fun rankedForAudio(current: SourcePrefsSnapshot?) = current == null || qualityPrefs.matchesAudio(current)
     internal fun qualitiesFor(visible: List<StreamGroup>) = qualityPrefs.options(visible)
     internal val playerQualities = qualitiesFor(groups)
     val resolutionOptions: List<Pair<String, StreamSource>> get() = playerQualities.value
