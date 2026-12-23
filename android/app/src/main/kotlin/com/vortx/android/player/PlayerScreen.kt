@@ -256,9 +256,9 @@ fun PlayerScreen(
     /// error overlay with its manual "Choose another source" action (the TV shell today).
     onSourceFailed: ((positionMs: Long) -> Unit)? = null,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
-    /// Empty lists keep both controls hidden for trailers, downloads, and ad-hoc links.
+    /// Leave unset for trailers, downloads and ad-hoc links.
     sourceOptions: List<StreamSource> = emptyList(),
-    qualityOptions: List<Pair<String, StreamSource>> = emptyList(),
+    qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES picker (series only). Empty keeps the control
     /// hidden. Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
@@ -4401,7 +4401,7 @@ fun PlayerScreen(
                 else -> null
             },
             sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
-            qualityOptions = if (currentOnSwitchSource != null) qualityOptions else emptyList(),
+            qualityOptions = if (currentOnSwitchSource != null) qualityOptions else null,
             episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),
             currentSource = sourceSwitchState.currentSource,
             sourceSwitching = sourceSwitchState.isSwitching,

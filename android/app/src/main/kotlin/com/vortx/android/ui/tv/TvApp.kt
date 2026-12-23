@@ -708,7 +708,7 @@ fun TvApp(
                 playerVm?.playerSourceOptions().orEmpty()
             }
             val playerQualityOptions = remember(playerVm, playerSourceState) {
-                playerVm?.playerQualityOptions().orEmpty()
+                playerVm?.playerQualityOptions()
             }
             val playerEpisodeOptions = remember(playerVm, playerSourceState) {
                 playerVm?.playerEpisodeOptions().orEmpty()

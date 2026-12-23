@@ -587,7 +587,7 @@ object StreamRanking {
 
     /// A short resolution tag for the quality badge ("4K" / "1080p" / …), or "Other" when the resolution
     /// can't be determined. Mirrors Apple `qualityLabel`.
-    fun qualityLabel(source: StreamSource): String = qualityLabel(qualityText(source))
+    fun qualityLabel(source: StreamSource): String = qualityFacts(source).label
 
     private fun qualityLabel(t: String): String {
         val height = knownResolution(t) ?: return "Other"
@@ -758,11 +758,12 @@ object StreamRanking {
         rowFacts(source, prefs, exact = true, showSwarm = showSwarm)
 
     private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean, showSwarm: Boolean = true): SourceRowFacts {
-        val text = qualityText(source)
+        val facts = qualityFacts(source)
+        val text = facts.text
         val tags = flavorTags(source, text)
         return SourceRowFacts.from(
             tags = tags,
-            qualityLabel = qualityLabel(text),
+            qualityLabel = facts.label,
             size = sizeText(source),
             seeders = if (showSwarm) swarmCount(source, tags, exact) else null,
             languageCodes = audioLanguageCodes(source),
@@ -874,16 +875,19 @@ object StreamRanking {
 
     /// The best stream per distinct resolution label (4K, 1080p, …), best-first. Mirrors Apple
     /// `resolutionOptions`.
-    fun resolutionOptions(groups: List<StreamGroup>): List<Pair<String, StreamSource>> {
+    fun resolutionOptions(
+        groups: List<StreamGroup>,
+        prefs: SourcePrefsSnapshot = installedReading,
+    ): List<Pair<String, StreamSource>> {
         val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val bestByLabel = HashMap<String, StreamSource>()
         for (s in playable) {
             val label = qualityLabel(s)
             val existing = bestByLabel[label]
-            if (existing != null && score(existing) >= score(s)) continue
+            if (existing != null && score(existing, prefs) >= score(s, prefs)) continue
             bestByLabel[label] = s
         }
-        return bestByLabel.map { it.key to it.value }.sortedByDescending { score(it.second) }
+        return bestByLabel.map { it.key to it.value }.sortedByDescending { score(it.second, prefs) }
     }
 
     /// Distinct choices for the visible quality picker: the best stream per resolution-and-flavor
@@ -1472,6 +1476,9 @@ object StreamRanking {
     // Filtering, the immediate Watch pick and the sorted list all inspect the same descriptions.
     private class QualityFacts(val text: String) {
         val nonVideo = nonVideoMarkers.any { it in text }
+        // Tiers, row badges and the player menu share the label for these exact four text fields.
+        @Volatile private var cachedLabel: String? = null
+        val label: String get() = cachedLabel ?: qualityLabel(text).also { cachedLabel = it }
     }
     private val textCache = ConcurrentHashMap<List<String?>, QualityFacts>()
 

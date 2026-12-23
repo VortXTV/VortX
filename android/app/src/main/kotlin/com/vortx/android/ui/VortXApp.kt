@@ -1222,7 +1222,7 @@ fun VortXApp(
                 advanceVm?.playerSourceOptions().orEmpty()
             }
             val playerQualityOptions = remember(advanceVm, playerSourceState) {
-                advanceVm?.playerQualityOptions().orEmpty()
+                advanceVm?.playerQualityOptions()
             }
             val playerEpisodeOptions = remember(advanceVm, playerSourceState) {
                 advanceVm?.playerEpisodeOptions().orEmpty()

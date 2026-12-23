@@ -506,6 +506,23 @@ internal class SourceIndexPublicationBridge(
         return withoutPool(groups, refreshed.revoked)
     }
 
+    /** Freeze the same visible rows and preferences at handoff. Only a menu needs the fallback scan. */
+    fun playerQualityOptions(
+        request: SourceRequestFence.Token?,
+        state: com.vortx.android.engine.SourceListState,
+        groups: List<StreamGroup>?,
+    ): Lazy<List<Pair<String, StreamSource>>>? {
+        request ?: return null
+        if (state.requestGeneration == request.generation && state.streamId == request.targetId &&
+            !isRevoked(request)
+        ) {
+            return lazyOf(state.resolutionOptions)
+        }
+        val visible = visibleGroups(request, groups ?: return null)
+        val prefs = StreamRanking.reading()
+        return lazy { StreamRanking.resolutionOptions(visible, prefs) }
+    }
+
     fun recordDecoration(request: SourceRequestFence.Token, groups: List<StreamGroup>): List<StreamGroup> {
         val current = publication?.takeIf { it.request === request }
         val revoked = current?.let { isRevokedId(it.id) } ?: true
@@ -4600,19 +4617,12 @@ class DetailViewModel(
             .toList()
     }
 
-    /** Best stream per visible resolution bucket, using the current assembled target only. */
-    fun playerQualityOptions(): List<Pair<String, StreamSource>> {
-        val request = sourceRequestFence.currentToken() ?: return emptyList()
-        val state = sourceModel.state.value
-        if (state.requestGeneration == request.generation && state.streamId == request.targetId &&
-            !sourcePublicationBridge.isRevoked(request)
-        ) {
-            return state.resolutionOptions
-        }
-        val groups = sourcePublicationBridge.visibleGroups(request,
-            (_streams.value as? UiState.Success)?.data ?: return emptyList())
-        return StreamRanking.resolutionOptions(groups)
-    }
+    fun playerQualityOptions(): Lazy<List<Pair<String, StreamSource>>>? =
+        sourcePublicationBridge.playerQualityOptions(
+            sourceRequestFence.currentToken(),
+            sourceModel.state.value,
+            (_streams.value as? UiState.Success)?.data,
+        )
 
     /** The exact source whose resolved [Playable] is currently mounted in the player. */
     fun currentPlayerSource(): StreamSource? = lastPlayedSource

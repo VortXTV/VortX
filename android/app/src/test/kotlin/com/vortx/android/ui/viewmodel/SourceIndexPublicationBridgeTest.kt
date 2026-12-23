@@ -5,11 +5,14 @@ import com.vortx.android.data.SourcePreparation
 import com.vortx.android.data.SourcePreparationAdoption
 import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.engine.SourceListModel
+import com.vortx.android.engine.SourceListState
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.singularity.SourceIndexClient
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -25,6 +28,54 @@ class SourceIndexPublicationBridgeTest {
     private val ordinary = group("ordinary-1", "Configured add-on", "https://addon.invalid/manifest.json")
     private val ordinaryNamedSingularity = group("own-1", "Singularity", "https://own-addon.invalid/manifest.json")
     private val pooled = group("pooled-1", "Singularity", SourceIndexClient.GROUP_ID)
+
+    @Test fun qualityFallbackDefersTheScanButKeepsTheRowsAndPreferencesAtHandoff() {
+        val bridge = SourceIndexPublicationBridge()
+        val request = SourceRequestFence("profile").begin("profile", "episode-1")
+        val first = source("first", "Provider").copy(title = "Movie 1080p WEB")
+        val second = source("second", "Provider").copy(title = "Movie 1080p WEB alternate")
+        val groups = listOf(ordinary.copy(streams = listOf(first, second)))
+        val state = SourceListState()
+        val original = StreamRanking.reading()
+        try {
+            StreamRanking.installReading(SourcePrefsSnapshot.DEFAULT.copy(preferTerms = listOf("alternate")))
+            val options = checkNotNull(bridge.playerQualityOptions(request, state, groups))
+            val expected = StreamRanking.resolutionOptions(groups)
+            assertSame(second, expected.single().second)
+            assertFalse(options.isInitialized())
+
+            StreamRanking.installReading(SourcePrefsSnapshot.DEFAULT)
+            val replacement = checkNotNull(bridge.playerQualityOptions(request, state, groups))
+            assertSame(first, replacement.value.single().second)
+            assertFalse(options.isInitialized())
+            assertEquals(expected, options.value)
+            assertSame(options.value, options.value)
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun playerQualitiesReuseOnlyMatchingActivePublicationsAndStripRevokedPoolRows() {
+        val bridge = SourceIndexPublicationBridge()
+        val request = SourceRequestFence("profile").begin("profile", "episode-1")
+        val groups = listOf(ordinary, pooled)
+        bridge.accept(request, "current", groups)
+        val choices = listOf("1080p" to pooled.streams.single())
+        val state = SourceListState(requestGeneration = request.generation, streamId = request.targetId,
+            resolutionOptions = choices)
+        assertNull(bridge.playerQualityOptions(null, state, groups))
+        assertSame(choices, bridge.playerQualityOptions(request, state, null)?.value)
+        assertNull(bridge.playerQualityOptions(request, state.copy(streamId = "episode-2"), null))
+        val pending = bridge.playerQualityOptions(request, state.copy(requestGeneration = -1), listOf(ordinary))
+        assertSame(ordinary.streams.single(), pending?.value?.single()?.second)
+
+        bridge.revoke("current")
+        val fallback = checkNotNull(bridge.playerQualityOptions(request, state, groups))
+        assertFalse(fallback.isInitialized())
+        assertSame(ordinary.streams.single(), fallback.value.single().second)
+        val updated = checkNotNull(bridge.playerQualityOptions(request, state, listOf(ordinaryNamedSingularity, pooled)))
+        assertSame(ordinaryNamedSingularity.streams.single(), updated.value.single().second)
+    }
 
     @Test fun replayBeforeFirstSnapshotStripsOnlyPoolAndKeepsLaterOrdinaryPartials() {
         val bridge = SourceIndexPublicationBridge()
