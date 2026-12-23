@@ -18,7 +18,12 @@ import com.vortx.android.player.findActivity
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -52,6 +57,7 @@ import com.vortx.android.ui.theme.VortXTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -183,11 +189,25 @@ class WatchPartyPanelTest {
 
     @Test fun tvRoomWaitsForRemoteInputBeforeRequestingBackFocus() {
         remote = true
-        input.setInTouchMode(true)
-        input.waitForIdleSync()
+        var showRoom by mutableStateOf(false)
         lateinit var root: android.view.View
+        lateinit var window: WindowInfo
+        lateinit var mode: InputModeManager
+        fun awaitMode(expected: InputMode) {
+            compose.waitUntil(timeoutMillis = 3_000) {
+                compose.runOnIdle {
+                    root.hasWindowFocus() && window.isWindowFocused &&
+                        root.isInTouchMode == (expected == InputMode.Touch) && mode.inputMode == expected
+                }
+            }
+        }
+        // Mount the room only after the window and Compose agree on the starting mode.
+        // An earlier Keyboard observation could consume the room's one initial focus request.
         compose.setContent {
             root = LocalView.current
+            window = LocalWindowInfo.current
+            mode = LocalInputModeManager.current
+            if (!showRoom) return@setContent
             CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
                 VortXTheme(useProfileTheme = false, oled = true) {
                     Box(Modifier.width(960.dp).height(540.dp)) {
@@ -199,11 +219,13 @@ class WatchPartyPanelTest {
                 }
             }
         }
-        compose.onNodeWithText("Back to video").assertIsDisplayed()
-        compose.waitUntil(timeoutMillis = 3_000) {
-            compose.runOnIdle { root.hasWindowFocus() && root.isInTouchMode }
-        }
+        input.setInTouchMode(true)
+        awaitMode(InputMode.Touch)
+        compose.runOnIdle { showRoom = true }
+        compose.onNodeWithText("Back to video").assertIsDisplayed().assertIsNotFocused()
+        awaitMode(InputMode.Touch)
         remoteMode()
+        awaitMode(InputMode.Keyboard)
         compose.waitUntil(timeoutMillis = 3_000) {
             compose.onAllNodes(hasText("Back to video") and isFocused()).fetchSemanticsNodes().size == 1
         }
