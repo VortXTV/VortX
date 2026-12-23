@@ -3267,3 +3267,46 @@ test("Movie stream ID selects only a single matching, unscheduled movie video an
     assert.equal(movieVideoID("movie",title,aliasMovie(title,hint),null,false),hint);
   }
 });
+
+test("An empty movie reply can recover on the same provider's catalog ID exactly once", async () => {
+  const {fetchStreams} = await import("./addon.ts");
+  const events = [];
+  const listing = {current: () => true, movieVideoID:"tt700001", onGroup: (g, n) => events.push([g.addonName, n])};
+  streamReply = (provider, path) => Response.json({
+    streams: provider === "alpha" && decodeURIComponent(path).endsWith("/tmdb:123.json") ? [direct(provider)] : [],
+  });
+  const groups = await fetchStreams([A, withPrefix(B, "tt"), C], "movie", "tmdb:123", listing);
+  assert.deepEqual(movieReads().filter(([id]) => id === "alpha"), [["alpha","tt700001"],["alpha","tmdb:123"]]);
+  assert.deepEqual(movieReads().filter(([id]) => id === "bravo"), [["bravo","tt700001"]]);
+  assert.deepEqual(movieReads().filter(([id]) => id === "charlie"), [["charlie","tt700001"],["charlie","tmdb:123"]]);
+  assert.deepEqual(groups.map(g => g.streams.length), [1,0,0]);
+  assert.equal(groups[0].transportUrl, A.transportUrl);
+  assert.deepEqual(events.map(([name]) => name), ["Alpha"]);
+});
+
+test("Movie fallback shares the initial deadline and cannot revive obsolete or malformed results", async t => {
+  const {fetchStreams} = await import("./addon.ts");
+  let current = true;
+  const read = () => fetchStreams([A], "movie", "tmdb:123", {current: () => current, movieVideoID:"tt700001"});
+  streamReply = () => Response.json({streams:"broken"});
+  assert.equal((await read())[0].issue, "Invalid response");
+  assert.deepEqual(movieReads(), [["alpha","tt700001"]]);
+  requests.length = 0;
+  streamReply = () => { current = false; return Response.json({streams:[]}); };
+  assert.deepEqual(await read(), []);
+  assert.deepEqual(movieReads(), [["alpha","tt700001"]]);
+
+  current = true;
+  const priorFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = priorFetch; });
+  let now = 0, calls = 0;
+  t.mock.method(performance, "now", () => now);
+  globalThis.fetch = async () => {
+    now = ++calls === 1 ? 11_900 : 12_001;
+    return Response.json({streams:calls === 1 ? [] : [direct("alpha")]});
+  };
+  const [late] = await read();
+  assert.equal(calls, 2);
+  assert.equal(late.issue, "Request timed out");
+  assert.deepEqual(late.streams, []);
+});

@@ -59,12 +59,13 @@ interface ResourceRead {
   signal?: AbortSignal;
 }
 
-async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead): Promise<T> {
+async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead, until?: number): Promise<T> {
   if (read?.signal?.aborted) throw new ProviderError("Request cancelled");
   const queue = read?.foreground ? foregroundReaders : readers;
   const controller = new AbortController();
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
-  const deadline = performance.now() + REQUEST_TIMEOUT_MS;
+  const now = performance.now();
+  const deadline = until ?? now + REQUEST_TIMEOUT_MS;
   const expired = () => controller.signal.aborted || performance.now() >= deadline;
   // A slot can be granted before an overdue timer runs. Only fetch dispatch spends provider time.
   let dispatched = false;
@@ -76,7 +77,7 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
   };
   const abort = () => controller.abort();
   read?.signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(abort, Math.max(0, deadline - now));
   let admitted = false;
   try {
     if (availableReaders) availableReaders--;
@@ -719,7 +720,7 @@ function isStreamRow(row: Stream): boolean {
 
 /** Prefer the movie's explicit video ID only where the installation accepts it. */
 export function streamRequestID(addon: Addon, type: string, id: string, movieVideoID?: string): string | undefined {
-  if (movieVideoID && supportsResource(addon, "stream", type, movieVideoID)) return movieVideoID;
+  if (type === "movie" && movieVideoID && supportsResource(addon, "stream", type, movieVideoID)) return movieVideoID;
   return supportsResource(addon, "stream", type, id) ? id : undefined;
 }
 
@@ -748,11 +749,20 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
   let pending = candidates.length;
   const read = async ({ addon, requestID }: typeof candidates[number]): Promise<StreamGroup | null> => {
     const { transportUrl, manifest: { name: addonName } } = addon;
-    const active = () => current() && addon.transportUrl === transportUrl && target(addon) === requestID;
+    let recovering = false;
+    const active = () => current() && addon.transportUrl === transportUrl && target(addon) === requestID &&
+      (!recovering || supportsResource(addon, "stream", type, id));
     let group: StreamGroup;
     try {
-      const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(requestID)}.json`;
-      const data = await resourceJson<StreamResponse>(url, active, listing);
+      const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
+      const deadline = requestID === id ? undefined : performance.now() + REQUEST_TIMEOUT_MS;
+      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline);
+      // Some installations advertise both IDs but only populate the catalog one.
+      if (requestID !== id && Array.isArray(data?.streams) && !data.streams.length && active() &&
+          supportsResource(addon, "stream", type, id)) {
+        recovering = true;
+        data = await resourceJson<StreamResponse>(url(id), active, listing, deadline);
+      }
       if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
       const streams = data.streams.map(displayStream).filter(isStreamRow);
       if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
