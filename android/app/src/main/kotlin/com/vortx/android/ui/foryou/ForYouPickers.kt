@@ -1,5 +1,6 @@
 package com.vortx.android.ui.foryou
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -9,11 +10,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,7 +50,9 @@ import com.vortx.android.foryou.SmartCollection
 import com.vortx.android.foryou.SmartCollectionRules
 import com.vortx.android.model.MetaItem
 import com.vortx.android.person.TMDBPersonClient
+import com.vortx.android.ui.components.SingleLineFormField
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.tv.TvActivity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -132,8 +137,15 @@ fun ForYouInterestsPicker(opening: ForYouEditSession, firstRun: Boolean, chip: F
 /** Search TMDB for people and keep a short list of them; debounced so a name issues one search. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ForYouPeoplePicker(people: List<ForYouPerson>, onChange: (List<ForYouPerson>) -> Unit, chip: ForYouChip, maxPeople: Int = 10) {
-    var query by remember { mutableStateOf("") }
+fun ForYouPeoplePicker(
+    people: List<ForYouPerson>,
+    onChange: (List<ForYouPerson>) -> Unit,
+    chip: ForYouChip,
+    maxPeople: Int = 10,
+    tv: Boolean = LocalActivity.current is TvActivity,
+) {
+    val search = remember { TextFieldState() }
+    val query = search.text.toString()
     var results by remember { mutableStateOf<List<ForYouPerson>>(emptyList()) }
     LaunchedEffect(query) {
         val trimmed = query.trim()
@@ -150,10 +162,9 @@ fun ForYouPeoplePicker(people: List<ForYouPerson>, onChange: (List<ForYouPerson>
             }
         }
         if (people.size < maxPeople) {
-            OutlinedTextField(
-                value = query, onValueChange = { query = it }, singleLine = true,
-                label = { Text(stringResource(R.string.for_you_add_person)) },
-                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+            SingleLineFormField(
+                search, stringResource(R.string.for_you_add_person), tv = tv,
+                modifier = Modifier.widthIn(max = 520.dp),
             )
         }
         if (results.isNotEmpty()) {
@@ -161,7 +172,7 @@ fun ForYouPeoplePicker(people: List<ForYouPerson>, onChange: (List<ForYouPerson>
                 results.forEach { person ->
                     chip(person.name, false, {
                         if (people.size < maxPeople && people.none { it.id == person.id }) onChange(people + person)
-                        query = ""; results = emptyList()
+                        search.clearText(); results = emptyList()
                     }, Icons.Filled.Add)
                 }
             }
@@ -188,7 +199,7 @@ internal fun SmartCollectionEditor(
     val text = remember(context) { ForYouText(context) }
     val scope = rememberCoroutineScope()
     DisposableEffect(opening) { onDispose { opening.close() } }
-    var name by remember(opening) { mutableStateOf(existing?.name.orEmpty()) }
+    val name = remember(opening) { TextFieldState(existing?.name.orEmpty()) }
     var rules by remember(opening) { mutableStateOf(existing?.rules ?: SmartCollectionRules()) }
     var home by remember(opening) { mutableStateOf(existing?.home ?: true) }
     val query = collections.query(rules)
@@ -224,8 +235,11 @@ internal fun SmartCollectionEditor(
     ) {
         Text(stringResource(if (existing == null) R.string.smart_collections_editor_new else R.string.smart_collections_editor_edit),
             style = VortXTheme.type.screenTitle)
-        OutlinedTextField(value = name, onValueChange = { name = it.take(80) }, singleLine = true,
-            label = { Text(stringResource(R.string.smart_collections_name)) }, modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth())
+        SingleLineFormField(
+            name, stringResource(R.string.smart_collections_name), tv = LocalActivity.current is TvActivity,
+            modifier = Modifier.widthIn(max = 520.dp),
+            input = InputTransformation { if (length > 80) replace(80, length, "") },
+        )
         ChipGroup(stringResource(R.string.smart_collections_genres)) {
             ForYouGenre.entries.forEach { genre ->
                 chip(text.genre(genre), genre.key in rules.genres, { rules = rules.copy(genres = rules.genres.toggle(genre.key)) }, null)
@@ -302,7 +316,7 @@ internal fun SmartCollectionEditor(
         Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
             // A save would close this editor and restart the pending lookup as a new saved row.
             if (!previewPending) chip(stringResource(R.string.for_you_save), true, {
-                val trimmed = name.trim()
+                val trimmed = name.text.toString().trim()
                 val from = rules.yearFrom; val to = rules.yearTo
                 when {
                     trimmed.isEmpty() -> error = nameFirst

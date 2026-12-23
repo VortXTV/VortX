@@ -15,12 +15,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
-import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -34,18 +31,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +52,7 @@ import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.captureProfileSelection
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.components.SingleLineFormField
 import com.vortx.android.ui.screens.profiles.normalizeCustomAvatar
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXShapes
@@ -289,34 +279,6 @@ internal fun TvProfileManagement(
     }
 }
 
-/** On TV, moving through the form should not bring up a keyboard over the remaining choices.
- * Keep horizontal arrows for the cursor. The remote's centre button starts text entry. */
-@Composable
-private fun TvProfileField(state: TextFieldState, title: String, modifier: Modifier, input: InputTransformation? = null) {
-    val focus = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    var editing by remember(state) { mutableStateOf(false) }
-    OutlinedTextField(
-        state = state, label = { Text(title) }, lineLimits = TextFieldLineLimits.SingleLine,
-        colors = profileFieldColors(), inputTransformation = input,
-        keyboardOptions = KeyboardOptions(showKeyboardOnFocus = editing),
-        modifier = modifier.fillMaxWidth().onFocusChanged {
-            if (!it.isFocused) editing = false
-        }.onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            when (event.key) {
-                Key.DirectionDown -> focus.moveFocus(FocusDirection.Down)
-                Key.DirectionUp -> focus.moveFocus(FocusDirection.Up)
-                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-                    if (editing) keyboard?.show() else editing = true
-                    true
-                }
-                else -> false
-            }
-        },
-    )
-}
-
 @Composable
 private fun TvProfileEditor(
     gateway: TvProfileGateway,
@@ -358,14 +320,16 @@ private fun TvProfileEditor(
         if (!confirming) LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(TvDimens.edge).testTag("tv-profile-editor-list"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item { Text(if (adding) "New profile" else "Edit profile", style = VortXTheme.type.sectionTitle) }
             item {
-                TvProfileField(name, "Name", Modifier.focusRequester(nameFocus).testTag("tv-profile-name"))
+                SingleLineFormField(name, "Name", tv = true,
+                    modifier = Modifier.focusRequester(nameFocus).testTag("tv-profile-name"), colors = profileFieldColors())
             }
             item {
-                TvProfileField(avatar, "Avatar · emoji or letter", Modifier.testTag("tv-profile-avatar").onFocusChanged {
-                    // A new visit replaces the single glyph, including after the first edit.
-                    if (it.isFocused) avatar.edit { selection = TextRange(0, length) }
-                },
-                    input = InputTransformation {
+                SingleLineFormField(avatar, "Avatar · emoji or letter", tv = true,
+                    modifier = Modifier.testTag("tv-profile-avatar").onFocusChanged {
+                        // A new visit replaces the single glyph, including after the first edit.
+                        if (it.isFocused) avatar.edit { selection = TextRange(0, length) }
+                    },
+                    colors = profileFieldColors(), input = InputTransformation {
                         val text = asCharSequence().toString()
                         val glyph = normalizeCustomAvatar(text)
                         if (glyph != null && glyph != text) replace(0, length, glyph)
