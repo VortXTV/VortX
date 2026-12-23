@@ -1,9 +1,9 @@
 import { hasArchive } from "./archiveSource";
-import { supportsResource, type StreamGroup, type fetchStreams } from "./addon";
+import { streamRequestID, type StreamGroup, type fetchStreams } from "./addon";
 import type { addonOrder } from "./addonOrder";
 import type { Addon, MetaItem, Stream, Video } from "./types";
 import { admittedGroups, type WatchedSource } from "./bingePick";
-import { isSchedule } from "./series";
+import { isSchedule, movieVideoID } from "./series";
 import { applyStreamFilters, automaticQualityAllowed, continuityFacts, isWebReady, linkAvailability,
   qualityLabel, resolutionOf } from "./streamRanking";
 import { getSettings } from "./settings";
@@ -83,11 +83,14 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
   watched?: () => WatchedSource | null): StreamLookup {
   const roles = order.backups;
   const activeOwner = () => current() && order.current();
-  const all = () => ({ current: order.current, promise: read(order.addons, type, id, { current: activeOwner }) });
+  const hint = movieVideoID(type, id, meta, episode, live);
+  const query = (providers: Addon[], valid: () => boolean) =>
+    read(providers, type, id, { current: valid, movieVideoID: hint });
+  const all = () => ({ current: order.current, promise: query(order.addons, activeOwner) });
   if (!roles?.selected.size || !meta || live || isSchedule(meta) ||
       (episode ? type !== "series" || episode.id !== id : type !== "movie" || meta.id !== id || meta.videos?.length)) return all();
   if (!roles.current()) return order.current() ? all() : { current: () => false, promise: Promise.resolve([]) };
-  const active = order.addons.filter(addon => supportsResource(addon, "stream", type, id));
+  const active = order.addons.filter(addon => streamRequestID(addon, type, id, hint) !== undefined);
   const primary = active.filter(addon => !roles.selected.has(addon));
   const backups = active.filter(addon => roles.selected.has(addon));
   if (!primary.length || !backups.length) return all();
@@ -95,14 +98,14 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
   if (!order.current()) return { current: () => false, promise: Promise.resolve([]) };
   const request: StreamLookup = {
     current: roles.current,
-    promise: read(primary, type, id, { current: activeOwner }).then(async groups => {
+    promise: query(primary, activeOwner).then(async groups => {
       if (!current() || !order.current()) return [];
       const sufficient = () => checks() && enough(groups, roles.needed, episode, watched) && checks();
       // Manual retries may have recovered a primary or backup since this wave was deferred.
       const load = async (latest: StreamGroup[], valid: () => boolean) => {
         const ready = new Set(latest.filter(group => group.streams.length).map(group => group.transportUrl));
         const pending = backups.filter(addon => !ready.has(addon.transportUrl));
-        return merge(active, latest, await read(pending, type, id, { current: valid }));
+        return merge(active, latest, await query(pending, valid));
       };
       if (sufficient() && roles.current()) {
         request.more = { current: roles.current, sufficient, load };

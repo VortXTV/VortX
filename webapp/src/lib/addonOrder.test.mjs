@@ -3191,3 +3191,79 @@ test("a streamed byte limit also bounds retained fragments and never falls back 
   }, 1024), null);
   assert.equal(whole, 0);
 });
+
+const aliasMovie = (id = "tmdb:123", hint = "tt700001") =>
+  ({ type:"movie", id, name:"Movie", behaviorHints:{ defaultVideoId:hint } });
+const withPrefix = (addon, prefix) => ({ ...addon, manifest:{ ...addon.manifest,
+  resources:["meta", {name:"stream", types:["movie"], idPrefixes:[prefix]}] } });
+const movieReads = () => requests.filter(([,path]) => path.includes("/stream/"))
+  .map(([name, path]) => [name, decodeURIComponent(path.split("/").at(-1).slice(0, -5))]);
+
+test("Movie stream ID uses provider prefixes on open, retry and refresh without moving progress", async () => {
+  globalThis.episodePlays = [];
+  customMeta = aliasMovie();
+  const providers = [A, withPrefix(B, "tt"), withPrefix(C, "tmdb:")];
+  let failed = true;
+  streamReply = id => failed && id === "bravo" ? new Response("", {status:503}) :
+    Response.json({streams:[direct(id)]});
+  await openDetail(host, providers, "movie", customMeta.id, null);
+  await tick(); await tick();
+  const first = [["alpha","tt700001"],["bravo","tt700001"],["charlie","tmdb:123"]];
+  assert.deepEqual(movieReads(), first);
+  failed = false;
+  await handleDetailClick(retrySource(1));
+  assert.deepEqual(movieReads(), [...first, first[1]]);
+  await handleDetailClick(find('[data-action="refresh-sources"]'));
+  await tick();
+  assert.deepEqual(movieReads(), [...first, first[1], ...first]);
+  await handleDetailClick(find('[data-action="play-best"]'));
+  assert.equal(episodePlays[0]?.item.id, "tmdb:123");
+  assert.equal(episodePlays[0]?.item.resumeId, "tmdb:123");
+});
+
+test("Movie stream ID keeps a configured IMDb backup deferred and requests it on demand", async () => {
+  useBackups(1);
+  customMeta = aliasMovie("tmdb:movie:123");
+  await openDetail(host, [A, withPrefix(B,"tt"), C], "movie", customMeta.id, null);
+  await tick(); await tick();
+  assert.deepEqual(movieReads(), [["alpha","tt700001"],["charlie","tt700001"]]);
+  assert.ok(allBackups());
+  await handleDetailClick(allBackups());
+  assert.deepEqual(movieReads().at(-1), ["bravo","tt700001"]);
+});
+
+test("Movie stream ID leaves an explicit IMDb title, live schedule, episode inventory and malformed hints alone", async () => {
+  for (const data of [
+    aliasMovie("tt99881"), aliasMovie("tmdb:tv:123"), aliasMovie("tmdb:123:1:1"), aliasMovie("custom:123"),
+    { ...aliasMovie(), live:true }, { ...aliasMovie(), behaviorHints:{defaultVideoId:"tt512",hasScheduledVideos:true} },
+    { ...aliasMovie(), videos:[{id:"tt512:1:1",season:1,episode:1}] },
+    ...["", "tt12:1:2", "tt0", "tt12345678901", "tt123\n", "https://other.invalid", 123, ["tt123"]]
+      .map(value => aliasMovie("tmdb:123", value)),
+  ]) {
+    customMeta = data;
+    requests.length = 0;
+    await openDetail(host, [A], "movie", data.id, null);
+    await tick(); await tick();
+    assert.deepEqual(movieReads(), [["alpha",data.id]]);
+    closeDetail();
+  }
+});
+
+test("Movie stream ID selects only a single matching, unscheduled movie video and valid catalog namespaces", async () => {
+  const { movieVideoID } = await import("./series.ts");
+  const { streamRequestID } = await import("./addon.ts");
+  const id = "tmdb:123", hint = "tt0012345", plain = aliasMovie(id, hint);
+  const target = (videos, meta = plain) => movieVideoID("movie",id,{...meta,videos},null,false);
+  assert.equal(target([{id:hint}]), hint);
+  assert.equal(streamRequestID(withPrefix(A, "tt"), "movie", id, hint), hint);
+  assert.equal(streamRequestID(withPrefix(A, "tmdb:"), "movie", id, hint), id);
+  assert.equal(streamRequestID(withPrefix(A, "xyz:"), "movie", id, hint), undefined);
+  for (const videos of [[{id:"other"}], [{id:hint},{id:hint}], [{id:hint, episode:1}],
+    [{id:hint,season:1}], [{id:hint,isLive:true}], [null], {}]) assert.equal(target(videos), undefined);
+  assert.equal(target([], { ...plain, id:"tmdb:999" }), undefined);
+  assert.equal(movieVideoID("movie",id,plain,null,true), undefined);
+  assert.equal(movieVideoID("series",id,{ ...plain, type:"series" },{id:"tt998:1:2"},false), undefined);
+  for (const title of ["tmdb:movie:123","kitsu:45","mal:12","anilist:11","anidb:15"]) {
+    assert.equal(movieVideoID("movie",title,aliasMovie(title,hint),null,false),hint);
+  }
+});

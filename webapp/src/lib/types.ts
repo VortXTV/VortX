@@ -27,6 +27,7 @@ export interface MetaItem {
     directors: string[];
     writers: string[];
   };
+  behaviorHints?: { defaultVideoId?: string; hasScheduledVideos?: boolean; isLive?: boolean };
   videos?: Video[];
   trailerStreams?: Stream[];
 }

@@ -717,7 +717,14 @@ function isStreamRow(row: Stream): boolean {
     hints?.filename, hints?.bingeGroup].every(value => value == null || typeof value === "string");
 }
 
+/** Prefer the movie's explicit video ID only where the installation accepts it. */
+export function streamRequestID(addon: Addon, type: string, id: string, movieVideoID?: string): string | undefined {
+  if (movieVideoID && supportsResource(addon, "stream", type, movieVideoID)) return movieVideoID;
+  return supportsResource(addon, "stream", type, id) ? id : undefined;
+}
+
 interface StreamListing extends ResourceRead {
+  movieVideoID?: string;
   current: () => boolean;
   onGroup?: (group: StreamGroup, pending: number) => void;
   watchedInstallation?: (transport: string) => boolean;
@@ -729,18 +736,22 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
   listing?: StreamListing): Promise<StreamGroup[]> {
   const current = () => !listing || (!listing.signal?.aborted && listing.current());
   const seen = new Set<string>();
-  const candidates = addons.filter(a => {
-    if (seen.has(a.transportUrl) || !supportsResource(a, "stream", type, id)) return false;
-    seen.add(a.transportUrl);
-    return true;
-  });
+  const target = (addon: Addon) => streamRequestID(addon, type, id, listing?.movieVideoID);
+  const candidates: { addon: Addon; requestID: string }[] = [];
+  for (const addon of addons) {
+    if (seen.has(addon.transportUrl)) continue;
+    const requestID = target(addon);
+    if (requestID === undefined) continue;
+    seen.add(addon.transportUrl);
+    candidates.push({ addon, requestID });
+  }
   let pending = candidates.length;
-  const read = async (addon: Addon): Promise<StreamGroup | null> => {
+  const read = async ({ addon, requestID }: typeof candidates[number]): Promise<StreamGroup | null> => {
     const { transportUrl, manifest: { name: addonName } } = addon;
-    const active = () => current() && addon.transportUrl === transportUrl && supportsResource(addon, "stream", type, id);
+    const active = () => current() && addon.transportUrl === transportUrl && target(addon) === requestID;
     let group: StreamGroup;
     try {
-      const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
+      const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(requestID)}.json`;
       const data = await resourceJson<StreamResponse>(url, active, listing);
       if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
       const streams = data.streams.map(displayStream).filter(isStreamRow);
@@ -757,9 +768,9 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
   };
   // Start the only installation eligible for Next in the first batch without moving its row.
   const watched = listing?.watchedInstallation;
-  const index = watched ? candidates.findIndex(addon => watched(addon.transportUrl)) : -1;
+  const index = watched ? candidates.findIndex(({ addon }) => watched(addon.transportUrl)) : -1;
   const priority = index >= READER_LIMIT ? read(candidates[index]) : null;
-  const groups = await Promise.all(candidates.map((addon, i) => i === index && priority ? priority : read(addon)));
+  const groups = await Promise.all(candidates.map((entry, i) => i === index && priority ? priority : read(entry)));
   if (!current()) return [];
   return groups.filter((g): g is StreamGroup => g !== null);
 }

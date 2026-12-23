@@ -18,6 +18,20 @@ export function isSchedule(item: { type?: unknown; isLive?: unknown; live?: unkn
     !!item.behaviorHints?.hasScheduledVideos || !!item.behaviorHints?.isLive;
 }
 
+/** A movie's add-on request may use an IMDb video ID while the catalog and progress keep their own ID. */
+export function movieVideoID(type: string, id: string, meta: MetaItem | null, episode: Video | null, live: boolean): string | undefined {
+  if (live || episode || type !== "movie" || meta?.type !== type || meta.id !== id || isSchedule(meta) ||
+      !/^(?:tmdb:(?:movie:)?|kitsu:|anilist:|anidb:|mal:)[1-9][0-9]{0,9}$/.test(id)) return;
+  const hint = meta.behaviorHints?.defaultVideoId;
+  if (typeof hint !== "string" || !/^tt(?!0+$)[0-9]{1,10}$/.test(hint)) return;
+  if (meta.videos != null) {
+    if (!Array.isArray(meta.videos) || meta.videos.length > 1) return;
+    const [video] = meta.videos;
+    if (meta.videos.length && (video?.id !== hint || video.season != null || video.episode != null || isSchedule({type, ...video}))) return;
+  }
+  return hint;
+}
+
 export function matchesSeries(original: MetaItem, other: MetaItem): boolean {
   if (other.type !== "series" || other.id !== original.id || isSchedule(other)) return false;
   const first = original.releaseInfo?.trim(), second = other.releaseInfo?.trim();

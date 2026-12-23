@@ -49,7 +49,7 @@ import {
   sourceTools,
   type QuickMenu,
 } from "./sourceListControls";
-import { defaultSeason, episodeHasAired, episodesForSeason, isSchedule, isSeries, matchesSeries, seasonsOf, seriesEpisodes, sortedVideos } from "../lib/series";
+import { defaultSeason, episodeHasAired, episodesForSeason, isSchedule, isSeries, matchesSeries, movieVideoID, seasonsOf, seriesEpisodes, sortedVideos } from "../lib/series";
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
@@ -590,7 +590,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   const order = addonOrder(addons, "stream");
   const controller = new AbortController();
   const foreground = owner.openEpisode === episode;
-  const live = !!episode && owner.liveEpisodes.has(episode);
+  const live = !!owner.liveChannel || (!!episode && owner.liveEpisodes.has(episode));
   const watchedInstallation = watched && episode && type === "series" && !live && owner.meta &&
     !isSchedule(owner.meta) && !order.backups?.selected.size ? watched()?.installedAt : undefined;
   // An installation returns one complete group. Only it can supply a matching release.
@@ -654,6 +654,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   const read: typeof fetchStreams = (providers, kind, target, listing) =>
     fetchStreams(providers, kind, target, {
       current: listing?.current ?? current, refind, foreground, signal: controller.signal, watchedInstallation,
+      movieVideoID: listing?.movieVideoID,
       onGroup: order.addons.length > 1 ? onGroup : undefined,
     });
   const request = streamLookup(order, read, type, id, owner.meta, episode, live, current, watched);
@@ -741,7 +742,8 @@ async function retryProvider(node: HTMLElement): Promise<boolean> {
   (owner.retrying ??= new Set()).add(group);
   node.setAttribute("aria-disabled", "true");
   node.textContent = `Checking ${group.addonName}…`;
-  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current });
+  const hint = movieVideoID(owner.type, owner.id, owner.meta, episode, !!owner.liveChannel);
+  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current, movieVideoID: hint });
   if (token !== streamReqToken || !owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
   if (!current()) {
     hostEl?.querySelector("[data-provider-issues]")?.remove();
