@@ -277,7 +277,8 @@ object MpvConfig {
         val target = File(directory, SYSTEM_CA_BUNDLE_FILENAME)
         val temporary = File.createTempFile("$SYSTEM_CA_BUNDLE_FILENAME.", ".tmp", directory)
         try {
-            FileOutputStream(temporary).use { output ->
+            FileOutputStream(temporary).use { file ->
+                val output = file.buffered()
                 for (certificate in unique.values) {
                     output.write("-----BEGIN CERTIFICATE-----\n".toByteArray(Charsets.US_ASCII))
                     output.write(
@@ -287,10 +288,10 @@ object MpvConfig {
                     output.write("\n-----END CERTIFICATE-----\n".toByteArray(Charsets.US_ASCII))
                 }
                 output.flush()
-                output.fd.sync()
+                file.fd.sync()
             }
 
-            val parsed = temporary.inputStream().use { input ->
+            val parsed = temporary.inputStream().buffered().use { input ->
                 CertificateFactory.getInstance("X.509")
                     .generateCertificates(input)
                     .filterIsInstance<X509Certificate>()
