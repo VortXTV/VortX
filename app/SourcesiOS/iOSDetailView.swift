@@ -777,7 +777,7 @@ struct iOSDetailView: View {
     /// gated on `features.languageIndex` and rendered only when non-empty. `langChipsKey` de-dupes the
     /// compute per title/episode set.
     @State private var langChips: [(code: String, label: String)] = []
-    @State private var langChipsKey = ""
+    @State private var langChipsKey: (String, PlaybackMutationTarget, MetaLoadTarget, [String], [String])?
     @State private var langChipsDebounce: Task<Void, Never>? = nil
     private static let langChipsDebounceMs = 400   // settle window before the off-main name/regex parse, mirrors coalesceMs intent
 
@@ -1216,7 +1216,7 @@ struct iOSDetailView: View {
             }
             resolvedTrailerID = nil   // new title: drop the previous fallback before re-resolving
             resolvedPreferredTrailerID = nil   // new title: drop the previous language-preferred pick too
-            langChips = []; langChipsKey = ""   // new title: reset the language chips before recomputing
+            langChips = []; langChipsKey = nil   // new title: reset the language chips before recomputing
             if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadFinancials(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
             loadCredits()   // meta may have surfaced the imdb defaultVideoId for a tmdb:/kitsu: catalog id
             loadCollection()   // ditto: the imdb id may only now be known for a tmdb:/kitsu: catalog id
@@ -1261,8 +1261,8 @@ struct iOSDetailView: View {
         // Series load streams per-episode (iOSEpisodeStreams owns its own awareness); movie + live read here.
         .onValueChange(of: core.streamLoadProgress().loaded) { _ in
             if effectiveType != "series" { scheduleSourceRefresh() }
-            refreshLanguageChips()   // recompute the "Also available in" chips as more sources answer (own debounce)
         }
+        .onValueChange(of: core.streamsEpoch) { _ in refreshLanguageChips() }
         // The Singularity pool answers asynchronously, so re-run the debrid cache check when its streams
         // arrive: each pooled torrent infohash is checked against the user's own debrid, so it resolves
         // per-user instead of merely rendering.
@@ -3242,26 +3242,34 @@ struct iOSDetailView: View {
 
     /// P1: compute the "Also available in" chips from (a) the languages PARSED from the loaded stream names
     /// and (b) the crowd-sourced language index, then fire-and-forget a name-provenance contribution. Gated
-    /// on `features.languageIndex` inside the clients; de-duped per title + loaded-stream-count so it re-runs
+    /// on `features.languageIndex` inside the clients; de-duped by owner, selection and language codes so it re-runs
     /// as sources arrive. Fail-soft: any miss leaves the row hidden.
     private func refreshLanguageChips() {
         // Gate the whole compute (incl. the TMDB spoken_languages verify fetch) on the master feature flag, so
         // it is a hard no-op when off rather than relying only on the per-client internal no-ops.
-        guard LanguageIndexClient.isEnabled, let contentKey = languageContentKey else { return }
-        // Cheap main-thread dedup: an integer stream count over the per-profile filtered snapshot, NO per-stream
-        // string/regex work. The O(N) name flatten + the ~10^5-regex audioSubCodes parse both move off the main
-        // thread below, so this gate can no longer stall the render even when it fires per loaded tick.
-        let snapshot = displayGroups(core.streamGroups())      // per-profile filtered, value-type snapshot on main
-        let streamCount = snapshot.reduce(0) { $0 + $1.streams.count }
-        let key = "\(contentKey)#\(streamCount)"
-        guard key != langChipsKey else { return }
-        langChipsKey = key
+        guard LanguageIndexClient.isEnabled, let contentKey = languageContentKey,
+              let target = core.currentMetaLoadTarget, target.metaID == metaRequestID else {
+            langChipsDebounce?.cancel()
+            return
+        }
+        let owner = PlaybackMutationTarget.capture(core: core)
+        let epoch = core.streamsEpoch
         let imdb = ratingsImdbID
         let mediaType = type
         langChipsDebounce?.cancel()                            // supersede any in-flight settle
         langChipsDebounce = Task { @MainActor in
+            @MainActor func current() -> Bool {
+                guard !Task.isCancelled, LanguageIndexClient.isEnabled, languageContentKey == contentKey,
+                      core.streamsEpoch == epoch, core.currentMetaLoadTarget == target,
+                      let selected = core.metaDetails?.selected, selected.metaPath.id == target.metaID,
+                      selected.streamPath?.id == target.streamID,
+                      liveChannelPage?.isCurrent != false, selected.liveProvider == liveChannelPage?.provider else { return false }
+                return owner.stillOwnsCurrentContext(core: core)
+            }
             try? await Task.sleep(for: .milliseconds(Self.langChipsDebounceMs))
-            guard !Task.isCancelled, languageContentKey == contentKey else { return }   // title switched during settle
+            guard current() else { return }
+            // Group assembly walks every provider and stream. Only the settled request needs it.
+            let snapshot = displayGroups(core.streamGroups())
             // AGGREGATE across EVERY loaded source for this title (all add-ons), scanning BOTH the stream `name`
             // AND its `description`, then split into AUDIO vs SUBTITLE claims. The heavy flatten + regex parse
             // runs OFF the main thread; audioSubCodes is pure/static so it is safe to call from the detached task.
@@ -3272,14 +3280,19 @@ struct iOSDetailView: View {
                     .filter { !$0.isEmpty }
                 return LanguageIndexClient.audioSubCodes(fromNames: names)
             }.value
-            guard languageContentKey == contentKey else { return }
+            guard current() else { return }
+            // A returning page can have different display groups at the same epoch. Only
+            // deduplicate verification after reading the current audio and subtitle evidence.
+            let key = (contentKey, owner, target, observed.audio, observed.sub)
+            if let langChipsKey, langChipsKey == key { return }
             // Fetch the community index AND TMDB's real spoken_languages in PARALLEL: the two verification
             // sources for a name-parsed audio claim. Both fail soft to nil (no signal), never falsely contradict.
             async let availabilityTask = LanguageIndexClient.fetch(contentKey: contentKey)
             async let spokenTask = TMDBClient.spokenLanguages(imdbID: imdb, type: mediaType)
             let availability = await availabilityTask
             let tmdbSpoken = await spokenTask
-            guard languageContentKey == contentKey else { return }   // title switched mid-fetch
+            guard current() else { return }
+            langChipsKey = key
             // VERIFY: drop a name-only AUDIO language that BOTH TMDB (not in spoken_languages) and the community
             // (no/low count) contradict -- the false-claim fix. Subtitle + community + TMDB codes are kept.
             // The chip row is horizontally scrollable now (#8), so a wider cap fits without clutter.

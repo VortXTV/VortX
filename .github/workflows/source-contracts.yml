@@ -217,6 +217,7 @@ on:
       - "scripts/test-series-sticky-ownership.sh"
       - "scripts/test-loopback-playback-assertion.sh"
       - "scripts/test-addon-stream-publication.sh"
+      - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
       - "scripts/test-series-subtitle-continuity.sh"
@@ -489,6 +490,7 @@ on:
       - "scripts/test-series-sticky-ownership.sh"
       - "scripts/test-loopback-playback-assertion.sh"
       - "scripts/test-addon-stream-publication.sh"
+      - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
       - "scripts/test-series-subtitle-continuity.sh"
@@ -806,6 +808,8 @@ jobs:
       - run: bash scripts/test-loopback-playback-assertion.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-addon-stream-publication.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-apple-detail-sources.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-native-preference-acknowledgement.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

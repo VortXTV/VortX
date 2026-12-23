@@ -101,7 +101,7 @@ struct DetailView: View {
     /// from this title's loaded stream names and the crowd-sourced language index. Codes only; gated on
     /// `features.languageIndex`, rendered only when non-empty. `langChipsKey` de-dupes the compute.
     @State private var langChips: [(code: String, label: String)] = []
-    @State private var langChipsKey = ""
+    @State private var langChipsKey: (String, PlaybackMutationTarget, MetaLoadTarget, [String], [String])?
     @State private var langChipsDebounce: Task<Void, Never>? = nil
     private static let langChipsDebounceMs = 400   // settle window before the off-main name/regex parse, mirrors coalesceMs intent
     private struct HeroTrailerTarget {
@@ -375,7 +375,7 @@ struct DetailView: View {
         .onChange(of: currentRatingsRequest) { loadRatings() }
         .onChange(of: fencedMeta?.id) {
             captureHero()
-            langChips = []; langChipsKey = ""   // new title: reset the language chips before recomputing
+            langChips = []; langChipsKey = nil   // new title: reset the language chips before recomputing
             castMembers = []; creditsKey = nil  // new title: reset the cast rail before refetching (H16)
             collection = nil; collectionKey = nil   // new title: drop the old franchise rail before refetching
             collectionNeighbors = nil   // ditto: drop the old release-order neighbors
@@ -385,7 +385,7 @@ struct DetailView: View {
             if let m = fencedMeta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadFinancials(); loadReleaseDates() }
             refreshLanguageChips()
         }
-        .onChange(of: core.streamLoadProgress().loaded, initial: false) { _, _ in
+        .onChange(of: core.streamsEpoch, initial: false) { _, _ in
             refreshLanguageChips()   // recompute the "Also available in" chips as more sources answer
         }
     }
@@ -603,26 +603,34 @@ struct DetailView: View {
 
     /// P1: compute the "Also available in" chips from (a) languages PARSED from the loaded stream names and
     /// (b) the crowd-sourced language index, then fire-and-forget a name-provenance contribution. Gated on
-    /// `features.languageIndex` inside the clients; de-duped per title + loaded-stream-count so it re-runs as
+    /// `features.languageIndex` inside the clients; de-duped by owner, selection and language codes as
     /// sources arrive. Fail-soft: any miss leaves the row hidden.
     private func refreshLanguageChips() {
         // Gate the whole compute (incl. the TMDB spoken_languages verify fetch) on the master feature flag, so
         // it is a hard no-op when off rather than relying only on the per-client internal no-ops.
-        guard LanguageIndexClient.isEnabled, let contentKey = languageContentKey else { return }
-        // Cheap main-thread dedup: an integer stream count, NO per-stream string/regex work. The O(N) name
-        // flatten + the ~10^5-regex audioSubCodes parse both move off the main thread below, so this gate can
-        // no longer stall the render even when it fires per loaded tick.
-        let snapshot = core.streamGroups()                     // value-type COW snapshot, O(1)
-        let streamCount = snapshot.reduce(0) { $0 + $1.streams.count }
-        let key = "\(contentKey)#\(streamCount)"
-        guard key != langChipsKey else { return }
-        langChipsKey = key
+        guard LanguageIndexClient.isEnabled, let contentKey = languageContentKey,
+              let target = core.currentMetaLoadTarget, target.metaID == metaRequestID else {
+            langChipsDebounce?.cancel()
+            return
+        }
+        let owner = PlaybackMutationTarget.capture(core: core)
+        let epoch = core.streamsEpoch
         let imdb = ratingsImdbID
         let mediaType = type
         langChipsDebounce?.cancel()                            // supersede any in-flight settle
         langChipsDebounce = Task { @MainActor in
+            @MainActor func current() -> Bool {
+                guard !Task.isCancelled, LanguageIndexClient.isEnabled, languageContentKey == contentKey,
+                      core.streamsEpoch == epoch, core.currentMetaLoadTarget == target,
+                      let selected = core.metaDetails?.selected, selected.metaPath.id == target.metaID,
+                      selected.streamPath?.id == target.streamID,
+                      liveChannelPage?.isCurrent != false, selected.liveProvider == liveChannelPage?.provider else { return false }
+                return owner.stillOwnsCurrentContext(core: core)
+            }
             try? await Task.sleep(for: .milliseconds(Self.langChipsDebounceMs))
-            guard !Task.isCancelled, languageContentKey == contentKey else { return }   // title switched during settle
+            guard current() else { return }
+            // Group assembly walks every provider and stream. Only the settled request needs it.
+            let snapshot = core.streamGroups()
             // AGGREGATE across EVERY loaded source (all add-ons), scanning BOTH `name` AND `description` per
             // stream, then split into AUDIO vs SUBTITLE claims. The heavy flatten + regex parse runs OFF the
             // main thread; audioSubCodes is pure/static so it is safe to call from the detached task.
@@ -633,14 +641,19 @@ struct DetailView: View {
                     .filter { !$0.isEmpty }
                 return LanguageIndexClient.audioSubCodes(fromNames: names)
             }.value
-            guard languageContentKey == contentKey else { return }
+            guard current() else { return }
+            // A returning page can have different display groups at the same epoch. Only
+            // deduplicate verification after reading the current audio and subtitle evidence.
+            let key = (contentKey, owner, target, observed.audio, observed.sub)
+            if let langChipsKey, langChipsKey == key { return }
             // Community index + TMDB spoken_languages fetched in PARALLEL: the two verification sources. Both
             // fail soft to nil (no signal), so a missing source never falsely contradicts an audio claim.
             async let availabilityTask = LanguageIndexClient.fetch(contentKey: contentKey)
             async let spokenTask = TMDBClient.spokenLanguages(imdbID: imdb, type: mediaType)
             let availability = await availabilityTask
             let tmdbSpoken = await spokenTask
-            guard languageContentKey == contentKey else { return }   // title switched mid-fetch
+            guard current() else { return }
+            langChipsKey = key
             // VERIFY: drop a name-only AUDIO language contradicted by BOTH TMDB and the community (the false-
             // claim fix, e.g. a Korean-only file whose release name says "English"). Subtitle + corroborated
             // codes are kept; nothing is dropped when a verification source is missing.
