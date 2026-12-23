@@ -616,11 +616,14 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
     finish([match]);
     controller.abort();
   };
-  // The desktop server can finish starting between two replies. Retain only the first
-  // eligible group and recheck the live filters before publishing it, without refetching.
+  // The desktop server can finish starting between two replies. Retain the first manual
+  // and Watch candidates, then recheck live filters without refetching.
   let waitingTorrent: StreamGroup | undefined;
+  let waitingWatch: StreamGroup | undefined;
+  let manualOnly = false;
   const preview = (group: StreamGroup) => {
-    if (controller.signal.aborted || !owner.streamsLoading || owner.groups.length || !current() || !order.current()) return;
+    if (controller.signal.aborted || !owner.streamsLoading || (owner.groups.length && !manualOnly) ||
+        !current() || !order.current()) return;
     const startingDesktop = desktop.isDesktop() && !desktop.torrentsAvailable();
     // A malformed pack must not claim the first preview and cancel providers still in flight on click.
     if (desktop.isDesktop() && group.streams.some(isTorrent)) {
@@ -631,17 +634,37 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       if (!streams.length) return;
       if (streams.length !== group.streams.length) group = { ...group, streams };
     }
-    const [filtered] = applyStreamFilters([group], getSettings(), sourcePreferences());
-    if (!filtered.streams.some(row => isPlayable(row) && !declaresProtection(row))) {
-      if (!waitingTorrent && startingDesktop &&
-          filtered.streams.some(row => isTorrent(row) && !declaresProtection(row))) waitingTorrent = group;
-      return;
+    const local = sourcePreferences();
+    const [filtered] = applyStreamFilters([group], getSettings(), local);
+    if (startingDesktop) {
+      const checkable = (row: Stream) => isTorrent(row) && !declaresProtection(row);
+      if (!waitingTorrent && filtered.streams.some(checkable)) waitingTorrent = group;
+      if (local.guardAutoQuality && !waitingWatch &&
+          filtered.streams.some(row => checkable(row) && automaticQualityAllowed(row))) waitingWatch = group;
     }
-    waitingTorrent = undefined;
+    if (!filtered.streams.some(row => isPlayable(row) && !declaresProtection(row))) return;
     // Keep Watch bound to the displayed direct choice if its provider also returned a torrent.
     // The complete listing will include both when it replaces this preview.
     if (startingDesktop) group = { ...group, streams: group.streams.filter(row => !isTorrent(row)) };
-    owner.groups = [group];
+    const first = owner.groups[0];
+    if (!first) {
+      owner.groups = [group];
+      manualOnly = local.guardAutoQuality && !filtered.streams.some(row => isPlayable(row) && automaticQualityAllowed(row));
+    } else {
+      // Keep the first manual release selectable. Add at most one provider that actually
+      // enables Watch, in installation order, while the remaining providers settle.
+      if (!local.guardAutoQuality) return;
+      const top = watchPick(playableGroups([filtered]), shownReleases());
+      if (!top || declaresProtection(top) || watchPick(playableGroups(filteredGroups()), shownReleases())) return;
+      const slot = (g: StreamGroup) => order.addons.findIndex(addon => addon.transportUrl === g.transportUrl);
+      if (first.transportUrl === group.transportUrl) {
+        // The same desktop reply may contain both the direct rows and a newly usable torrent.
+        if (group !== waitingWatch) return;
+        owner.groups = [group];
+      } else owner.groups = slot(first) < slot(group) ? [first, group] : [group, first];
+      manualOnly = false;
+    }
+    if (!manualOnly) waitingTorrent = waitingWatch = undefined;
     owner.listingCurrent = order.current;
     renderProviderUpdate();
   };
@@ -656,7 +679,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       }
       return;
     }
-    // Paint once, then again at completion. Do not re-rank the growing list for each reply.
+    // Stop previewing once Watch is available. Rank the full list at completion.
     preview(group);
   };
   const read: typeof fetchStreams = (providers, kind, target, listing) =>
@@ -670,7 +693,9 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
     request.promise = Promise.race([request.promise, new Promise<StreamGroup[]>(resolve => { finish = resolve; })]);
   }
   const desktopReady = () => {
-    if (waitingTorrent && desktop.torrentsAvailable() && request.current()) preview(waitingTorrent);
+    if (!desktop.torrentsAvailable() || !request.current()) return;
+    if (waitingTorrent) preview(waitingTorrent);
+    if (waitingWatch && waitingWatch !== waitingTorrent) preview(waitingWatch);
   };
   return Object.assign(request, { cancel: () => controller.abort(), advance, desktopReady, watchedReply });
 }

@@ -3642,3 +3642,112 @@ test("Search readers ignore pending timers and input from a retained form below 
   assert.deepEqual(requests, []);
   assert.equal(location.hash, "#/detail/movie/tt123");
 });
+
+async function guardedPreview(t) {
+  const { sourcePreferenceEditor, sourcePreferences } = await import("./sourcePreferences.ts");
+  assert.equal(sourcePreferences().guardAutoQuality, false);
+  sourcePreferenceEditor().toggle("guardAutoQuality");
+  assert.ok(sourcePreferences().guardAutoQuality);
+  globalThis.episodePlays = [];
+  t.after(() => {
+    if (sourcePreferences().guardAutoQuality) sourcePreferenceEditor().toggle("guardAutoQuality");
+  });
+}
+
+const manualMovie = id => ({ ...direct(id), name: "Movie 480p", behaviorHints: { filename: "Movie.480p.mp4" } });
+
+for (const delayed of ["alpha", "bravo"]) {
+  test("Guarded preview keeps manual rows and offers Watch before the slowest catalogue with " + delayed + " delayed", async t => {
+    await guardedPreview(t);
+    const early = delayed === "alpha" ? B : A;
+    const later = Promise.withResolvers(), last = Promise.withResolvers();
+    streamReply = async id => {
+      if (id === delayed) await later.promise;
+      if (id === "charlie") await last.promise;
+      return Response.json({ streams: [id === delayed ? direct(id) : manualMovie(id)] });
+    };
+    try {
+      await film();
+      assert.equal(find('[data-action="play-best"]'), null);
+      await handleDetailClick(find('[data-action="toggle-sources"]'));
+      const manual = find('[data-action="play-stream"]');
+      assert.equal(manual.dataset.base, early.transportUrl);
+      manual.focus();
+      later.resolve();
+      await tick();
+      assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+      assert.equal(document.activeElement.dataset.base, early.transportUrl);
+      const watch = find('[data-action="play-best"]');
+      assert.ok(watch);
+      assert.match(host.textContent, /Still finding/);
+      assert.deepEqual(episodePlays, []);
+      await handleDetailClick(watch);
+      assert.equal(episodePlays.length, 1);
+      assert.equal(episodePlays[0].fallbacks[0], direct(delayed).url);
+    } finally { later.resolve(); last.resolve(); await tick(); }
+    assert.equal(episodePlays.length, 1);
+  });
+}
+
+for (const rejected of ["protected", "manual", "filtered"]) {
+  test("Guarded preview ignores an extra " + rejected + " result until an eligible one arrives", async t => {
+    await guardedPreview(t);
+    const { updateSettings, getSettings } = await import("./settings.ts");
+    const old = getSettings().hideWords;
+    if (rejected === "filtered") updateSettings({ hideWords: "skipthis" });
+    streamReply = id => Response.json({ streams: id === "alpha" ? [manualMovie(id)] : id === "charlie" ? [direct(id)] :
+      rejected === "protected" ? [{ ...direct(id), drm: true }, manualMovie(id)] :
+      rejected === "filtered" ? [{ ...direct(id), name: "1080p skipthis" }] : [manualMovie(id)] });
+    wait("bravo", "charlie");
+    try {
+      await film();
+      const choice = find('[data-action="toggle-sources"]');
+      await finish("bravo");
+      assert.ok(choice && choice === find('[data-action="toggle-sources"]'));
+      assert.equal(find('[data-action="play-best"]'), null);
+      assert.deepEqual(episodePlays, []);
+    } finally {
+      await finish("bravo", "charlie");
+      if (rejected === "filtered") updateSettings({ hideWords: old });
+    }
+  });
+}
+
+test("Guarded preview leaves a usable Watch stable while higher-ranked results are pending", async t => {
+  await guardedPreview(t);
+  const later = Promise.withResolvers(), last = Promise.withResolvers();
+  streamReply = async id => {
+    if (id === "alpha") await later.promise;
+    if (id === "charlie") await last.promise;
+    return Response.json({ streams: [direct(id)] });
+  };
+  try {
+    await film();
+    const watch = find('[data-action="play-best"]');
+    later.resolve();
+    await tick();
+    assert.ok(watch && watch === find('[data-action="play-best"]'));
+    await handleDetailClick(watch);
+    assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  } finally { later.resolve(); last.resolve(); await tick(); }
+});
+
+for (const scenario of ["torrent then direct", "same provider", "two torrents"]) {
+  test("Guarded preview keeps the desktop Watch candidate alongside manual choices, " + scenario, async t => {
+    await guardedPreview(t);
+    const fields = scenario === "two torrents" ? { name: "Film 480p" } : {};
+    const wake = await coldDesktop(t, fields, false, scenario === "same provider" ? [manualMovie("alpha")] : []);
+    if (scenario !== "same provider") {
+      streamReply = id => Response.json({ streams: scenario === "two torrents"
+        ? [{ name: "Movie 1080p", infoHash: "b".repeat(40), fileIdx: 1 }] : [manualMovie(id)] });
+      await finish("bravo");
+    }
+    assert.equal(find('[data-action="play-best"]'), null);
+    await wake();
+    assert.match(find('[data-action="play-best"]')?.textContent ?? "", /1080p/);
+    assert.match(host.textContent, /Still finding/);
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    assert.equal(host.querySelectorAll(".stream").length, 2);
+    assert.equal(episodePlays.length, 0);
+  });
+}
