@@ -1835,6 +1835,15 @@ fun PlayerScreen(
     )
     val showStartupCover = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
         playerState.startupEvidence, allowed = !effectiveError && !playerExitRequested && !playerState.hasEnded && !pip.isInPip)
+    // The fallback scan only reads the immutable handoff snapshot. Keep it off the first
+    // frame and the main thread, and let an immediate menu open use that same snapshot.
+    if (qualityOptions != null && currentOnSwitchSource != null && playerState.startupEvidence.canPrepareQualityMenu &&
+        !playerExitRequested && !effectiveError && !castOwned && !playerState.hasEnded && !pip.isInPip
+    ) {
+        LaunchedEffect(playbackSessionKey, qualityOptions) {
+            if (!qualityOptions.isInitialized()) withContext(Dispatchers.Default) { qualityOptions.value }
+        }
+    }
     val startupArtwork = rememberPlayerStartupArtwork(currentPlayable, startupWindow, subtitleProfileRevision,
         enabled = showStartupCover)
     // A local eligibility check only. Focusing or showing player controls must never probe the service.

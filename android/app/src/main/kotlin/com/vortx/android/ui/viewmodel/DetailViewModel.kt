@@ -520,7 +520,8 @@ internal class SourceIndexPublicationBridge(
         }
         val visible = visibleGroups(request, groups ?: return null)
         val prefs = StreamRanking.reading()
-        return lazy { StreamRanking.resolutionOptions(visible, prefs) }
+        // A menu opened during preparation must not wait on a worker holding a lazy lock.
+        return lazy(LazyThreadSafetyMode.PUBLICATION) { StreamRanking.resolutionOptions(visible, prefs) }
     }
 
     fun recordDecoration(request: SourceRequestFence.Token, groups: List<StreamGroup>): List<StreamGroup> {
