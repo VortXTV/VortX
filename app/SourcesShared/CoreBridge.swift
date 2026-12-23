@@ -1820,6 +1820,12 @@ final class CoreBridge: ObservableObject {
         return details.streams.contains { $0.content?.ready?.isEmpty == false }
             || details.metaStreams?.contains { $0.content?.ready?.isEmpty == false } == true
     }
+    /// A scheduling hint for committed ordinary groups. Indexers and other contributors
+    /// still participate in the full settlement check when the model rebuilds.
+    @MainActor var ordinaryStreamsComplete: Bool {
+        guard let groups = metaDetails?.streams, !groups.isEmpty else { return false }
+        return groups.allSatisfy { $0.content?.isLoading == false }
+    }
     private let metaLoadTargetLock = NSLock()
     private var requestedMetaLoadTarget: MetaLoadTarget?
     private var nativeMetaRequestAction: Data?
@@ -8693,10 +8699,11 @@ extension CoreBridge {
         }
         let operation = NativeMetadataOperation(kind: kind, intent: intent, selection: selection,
             source: source, decode: decode)
-        // Do not hold the first rows behind the trailing burst timer. Once visible,
-        // keep coalescing later providers to avoid repeated large-list decodes.
+        // Wake the first rows and the final ordinary reply. Intermediate replies and
+        // later metadata-only changes still share the trailing decode.
         let firstRows = debounce && !hasReadyStreamRows && VortxResourceProjection.hasStreamRows(value)
-        let receiver = metadataDecodeReceiver, delay = debounce && !firstRows ? Self.metaDetailsDebounce : 0
+        let lastReply = debounce && !ordinaryStreamsComplete && VortxResourceProjection.ordinaryStreamsComplete(value)
+        let receiver = metadataDecodeReceiver, delay = debounce && !firstRows && !lastReply ? Self.metaDetailsDebounce : 0
         previous?.cancel()
         guard nativeMetadataOperationIsCurrent(operation) else { return }
         let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation] in

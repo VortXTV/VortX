@@ -23,8 +23,10 @@ import Foundation
     private let streamsEpoch = CurrentValueSubject<Int, Never>(0)
     var streamsEpochPublisher: AnyPublisher<Int, Never> { streamsEpoch.eraseToAnyPublisher() }
     private(set) var hasReadyStreamRows = false
-    func publish(rows: Bool) {
+    private(set) var ordinaryStreamsComplete = false
+    func publish(rows: Bool, complete: Bool = false) {
         hasReadyStreamRows = rows
+        ordinaryStreamsComplete = complete
         streamsEpoch.send(streamsEpoch.value + 1)
     }
 }
@@ -123,6 +125,40 @@ private enum SourceListUsenetChangeTests {
         core.publish(rows: true)
         await drain()
         check(model.rebuilds == startup + 2, "clearing the sources re-arms the next first result")
+        var before = model.rebuilds
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "the last add-on wakes ranking even with rows already visible")
+        before = model.rebuilds
+        for _ in 0..<21 { core.publish(rows: true, complete: true) }
+        await drain()
+        check(model.rebuilds == before, "repeated terminal snapshots share the trailing window")
+        core.publish(rows: true)
+        await drain()
+        check(model.rebuilds == before, "a pending retry with resident rows stays coalesced")
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "a retry re-arms the final reply")
+        before = model.rebuilds
+        core.publish(rows: false)
+        core.publish(rows: false, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "a terminal empty list wakes ranking")
+        before = model.rebuilds
+        core.publish(rows: false)
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "a combined first and final reply wakes ranking only once")
+        before = model.rebuilds
+        core.publish(rows: true)
+        core.publish(rows: true, complete: true)
+        core.publish(rows: false)
+        await drain()
+        check(model.rebuilds == before, "a replaced generation drops its queued terminal wake")
+        core.publish(rows: true)
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "back-to-back first and final replies wake the current rank once")
         check(model.rebuildsOffMain == 0, "early ranks stay on the main queue")
     }
 

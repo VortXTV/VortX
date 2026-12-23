@@ -98,6 +98,16 @@ enum VortxResourceProjection {
             || value["metaStreams"]?.array?.contains(where: nonempty) == true
     }
 
+    /// An empty answer or error can finish the ordinary stream request. An embedded
+    /// row alone says nothing about whether the add-ons have answered.
+    static func ordinaryStreamsComplete(_ value: VortxJSON) -> Bool {
+        guard let groups = value["streams"]?.array, !groups.isEmpty else { return false }
+        return groups.allSatisfy { group in
+            let type = group["content"]?["type"]
+            return type == .string("Ready") || type == .string("Err")
+        }
+    }
+
     /// Keep each provider's immutable entry in its installation slot. A late reply
     /// replaces one Loading row without reparsing earlier providers' streams.
     struct DetailRows {

@@ -763,7 +763,17 @@ import os
         check(VortxResourceProjection.hasStreamRows(probe.metadata)
               && !VortxResourceProjection.hasStreamRows(loading.metadata)
               && !VortxResourceProjection.hasStreamRows(empty.metadata),
-              "only the first nonempty Ready group can skip trailing coalescing")
+              "the first-row signal requires a nonempty Ready group")
+        let mixed = try SourceOriginBindingProbe(["streams": [group(a, [row]), ["content": ["type": "Loading"]]]])
+        let failed = try SourceOriginBindingProbe(["streams": [group(a, [row]), ["content": ["type": "Err"]]]])
+        check(!VortxResourceProjection.ordinaryStreamsComplete(.object(["streams": .array([])]))
+              && !VortxResourceProjection.ordinaryStreamsComplete(loading.metadata)
+              && !VortxResourceProjection.ordinaryStreamsComplete(mixed.metadata),
+              "zero registered groups and pending peers keep the final-reply signal quiet")
+        check(VortxResourceProjection.ordinaryStreamsComplete(probe.metadata)
+              && VortxResourceProjection.ordinaryStreamsComplete(empty.metadata)
+              && VortxResourceProjection.ordinaryStreamsComplete(failed.metadata),
+              "rows, empty replies and errors can all finish the ordinary request")
         check(probe.loadEnginePlayer(for: selected, sourceGroupID: b),
               "the actual production movie attribution method dispatches the clicked second instance")
         let action = probe.dispatched.last?["args"] as? [String: Any]
@@ -797,6 +807,8 @@ import os
             "streams": [group(a, [row])]])
         let embeddedOnly = try SourceOriginBindingProbe(["metaStreams": [group(b, [row])]])
         check(VortxResourceProjection.hasStreamRows(embeddedOnly.metadata), "embedded-only streams also wake the first result")
+        check(!VortxResourceProjection.ordinaryStreamsComplete(embeddedOnly.metadata),
+              "embedded-only rows never signal ordinary add-on completion")
         check(embedded.loadEnginePlayer(for: selected, sourceGroupID: b),
               "an explicitly clicked meta-embedded source retains its actual instance attribution")
         let local = try SourceOriginBindingProbe(object)

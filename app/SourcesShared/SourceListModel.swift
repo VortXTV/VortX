@@ -447,9 +447,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         self.settlementMaximumWait = max(0, settlementMaximumWait)
     }
 
-    /// The coalescing window. At most ~4 rebuilds/sec while an engine burst streams sources in; the
-    /// `[sing] merged` log below fires once per rebuild, so >4 lines/sec on a loading title means
-    /// this coalescer is broken (the log's frequency is the health metric).
+    /// Intermediate replies share a window of about four rebuilds per second.
+    /// The first rows and final ordinary reply can each wake ranking once outside it.
     private static let coalesceMs = 250
 
     /// Wire the model to its per-screen sources and start the coalesced rebuild pipeline. Idempotent:
@@ -516,19 +515,26 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
             events.append(jsProvider.$settlementEpoch.map { _ in () }.eraseToAnyPublisher()) // including empty/error terminal
         }
-        // Bind paints the current snapshot. A loading event can use up the first throttle
-        // window, so let the empty-to-ready edge wake ranking once. Read the committed
-        // state at the epoch and queue the normal rebuild, including all settlement checks.
-        let firstRows = core.streamsEpochPublisher
-            .map { [weak core] _ in core?.hasReadyStreamRows == true }
-            .removeDuplicates()
+        // Bind paints the current snapshot. Wake the normal rank on either rising edge,
+        // even when the last add-on returns no rows. Never infer settlement here.
+        let streamMilestones = core.streamsEpochPublisher
+            .scan((rows: false, complete: false, wake: false)) { [weak core] prior, _ in
+                let rows = core?.hasReadyStreamRows == true
+                let complete = core?.ordinaryStreamsComplete == true
+                return (rows, complete, (rows && !prior.rows) || (complete && !prior.complete))
+            }
             .dropFirst()
-            .filter { $0 }
-            .map { _ in () }
+            .filter { $0.wake }
             .receive(on: DispatchQueue.main)
+            .filter { [weak core] edge in
+                // A clear, retry or final reply can supersede a queued wake in this turn.
+                guard let core, edge.complete == core.ordinaryStreamsComplete else { return false }
+                return edge.complete || core.hasReadyStreamRows
+            }
+            .map { _ in () }
         Publishers.MergeMany(events)
             .throttle(for: .milliseconds(Self.coalesceMs), scheduler: DispatchQueue.main, latest: true)
-            .merge(with: firstRows)
+            .merge(with: streamMilestones)
             .sink { [weak self] in MainActor.assumeIsolated { self?.rebuild() } }
             .store(in: &subscriptions)
         // Paint immediately on first bind (back-navigation can arrive with streams already resident).
@@ -930,8 +936,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
                 publicationOwner.earlyWatch = earlyWatch ? EarlyWatch(generation: gen, profile: lookupProfile,
                     viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages) : nil
-                // The first ready batch can wake ranking once outside the 250 ms window.
-                // Subsequent replies should produce at most about four rebuilds per second.
+                // Only the first rows and final ordinary reply bypass the 250 ms window.
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)
