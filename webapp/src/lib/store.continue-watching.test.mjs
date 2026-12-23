@@ -362,3 +362,26 @@ test("a provider's reused opaque episode label cannot finish a different title",
   recordProgress(first, 95, 100);
   assert.deepEqual(continueWatching(), [other]);
 });
+
+test("native progress reads only expand synced removals when local positions need filtering", () => {
+  clearCW();
+  const profile = { id: "owner", main: true, binding: "reads" };
+  const remote = entry({ t: 30_000, d: 60_000 });
+  const local = entry({ resumeId: "tt0903747:2:3" });
+  let reads = 0;
+  const removals = [];
+  const view = {
+    scope: "account.synthetic", profiles: [profile], continueByProfile: { owner: [remote] },
+    watchRemovalsByProfile: { get owner() { ++reads; return removals; } },
+  };
+  try {
+    setNativeAccountProjection(view, () => ({ addons: [], progress: {} }));
+    assert.equal(cwPosition(remote.resumeId), 30);
+    assert.equal(reads, 0);
+    recordProgress(local, 20, 60);
+    assert.equal(cwPosition(local.resumeId), 20);
+    removals.push({ ...local, aliases: [], removedAt: Date.now() + 100 });
+    assert.equal(cwPosition(local.resumeId), 0);
+    assert.equal(cwPosition(remote.resumeId), 30);
+  } finally { setNativeAccountProjection(null, () => ({ addons: [], progress: {} })); }
+});

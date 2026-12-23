@@ -56,7 +56,7 @@ import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayer
 import { browserOnline, countsAgainstLink, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
 import * as desktop from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
-import { captureProgressAdmission, installedUrls, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
+import { captureProgressAdmission, installedUrls, cwPosition, cwProgressForEpisodes, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
@@ -2036,14 +2036,15 @@ function episodeList(videos: Video[], season: number): string {
   if (!episodes.length) {
     return `<div class="episodes-section"><span class="episodes-eyebrow">${eyebrow}</span></div>`;
   }
-  const rows = episodes.map(episodeRow).join("");
+  const progress = cwProgressForEpisodes(episodes.map((v) => v.id));
+  const rows = episodes.map((v, i) => episodeRow(v, progress[i])).join("");
   return `<div class="episodes-section">
       <span class="episodes-eyebrow">${eyebrow}</span>
       <div class="episodes">${rows}</div>
     </div>`;
 }
 
-function episodeRow(v: Video): string {
+function episodeRow(v: Video, prog: number): string {
   const epNum = v.episode ?? 0;
   const season = v.season ?? 0;
   const code = `S${season}E${epNum}`;
@@ -2057,7 +2058,6 @@ function episodeRow(v: Video): string {
   const overview = v.overview || v.description;
   const overviewHtml = overview ? `<div class="episode-overview">${escapeHtml(overview)}</div>` : "";
   // A watched-progress track for an episode that has been started (keyed by the episode video id).
-  const prog = cwProgress(v.id);
   const bar =
     prog > 0
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(prog * 100))}%"></span></span>`

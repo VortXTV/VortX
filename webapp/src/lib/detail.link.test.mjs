@@ -21,7 +21,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>[];
     export const captureProgressAdmission=()=>()=>true;
-    export const cwPosition=(id)=>globalThis.linkFixture.saved[id]??0; export const cwProgress=()=>0;
+    export const cwPosition=(id)=>globalThis.linkFixture.saved[id]??0; export const cwProgressForEpisodes=ids=>ids.map(()=>0);
     export const cwResumeId=()=>null; export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,

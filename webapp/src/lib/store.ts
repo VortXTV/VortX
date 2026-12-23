@@ -754,14 +754,6 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
     if (profile.pending || profile.locked || profile.kids) return [];
     const view = nativeProjection!;
     const localTombstones = readCWTombstones(keyFor(CW_TOMBSTONE_KEY));
-    const tombstones: CWTombstone[] = [...localTombstones,
-      ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => {
-        const played = canonicalPlaybackIdentity(row.resumeId, row.type);
-        const episode = played && !continueWatchingIdentityKeys({ id: row.id, type: row.type }).has(played)
-          ? episodeFinishKeys(row, row.resumeId) : new Set<string>();
-        const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
-        return { keys: [...keys], removedAt: row.removedAt };
-      })];
     const scope = profile.main ? "" : profile.id;
     const pending = nativePending().progress[scope];
     const pendingRemovals = pending?.tombstones ?? [];
@@ -798,6 +790,15 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
     // Older writes copied the entire rail into local storage. A native-only row is
     // authoritative only while it still appears in the current account projection.
     const local = readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY)).filter(row => !row.nativeAccepted);
+    // Only browser positions need the native removal history. Synced entries already applied it.
+    const tombstones: CWTombstone[] = local.length ? [...localTombstones,
+      ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => {
+        const played = canonicalPlaybackIdentity(row.resumeId, row.type);
+        const episode = played && !continueWatchingIdentityKeys({ id: row.id, type: row.type }).has(played)
+          ? episodeFinishKeys(row, row.resumeId) : new Set<string>();
+        const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
+        return { keys: [...keys], removedAt: row.removedAt };
+      })] : [];
     for (const row of [...remote, ...local, ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
@@ -836,12 +837,15 @@ export function cwPosition(resumeId: string): number {
   );
 }
 
-/** The saved watched FRACTION (0..1) for a played id, or 0 if none / unknown duration. */
-export function cwProgress(resumeId: string): number {
-  const e = rawCW().find(
-    (entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === canonicalPlaybackIdentity(resumeId, entry.type),
-  );
-  return e && e.duration > 0 ? Math.min(1, e.position / e.duration) : 0;
+/** Read once per season render. Keep exact episode ids and the most recent matching position. */
+export function cwProgressForEpisodes(resumeIds: readonly string[]): number[] {
+  const entries = rawCW();
+  return resumeIds.map((id) => {
+    const e = entries.find(
+      (entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === canonicalPlaybackIdentity(id, entry.type),
+    );
+    return e && e.duration > 0 ? Math.min(1, e.position / e.duration) : 0;
+  });
 }
 
 /** The PLAYED id to resume for a title (e.g. the last-watched episode id of a series), or null if the

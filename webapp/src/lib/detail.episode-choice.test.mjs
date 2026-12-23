@@ -112,7 +112,7 @@ test("Detail with real account admission handles a guest quota failure and an un
       assert.match(host.textContent, /Approved description/);
       assert.deepEqual(f.requests, ["first/meta/series/tt9.json"]);
       assert.equal(store.cwPosition("tt9"), 0);
-      assert.equal(store.cwProgress("tt9"), 0);
+      assert.deepEqual(store.cwProgressForEpisodes(["tt9"]), [0]);
       assert.equal(store.toggleLibrary(title), false);
       store.recordProgress(title, 20, 120, first);
       assert.deepEqual([...saved], before);
@@ -786,4 +786,60 @@ test("a changed add-on order retires an expanded alternative before playback and
     assert.equal(plays[0].url, sameFile("other").url);
     assert.deepEqual(f.requests, requested);
   } finally { addonOrder(f.list, "stream").save(null); }
+});
+
+test("episode bars share one read per season render and follow the current profile", async () => {
+  const f = setup();
+  const key = "vortx.web.cw.v1";
+  const { getItem } = localStorage;
+  const { addProfile, setActiveProfile, deleteProfile } = await import("./profiles.ts");
+  const root = document.documentElement;
+  const style = root.style;
+  const owner = activeProfile().id;
+  const before = saved.get(key);
+  const row = { ...title, resumeId: "imdb:tt9:1:2", position: 30, duration: 120, updatedAt: 8 };
+  let other, reads = 0;
+  localStorage.getItem = k => {
+    if (k === key) ++reads;
+    return getItem(k);
+  };
+  async function render(count) {
+    closeDetail();
+    f.answers.first = { ...title, videos: Array.from({ length: count }, (_, i) => ({
+      ...episode, id: "tt9:1:" + (i + 1), episode: i + 1,
+    })) };
+    reads = 0;
+    await f.open("#/detail/series/tt9");
+    const buttons = host.querySelectorAll(".episode");
+    assert.equal(buttons.length, count);
+    return Array.from(buttons, button => button.querySelector(".cw-progress")?.innerHTML ?? "");
+  }
+  try {
+    saved.set(key, JSON.stringify([row]));
+    const short = await render(2);
+    assert.match(short[1], /width:25%/);
+    const shortReads = reads;
+    saved.set(key, JSON.stringify([{ ...row, position: 90 }]));
+    const long = await render(24);
+    assert.equal(reads, shortReads);
+    assert.equal(long.filter(Boolean).length, 1);
+    assert.match(long[1], /width:75%/);
+    root.style = { setProperty() {}, removeProperty() {} };
+    other = addProfile("Viewer", "B").id;
+    assert.equal(activeProfile().id, other);
+    assert.deepEqual(await render(2), ["", ""]);
+    setActiveProfile(owner);
+    assert.match((await render(2))[1], /width:75%/);
+    saved.delete(key);
+    assert.deepEqual(await render(2), ["", ""]);
+  } finally {
+    localStorage.getItem = getItem;
+    if (other) {
+      setActiveProfile(owner);
+      deleteProfile(other);
+    }
+    root.style = style;
+    if (before === undefined) saved.delete(key);
+    else saved.set(key, before);
+  }
 });
