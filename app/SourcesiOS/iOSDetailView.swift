@@ -2873,7 +2873,7 @@ struct iOSDetailView: View {
                 }
                 .buttonStyle(HeroPlayButtonStyle())
                 .disabled(!primaryReady || preparing)
-                .opacity(primaryReady || preparing ? 1 : 0.55)
+                .opacity(primaryReady || movieLoadingSources || preparing ? 1 : 0.55)
             }
 
             // D10: a secondary "Play from start" beside the primary "Resume · 1:03", shown only when a saved
@@ -8832,11 +8832,6 @@ struct iOSSourceList: View {
                     }
                     .buttonStyle(PrimaryActionStyle())
                     .disabled(waitingForWatch || watchPreparation != nil)
-                    #if os(macOS)
-                    .opacity(waitingForWatch ? 0.84 : 1)
-                    #else
-                    .opacity(waitingForWatch ? 0.55 : 1)
-                    #endif
                     }
 
                     FlowLayout(spacing: Theme.Space.sm) {

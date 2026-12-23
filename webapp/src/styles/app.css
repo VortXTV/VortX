@@ -1718,6 +1718,7 @@ input:focus-visible {
 .btn-primary:hover { transform: translateY(-1px); box-shadow: var(--glass-active), var(--elev-focus); }
 .btn-primary:active { transform: scale(0.97); }
 .btn-primary.is-disabled, .btn-primary:disabled, .btn-primary[aria-disabled="true"] { background: var(--glass-fill); text-shadow: var(--glass-ink); color: var(--muted); box-shadow: none; cursor: default; transform: none; }
+.hero-actions .btn-primary.is-disabled:disabled { background: var(--surface-2); color: var(--text); }
 
 /* Chip: every secondary control (Quality, Sources, Trailer, Save, Share, season, filters, type-switch). */
 .btn-chip, .chip {

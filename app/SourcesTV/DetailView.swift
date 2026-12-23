@@ -3948,16 +3948,16 @@ struct CoreStreamList: View {
                             }
                         }
                         .buttonStyle(PrimaryActionStyle())
-                        .opacity(primaryReady || watchPreparation.isActive ? 1 : 0.55)
                         .focused($watchFocused)   // FIX H: target of the page's default focus
                     }
                 } else if loadingAddons {
                     // The primary action slot remains present while sources are loading, so the source row's
                     // focus graph never points at a disappearing target. This is status, not a fake button.
                     HStack(spacing: Theme.Space.sm) {
-                        ProgressView().tint(Theme.Palette.onAccent)
+                        ProgressView().tint(Theme.Palette.textPrimary)
                         Text(addons.total > 0 ? "Finding sources…  \(addons.loaded)/\(addons.total)" : "Finding sources…")
                     }
+                    .vortxSourceCaption()
                     .fixedSize(horizontal: true, vertical: false)
                     .focusable()
                     .focused($watchFocused)
@@ -3971,6 +3971,7 @@ struct CoreStreamList: View {
                         Image(systemName: "exclamationmark.triangle")
                         Text("No sources found")
                     }
+                    .vortxSourceCaption()
                     .fixedSize(horizontal: true, vertical: false)
                     .focusable()
                     .focused($watchFocused)
