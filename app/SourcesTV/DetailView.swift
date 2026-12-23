@@ -386,7 +386,9 @@ struct DetailView: View {
             refreshLanguageChips()
         }
         .onChange(of: CoreBridge.emptyInlineMovieID(in: core.metaDetails), initial: false) { _, readyID in
-            if readyID == metaRequestID { loadMovieStreamsIfNeeded() }
+            if readyID == metaRequestID, core.canLoadEmptyInlineMovie(metaRequestID) {
+                loadMovieStreamsIfNeeded()
+            }
         }
         .onChange(of: core.streamsEpoch, initial: false) { _, _ in
             refreshLanguageChips()   // recompute the "Also available in" chips as more sources answer
@@ -867,9 +869,8 @@ struct DetailView: View {
         // Keep every ordinary response and usable inline source. Only a confirmed empty
         // inline-only movie can still need its first ordinary request.
         let details = core.metaDetails
-        let hasStreams = details?.selected?.metaPath.id == metaRequestID
-            && details?.selected?.metaPath.type == effectiveType
-            && details?.allStreamGroups.contains { $0.request.path.id == streamId } == true
+        let hasStreams = details?.coversMovieLookup(for: metaRequestID, type: effectiveType,
+                                                    streamID: streamId, isLive: liveChannelPage != nil) == true
         guard !hasStreams || (liveChannelPage == nil && streamId == metaRequestID
             && core.canLoadEmptyInlineMovie(streamId)) else { return }
         if effectiveType != type {

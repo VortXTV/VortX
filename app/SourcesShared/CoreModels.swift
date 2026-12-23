@@ -669,6 +669,25 @@ struct CoreMetaDetails: Decodable, Sendable {
     /// meta-embedded HTTP/HLS source is never invisible to a path that only read `streams`.
     var allStreamGroups: [CoreStreamGroup] { (metaStreams ?? []) + streams }
 
+    /// A provider can fail while reloading metadata for an already corrected movie ID.
+    /// Don't let a fallback without a default video replace a pending or usable lookup.
+    func coversMovieLookup(for id: String, type: String, streamID: String, isLive: Bool) -> Bool {
+        guard let selected, selected.metaPath.id == id, selected.metaPath.type == type else { return false }
+        if streams.contains(where: { $0.request.path.id == streamID })
+            || metaStreams?.contains(where: { $0.request.path.id == streamID }) == true { return true }
+        guard !isLive, selected.liveProvider == nil, type == "movie", selected.metaPath.resource == "meta",
+              !id.isEmpty, !id.hasPrefix("tt"), streamID == id,
+              let path = selected.streamPath, path.resource == "stream", path.type == type,
+              !path.id.isEmpty, path.id != id, let movie = meta, movie.id == id, movie.type == type,
+              movie.behaviorHints?.defaultVideoId?.isEmpty != false,
+              movie.behaviorHints?.hasScheduledVideos != true, (movie.videos?.count ?? 0) <= 1 else { return false }
+        return allStreamGroups.contains { group in
+            let request = group.request.path
+            return request.resource == path.resource && request.type == type && request.id == path.id
+                && (group.content?.isLoading == true || group.content?.ready?.isEmpty == false)
+        }
+    }
+
     /// First fully-loaded meta, chosen by the user's ADD-ON PRIORITY order rather than the engine's raw
     /// `profile.addons` order. The catalog list, Home board and add-on list are display-sorted by the
     /// user's applied order (`VortXSyncManager.appliedAddonOrder`, set by the in-app Reorder screen or the

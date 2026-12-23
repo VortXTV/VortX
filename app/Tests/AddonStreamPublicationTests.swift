@@ -691,6 +691,53 @@ import os
             Double(tailElapsed) / 1_000_000, Double(tailElapsed) / Double(iterations) / 1_000_000))
     }
 
+    static func correctedMovieChecks(meta: [String: Any], redirect: [String: Any],
+                                     row: [String: Any], base: String) throws {
+        let id = "synthetic-title"
+        let video = "tt999"
+        let title = ["resource": "meta", "type": "movie", "id": id]
+        let selection = ["metaPath": title,
+                         "streamPath": ["resource": "stream", "type": "movie", "id": video]]
+        var failed = redirect
+        failed["content"] = ["type": "Err"]
+        var fallback = meta
+        fallback["request"] = ["base": base, "path": title]
+        func covers(_ content: [String: Any], metadata: [[String: Any]]? = nil,
+                    probe: String = "synthetic-title", groupID: String = "tt999",
+                    isLive: Bool = false, embedded: [[String: Any]] = []) throws -> Bool {
+            let path = ["resource": "stream", "type": "movie", "id": groupID]
+            let group: [String: Any] = ["request": ["base": base, "path": path], "content": content]
+            let wire: [String: Any] = ["selected": selection, "metaItems": metadata ?? [failed, fallback],
+                                      "metaStreams": embedded, "streams": [group]]
+            let details = try JSONDecoder().decode(CoreMetaDetails.self, from: JSONSerialization.data(withJSONObject: wire))
+            return details.coversMovieLookup(for: id, type: "movie", streamID: probe, isLive: isLive)
+        }
+        let pending = ["type": "Loading"]
+        let ready: [String: Any] = ["type": "Ready", "content": [row]]
+        check(try covers(pending), "preferred metadata failed, keep the corrected request in flight")
+        check(try covers(ready), "preferred metadata failed, keep the corrected playable result")
+        check(try covers(ready, metadata: [redirect], probe: video), "honor an existing explicit target")
+        check(try !covers(ready, probe: "tt998"), "a different explicit target can still load")
+        check(try !covers(ready, groupID: "tt998"), "another group's path cannot hold the selection")
+        check(try !covers(ready, isLive: true), "live playback is independent of movie correction")
+        check(try !covers(["type": "Err"]), "a failed corrected lookup allows a fallback")
+        check(try !covers(["type": "Ready", "content": []]), "an empty corrected lookup allows a fallback")
+        let empty: [String: Any] = ["type": "Ready", "content": []]
+        func inline(_ groupID: String, _ content: [String: Any]) -> [[String: Any]] {
+            let path = ["resource": "stream", "type": "movie", "id": groupID]
+            return [["request": ["base": base, "path": path], "content": content]]
+        }
+        for result in [empty, ["type": "Err"]] {
+            check(try covers(result, embedded: inline(video, ready)), "keep a usable link embedded in the corrected video")
+            check(try !covers(result, embedded: inline(video, empty)), "empty inline links allow a fallback")
+            check(try !covers(result, embedded: inline("tt998", ready)), "another video's link cannot hold this selection")
+        }
+        var reset = meta
+        reset["content"] = ["type": "Ready", "content": ["id": id, "name": "Synthetic", "type": "movie",
+                                                          "behaviorHints": ["defaultVideoId": id]]]
+        check(try !covers(ready, metadata: [reset]), "an explicit return to the catalog ID takes priority")
+    }
+
     static func sourceOriginChecks() throws {
         let a = "https://provider.invalid/config/manifest.json?quality=4k&account=A"
         let b = "https://provider.invalid/config/manifest.json?quality=4k&account=B"
@@ -758,7 +805,13 @@ import os
         var redirect = meta
         redirect["content"] = ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie",
             "name": "Synthetic", "behaviorHints": ["defaultVideoId": "tt999"]]]
-        check(try inlineMovie(emptyInline, metadata: [redirect]) == nil, "default video corrections keep the normal route")
+        check(try inlineMovie(emptyInline, metadata: [redirect]) == "synthetic-title",
+              "a late default video also wakes the observer for the selected catalog title")
+        check(try inlineMovie([group(a, [row])], metadata: [redirect]) == nil,
+              "a late correction does not replace a usable inline source")
+        check(try inlineMovie(emptyInline, metadata: [redirect], selectedStream: true) == nil,
+              "a correction cannot issue a second ordinary lookup")
+        try correctedMovieChecks(meta: meta, redirect: redirect, row: row, base: b)
         // The same installation can supply embedded rows and a separate stream response.
         // Only later exact repeats disappear. Existing duplicates and response order survive.
         let torrent: [String: Any] = ["infoHash": String(repeating: "a", count: 40), "fileIdx": 4]

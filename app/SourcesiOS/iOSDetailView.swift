@@ -1224,7 +1224,9 @@ struct iOSDetailView: View {
             requestAutoPlayIfReady()
         }
         .onValueChange(of: CoreBridge.emptyInlineMovieID(in: core.metaDetails)) { readyID in
-            if readyID == metaRequestID { loadMovieStreamsIfNeeded() }
+            if readyID == metaRequestID, core.canLoadEmptyInlineMovie(metaRequestID) {
+                loadMovieStreamsIfNeeded()
+            }
         }
         .onValueChange(of: meta?.videos?.count) { _ in requestAutoPlayIfReady() }
         .onValueChange(of: movieReady) { _ in requestAutoPlayIfReady() }
@@ -3152,9 +3154,8 @@ struct iOSDetailView: View {
         // Keep every ordinary response and usable inline source. Only a confirmed empty
         // inline-only movie can still need its first ordinary request.
         let details = core.metaDetails
-        let hasStreams = details?.selected?.metaPath.id == metaRequestID
-            && details?.selected?.metaPath.type == effectiveType
-            && details?.allStreamGroups.contains { $0.request.path.id == streamId } == true
+        let hasStreams = details?.coversMovieLookup(for: metaRequestID, type: effectiveType,
+                                                    streamID: streamId, isLive: liveChannelPage != nil) == true
         guard !hasStreams || (liveChannelPage == nil && streamId == metaRequestID
             && core.canLoadEmptyInlineMovie(streamId)) else { return }
         // Dispatch under the AUTHORITATIVE type (meta.type when resident), NOT the hub's TMDB movie/tv guess,

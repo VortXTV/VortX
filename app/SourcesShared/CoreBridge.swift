@@ -3768,7 +3768,8 @@ final class CoreBridge: ObservableObject {
         }), let movie = details.appleCWTerminalFullMeta(for: id),
            movie.type == "movie", movie.behaviorHints?.hasScheduledVideos != true,
            (movie.videos?.count ?? 0) <= 1 else { return nil }
-        if let video = movie.behaviorHints?.defaultVideoId, !video.isEmpty, video != id { return nil }
+        // Signal the catalog title even when the last reply supplied a different video ID.
+        // The page resolves the stream target from the winning metadata after rechecking ownership.
         return id
     }
 
