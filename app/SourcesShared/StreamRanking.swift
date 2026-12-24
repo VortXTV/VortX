@@ -1189,6 +1189,38 @@ enum StreamRanking {
         #"audio[ .:_=-]+(?:\#(audioCode)[ \t]*[+/,&|][ \t]*){0,11}(?:\#(aliases))"#
     }
 
+    /// Some add-ons put a complete Audio field before the filename's year or resolution.
+    /// Read only intact lines of original metadata. A flattened signature can invent a
+    /// language from an empty "Audio:" and the start of a filename, or remove an extension.
+    static func declaredEpisodeAudio(_ stream: CoreStream, language: String?) -> String? {
+        guard let language, qualityText(stream).contains("audio") else { return nil }
+        let code = AudioLanguagePolicy.canonical(language)
+        for case let value? in [stream.name, stream.description] {
+            let raw = value.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+            guard raw.contains("audio") else { continue }
+            let allowed = Set(withoutSubtitleLabels(raw).split(whereSeparator: \.isNewline))
+            for line in raw.split(whereSeparator: \.isNewline) where allowed.contains(line) {
+                guard let colon = line.firstIndex(where: { ":=：＝".contains($0) }),
+                      line[..<colon].trimmingCharacters(in: .whitespaces) == "audio" else { continue }
+                let fields = line[line.index(after: colon)...].split(maxSplits: 12, omittingEmptySubsequences: false,
+                                                                    whereSeparator: { "+/,&|".contains($0) })
+                guard fields.count <= 12 else { continue }
+                let tracks = fields.compactMap { declaredAudioCodes[$0.trimmingCharacters(in: .whitespaces)] }
+                if tracks.count == fields.count, tracks.contains(code) { return code }
+            }
+        }
+        return nil
+    }
+
+    private static let declaredAudioCodes: [String: String] = {
+        var codes: [String: String] = [:]
+        for (code, tokens) in langTokens {
+            for token in tokens where !subtitleContextTokens.contains(token) { codes[token] = code }
+            for alias in audioAliases[code]?.split(separator: "|") ?? [] { codes[String(alias)] = code }
+        }
+        return codes
+    }()
+
     private static let subtitleLabelPattern: String = {
         let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
         let languages = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"

@@ -132,7 +132,9 @@ struct WatchedRelease: Sendable {
         guard let rank = StreamRanking.knownResolution(signature),
               (rank == 4000 ? 2160 : rank) >= floor,
               !StreamRanking.continuityLanguageMismatch(stream, desired: language) else { return false }
-        guard StreamRanking.advertisesAudio(stream, language: language) else { return false }
+        guard StreamRanking.advertisesAudio(stream, language: language)
+                || StreamRanking.declaredEpisodeAudio(stream, language: language) != nil
+        else { return false }
         if stream.isTorrent {
             guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return false }
             return cachedHashes.contains(hash)
@@ -155,25 +157,37 @@ struct WatchedRelease: Sendable {
                                      numberedFileKey: file.numberedFileKey)) else { return false }
         } else if grade != nil || teamKey != nil || numberedFileKey != nil { return false }
         return StreamRanking.advertisesAudio(in: text, language: language)
+            || (pick.stickyAudioLanguage == language
+                && pick.fileEvidence?.declaredAudioLanguage == AudioLanguagePolicy.canonical(language))
     }
 
     static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?) -> Bool {
         guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
-        func matches(_ name: String, corroboratedBy filename: String?) -> Bool {
+        func matches(_ name: String, corroboratedBy filename: String?, requireMember: Bool = false) -> Bool {
             let expected = DebridEpisode(season: numbers.season, episode: numbers.episode, sourceFilename: filename)
             let file = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
-            return DebridResolve.episodeMatches(file, episode: expected, directRow: true)
+            return DebridResolve.episodeMatches(file, episode: expected, directRow: !requireMember)
         }
         // A filename can confirm the absolute number in another label. It can never confirm itself.
         let filename = stream.behaviorHints?.filename
         if let filename, !matches(filename, corroboratedBy: nil) { return false }
-        let names = [stream.name, stream.description, stream.url.flatMap { URL(string: $0)?.lastPathComponent }]
-        return names.compactMap { $0 }.allSatisfy { name in
+        func validLabel(_ name: String) -> Bool {
             if matches(name, corroboratedBy: nil) { return true }
             // Use the separate filename only to resolve a dual-number label.
             guard let filename else { return false }
             return matches(name, corroboratedBy: filename)
         }
+        if let name = stream.name, !validLabel(name) { return false }
+        if let component = stream.url.flatMap({ URL(string: $0)?.lastPathComponent }), !validLabel(component) { return false }
+        guard let description = stream.description, !validLabel(description) else { return true }
+        // A two-line pack/title and exact filename is the same evidence as parent/member.
+        // Require positive proof from the member and check the entire parent for conflicts.
+        let lines = description.split(whereSeparator: \.isNewline)
+        guard lines.count == 2, let filename, lines[1] == filename,
+              lines[0].range(of: #"(?i)^[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}(?:\s*\p{Pd}\s*e?[0-9]{1,4})?\s*$"#,
+                             options: .regularExpression) != nil,
+              matches(filename, corroboratedBy: nil, requireMember: true) else { return false }
+        return matches(lines.joined(separator: "/"), corroboratedBy: nil, requireMember: true)
     }
 
     static func engineBase(for stream: CoreStream, groups: [CoreStreamSourceGroup], profile: String,

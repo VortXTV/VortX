@@ -10945,7 +10945,8 @@ struct PlayerScreen: View {
             measuredResolution: choice.measuredResolution, displayedHeight: choice.displayedHeight,
             preparedForKids: kidsAtRank,
             fileEvidence: .init(height: file.height, sourceGrade: file.grade?.rawValue,
-                                releaseTeamKey: file.teamKey, numberedFileKey: file.numberedFileKey)
+                                releaseTeamKey: file.teamKey, numberedFileKey: file.numberedFileKey,
+                                declaredAudioLanguage: StreamRanking.declaredEpisodeAudio(prepared.stream, language: choice.audioLanguage))
         ), profileID: ProfileStore.shared.activeID)
     }
 

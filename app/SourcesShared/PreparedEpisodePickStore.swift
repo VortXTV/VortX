@@ -54,6 +54,8 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
         let sourceGrade: String?
         let releaseTeamKey: String?
         var numberedFileKey: String? = nil
+        /// The chosen language only when explicitly declared by the prepared episode's own row.
+        var declaredAudioLanguage: String? = nil
     }
     var fileEvidence: FileEvidence? = nil
 

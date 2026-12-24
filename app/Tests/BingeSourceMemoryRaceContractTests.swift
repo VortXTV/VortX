@@ -767,6 +767,62 @@ enum BingeSourceMemoryRaceContractTests {
                && !WatchedRelease.matchesEpisode(unconfirmed, season: 1, episode: 2)
                && !WatchedRelease.matchesEpisode(differentAbsolute, season: 1, episode: 2),
                "an independent filename can confirm an absolute episode label but a range never confirms itself")
+        func described(_ text: String, quality: String = "2160p", filename: String = "Show.S01E02.2160p.WEB-DL.mkv") -> CoreStream {
+            let description = String(decoding: try! JSONEncoder().encode(text), as: UTF8.self)
+            return stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"\#(quality) Dolby Vision","description":\#(description),"behaviorHints":{"bingeGroup":"cut","filename":"\#(filename)"}}"#)
+        }
+        for label in ["Audio: ENG", "Audio: 🇬🇧", "Audio: 🇺🇸", "Audio: JPN / ENG", "Audio: Japanese / ENG", "Audio: English"] {
+            for quality in ["2160p", "4K"] {
+                let row = described(label, quality: quality)
+                expect(proof.admits(row, directOnly: true) && WatchedRelease.matchesEpisode(row, season: 1, episode: 2),
+                       "live \(quality) preserves \(label) before the filename's resolution")
+                var retained = saved
+                retained.fileEvidence = .init(height: 2160, sourceGrade: "webDL", releaseTeamKey: nil,
+                                               declaredAudioLanguage: StreamRanking.declaredEpisodeAudio(row, language: "en"))
+                retained.qualityText = StreamRanking.signature(row)
+                let copy = try! JSONDecoder().decode(PreparedEpisodePick.self, from: JSONEncoder().encode(retained))
+                expect(proof.admits(saved: copy),
+                       "retained \(quality) preserves \(label) before the filename's resolution")
+            }
+        }
+        for label in ["The English Patient", "ENG", "Subtitles: English", "Audio: JPN · Subs: 🇺🇸",
+                      "Audio: ENG subtitles", "Audio: French / ENG subtitles", "Audio: Japanese / Englishman",
+                      "Audio: JPN / Subs: ENG", "Audio: FRA / English CC", "Audio: JPN / ENGdub",
+                      "Audio: JPN [ENG captions]", "Audio: {ENG}", "Audio: Japanese · English title"] {
+            expect(!proof.admits(described(label)), "a missing or caption-only audio claim is rejected before the filename · \(label)")
+        }
+        for label in ["No Audio: ENG", "Without Audio: English", "Audio: Japanese | ENG Forced Subs",
+                      "Audio: Japanese | ENG (forced subtitles)", "Audio: English Commentary", "Description audio: ENG"] {
+            for quality in ["4K", "2160p"] {
+                expect(!proof.admits(described(label, quality: quality)), "no implicit field · \(quality) \(label)")
+            }
+        }
+        for quality in ["4K", "2160p"] {
+            let split = described("Audio:", quality: quality, filename: "ENG.Show.S01E02.2160p.WEB-DL.mkv")
+            expect(!proof.admits(split), "an empty declaration cannot consume a filename across fields · \(quality)")
+            expect(StreamRanking.declaredEpisodeAudio(split, language: "en") == nil,
+                   "the saved declaration cannot consume a filename across fields · \(quality)")
+        }
+        for label in ["Audio: ENG.mkv", "Audio: ENG\n(subtitles only)", "Audio: ENG\nSubtitles"] {
+            let row = described(label, quality: "4K")
+            expect(!proof.admits(row), "an extension or wrapped caption cannot become a track")
+        }
+        let captionList = described("Audio: ENG\nSubtitles: JPN", quality: "4K")
+        expect(proof.admits(captionList), "a separate Japanese caption list preserves declared English audio")
+        let member = "Show.S01E02.2160p.WEB-DL.mkv"
+        for parent in ["Show S01E02", "Show.S01E01-E10"] {
+            expect(WatchedRelease.matchesEpisode(described(parent + "\n" + member), season: 1, episode: 2),
+                   "multiline description repeats the exact proven member after \(parent)")
+        }
+        for description in ["Show S01E03\n" + member, "Show S02E01-E10\n" + member, "Show S01E03-E10\n" + member,
+                            "Show S01E01\nShow S01E02\n" + member, "Show S01E02\nOther.S01E02.mkv",
+                            "Show.S01E02.720p.x265-OTHER.mkv\n" + member,
+                            "Show.S01E02.720p.x265-OTHER%2Emkv\n" + member,
+                            "Show.S01E02/Other.S01E02.mkv\n" + member,
+                            "Show S01E02\nShow.S01E02-E03.mkv", "Show S01E02\n" + member + "\nS01E03"] {
+            expect(!WatchedRelease.matchesEpisode(described(description), season: 1, episode: 2),
+                   "a conflicting or unproven multiline listing cannot auto-advance")
+        }
         for label in ["Audio: ENG", "Audio ENG + JPN", "Audio: JPN / ENG"] {
             let row = stream(#"{"url":"https://fixture.invalid/a.mkv","name":"2160p \#(label)","behaviorHints":{"bingeGroup":"cut"}}"#)
             expect(proof.admits(row) && StreamRanking.advertisesAudio(in: StreamRanking.signature(row), language: "en"),
