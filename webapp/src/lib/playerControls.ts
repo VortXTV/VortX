@@ -1,3 +1,5 @@
+import type { PlayerBrowse } from "./playerBrowse";
+import { mountPlayerBrowser } from "./playerBrowseView";
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
 import { readPlayerVolume, VOL_KEY } from "./playerVolume";
@@ -116,6 +118,8 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  browse?: PlayerBrowse;
+  address?: string;
   title: string;
   skipStep: number;
   canSeek?: () => boolean;
@@ -270,6 +274,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-top">
         <button class="pl-icon pl-back" data-action="close-player" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
         <div class="pl-title" id="pl-title"></div>
+        ${ctx.browse ? '<button type="button" id="pl-sources" class="pb-sources-btn" aria-haspopup="dialog">Sources</button>' : ""}
         ${ctx.liveChannel ? `
           <button type="button" class="pl-icon pl-channel" id="pl-channel-previous" hidden>CH−</button>
           <button type="button" class="pl-icon pl-channel" id="pl-channel-next" hidden>CH+</button>
@@ -323,6 +328,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
           <button class="pl-icon" id="pl-pip" aria-label="Picture in picture" aria-keyshortcuts="P" title="Picture in picture (P)">${icon("pip") || "⧉"}</button>
           <button class="pl-icon" id="pl-fs" aria-label="Fullscreen" aria-keyshortcuts="F" title="Fullscreen (F)">${icon("fullscreen") || "⤢"}</button>
         </div>
+        ${ctx.browse ? '<button type="button" class="pb-opener" id="pl-browse" aria-label="Browse episodes and related titles" aria-haspopup="dialog">⌃</button>' : ""}
       </div>
 
       <div class="pl-menu" id="pl-menu-settings" role="menu" hidden></div>
@@ -809,6 +815,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     pause: () => video.pause(),
     resume: () => { if (ownsVideo()) void video.play().catch(() => undefined); },
     show: (reason) => {
+      browser?.dismiss(false);
       endHold();
       cancelSeek();
       const text = $("pl-still-text");
@@ -1188,7 +1195,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
   // the Subtitles menu, then a menu, then an upcoming episode or a running automatic skip countdown.
+  const browser = ctx.browse && !ctx.live ? mountPlayerBrowser(stage, ctx.browse, {
+    address: ctx.address, seconds: () => video.currentTime, show: () => show(),
+    allowed: () => !disposed && !stillWatching.isPrompting() && !timing.earOpen() &&
+      !openMenu && previewTime === null && !pinch && (ctx.canSeek?.() ?? true),
+  }) : undefined;
   const dismissSurface = (): boolean => {
+    if (browser?.dismiss()) return true;
     if (stillWatching.isPrompting()) {
       // Back offers Stop, but only an explicit choice can leave or resume playback.
       $("pl-still-stop")?.focus();
@@ -1208,6 +1221,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || editingKey(e)) return;
+    if (browser?.key(e)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (browser?.panel()) return;
     // A key sent to a hidden button may reveal the bar, but must not also navigate.
     if ((e.key === "Enter" || e.key === " " || e.key === "Select") && stage.classList.contains("pl-hidden") &&
         channelButtons.some(({ button }) => button === e.target)) {
@@ -1495,12 +1514,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       renderer.controlsChanged();
     }
     window.clearTimeout(hideTimer);
-    if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
+    if (!video.paused && !openMenu && !browser?.panel() && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
   };
   stage.addEventListener("pointermove", show);
   stage.addEventListener("pointerdown", show);
   stage.addEventListener("focusin", show);
   const hideNow = (): boolean => {
+    if (browser?.panel()) return false;
     if (stage.classList.contains("pl-hidden")) return false;
     if (channelButtons.some(({ button }) => button === document.activeElement)) stage.focus({ preventScroll: true });
     clearChannelPreview();
@@ -2037,6 +2057,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
     if (timing.earOpen()) return earBar;
+    if (browser?.panel()) return browser.panel();
     return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
   };
   const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement>("button")).filter(btn =>
@@ -2047,6 +2068,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
     const root = gamepadTarget();
     if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    if (browser?.panel()) return browser.gamepad({ action, repeat });
+    if (!repeat && root === stage && browser) {
+      if (action === "sources" && browser.open("sources", true)) return true;
+      if (action === "moveDown" && !stage.classList.contains("pl-hidden") &&
+          stage.querySelector(".pl-bottom")?.contains(document.activeElement) && browser.open("titles", true)) return true;
+    }
     const move = action === "moveUp" || action === "moveLeft" ? -1 : action === "moveDown" || action === "moveRight" ? 1 : 0;
     const seek = action === "seekForward" || action === "seekBack";
     if (repeat && !move && !seek) return false;
@@ -2173,6 +2200,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      browser?.dispose();
       for (const [type, listener] of mediaListeners) video.removeEventListener(type, listener);
       mediaListeners.length = 0;
       scaling?.dispose();

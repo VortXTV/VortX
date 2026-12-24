@@ -20,7 +20,7 @@ const mocks = {
     export const streamLookup=(...args)=>{const lookup=real(...args); if(f.backup)lookup.more=f.backup;return lookup;};`,
   "../lib/store": `export const installedUrls=()=>f.providers.map(addon=>addon.transportUrl);
     export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
-    export const cwPosition=()=>f.resume; export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
+    export const cwPosition=()=>f.resume; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
   "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
@@ -53,7 +53,16 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 globalThis.HTMLElement=class extends EventTarget {};
 const {document, FakeElement} = createFakeDom({Base:globalThis.HTMLElement});
+FakeElement.prototype.append = function (...nodes) {
+  for (const node of nodes) this.appendChild(node);
+};
 globalThis.document=document;
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  this.textContent = "";
+  this.append(...nodes);
+};
+const viewerWindow = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+globalThis.window = viewerWindow;
 // Give the real provider-order check an empty guest tab, distinct from blocked storage.
 globalThis.localStorage = new Storage();
 globalThis.sessionStorage = new Storage();
@@ -353,6 +362,55 @@ test("an old position is insufficient when shell progress stalls but a fresh end
   assert.deepEqual(f.requests, ["tt9:1:1"]);
   assert.equal(f.player.classList.contains("hidden"), true);
 });
+
+test("a native source switch at zero ignores the old resume position even during a seek", async () => {
+  const f = await setup("#/detail/movie/tt5");
+  const item = { id: "tt5", type: "movie", name: "Film" };
+  let replacement;
+  const browse = {
+    item, current: () => true,
+    sources: () => [{
+      stream: direct, addon: "Second", current: false,
+      facts: () => ({ quality: "1080p", pills: [], facts: [] }),
+      select: startSeconds => {
+        replacement = native.playNative({ ...torrent, fileIdx: 0 }, "Second", { item, startSeconds });
+        return true;
+      },
+    }],
+  };
+  f.resume = 0;
+  await native.playNative(torrent, "Film", { item, canControl: () => true, browse });
+  f.progress({ payload: { sessionId: "1", positionMs: 90500, durationMs: 100000 } });
+  f.resume = 90.5;
+  const handle = native.nativeGamepadTarget();
+  assert.equal(handle({ action: "seekBack", multiplier: 1 }), true);
+  assert.equal(handle({ action: "sources" }), true);
+  f.player.querySelector(".pb-source").onclick();
+  await replacement;
+  assert.deepEqual(f.starts, [null, null], "the mpv bridge receives no saved seek for the new file");
+});
+
+for (const kind of ["current", "legacy", "seek"]) {
+  test("native Sources transfers only a bound playhead, " + kind, async () => {
+    const f = await setup(undefined, kind === "legacy");
+    let transferred;
+    const browse = {
+      item: { id: "tt0001234", name: "Film", type: "movie" }, current: () => true,
+      sources: () => [{
+        stream: direct, addon: "Second", current: false,
+        facts: () => ({ quality: "1080p", pills: [], facts: [] }),
+        select: position => { transferred = position; return true; },
+      }],
+    };
+    await native.playNative(torrent, "Film", { startSeconds: 21, canControl: () => true, browse });
+    f.progress({ payload: { sessionId: kind === "legacy" ? undefined : "1", positionMs: 90500, durationMs: 100000 } });
+    const handle = native.nativeGamepadTarget();
+    if (kind === "seek") assert.equal(handle({ action: "seekBack", multiplier: 1 }), true);
+    assert.equal(handle({ action: "sources" }), true);
+    f.player.querySelector(".pb-source").onclick();
+    assert.equal(transferred, kind === "current" ? 90.5 : 21);
+  });
+}
 
 test("legacy controls and time remain available without inferring completion from unbound progress", async () => {
   const f = await setup(undefined, true);
@@ -888,7 +946,7 @@ test("a delayed finish cannot play behind the viewer's badge chooser", async () 
     delete FakeElement.prototype.close;
     delete document.querySelector;
     delete globalThis.HTMLDialogElement;
-    delete globalThis.window;
+    globalThis.window = viewerWindow;
   }
 });
 
@@ -927,7 +985,12 @@ test("the native controller targets only the started, admitted session and its s
   assert.equal(handle({action:"seekBack", multiplier:3, repeat:true}), true);
   assert.equal(f.seek, -30);
   const commands = f.commands.slice();
-  for (const action of ["tracks","previous","sources","info"]) assert.equal(handle({action}), false);
+  assert.equal(handle({action:"sources"}), true);
+  assert.ok(f.player.querySelector(".pb-source"));
+  assert.equal(native.dismissNativeBrowser(), true);
+  assert.equal(f.player.querySelector(".pb-overlay"), null);
+  assert.equal(document.activeElement.id, "pl-sources");
+  for (const action of ["tracks","previous","info"]) assert.equal(handle({action}), false);
   assert.equal(handle({action:"playPause",repeat:true}), false);
   assert.equal(handle({action:"seekForward",multiplier:Infinity}), false);
   f.profile.nativeBinding = "another";
@@ -1097,6 +1160,36 @@ test("desktop EOF and late Next during stop and lookup request one episode", asy
 });
 
 for (const action of ["finish", "close", "replace"]) {
+  test("a pending drawer episode lookup belongs to the native file through " + action, async () => {
+    const f = await setup();
+    await press();
+    const lookup = later();
+    f.rows = () => lookup.promise;
+    f.player.querySelector("#pl-browse").click();
+    const third = f.player.querySelectorAll(".pb-episode")[2];
+    third.onclick();
+    assert.deepEqual(f.requests, ["tt9:1:1"], "only reveal on first tap");
+    third.onclick();
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:3"]);
+    if (action === "finish") { await finish(); await complete(); }
+    else if (action === "close") await native.closeNative();
+    else await native.playNative(torrent, "Replacement");
+    lookup.release(rows());
+    await flush();
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:3"]);
+    if (action === "finish") {
+      await press('[data-action="play-stream"]');
+      assert.deepEqual(f.starts, [75, 75]);
+    } else {
+      assert.equal(f.detail.querySelector('[data-action="play-stream"]'), null);
+      if (action === "replace") assert.match(f.player.textContent, /Replacement/);
+    }
+  });
+}
+
+for (const action of ["finish", "close", "replace"]) {
   test("a pending manual Next survives only its own natural stop: " + action, async () => {
     const f = await setup();
     await press();
@@ -1259,7 +1352,7 @@ for (const input of ["desktop", "TV"]) {
       globalThis.requestAnimationFrame = () => 0;
       t.after(() => {
         document.documentElement.classList.remove("tv");
-        delete globalThis.window;
+        globalThis.window = viewerWindow;
         delete globalThis.MutationObserver;
         delete globalThis.requestAnimationFrame;
       });

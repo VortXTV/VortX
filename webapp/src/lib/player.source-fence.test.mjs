@@ -43,7 +43,7 @@ registerHooks({ resolve(specifier, context, next) {
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playerTiming|scrubFrames|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playerBrowseView|playerBrowse|series|vortxLink|playerTiming|scrubFrames|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -684,7 +684,7 @@ for (const [width, height, floor, narrower] of [[1920, 800, 1080, 1280], [3840, 
   }
 }
 
-for (const via of ["button", "key", "retry", "unknown language"]) {
+for (const via of ["button", "key", "retry", "unknown language", "drawer"]) {
   test("an HLS track change is checked immediately before " + via, async () => {
     state.gate.resolve();
     const first = "https://media.invalid/episode.m3u8", alternate = "https://media.invalid/another";
@@ -696,6 +696,7 @@ for (const via of ["button", "key", "retry", "unknown language"]) {
     try {
       await player.play(first, "Fixture", {
         fallbacks: [first, alternate], sourceFacts: facts, onNextEpisode: decide,
+        browse: { play: decide },
         continuity: {
           language: "en", minimumHeight: null, minimumFloor: null, measured: () => {}, current: () => true,
           automatic: () => !changed, audioChanged: () => { changed = true; },
@@ -710,6 +711,7 @@ for (const via of ["button", "key", "retry", "unknown language"]) {
       hls.audioTrack = 1;
       if (via === "key") pressKey("KeyN", { key: "n" });
       else if (via === "retry") hls.video.dispatchEvent(new Event("error"));
+      else if (via === "drawer") state.controls.at(-1).ctx.browse.play({ id: "fixture:1:5" });
       else state.controls.at(-1).ctx.onNextEpisode();
       assert.equal(starts, 0);
       assert.equal(choices, 1);
@@ -722,7 +724,7 @@ for (const via of ["button", "key", "retry", "unknown language"]) {
   });
 }
 
-for (const reason of ["final seconds", "unknown duration", "different length", "pending frame"]) {
+for (const reason of ["final seconds", "unknown duration", "different length", "pending frame", "drawer before frame"]) {
   test("a guarded retry holds for choice if it cannot resume: " + reason, async () => {
     const first = "https://media.invalid/first", alternate = "https://media.invalid/mirror";
     const facts = new Map([first, alternate].map(url => [url, { resolution: 1080, p2p: false }]));
@@ -733,6 +735,7 @@ for (const reason of ["final seconds", "unknown duration", "different length", "
       await player.play(first, "Fixture", {
         item: { id: "fixture", name: "Fixture", type: "movie" },
         fallbacks: [first, alternate], sourceFacts: facts, onNextEpisode: () => { advances++; },
+        browse: { play: () => { advances++; } },
         continuity: {
           minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true, measured: () => {},
           choose: () => { choices++; player.close(); },
@@ -745,6 +748,7 @@ for (const reason of ["final seconds", "unknown duration", "different length", "
       const retry = state.controls.at(-1);
       if (reason === "final seconds") assert.equal(retry.video, before, "avoid opening a mirror in the last five seconds");
       else if (reason === "pending frame") retry.ctx.onNextEpisode();
+      else if (reason === "drawer before frame") retry.ctx.browse.play({ id: "fixture:1:5" });
       else {
         retry.video.duration = reason === "unknown duration" ? NaN : 41;
         retry.video.dispatchEvent(new Event("loadedmetadata"));

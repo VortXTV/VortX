@@ -1,0 +1,423 @@
+import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
+  type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
+import { episodeHasAired } from "./series";
+import type { MetaItem } from "./types";
+import type { ControllerInputEvent } from "./gamepad";
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, name: string, text = "") {
+  const node = document.createElement(tag);
+  node.className = name;
+  node.textContent = text;
+  return node;
+}
+
+function button(name: string, label = "") {
+  const node = element("button", name, label);
+  node.type = "button";
+  return node;
+}
+
+function image(box: HTMLElement, url?: string, focused = false) {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const img = element("img", "pb-image");
+  img.alt = "";
+  img.loading = focused ? "eager" : "lazy";
+  img.referrerPolicy = "no-referrer";
+  img.src = url;
+  box.append(img);
+}
+
+function sourceButton(row: BrowseSource) {
+  const node = button("pb-source");
+  const { stream } = row;
+  const facts = row.facts();
+  const labels = element("span", "pb-facts");
+  if (row.current) {
+    node.setAttribute("aria-current", "true");
+    labels.append(element("span", "pb-playing", "Playing"));
+  }
+  for (const fact of sourceLines([facts.quality, facts.linkLabel, ...facts.pills, ...facts.facts])) {
+    labels.append(element("span", "pb-tag", fact));
+  }
+  const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description, stream.behaviorHints?.filename]);
+  node.append(element("strong", "", name || "Source"), labels);
+  for (const line of lines) node.append(element("span", "pb-line", line));
+  return node;
+}
+
+type Mode = "titles" | "sources";
+type Controls = { allowed: () => boolean; address?: string; seconds: () => number; show: () => void };
+
+export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, controls: Controls) {
+  const opener = host.querySelector<HTMLButtonElement>("#pl-browse");
+  const sources = host.querySelector<HTMLButtonElement>("#pl-sources");
+  let pane: HTMLElement | null = null;
+  let cancel: AbortController | undefined;
+  let invoker: HTMLButtonElement | null = null;
+  let rows: HTMLButtonElement[][] = [];
+  let target: HTMLButtonElement | null = null;
+  let preview: ((reveal: boolean) => void) | undefined;
+  const remembered = new Map<HTMLButtonElement[], HTMLButtonElement>();
+  const hidden = new Set<HTMLElement>();
+  const dismiss = (restore = true) => {
+    if (!pane) return false;
+    cancel?.abort();
+    pane.remove();
+    pane = null;
+    preview = undefined;
+    target = null;
+    rows = [];
+    remembered.clear();
+    for (const child of hidden) child.inert = false;
+    hidden.clear();
+    if (restore && !document.hidden && controls.allowed()) {
+      controls.show();
+      invoker?.focus({ preventScroll: true });
+    }
+    invoker = null;
+    return true;
+  };
+  const retire = () => { dismiss(false); };
+  const permitted = () => host.isConnected && !document.hidden && controls.allowed() && model.current();
+
+  function open(mode: Mode, remote = false) {
+    if (pane || !permitted()) return false;
+    invoker = mode === "sources" ? sources : opener;
+    const shell = pane = element("div", "pb-overlay pb-" + mode);
+    const panel = element("div", "pb-panel");
+    const heading = mode === "sources" ? "Choose a source" : model.item.name;
+    const close = button("pb-close", "×");
+    close.setAttribute("aria-label", "Return to player");
+    const bar = element("div", "pb-header");
+    bar.append(element("h2", "", heading), close);
+    const message = element("div", "pb-status");
+    message.setAttribute("role", "status");
+    panel.append(bar, message);
+    shell.setAttribute("role", "dialog");
+    shell.setAttribute("aria-modal", "true");
+    shell.setAttribute("aria-label", heading);
+    shell.append(panel);
+    close.onclick = () => dismiss();
+    shell.onclick = event => { if (event.target === shell) dismiss(); };
+    for (const child of Array.from(host.children)) {
+      if (child instanceof HTMLElement && !child.inert && child.tagName !== "VIDEO") {
+        child.inert = true;
+        hidden.add(child);
+      }
+    }
+    host.append(shell);
+    cancel = new AbortController();
+    const signal = cancel.signal;
+    const current = () => pane === shell && !signal.aborted && permitted();
+    const reveal = (card: HTMLButtonElement | null, draw?: (show: boolean) => void) => {
+      if (target === card) return;
+      preview?.(false);
+      target = card;
+      preview = draw;
+      draw?.(true);
+    };
+    const focus = (card?: HTMLButtonElement) => {
+      if (!card) return;
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+    function row(title: string) {
+      const section = element("section", "pb-rail");
+      const rail = element("div", "pb-strip");
+      section.append(element("h3", "", title), rail);
+      panel.append(section);
+      const buttons: HTMLButtonElement[] = [];
+      rows.push(buttons);
+      return { rail, buttons };
+    }
+    const leave = () => {
+      if (!current()) return false;
+      dismiss(false);
+      return true;
+    };
+    close.focus({ preventScroll: true });
+    if (mode === "sources") {
+      const list = model.sources(controls.address);
+      const items: HTMLButtonElement[] = [];
+      rows.push(items);
+      const more = button("pb-more", "More sources");
+      let addon = "", index = 0;
+      function append() {
+        const first = items.length;
+        const end = Math.min(index + 32, list.length);
+        for (; index < end; index++) {
+          const entry = list[index];
+          const label = sourceLines([entry.addon])[0] || "Add-on";
+          if (label !== addon) panel.append(element("h3", "", addon = label));
+          const card = sourceButton(entry);
+          card.onclick = () => {
+            if (!current()) return;
+            if (entry.current) { dismiss(); return; }
+            if (entry.select(controls.seconds())) dismiss(false);
+            else message.textContent = "These sources changed. Reopen Sources for the latest list.";
+          };
+          panel.append(card);
+          items.push(card);
+        }
+        if (index < list.length) { panel.append(more); items.push(more); }
+        if (first || remote) focus(items[first]);
+      }
+      more.onclick = () => {
+        if (!current()) return;
+        more.remove();
+        items.pop();
+        append();
+      };
+      if (!list.length) message.textContent = "No other sources are available with the current filters.";
+      append();
+      return true;
+    }
+
+    const catalog = browseCatalog(model, signal);
+    const { episodes, seasons, anchor } = browseIndex(model.episodes(), model.episode);
+    if (episodes.length) {
+      const { rail, buttons } = row("Episodes");
+      const seen = model.watched(episodes);
+      const cache = new Map<number, SeasonExtras>();
+      let load = 0;
+      const render: (() => void)[] = [];
+      const schedule = (season: number) => {
+        window.clearTimeout(load);
+        if (cache.has(season)) return;
+        load = window.setTimeout(async () => {
+          if (!current()) return;
+          const details = await catalog.season(season);
+          if (!current()) return;
+          cache.set(season, details);
+          episodes.forEach((ep, i) => { if (ep.season === season) render[i](); });
+        }, 180);
+      };
+      signal.addEventListener("abort", () => window.clearTimeout(load), { once: true });
+      episodes.forEach(ep => {
+        const code = "S" + ep.season + " E" + ep.episode;
+        const card = button("pb-card pb-episode");
+        const box = element("span", "pb-art");
+        const caption = element("span", "pb-caption");
+        const aired = episodeHasAired(ep);
+        const conceal = ep !== model.episode && !seen.has(ep.id);
+        if (ep === model.episode) card.setAttribute("aria-current", "true");
+        if (!aired) card.setAttribute("aria-disabled", "true");
+        card.append(box, element("strong", "", code), caption);
+        const draw = (show: boolean) => {
+          const extra = cache.get(ep.season!);
+          box.replaceChildren();
+          box.classList.toggle("pb-concealed", !show);
+          if (show) image(box, ep.thumbnail || extra?.images.get(ep.episode!), card === target);
+          const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
+          if (score) box.append(element("span", "pb-score", "★ " + score));
+          caption.textContent = !aired ? "Upcoming" : show ? episodePreview(ep.overview || ep.description) : "";
+        };
+        const refresh = () => draw(!conceal || card === target);
+        render.push(refresh);
+        refresh();
+        const choose = () => {
+          if (!current()) return;
+          reveal(card, visible => draw(!conceal || visible));
+          remembered.set(buttons, card);
+          schedule(ep.season!);
+        };
+        // Keep hover, keyboard and assistive focus on one real button. On touch
+        // browsers a pointer press may move focus either before or after click.
+        let firstTouch = false;
+        let hovered = false;
+        card.onpointerdown = e => { firstTouch = e.pointerType !== "mouse" && target !== card; };
+        card.onpointercancel = () => { firstTouch = false; };
+        // WebKit synthesises a mouse press on touch. Letting it blur an already
+        // focused card here would remove the artwork underneath the second tap.
+        card.onmousedown = event => { if (document.activeElement === card) event.preventDefault(); };
+        card.onpointermove = e => {
+          if (e.pointerType !== "mouse" || target === card || !current()) return;
+          hovered = true;
+          card.focus({ preventScroll: true });
+        };
+        card.onpointerleave = e => {
+          if (e.pointerType === "mouse" && hovered && document.activeElement === card) card.blur();
+        };
+        card.onfocus = choose;
+        card.onblur = () => {
+          firstTouch = hovered = false;
+          if (target === card) reveal(null);
+        };
+        card.onclick = () => {
+          if (!current()) return;
+          const revealOnly = conceal && (firstTouch || target !== card);
+          firstTouch = false;
+          if (revealOnly) {
+            card.focus({ preventScroll: true });
+            choose();
+            return;
+          }
+          if (!aired) return;
+          if (ep === model.episode) { dismiss(); return; }
+          if (leave()) model.play(ep);
+        };
+        buttons.push(card);
+        rail.append(card);
+      });
+      const jump = (i: number, revealNow: boolean) => {
+        reveal(null);
+        const card = buttons[i];
+        remembered.set(buttons, card);
+        rail.scrollLeft = card.offsetLeft - buttons[0].offsetLeft;
+        rail.scrollIntoView({ block: "nearest" });
+        if (revealNow) focus(card);
+        schedule(episodes[i].season!);
+      };
+      jump(anchor, remote);
+      if (seasons.length > 1) {
+        const list = row("Seasons");
+        const art = new Map<number, HTMLElement>();
+        for (const season of seasons) {
+          const card = button("pb-card");
+          const box = element("span", "pb-art");
+          art.set(season, box);
+          image(box, model.item.poster);
+          card.append(box, element("strong", "", season === 0 ? "Specials" : "Season " + season));
+          if (season === episodes[anchor].season) remembered.set(list.buttons, card);
+          card.onclick = event => {
+            if (current()) jump(episodes.findIndex(ep => ep.season === season), !event.detail);
+          };
+          list.rail.append(card);
+          list.buttons.push(card);
+        }
+        void catalog.posters().then(posters => {
+          if (!current()) return;
+          for (const [season, url] of posters) {
+            const box = art.get(season);
+            if (box) { box.replaceChildren(); image(box, url); }
+          }
+        });
+      }
+    }
+    let resolving = false;
+    function movies(name: string, items: MetaItem[], active?: string) {
+      if (!rows.length) message.textContent = "";
+      const shelf = row(name);
+      for (const item of items) {
+        const card = button("pb-card");
+        const box = element("span", "pb-art");
+        image(box, item.poster);
+        card.append(box, element("strong", "", item.name));
+        if (active === item.id) card.setAttribute("aria-current", "true");
+        card.onclick = async () => {
+          if (resolving || !current()) return;
+          if (active === item.id) { dismiss(); return; }
+          resolving = true;
+          message.textContent = "Opening details…";
+          const resolved = active ? await catalog.resolve(item) : item;
+          resolving = false;
+          if (!current()) return;
+          if (!resolved) { message.textContent = "Couldn’t open this title. Try again."; return; }
+          if (leave()) model.open(resolved);
+        };
+        shelf.rail.append(card);
+        shelf.buttons.push(card);
+      }
+      if (remote && rows.length === 1 && document.activeElement === close) focus(shelf.buttons[0]);
+      return shelf.buttons;
+    }
+    // Reuse the detail read even if the viewer opened the drawer before it finished.
+    // Neither a slow collection nor a slow recommendation feed should delay the other rows.
+    const movie = model.item.type === "movie";
+    if (!rows.length) message.textContent = "Looking for titles…";
+    const related = model.related().then(items => {
+      if (!current()) return;
+      const titles = relatedTitles(model.item, items);
+      if (titles.length) movies("More like this", titles);
+    });
+    const collection = movie && catalog.group().then(group => {
+      if (!group || !current()) return;
+      const prior = panel.querySelector(".pb-rail");
+      const buttons = movies(group.name, group.parts, group.active);
+      if (prior) {
+        panel.insertBefore(buttons[0].closest(".pb-rail")!, prior);
+        rows.unshift(rows.pop()!);
+      }
+    });
+    void Promise.allSettled([related, collection]).then(() => {
+      if (current() && !rows.length) message.textContent = movie ? "No related titles found." : "No episodes or related titles found.";
+    });
+    return true;
+  }
+
+  function move(direction: string) {
+    if (!pane) return false;
+    const close = pane.querySelector<HTMLButtonElement>(".pb-close")!;
+    const selected = document.activeElement as HTMLButtonElement;
+    const r = rows.findIndex(row => row.includes(selected));
+    const col = rows[r]?.indexOf(selected) ?? -1;
+    const sources = pane.classList.contains("pb-sources");
+    const horizontal = direction === "Left" || direction === "Right";
+    const delta = direction === "Right" || direction === "Down" ? 1 : -1;
+    if (r >= 0) remembered.set(rows[r], selected);
+    const row = rows[r < 0 ? 0 : r + delta];
+    let next: HTMLButtonElement | undefined;
+    if (r < 0 && delta > 0 && row) next = remembered.get(row) || row[0];
+    else if (r >= 0 && (horizontal || sources)) next = rows[r][col + delta];
+    else if (r >= 0 && row) next = remembered.get(row) || row[0];
+    if (next) {
+      next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else if (direction === "Up") dismiss();
+    else if (r < 0) close.focus();
+    return true;
+  }
+
+  function key(event: KeyboardEvent) {
+    if (!pane) {
+      if (event.key !== "ArrowDown" || event.repeat || !(event.target instanceof HTMLElement) ||
+          !host.contains(event.target) || !event.target.closest(".pl-bar button, .native-transport button, #pl-browse") ||
+          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+      return open("titles", true);
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey) return false;
+    if (event.key === "Escape" || event.key === "Backspace" || event.key === "GoBack") {
+      if (!event.repeat) dismiss();
+      return true;
+    }
+    if (/^Arrow(Up|Down|Left|Right)$/.test(event.key)) return move(event.key.slice(5));
+    if (event.key === "Tab") {
+      const all = Array.from(pane.querySelectorAll<HTMLButtonElement>("button"));
+      const current = all.indexOf(document.activeElement as HTMLButtonElement);
+      all[(current + (event.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
+      return true;
+    }
+    if (["Select", "Enter", " "].includes(event.key)) {
+      if (!event.repeat && document.activeElement instanceof HTMLButtonElement && pane.contains(document.activeElement)) {
+        document.activeElement.click();
+      }
+      return true;
+    }
+    return false;
+  }
+  const gamepad = ({ action, repeat }: Pick<ControllerInputEvent, "action" | "repeat">) => {
+    if (!pane) return false;
+    if (action.startsWith("move")) return move(action.slice(4));
+    if (!repeat && action === "select" && document.activeElement instanceof HTMLButtonElement &&
+        pane.contains(document.activeElement)) document.activeElement.click();
+    return true;
+  };
+  const onTitles = (e: MouseEvent) => open("titles", e.detail === 0);
+  const onSources = (e: MouseEvent) => open("sources", e.detail === 0);
+  opener?.addEventListener("click", onTitles);
+  sources?.addEventListener("click", onSources);
+  document.addEventListener("visibilitychange", retire);
+  window.addEventListener("vortx:addons-changed", retire);
+  window.addEventListener("vortx:profile-changed", retire);
+  return {
+    open, key, dismiss, gamepad, panel: () => pane,
+    dispose() {
+      retire();
+      sources?.removeEventListener("click", onSources);
+      opener?.removeEventListener("click", onTitles);
+      document.removeEventListener("visibilitychange", retire);
+      window.removeEventListener("vortx:addons-changed", retire);
+      window.removeEventListener("vortx:profile-changed", retire);
+    },
+  };
+}

@@ -66,7 +66,7 @@ function closePlayer() {
   const close = productionFunction("./player.ts", "export function close(): void {", "/** Whether the player overlay is currently open.", {
     nativePlaybackOwned: desktop.nativePlaybackOwned,
     nativePlaybackActive: desktop.nativePlaybackActive,
-    releaseNative,
+    nativePlayer: { releaseNative },
     el: () => null,
     teardownMedia: () => undefined,
     endSessionMemory: () => undefined,

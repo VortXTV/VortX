@@ -3,6 +3,7 @@ import type { LiveChannelLookup } from "../lib/liveGuide";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
+import type { PlayerBrowse } from "../lib/playerBrowse";
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
 import { fetchMeta, fetchSimilar, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
@@ -56,7 +57,7 @@ import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayer
 import { browserOnline, countsAgainstLink, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
 import * as desktop from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
-import { captureProgressAdmission, installedUrls, cwPosition, cwProgressForEpisodes, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
+import { captureProgressAdmission, installedUrls, cwPosition, cwProgressForEpisodes, completedEpisodeIds, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
@@ -68,7 +69,7 @@ import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { blockHeldActivation, fitBadges, openBadgeChooser, personalBadges } from "./sourceBadgeControls";
 import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
-import { parseRoute, replaceRoute, type Route } from "../lib/router";
+import { navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
 import { admittedGroups, allowAutomaticPlayback, bingePick, reanchor, sourceAnchor, type WatchedSource } from "../lib/bingePick";
 import { preparedFresh } from "../lib/nextEpisodeTiming";
@@ -131,6 +132,7 @@ interface DetailState {
   renderedVariants?: Stream[];
   sourcesCurrent?: () => boolean;
   similarCurrent?: () => boolean;
+  similarReady?: Promise<void>;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
   quickFilters: SourceQuickFilters;
@@ -304,7 +306,7 @@ export async function openDetail(
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   if (!kids && grant) {
     state.similarCurrent = metadataCurrent;
-    void loadSimilar(meta, installed, {
+    state.similarReady = loadSimilar(meta, installed, {
       current: metadataCurrent, owner: grant, signal: openedState.metadata.signal,
     });
   }
@@ -2253,7 +2255,7 @@ function cancelTorrentCheck(owner: DetailState): void {
 // Verify before spending the deep link or replacing the current player. A confirmation belongs
 // to the exact file, viewer and listing that rendered it, even across a slow native start.
 async function checkDesktopFile(owner: DetailState, stream: Stream,
-  file: ReturnType<typeof desktop.torrentFile>, how: PlayHow): Promise<void> {
+  file: ReturnType<typeof desktop.torrentFile>, how: PlayHow, position?: number): Promise<void> {
   cancelTorrentCheck(owner);
   const video = owner.openEpisode, meta = owner.meta, groups = owner.groups;
   const reject = () => {
@@ -2299,7 +2301,7 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
     hostEl?.querySelector("[data-torrent-check]")?.remove();
     await playStream(stream, how, null, undefined, {
       ...choice, permits: (next, id) => !!sameRow() && choice.permits(next, id),
-    });
+    }, position);
   };
   if (choices.length === 1 && !choices[0].needsChoice) return start(choices[0]);
   if (how !== "viewer") return reject();
@@ -2315,7 +2317,7 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
-  checkedFile?: desktop.CheckedTorrentFile): Promise<void> {
+  checkedFile?: desktop.CheckedTorrentFile, selectedPosition?: number): Promise<void> {
   // Watch/Resume is a user gesture, but the app still picked the actual row.
   const how: PlayHow = choice === "best" ? "viewer" : choice;
   if (hasArchive(stream)) return;
@@ -2352,7 +2354,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
     } else render();
   }
   if (torrent && owner && !checkedFile && (movie || file)) {
-    return checkDesktopFile(owner, stream, file, how);
+    return checkDesktopFile(owner, stream, file, how, selectedPosition);
   }
   if (torrent && !file) {
     if (owner) {
@@ -2391,6 +2393,62 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
       now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
       !now.restricted && !!now.kids === !!kids;
   };
+  function browser(session: () => number, watchedSource: (() => WatchedSource | null) | null,
+    playing: (url: string) => Stream | undefined): PlayerBrowse | undefined {
+    const item = owner?.meta;
+    if (!owner || !item || item.type !== owner.type || item.id !== owner.id || kids || isSchedule(item) ||
+        !(item.type === "movie" && !episode || item.type === "series" && episode && !owner.liveEpisodes.has(episode))) return;
+    const current = () => session() === currentPlayToken() && ownsSelection() && ownsProfile() && owner.meta === item &&
+      owner.groups === groupsAtPlay && !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && !owner.streamsLoading;
+    const episodes = () => current() && episode ? (item.videos ?? []).filter(v => !owner.liveEpisodes.has(v)) : [];
+    const listed = () => {
+      const snapshot = releases();
+      return displayedGroups(snapshot, owner.sourceSearch).filter(g => owner.sourceFilter === null || owner.sourceFilter === g.base);
+    };
+    return {
+      item, episode, current, episodes, watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id)),
+      metadataKey: () => getSettings().tmdbKey ?? "",
+      related: async () => {
+        await owner.similarReady;
+        return current() && owner.similarCurrent?.() ? owner.similar : [];
+      },
+      open: title => {
+        if (!current()) return;
+        closePlayer();
+        if (ownsSelection() && ownsProfile()) navigate({ name: "detail", type: title.type, id: title.id });
+      },
+      play: (video, stillPlaying) => {
+        if (video === episode || !episodes().includes(video) || !episodeHasAired(video)) return;
+        const admitted = () => (!stillPlaying || stillPlaying()) && ownsProfile();
+        void playEpisodeById(video, owner, session(), admitted, watchedSource, true);
+      },
+      sources: address => {
+        if (!current()) return [];
+        const selected = address ? playing(address) : stream;
+        const allowed = (row: Stream) => isPlayable(row) && !declaresProtection(row) && !hasArchive(row);
+        return listed().flatMap(group => group.streams.filter(allowed).map(row => {
+          const route = row.url, hash = row.infoHash, index = row.fileIdx;
+          return {
+            addon: group.addon, stream: row, current: row === selected,
+            facts: () => presentation(owner, row, rowViewerLanguage(getSettings().audioLang ?? "")).row,
+            select: (position: number) => {
+              if (row === selected || !current() || !Number.isFinite(position) || position < 0 ||
+                  row.url !== route || row.infoHash !== hash || row.fileIdx !== index || !allowed(row) ||
+                  !listed().some(g => g.base === group.base && g.streams.includes(row))) return false;
+              // A torrent can require an explicit file choice on the title page. Keep its existing verifier.
+              if (isTorrent(row)) {
+                closePlayer();
+                if (!ownsSelection() || !ownsProfile() || owner.groups !== groupsAtPlay ||
+                    !owner.sourcesCurrent?.() || !owner.listingCurrent?.()) return false;
+              }
+              void playStream(row, "viewer", null, undefined, undefined, position);
+              return true;
+            },
+          };
+        }));
+      },
+    };
+  }
   if (file) {
     // The shell reports time but no decoded dimensions, so Next opens the target's source choices.
     if (isPlayerOpen()) closePlayer();
@@ -2398,9 +2456,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
     await playNative(file, title, {
+      browse: browser(() => token, null, () => stream),
       checkedFile,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
-      startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
+      startSeconds: how === "viewer" ? selectedPosition ?? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta
         ? {
             id: nativeMeta.id,
@@ -2421,7 +2480,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
   // below still starts inside the click's user-activation window).
   if (desktop.nativePlaybackOwned()) releaseNative();
   // A link's time is used by the first play of the video it lands on (no await: the gesture window stays open).
-  const startSeconds = resumeAt === undefined ? useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
+  const startSeconds = resumeAt === undefined ? selectedPosition ?? useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
 
   const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode);
   let watched: WatchedSource | null = null;
@@ -2536,6 +2595,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
   // play() claims the next token synchronously. A nested play or close can advance it again before play() returns.
   const subtitleTarget = meta && { addons, type: meta.type, id: episode?.id ?? meta.id, token: currentPlayToken() + 1 };
   const playing = play(stream.url, title, {
+    browse: !liveProgramme ? browser(() => token, () => automatic() ? watched : null, url => byUrl.get(url)) : undefined,
     preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
     skipTimingPending: readTiming,
     liveProgramme: provider && station?.programme
@@ -3031,10 +3091,12 @@ function removePageStatus(): void {
 /** Open the next episode (the player's Next Episode action and its end of episode). Mirrors
  *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
 async function playEpisodeById(episode: Video | "choose", owner: DetailState, token: number, admitted: () => boolean,
-  watched: (() => WatchedSource | null) | null): Promise<void> {
+  watched: (() => WatchedSource | null) | null, fromDrawer = false): Promise<void> {
   const current = () => state === owner && token === currentPlayToken() && admitted();
   if (!owner.meta || !current()) return;
-  if (episode === "choose" || !owner.openEpisode || nextEpisode(owner.openEpisode) !== episode) {
+  if (fromDrawer && (episode === "choose" || !owner.meta.videos?.includes(episode) ||
+      owner.liveEpisodes.has(episode) || !episodeHasAired(episode))) return;
+  if (episode === "choose" || !owner.openEpisode || (!fromDrawer && nextEpisode(owner.openEpisode) !== episode)) {
     closePlayer();
     await closeEpisode();
     if (state === owner && hostEl) {

@@ -48,6 +48,7 @@ export interface Video {
   overview?: string;
   description?: string;
   thumbnail?: string;
+  rating?: number;
   season?: number;
   episode?: number;
 }

@@ -93,6 +93,9 @@ export function seriesEpisodes(seriesId: string, videos: unknown, source: "origi
       if (typeof row[key] === "string") video[key] = row[key];
     }
     if (source === "original" && typeof row.thumbnail === "string") video.thumbnail = row.thumbnail;
+    const score = row.rating ?? row.imdbRating ?? row.vote_average;
+    if (source === "original" && (typeof score === "number" || (typeof score === "string" && /^\d{1,2}(\.\d+)?$/.test(score))) &&
+        Number(score) > 0 && Number(score) <= 10) video.rating = Number(score);
     episodes.push(video);
   }
   // Keep unaffected neighbours, but never guess a link target from conflicting rows.

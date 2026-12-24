@@ -1,3 +1,5 @@
+import type { PlayerBrowse } from "./playerBrowse";
+import { mountPlayerBrowser } from "./playerBrowseView";
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
@@ -43,6 +45,7 @@ interface NativeItem {
 }
 
 export interface NativePlayOptions {
+  browse?: PlayerBrowse;
   item?: NativeItem;
   startSeconds?: number;
   canControl?: () => boolean;
@@ -60,7 +63,7 @@ const HIDE_AFTER_MS = 3000;
 /** The Ends at time and the clock move with the wall clock, so they are redrawn this often while shown. */
 const CLOCK_TICK_MS = 1000;
 /** The overlay parts that hide during playback. The status line never hides: it carries errors. */
-const CHROME_SELECTOR = ".player-close, .player-title, .native-transport";
+const CHROME_SELECTOR = ".player-close, .player-title, .native-transport, .pb-sources-btn, .pb-opener";
 // Inline because the player styles are shared with other work tonight; the label button keeps the chip look of
 // the other transport buttons.
 const TIME_TEXT_STYLE = "align-self:center;padding:0 0.5rem;font-variant-numeric:tabular-nums;white-space:nowrap";
@@ -73,6 +76,11 @@ let keyHandler: ((event: KeyboardEvent) => void) | null = null;
 let offKeySeek: (() => void) | null = null;
 let wiredHost: HTMLElement | null = null;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
+let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
+
+export function dismissNativeBrowser() {
+  return browser?.dismiss() ?? false;
+}
 
 /** A different handler for every started file, even when the same overlay is reused. */
 export function nativeGamepadTarget() {
@@ -89,7 +97,7 @@ let autoHide = false;
 let offSettings: (() => void) | null = null;
 let revealHandler: (() => void) | null = null;
 
-function render(host: HTMLElement, title: string, hasNextEpisode: boolean): void {
+function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBrowse: boolean): void {
   host.innerHTML = `
     <button class="player-close" data-native-action="close" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">Back</button>
     <div class="player-title">${escapeHtml(title)}</div>
@@ -102,6 +110,8 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean): void
       <button type="button" data-native-action="time-label" title="${escapeHtml(TIME_LABEL_COPY.LABEL_HINT)}">0:00</button>
       <span data-native-clock role="timer" aria-live="off" style="${TIME_TEXT_STYLE}" hidden></span>
     </div>
+    ${canBrowse ? `<button type="button" class="pb-sources-btn" id="pl-sources" aria-haspopup="dialog">Sources</button>
+      <button type="button" class="pb-opener" id="pl-browse" aria-label="Browse episodes and related titles" aria-haspopup="dialog">⌃</button>` : ""}
     <p class="player-error" data-native-status></p>`;
 }
 
@@ -181,7 +191,7 @@ function revealChrome(host: HTMLElement): void {
   if (!autoHide || paused || status) return;
   const mounted = captureMount(host);
   hideTimer = setTimeout(() => {
-    if (!mounted()) return;
+    if (!mounted() || browser?.panel()) return;
     hideTimer = null;
     setChromeHidden(host, true);
   }, HIDE_AFTER_MS);
@@ -202,6 +212,8 @@ function stopMonitoring(): void {
 }
 
 function teardown(): void {
+  browser?.dispose();
+  browser = undefined;
   gamepadHandler = null;
   stopMonitoring();
   removeKeyHandler();
@@ -340,6 +352,12 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
   };
   keyHandler = (event: KeyboardEvent) => {
     if (!mounted() || event.defaultPrevented || editingKey(event)) return;
+    if (browser?.key(event)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (browser?.panel()) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
     if (modified(event) || (!isEscape && !allowed(event))) return;
@@ -390,7 +408,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const mine = ++session;
   const host = el("player");
   if (!host) return;
-  render(host, title, !!options.onNextEpisode);
+  render(host, title, !!options.onNextEpisode, !!options.browse);
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
@@ -411,20 +429,27 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   };
   const canAdvance = () => started && !requestedNext && current() && options.canControl?.() !== false;
   const canControl = () => session === mine && canAdvance();
-  const advance = () => {
+  // Next and a deliberate drawer selection both belong to this file. A matching
+  // EOF may finish the lookup, but Back or a replacement file revokes it.
+  const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
-    options.onNextEpisode?.(current);
+    start(current);
   };
+  const advance = () => { if (options.onNextEpisode) advanceTo(options.onNextEpisode); };
   // Back must remain available during startup or when the bridge disappears, never for a replacement file.
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
   let nearEnd: { at: number; duration: number } | null = null;
   let seekRevision = 0;
   let seeksPending = 0;
+  // Legacy progress is suitable for the clock only. Until this file reports a
+  // confirmed time, transfer the same trusted start used to open it.
+  let transferTime: number | undefined;
   const seekBy = (seconds: number) => {
     if (!canControl()) return;
     nearEnd = null;
     seekRevision++;
+    transferTime = undefined;
     seeksPending++;
     void seekNative(seconds).finally(() => { seeksPending--; });
   };
@@ -437,9 +462,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const item = options.item;
   const resume = item ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
+  const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
   try {
-    started = await playTorrent(file, start !== undefined && Number.isFinite(start) && start > 0
-      ? start : resume > 5 ? resume : 0, item, options.checkedFile, () => current() && options.canControl?.() !== false);
+    started = await playTorrent(file, initialTime, item, options.checkedFile,
+      () => current() && options.canControl?.() !== false);
   } catch {
     started = false;
   }
@@ -453,12 +479,23 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     return;
   }
   playbackCurrent = captureNativePlayback();
+  const browse = options.browse;
+  if (browse) browser = mountPlayerBrowser(host, {
+    ...browse,
+    play: video => advanceTo(alive => browse.play(video, alive)),
+  }, {
+    allowed: canControl, seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
+  });
   setStatus(host, "");
   autoHide = true;
   revealChrome(host);
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
     if (!canControl() || document.hidden || isTypingTarget(document.activeElement)) return false;
+    if (browser?.panel()) return browser.gamepad({ action, repeat });
+    if (!repeat && action === "sources" && browser) return browser.open("sources", true);
+    if (!repeat && action === "moveDown" && browser &&
+        host.querySelector(".native-transport")?.contains(document.activeElement)) return browser.open("titles", true);
     const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
     const seek = action === "seekBack" || action === "seekForward";
     if (repeat && !move && !seek) return false;
@@ -499,6 +536,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
+    transferTime = position.seconds;
     // The store removes a nearly finished item. Wait for confirmed EOF before making that change.
     if (progress.positionMs / progress.durationMs >= FINISHED_FRACTION) {
       nearEnd = { at: performance.now(), duration: position.duration };

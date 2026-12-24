@@ -23,7 +23,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>()=>true;
-    export const cwPosition=()=>0; export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -118,6 +118,71 @@ test("the controller can return to this listing without starting a fallback or c
   assert.equal(show(), false);
   assert.equal(f.closed, false);
   assert.doesNotMatch(host.innerHTML, /data-action="play-stream"/);
+  closeDetail();
+});
+
+test("in-player source picks carry the playhead once and cannot act on another selection", async () => {
+  const g = group("one", 3);
+  g.streams[2].drm = true;
+  const f = fixture(movie, async () => [g]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  const { url, options } = f.played[0];
+  const offered = options.browse.sources(url);
+  assert.equal(offered.length, 2);
+  assert.equal(offered.filter(o => o.current).length, 1);
+  assert.equal(offered.find(o => o.current).select(50), false);
+  const other = offered.find(o => !o.current);
+  assert.ok(other.facts().quality);
+  assert.equal(other.select(NaN), false);
+  const saved = other.stream.url;
+  other.stream.url = "https://media.invalid/replaced";
+  assert.equal(other.select(50), false);
+  other.stream.url = saved;
+  assert.equal(other.select(53.25), true);
+  await flush();
+  assert.equal(f.played[1].url, saved);
+  assert.equal(f.played[1].options.startSeconds, 53.25);
+  assert.equal(f.played[1].options.viewerSelectedSource, true);
+  assert.equal(options.browse.current(), false);
+  assert.equal(other.select(60), false);
+  const current = f.played[1].options.browse;
+  await openDetail(host, [], "movie", "tt2"); await flush();
+  assert.deepEqual(current.sources(saved), []);
+  assert.equal(f.played.length, 2);
+  closeDetail();
+});
+
+test("the player can move backward deliberately, and rejects forged, future and retired episode choices", async t => {
+  const page = globalThis.document;
+  t.after(() => { closeDetail(); globalThis.document = page; });
+  globalThis.document = {
+    ...page, body: { appendChild() {} },
+    createElement: () => ({ setAttribute() {}, remove() {}, style: {} }),
+  };
+  const calls = [];
+  const meta = { ...series, videos: [...series.videos, { id: "tt123:2:1", season: 2, episode: 1, released: "2999-01-01" }] };
+  const f = fixture(() => meta, async id => { calls.push(id); return [group(id)]; });
+  const host = new Element();
+  host.querySelectorAll = () => [];
+  await openDetail(host, [], "series", series.id);
+  await action("open-episode", { videoId: "tt123:1:2" });
+  await action("play-best");
+  const menu = f.played[0].options.browse;
+  const episodes = menu.episodes();
+  assert.deepEqual(menu.watched(episodes), new Set());
+  assert.equal(menu.episode, episodes[1]);
+  menu.play({ ...episodes[0] });
+  menu.play(episodes[1]);
+  menu.play(episodes[3]);
+  assert.deepEqual(calls, ["tt123:1:2"]);
+  menu.play(episodes[0]);
+  await flush();
+  assert.deepEqual(calls, ["tt123:1:2", "tt123:1:1"]);
+  assert.equal(menu.current(), false);
+  menu.play(episodes[2]);
+  assert.equal(calls.length, 2);
   closeDetail();
 });
 

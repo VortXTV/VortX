@@ -50,6 +50,7 @@ values.set("vortx.web.activeProfile.v1", "owner");
 const { setActiveProfile } = await import("./profiles.ts");
 const {
   clearProgress,
+  completedEpisodeIds,
   cwPosition,
   cwResumeId,
   setNativeAccountProjection,
@@ -79,6 +80,22 @@ const clearCW = () => {
   }
   values.set("vortx.web.activeProfile.v1", "owner");
 };
+
+test("player previews use only the active profile's completed episode in this series", () => {
+  clearCW();
+  const episode = entry({ resumeId: "episode-2" });
+  const ids = ["episode-1", "episode-2"];
+  recordProgress(episode, 94, 100);
+  assert.deepEqual(completedEpisodeIds(episode.id, ids), new Set());
+  recordProgress(episode, 95, 100);
+  assert.deepEqual(completedEpisodeIds(episode.id, ids), new Set(["episode-2"]));
+  assert.deepEqual(completedEpisodeIds("tmdb:2710", ids), new Set());
+  setActiveProfile("overlay");
+  assert.deepEqual(completedEpisodeIds(episode.id, ids), new Set());
+  setActiveProfile("owner");
+  assert.deepEqual(completedEpisodeIds(episode.id, ids), new Set(["episode-2"]));
+  clearCW();
+});
 
 test("web Continue Watching rejects zero duration and tombstones the exact finish boundary", () => {
   clearCW();

@@ -1,3 +1,4 @@
+import type { PlayerBrowse } from "./playerBrowse";
 import type Hls from "hls.js";
 import { browserPlaybackKeys, type BrowserPlaybackApproval } from "./browserPlaybackKeys";
 import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
@@ -16,7 +17,7 @@ import { isLiveType, type LiveChannelLookup, type LiveGuideProgramme } from "./l
 import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
-import { releaseNative } from "./nativePlayer";
+import * as nativePlayer from "./nativePlayer";
 import { memberMatch, readSubtitleArchive, zipSignature, type SubtitleEpisode } from "./subtitleArchive";
 import { cuesToVtt, decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
 import { baseLanguage, keepingPreferredSubtitleLanguages } from "./subtitleLanguageFilter";
@@ -98,7 +99,7 @@ export interface PlayOptions {
   onNextEpisode?: () => void;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
-  /** Where to start, in seconds, in place of the saved place: a VortX link's time. Needs `item`. Used once, by the
+  /** Where to start, in seconds, in place of the saved place. A source switch can explicitly request zero. Needs `item`. Used once, by the
    *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
   startSeconds?: number;
   /** Find the next episode's sources and pick ahead of time (never opening a link). Asked once at forty percent
@@ -121,6 +122,7 @@ export interface PlayOptions {
   sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Reopen the current title's source list without trying another stream. */
   onShowSources?: () => boolean;
+  browse?: PlayerBrowse;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
   continuity?: {
     minimumHeight: number | null;
@@ -311,7 +313,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionOptions = opts;
   sessionProgressAdmission = captureProgressAdmission();
   const start = opts.startSeconds;
-  sessionStartSeconds = start !== undefined && Number.isFinite(start) && start > 0 ? start : null;
+  sessionStartSeconds = start !== undefined && Number.isFinite(start) && start >= 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
@@ -589,13 +591,15 @@ async function mountAndLoad(
     }
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
-  const nextEpisode = opts.onNextEpisode ? () => {
+  const advanceTo = (start: () => void) => {
     if (!ownsPlay() || episodeAdvance === "requested") return;
     if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
     if (guard?.language && !matchesAudio(vid, guard.language)) guard.audioChanged();
     episodeAdvance = "requested";
-    opts.onNextEpisode?.();
-  } : undefined;
+    start();
+  };
+  const nextEpisode = opts.onNextEpisode ? () => advanceTo(() => opts.onNextEpisode?.()) : undefined;
+  const browse = !protectedPlay && !opts.live ? opts.browse : undefined;
   const item = opts.item;
   // Only a clear, browser-loaded MediaSource rendition can opt in. Leave every direct URL,
   // native playlist, trailer, protected player and live channel on its normal presentation path.
@@ -638,6 +642,8 @@ async function mountAndLoad(
     animationSource: animationRoute ? () => clearStream && clearStream === hls && !dismissLower &&
       playedHeight !== null && credited() && ownsPlay() ? clearStream : null : undefined,
     onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
+    browse: browse ? { ...browse, play: video => advanceTo(() => browse.play(video)) } : undefined,
+    address: url,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
     skipSegments: initialSource && !timingPending ? opts.skipSegments ?? [] : [],
@@ -1499,6 +1505,9 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
   const start = sessionStartSeconds;
   if (start === null || token !== playToken) return false;
   sessionStartSeconds = null;
+  // The link parser maps t=0 to no offer. Only an explicit source change
+  // supplies zero, which must not fall through to saved progress.
+  if (start === 0) return true;
   if (isFinite(video.duration) && start >= video.duration - START_END_MARGIN_SECONDS) return false;
   video.currentTime = start;
   return true;
@@ -1628,7 +1637,7 @@ const KEYBOARD_SEEK_SECONDS = 10;
 
 /** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
 function playerPopupOpen(host: HTMLElement): boolean {
-  return !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])") || !!host.querySelector<HTMLElement>(".pl-earbar:not([hidden])");
+  return !!host.querySelector(".pb-overlay") || !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])") || !!host.querySelector<HTMLElement>(".pl-earbar:not([hidden])");
 }
 
 /** Global keyboard shortcuts while the player overlay is open (the native <video> controls only respond
@@ -2488,7 +2497,7 @@ export function close(): void {
   if (controller) delete controller.finishOnClose;
   finish?.();
   if (token !== playToken) return;
-  if (nativePlaybackOwned()) releaseNative();
+  if (nativePlaybackOwned()) nativePlayer.releaseNative();
   const host = controller?.host ?? el(PLAYER_HOST_ID);
   const launcher = playerLauncher;
   playerLauncher = null;
@@ -2536,7 +2545,7 @@ export function dismissPlayerSurface(): boolean {
     dismissLower();
     return true;
   }
-  return controller?.dismissSurface() ?? false;
+  return controller?.dismissSurface() ?? (nativePlaybackOwned() && nativePlayer.dismissNativeBrowser());
 }
 
 /** The token identifying the session play() most recently started. The Detail surface reads this right after

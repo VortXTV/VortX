@@ -848,6 +848,26 @@ export function cwProgressForEpisodes(resumeIds: readonly string[]): number[] {
   });
 }
 
+/** Finishing removes progress. Only this viewer's exact episode completions can lift the spoiler cover. */
+export function completedEpisodeIds(seriesId: string, resumeIds: readonly string[]): Set<string> {
+  const result = new Set<string>();
+  const target = mediaTarget();
+  if (!target || target.kids || !seriesId) return result;
+  const markers = readCWTombstones(target.key(CW_TOMBSTONE_KEY));
+  if (target.profile) {
+    const scope = target.profile.main ? "" : target.profile.id;
+    markers.push(...(nativePending().progress[scope]?.tombstones ?? []));
+  }
+  const finished = new Set(markers.filter(isEpisodeFinish).flatMap(marker => marker.keys));
+  if (finished.size) {
+    const title = { id: seriesId, type: "series" };
+    for (const id of resumeIds) {
+      if ([...episodeFinishKeys(title, id)].some(key => finished.has(key))) result.add(id);
+    }
+  }
+  return result;
+}
+
 /** The PLAYED id to resume for a title (e.g. the last-watched episode id of a series), or null if the
  *  title has no in-progress entry. Drives the series "Resume S#E#" hero action. */
 export function cwResumeId(titleId: string): string | null {

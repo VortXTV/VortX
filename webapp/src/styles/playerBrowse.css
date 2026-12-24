@@ -1,0 +1,199 @@
+/* Player browsing stays in the video layer, including fullscreen and the native shell. */
+.pb-opener, .pb-sources-btn, .pb-close, .pb-more {
+  min-height: 44px;
+  border-radius: 24px;
+  background: var(--glass-player);
+  color: var(--text);
+  box-shadow: var(--glass-rim), var(--glass-sheen), var(--glass-lift);
+  font-weight: 650;
+  flex-shrink: 0;
+}
+.pb-sources-btn, .pb-more { padding: .5rem 1rem; }
+.pb-opener {
+  display: block;
+  width: 52px;
+  font-size: 1.5rem;
+  line-height: 1;
+  margin: 4px auto 0;
+  padding-top: .36em;
+}
+#player > .pb-opener, #player > .pb-sources-btn { position: absolute; z-index: 3; }
+#player > .pb-opener { bottom: 6px; left: 50%; transform: translateX(-50%); }
+#player > .pb-sources-btn { top: 1rem; right: 1rem; }
+#player:has(> .pb-opener) .native-transport { bottom: 3.75rem; }
+.pl-stage > :is(.pl-top, .pl-center, .pl-bottom, .pl-corner)[inert],
+#player > :is(.native-transport, .pb-opener, .pb-sources-btn)[inert] { visibility: hidden; }
+.pb-overlay {
+  --inset: clamp(1rem, 4vw, 3.5rem);
+  -webkit-tap-highlight-color: transparent;
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  background: rgb(0 0 0 / .28);
+  color: var(--text);
+  text-align: start;
+}
+.pb-panel {
+  width: 100%;
+  max-height: min(86%, max(22rem, 50vh));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 var(--inset) max(1.25rem, env(safe-area-inset-bottom));
+  background: var(--bg);
+  border-block-start: 1px solid var(--hairline);
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 -16px 56px rgb(0 0 0 / .45);
+  scroll-padding-block: 5rem 1rem;
+  scrollbar-width: thin;
+}
+.pb-header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding-block: .75rem;
+  background: var(--bg);
+  z-index: 1;
+}
+.pb-close { width: 44px; font-size: 1.5rem; margin-inline-start: auto; }
+.pb-header h2 {
+  font: 700 clamp(1rem, 2vw, 1.4rem)/1.3 var(--font);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin: 0;
+}
+.pb-panel h3 { margin: .45rem 0 .35rem; font-size: 1rem; overflow-wrap: anywhere; }
+.pb-status:not(:empty) { color: var(--muted); padding-block: .7rem; }
+.pb-rail + .pb-rail { margin-block-start: 1.25rem; }
+.pb-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 6px;
+  margin-inline: -6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-padding-inline: 6px;
+  scrollbar-width: thin;
+}
+.pb-strip:has(.pb-episode)::after { content: ""; flex: 0 0 max(0px, 100% - var(--episode-width) - 16px); }
+.pb-strip { --episode-width: clamp(10.25rem, 27vw, 17rem); }
+.pb-card {
+  flex: 0 0 clamp(6.8rem, 14vw, 9rem);
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border-radius: 10px;
+  color: var(--text);
+  text-align: start;
+}
+.pb-episode { flex-basis: var(--episode-width); }
+html.tv .pb-overlay button { scroll-margin: 0; }
+.pl-stage .pb-overlay button { text-shadow: none; }
+.pb-art {
+  display: block;
+  position: relative;
+  width: 100%;
+  aspect-ratio: 2/3;
+  background: var(--surface-2);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.pb-episode .pb-art { aspect-ratio: 16/9; }
+.pb-image { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pb-concealed { background: linear-gradient(145deg, var(--surface-3), var(--surface)); }
+.pb-concealed::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 25px;
+  height: 25px;
+  opacity: .78;
+  background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M3 3l18 18M9 5.5C15 4 20 8 22 12c-.5 1.2-1.6 2.4-3 3.5M6 7C4 8.3 3 10 2 12c3 5 9 9 15 5M10 10a3 3 0 0 0 4 4'/%3E%3C/svg%3E");
+}
+.pb-score {
+  position: absolute;
+  inset: .45rem .45rem auto auto;
+  color: white;
+  font-size: .78rem;
+  font-weight: 650;
+  background: rgb(10 9 8 / .91);
+  padding: .25em .48em;
+  border-radius: 5px;
+}
+.pb-card strong, .pb-caption {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  margin-block-start: .4em;
+  line-height: 1.3;
+}
+.pb-card strong { font-size: .95rem; }
+.pb-card[aria-current] strong { color: var(--accent-bright); }
+.pb-card[aria-disabled] { color: var(--muted); }
+.pb-caption {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: .86rem;
+  height: 2.6em;
+}
+.pb-overlay button:focus-visible, .pb-card:hover, .pb-source:hover {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 3px;
+}
+.pb-sources .pb-panel {
+  --inset: clamp(1rem, 2vw, 2rem);
+  width: min(100%, 35rem);
+  height: 100%;
+  max-height: 100%;
+  border-radius: 0;
+  border-inline-start: 1px solid var(--hairline);
+}
+.pb-sources h3 { color: var(--muted); margin: .9rem 0 .7rem; }
+.pb-source {
+  display: grid;
+  width: 100%;
+  min-height: 44px;
+  gap: .36rem;
+  text-align: start;
+  color: var(--text);
+  line-height: 1.38;
+  font-size: .95rem;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  margin: .7rem 0;
+  padding: .9rem;
+}
+.pb-source[aria-current] { border-color: var(--accent-bright); }
+.pb-line { font-size: .89rem; color: var(--muted); white-space: pre-line; }
+.pb-facts { display: flex; flex-wrap: wrap; gap: .35rem; }
+.pb-tag, .pb-playing {
+  padding: .15rem .4rem;
+  background: var(--surface-3);
+  font-size: .8rem;
+  font-weight: 650;
+  border-radius: 5px;
+}
+.pb-playing { background: var(--accent-bright); color: var(--on-accent); }
+html.tv .pb-panel { font-size: 1.12rem; }
+html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outline-offset: 3px; }
+@media (max-height: 520px) {
+  .pb-panel { max-height: 86%; scroll-padding-block-start: 3.5rem; }
+  .pb-header { padding-block: .25rem; }
+  .pb-strip { --episode-width: clamp(9.5rem, 24vw, 12rem); }
+}

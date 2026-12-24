@@ -61,6 +61,14 @@ test("a link's time is where the first source starts, ahead of the saved place",
   player.close();
 });
 
+test("a source change at zero starts at the beginning even with saved progress", async () => {
+  state.saved = 90.5;
+  await player.play("https://media.test/b.mp4", "Film", { item: ITEM, startSeconds: 0 });
+  loaded(current());
+  assert.equal(current().currentTime, 0);
+  player.close();
+});
+
 test("without a link's time the saved place is used, as before", async () => {
   state.saved = 600;
   await player.play("https://media.test/a.mp4", "Film", { item: ITEM });
