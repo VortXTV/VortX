@@ -418,7 +418,7 @@ check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.allows(chosen)', 
   'saved.state != .failed && saved.matchesPlayback(meta)']) && !pickStart.includes('NativeDownloadOwner()'),
   'the picker checks the original owner before and after resolution and confirms a saved transfer of the chosen video');
 const ios = read('app/SourcesiOS/iOSDetailView.swift');
-check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 8,
+check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 9,
   'the movie page and the episode page each keep the owner their sources were requested for');
 const recoveredMovie = slice(ios, '    private func adoptRecoveredIMDbID(', '\n    }\n');
 check(ordered(recoveredMovie, ['requestType == "movie"', 'sourcesOwner = NativeDownloadOwner()',
@@ -432,7 +432,12 @@ const episodeStreams = slice(ios, 'struct iOSEpisodeStreams: View {', '\n}\n\n')
 const episodeLoads = episodeStreams.split('core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId:').length - 1;
 const episodeRefinds = episodeStreams.split('core.refindSources(type: "series"').length - 1;
 const episodeCaptured = episodeStreams.split(/sourcesOwner = NativeDownloadOwner\(\)\n\s+(?:currentVideo = moved\n\s+)?core\.(?:loadMeta\(type: "series", id: meta\.id, streamType: "series", streamId:|refindSources\(type: "series")/).length - 1;
-check(episodeLoads === 2 && episodeRefinds === 1 && episodeCaptured === 3,
+// The manual handoff must acquire its own owner even when the refind feature is off.
+const manualHandoff = slice(episodeStreams, 'if manualEpisodeSourceID == shownVideo.id, !requestedManualSources {', '} else if core.metaDetails');
+check(ordered(manualHandoff, ['requestedManualSources = true', 'if refindEnabled {', 'refindEpisodeSources()', '} else {',
+  'sourcesOwner = NativeDownloadOwner()', 'core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)']),
+  'manual episode recovery refinds sources or requests the shown episode under its current owner');
+check(episodeLoads === 3 && episodeRefinds === 1 && episodeCaptured === episodeLoads + episodeRefinds,
   `the episode page captures the owner right before each request for its sources (loads ${episodeLoads}, refinds ${episodeRefinds}, captured ${episodeCaptured})`);
 for (const handler of ['movieDownloadHandler', 'episodeDownloadHandler', 'episodeDownloadWithAddonHandler']) {
   const body = slice(ios, `    private var ${handler}:`, '\n    }\n');
