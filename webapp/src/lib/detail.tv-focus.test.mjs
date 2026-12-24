@@ -30,7 +30,7 @@ const mocks = {
   "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"};
     export const getSettings=()=>({...base,...(globalThis.tvFocusSettings??{})});
     export const updateSettings=(patch)=>{globalThis.tvFocusSettings={...(globalThis.tvFocusSettings??{}),...patch};};`,
-  "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
+  "../lib/trailer": `export const resolveBackendTrailer=async()=>globalThis.tvFocusFixture.trailer ?? null; export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
   "./board": `export const posterCard=()=>"";`,
 };
@@ -319,6 +319,44 @@ test("a query resets paging, survives a refresh and cannot reach a replacement e
     cleanUp(host);
   }
 });
+
+for (const tv of [true, false]) {
+  test(`late series results leave episode sources and focus in place (tv=${tv})`, async () => {
+    const many = titled("a", Array.from({ length: 817 }, (_, i) => `Episode ${i} 1080p`));
+    const host = await overlay({ tv, streams: async () => [many] });
+    const fixture = globalThis.tvFocusFixture;
+    fixture.meta = async id => ({ id, type: "series", name: "Show", videos: [
+      { id: id + ":1:1", season: 1, episode: 1, title: "Episode 1" },
+    ] });
+    let trailer, similar;
+    fixture.trailer = new Promise(resolve => { trailer = resolve; });
+    fixture.similar = new Promise(resolve => { similar = resolve; });
+    try {
+      await openDetail(host, [], "series", "tt1"); await flush();
+      await press(host, '[data-action="open-episode"][data-video-id="tt1:1:1"]');
+      await press(host, '[data-action="toggle-sources"]');
+      const field = search(host, "1080p");
+      const stream = host.querySelector(".stream");
+      assert.ok(stream);
+      if (tv) stream.focus();
+      for (const arrive of [() => trailer("https://media.invalid/trailer.mp4"), () => similar([movie("tt2")])]) {
+        arrive(); await flush();
+        assert.ok(host.querySelector(".stream") === stream, "the episode list was not replaced");
+        assert.ok(host.querySelector("input.source-query") === field);
+        assert.equal(field.value, "1080p");
+        assert.ok(document.activeElement === (tv ? stream : field));
+        assert.equal(host.querySelector(".trailer-chip"), null);
+        assert.equal(host.querySelector(".detail-rail"), null);
+      }
+      await press(host, '[data-action="close-episode"]');
+      assert.ok(host.querySelector(".trailer-chip"));
+      assert.ok(host.querySelector(".detail-rail"));
+      assert.deepEqual(fixture.played, []);
+    } finally {
+      cleanUp(host);
+    }
+  });
+}
 
 test("a late metadata repaint restores the field and selection without applying a detached edit", async () => {
   const host = await overlay({ tv: false });

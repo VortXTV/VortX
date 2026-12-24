@@ -448,7 +448,8 @@ async function loadTrailer(meta: MetaItem): Promise<void> {
   if (!state || state !== owner || state.meta?.id !== meta.id) return;
   if (!url) return; // no backend trailer - keep whatever the iframe fallback offers
   state.trailerUrl = url;
-  render();
+  // An open episode shows neither the trailer nor similar titles. Back renders both.
+  if (!state.openEpisode) render();
 }
 
 async function loadSimilar(meta: MetaItem, providers: Addon[], request: RecommendationRead): Promise<void> {
@@ -458,7 +459,7 @@ async function loadSimilar(meta: MetaItem, providers: Addon[], request: Recommen
       request.signal.aborted || !request.current()) return;
   if (!similar.length) return;
   state.similar = similar;
-  render();
+  if (!state.openEpisode) render();
 }
 
 /** Fetch MDBList ratings for this title (no-op without a key / imdb id). Fail-soft; repaints on arrival. */
