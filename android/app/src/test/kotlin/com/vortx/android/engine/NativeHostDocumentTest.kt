@@ -153,6 +153,112 @@ class NativeHostDocumentTest {
         assertEquals(result.toString(), NativeHostDocument.archive(source).toString())
     }
 
+    private fun libraryRow(title: String) = JSONObject().put("id", "tt0816692").put("type", "movie")
+        .put("name", title).put("poster", "").put("v", "").put("t", 120).put("d", 600)
+        .put("lastWatched", "2026-01-01T00:00:00.123Z")
+
+    @Test fun `movie names survive account credential inspection exactly`() {
+        val child = "10000000-0000-0000-0000-000000000001"
+        for (name in listOf("Film", "Interstellar", "Inception", "Iron Man", "It", "It: Chapter Two", "Wyatt Earp",
+            "Inside Out", "[REC] 2", "[Oshi no Ko]: The Movie")) {
+            val rows = JSONArray().put(libraryRow(name))
+            val bucket = JSONObject().put("library", rows)
+            val source = JSONObject().put("library", rows).put("vortx", JSONObject().put("library", rows)
+                .put("byProfile", JSONObject().put(child, bucket)))
+            val archive = nativeLegacySourceArchive(source)
+            assertTrue(paths(archive).isEmpty())
+            val clean = archive.getJSONObject("document")
+            val v = clean.getJSONObject("vortx")
+            for (container in listOf(clean, v, v.getJSONObject("byProfile").getJSONObject(child))) {
+                assertEquals(name, container.getJSONArray("library").getJSONObject(0).getString("name"))
+            }
+        }
+    }
+
+    @Test fun `display names do not bless unrelated fields or nested credential carriers`() {
+        val secret = """{"token":"synthetic-private-value"}"""
+        fun encode(s: String) = Base64.getEncoder().encodeToString(s.toByteArray())
+        val encoded = encode(secret)
+        val plist = Base64.getEncoder().encodeToString(requireNotNull(BinaryPlist.encode(mapOf("authKey" to "synthetic-private-value"))))
+        fun library(row: JSONObject) = JSONObject().put("library", JSONArray().put(row))
+        fun refused(doc: JSONObject) {
+            assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.requireCredentialFree(doc) }
+        }
+        for (title in listOf(secret, encoded, encode(encoded), encoded + "!", plist, JSONObject.quote(secret),
+            "[HD] " + encoded, "[HD] " + secret, "[HD] " + plist, "[$encoded] Movie", "[true] title", "[unclosed")) {
+            refused(library(libraryRow(title)))
+        }
+        for (suffix in listOf(secret, encoded, "$encoded!", encode(encoded), plist, "\uFEFF$encoded")) {
+            refused(library(libraryRow("It: $suffix")))
+            refused(library(libraryRow("It:\u00A0$suffix")))
+            refused(library(libraryRow("It | $suffix")))
+            refused(library(libraryRow("It \u2014 $suffix")))
+            refused(library(libraryRow("Interstellar: $suffix")))
+        }
+        for (title in listOf("Inception", "Interstellar", "[REC] 2", encoded)) {
+            refused(library(libraryRow("Film").put("future", title)))
+            refused(library(libraryRow(title).apply { remove("id") }))
+            refused(library(libraryRow(title).put("type", "other")))
+            refused(JSONObject().put("unknown", library(libraryRow(title))))
+            refused(JSONObject().put("library", JSONArray().put(libraryRow(title).toString())))
+            refused(JSONObject().put("vortx", JSONObject().put("byProfile", JSONObject().put("unknown", library(libraryRow(title))))))
+        }
+        val source = library(libraryRow("Interstellar").put("extra", JSONObject().put("token", "synthetic-private-value")))
+        assertEquals(listOf("/library/0/extra/token"), paths(NativeHostDocument.archive(source)))
+        assertThrows(IllegalArgumentException::class.java) { nativeLegacySourceArchive(source) }
+    }
+
+    @Test fun `an invalid trailer cannot disguise a structured display value`() {
+        val owner = "00000000-0000-0000-0000-00000000A11C"
+        val secret = """{"token":"synthetic-private-value"}"""
+        for (raw in listOf(secret, "[$secret]", JSONObject.quote(secret), JSONObject.quote("ordinary"))) {
+            val bytes = raw.toByteArray() + 0xff.toByte()
+            val disguised = Base64.getEncoder().encodeToString(bytes)
+            for (name in listOf(disguised, "$disguised!")) {
+                val row = libraryRow(name)
+                for (doc in listOf(JSONObject().put("library", JSONArray().put(row)),
+                    JSONObject().put("profile", JSONObject().put("name", name).put("id", owner).put("isOwner", true)),
+                    JSONObject().put("watchlist.movie.dHQwODE2Njky", libraryRow(name).put("addedAt", 1)))) {
+                    assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.requireCredentialFree(doc) }
+                }
+            }
+        }
+    }
+
+    @Test fun `a name needs a direct schema and a matching identity`() {
+        val owner = "00000000-0000-0000-0000-00000000A11C"
+        val profile = JSONObject().put("name", "It").put("id", owner).put("isOwner", true)
+        val row = libraryRow("It")
+        val saved = JSONObject().put("kind", "profile_saved_overlay").put("profileId", owner)
+            .put("receipt", JSONObject(row.toString()).apply { put("_id", remove("id")) })
+        val pending = JSONObject().put("schemaVersion", 1).put("ownerProfileId", owner).put("scope", "test")
+            .put("receipts", JSONArray().put(saved))
+        val libs = JSONObject().put(owner, JSONObject().put("items", JSONArray().put(row)))
+        val native = JSONObject().put("ownerProfileId", owner).put("libraries", libs)
+        val future = JSONObject().put("watchlist.movie.dHQwODE2Njky", JSONObject().put("future", libraryRow("It").put("addedAt", 1)))
+        for (doc in listOf(pending, future,
+            JSONObject().put("future", profile.toString()),
+            JSONObject().put("future", Base64.getEncoder().encodeToString(profile.toString().toByteArray())),
+            JSONObject().put("result", JSONArray().put(row)),
+            JSONObject().put("nativeSync", native.put("schemaVersion", java.math.BigDecimal("1.0000000000000001"))),
+            JSONObject().put("vortx", JSONObject().put("byProfile", JSONObject().put("10000000-0000-0000-0000-000000000001",
+                JSONObject().put("ownerHistory", JSONArray().put(row))))))) {
+            assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.requireCredentialFree(doc) }
+        }
+    }
+
+    @Test fun `a typed bootstrap digest is identity and does not exempt the aggregate`() {
+        val hash = "e9" + "a".repeat(62)
+        val receipt = JSONObject().put("aggregate", JSONObject().put("editedAt", 1))
+            .put("legacyImportFingerprint", hash)
+        NativeHostDocument.requireCredentialFree(receipt)
+        receipt.getJSONObject("aggregate").put("token", "synthetic-private-value")
+        assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.requireCredentialFree(receipt) }
+        assertThrows(IllegalArgumentException::class.java) {
+            NativeHostDocument.requireCredentialFree(JSONObject().put("legacyImportFingerprint", hash))
+        }
+    }
+
     @Test fun `configured URLs and literal library key values are never redacted`() {
         val url = "https://example.com/Token-AbC/manifest.json?apiKey=ConfiguredValue"
         val source = JSONObject().put("addons", JSONArray().put(JSONObject().put("transportUrl", url)))

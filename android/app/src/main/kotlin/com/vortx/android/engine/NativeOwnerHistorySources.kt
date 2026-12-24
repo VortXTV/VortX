@@ -131,12 +131,16 @@ internal class NativeOwnerHistorySources private constructor(val scope: VortxAcc
         }
         private fun bool(o: OHJson.Obj, k: String): Boolean? = optional(o, k)?.let { require(OHJson.utf8(it) in setOf("true", "false")); OHJson.utf8(it) == "true" }
         /** Privacy inspection does not supply rewritten persistence/source bytes. */
-        private fun privacy(bytes: ByteArray, depth: Int = 0) {
+        private fun privacy(bytes: ByteArray, depth: Int = 0, ownerLibrary: Boolean = false) {
             require(depth <= 64 && bytes.size <= 16 * 1024 * 1024)
             // Invoke the ACTUAL recursive host privacy inspector, including ambiguous key,
             // malformed structured/base64 and nested carrier policy. Its output is never stored.
-            if (depth == 0) NativeHostDocument.requireCredentialFree(JSONObject(OHJson.utf8(bytes)),
-                maximumNodes = maxOf(100_000, bytes.size * 4))
+            if (depth == 0) {
+                val document = JSONObject(OHJson.utf8(bytes))
+                val maximumNodes = maxOf(100_000, bytes.size * 4)
+                if (ownerLibrary) NativeHostDocument.requireOwnerLibraryCredentialFree(document, maximumNodes)
+                else NativeHostDocument.requireCredentialFree(document, maximumNodes)
+            }
             val raw = OHJson.canonical(bytes)
             when (raw.first().toInt().toChar()) {
                 '{' -> {
@@ -168,7 +172,8 @@ internal class NativeOwnerHistorySources private constructor(val scope: VortxAcc
             require(f.keys == setOf("schemaVersion", "kind", "scope", "ownerProfileId", "profileId", "verifiedStreamingUid", "libraryResponseBase64", "addonsResponseBase64") &&
                 OHJson.integer(f.raw("schemaVersion")) == 1L && f.text("kind") == "vortx.owner-history.source/1" &&
                 f.text("scope") == scope.accountID && f.text("ownerProfileId") == scope.ownerProfileID && f.text("profileId") == profile && f.text("verifiedStreamingUid") == uid)
-            val lb = OHJson.un64(f.text("libraryResponseBase64")); val ab = OHJson.un64(f.text("addonsResponseBase64")); privacy(lb); privacy(ab)
+            val lb = OHJson.un64(f.text("libraryResponseBase64")); val ab = OHJson.un64(f.text("addonsResponseBase64"))
+            privacy(lb, ownerLibrary = true); privacy(ab)
             val l = OHJson.Obj(lb); val a = OHJson.Obj(ab); require(optional(l, "error") == null && optional(a, "error") == null)
             val rows = OHJson.array(l.raw("result")); val addons = OHJson.array(a.obj("result").raw("addons")); require(rows.size <= 100000 && addons.size <= 10000)
             rows.forEach { OHJson.Obj(it) }; addons.forEach { OHJson.Obj(it) }; return rows to addons
