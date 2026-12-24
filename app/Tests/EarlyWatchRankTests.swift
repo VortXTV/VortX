@@ -8,6 +8,19 @@ private struct CoreStream: Equatable {
     var url = "https://media.invalid/movie.mp4"
     var usenetURLs: [String] = []
     var headers = ["Accept": "video/mp4"]
+    var installedServiceID: UUID?
+}
+@MainActor enum FixtureSettings { static var slots: [String: [String]] = [:] }
+private enum PlaybackSettings { static let torrentsDisabled = false }
+@MainActor private enum LastStreamStore {
+    struct Entry {
+        let debridService = "torbox", infoHash = "abc", url = "", videoId = "m:1:2"
+        let torrent = false
+    }
+    static var saved: Entry?
+    static func entry(for libraryID: String, profileID: UUID?) -> Entry? {
+        libraryID == "m" && profileID == ProfileStore.shared.activeID ? saved : nil
+    }
 }
 private struct SourceOrigin: Equatable {
     var id = "https://addon.invalid/manifest.json"
@@ -104,11 +117,12 @@ private typealias ResolvedPin = Int
         let signature = pendingSignature ?? currentPlaybackSignature(context: 0)!
         pendingSignature = nil
         publishedSignature = signature
-        earlyWatch = origin.map { EarlyWatch(generation: generation, owner: watchOwner, metaID: context.metaId,
+        publishWatch(origin.map { EarlyWatch(generation: generation, owner: watchOwner, metaID: context.metaId,
             episodeID: context.streamId, signature: signature, profile: ProfileStore.shared.activeID,
-            viewer: CredentialScopeRegistry.shared.epoch, audioLanguages: ["en"], stream: stream, origin: $0, replacing: replacing) }
+            viewer: CredentialScopeRegistry.shared.epoch, audioLanguages: ["en"], stream: stream, origin: $0, replacing: replacing) })
         selectionUpdates.published()
     }
+    var storedOffer: Bool { earlyWatch != nil }
     func accepts(_ offer: EarlyWatch, pin: ResolvedPin? = nil) -> Bool {
         admittedEarlyWatchOrigin(CoreStream(), offer: offer, pin: pin) == SourceOrigin()
     }
@@ -123,10 +137,51 @@ private typealias ResolvedPin = Int
 }
 
 @main @MainActor private enum EarlyWatchRankTests {
+    @MainActor private final class Installation { var attached = true }
+
+    private static func installedWatch(_ original: CoreStream) {
+        let page = Page(), access = InstalledDebridAccess.shared, install = Installation()
+        let slot = InstalledDebridAccess.slot(namespace: "viewer", profile: ProfileStore.shared.activeID!,
+                                              transport: "https://index.example/manifest.json")
+        let choice = access.bind(slot: slot, current: { install.attached })
+        var installed = original
+        installed.installedServiceID = choice.id
+        page.publish(settled: true, replacing: installed)
+        let displayed = page.earlyWatchOffer!
+        precondition(page.accepts(displayed) && page.best == installed && !page.accepts(displayed, pin: 1))
+        LastStreamStore.saved = .init()
+        precondition(!page.watchCanSkipRenewal(for: "m") &&
+                     !page.watchCanSkipRenewal(for: "m", episodeID: "m:1:2") &&
+                     page.watchCanSkipRenewal(for: "m", episodeID: "m:1:3"))
+        LastStreamStore.saved = nil
+        page.debridCache?.usenetURLs.formUnion(installed.usenetURLs)
+        precondition(page.earlyWatchOffer == nil && !page.accepts(displayed))
+        page.debridCache?.usenetURLs.removeAll()
+        install.attached = false
+        precondition(page.earlyWatchOffer == nil && !page.accepts(displayed))
+        page.publish(settled: true, replacing: installed)
+        precondition(!page.storedOffer)
+        install.attached = true
+        precondition(page.earlyWatchOffer == nil)
+        page.publish(settled: true, replacing: installed)
+        let revoked = page.earlyWatchOffer!
+        precondition(access.save([.torBox], replacing: choice))
+        precondition(page.earlyWatchOffer == nil && !page.accepts(revoked))
+        let restricted = access.bind(slot: slot, current: { true })
+        precondition(restricted.id != choice.id)
+        for id in [choice.id, restricted.id, InstalledDebridAccess.unresolved, UUID()] {
+            installed.installedServiceID = id
+            page.publish(settled: true, replacing: installed)
+            precondition(!page.storedOffer && !page.accepts(revoked))
+        }
+        print("PASS installed Watch at publish and tap, cache, saved choice, expired, revoked, restricted and unresolved IDs")
+    }
+
     static func main() async {
         let fresh = Page()
         let nzb = "https://index.invalid/movie.nzb"
         let original = CoreStream(url: "", usenetURLs: [nzb])
+        installedWatch(original)
         fresh.publish(settled: true, replacing: original)
         let ready = fresh.earlyWatchOffer!
         precondition(fresh.best == original && fresh.accepts(ready) && !fresh.accepts(ready, pin: 1))

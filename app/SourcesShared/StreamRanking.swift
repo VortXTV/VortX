@@ -1713,11 +1713,13 @@ enum StreamRanking {
     static func orderedWatchLink(in groups: [CoreStreamSourceGroup], insteadOf first: CoreStream?,
                                  preferences: WorkerPreferences, continuity: String?, pin: ResolvedPin?,
                                  sticky: (addon: String?, bingeGroup: String?)?,
-                                 manualOnlyGroups: Set<String>, providerPenalty: (String) -> Bool) -> CoreStream? {
+                                 manualOnlyGroups: Set<String>, providerPenalty: (String) -> Bool,
+                                 allowsInstalled: (CoreStream) -> Bool = { _ in false }) -> CoreStream? {
         guard preferences.source.useAddonOrder, pin == nil, sticky == nil, continuity == nil,
-              let first, first.isUsenet, first.installedServiceID == nil,
+              let first, first.isUsenet,
               releaseVerdict(first, in: preferences.releases) == nil, !isCachedSource(first),
-              let minimum = watchHeight(qualityText(first)) else { return nil }
+              let minimum = watchHeight(qualityText(first)),
+              first.installedServiceID == nil || allowsInstalled(first) else { return nil }
         let grade = sourceGrade(qualityText(first))
         let tags = Set(flavorTags(first)).subtracting([grade?.displayTag, "Cached"].compactMap { $0 })
         var languages = Set(audioLanguageCodes(first))

@@ -25,7 +25,7 @@ import Foundation
         self.write = write
     }
 
-    static func slot(namespace: String, profile: UUID, transport: String) -> String {
+    nonisolated static func slot(namespace: String, profile: UUID, transport: String) -> String {
         let data = Data((namespace + "\0" + profile.uuidString + "\0" + transport).utf8)
         return "vortx.addonServices." + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -53,6 +53,13 @@ import Foundation
     func selection(_ id: UUID) -> Selection? {
         guard let value = live[id], value.isAttached() else { return nil }
         return value
+    }
+
+    /// The detached rank may compare only unrestricted installations. The snapshot
+    /// cannot grant a tap. Recheck the selected ID's attachment on the main actor.
+    var unrestrictedWatchSlots: [UUID: String] {
+        let all = Set(DebridService.allCases)
+        return live.compactMapValues { $0.services == all ? $0.slot : nil }
     }
 
     func permitsLegacy(_ slot: String, service: DebridService) -> Bool {

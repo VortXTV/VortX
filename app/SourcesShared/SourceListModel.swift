@@ -328,6 +328,20 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
     // END RANDOM PLAY SOURCE RECEIPT
 
+    /// Match the winner to its original native row and exact configured transport.
+    /// Checking a candidate must never issue or renew an installation ID.
+    nonisolated static func allowsInstalledWatch(_ stream: CoreStream, in ranked: [CoreStreamSourceGroup],
+                                                raw: [CoreStreamSourceGroup], slots: [UUID: String],
+                                                profile: UUID?, namespace: String) -> Bool {
+        guard let id = stream.installedServiceID, let slot = slots[id], let profile,
+              let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
+              let transport = origin.engineBase,
+              SourceOrigin.current(for: stream, clicked: origin, groups: ranked) == origin,
+              let native = SourceOrigin.current(for: stream, clicked: origin, groups: raw),
+              native.id.utf8.elementsEqual(transport.utf8) else { return false }
+        return slot == InstalledDebridAccess.slot(namespace: namespace, profile: profile, transport: transport)
+    }
+
     /// An explicit Watch press can use one already displayed direct link. This never
     /// grants a playback receipt, changes settlement or authorizes unattended playback.
     struct EarlyWatch {
@@ -347,6 +361,15 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private let watchOwner = UUID()
     private var earlyWatch: EarlyWatch?
 
+    private func publishWatch(_ offer: EarlyWatch?) {
+        // A service edit or installation change may have overtaken detached ranking.
+        if let offer, offer.replacing?.installedServiceID != nil, !owns(offer) {
+            earlyWatch = nil
+        } else {
+            earlyWatch = offer
+        }
+    }
+
     private func owns(_ offer: EarlyWatch) -> Bool {
         guard offer.owner == watchOwner, offer.metaID == context.metaId, offer.episodeID == context.streamId,
               offer.profile == ProfileStore.shared.activeID, publishedIdentity == outputIdentity(for: context),
@@ -355,6 +378,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
               selected.metaPath.type == (context.streamId == nil ? "movie" : "series"),
               selected.streamPath?.type == selected.metaPath.type,
               selected.streamPath?.id == (context.streamId ?? context.metaId) else { return false }
+        if let id = offer.replacing?.installedServiceID {
+            guard InstalledDebridAccess.shared.selection(id)?.services == Set(DebridService.allCases) else { return false }
+        }
         return CredentialScopeRegistry.shared.isCurrent(offer.viewer)
     }
 
@@ -888,6 +914,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // worker entry accepts only these checked values, never a TaskLocal
         // branch that can fall back to a live actor/profile singleton.
         let prefsSnapshot = SourcePreferences.shared.snapshot()
+        let watchSlots = prefsSnapshot.useAddonOrder && ctx.pin == nil && sticky == nil && ctx.continuity == nil
+            && (!hasPendingContributor || signature.settlementDeadlineExpired)
+            ? InstalledDebridAccess.shared.unrestrictedWatchSlots : [:]
         // The first add-on-ordered list can start playback before its menu is scored.
         // Keep existing menus populated as later providers arrive.
         let canDeferQuality = prefsSnapshot.useAddonOrder && groups.isEmpty
@@ -976,7 +1005,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let alternative = settlement.isSettled && !serverSettlement.isUnsettled && ctx.titleMatchThreshold == 0
                 ? StreamRanking.orderedWatchLink(in: ranked, insteadOf: rankedBest, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
-                    manualOnlyGroups: manualOnlyGroups, providerPenalty: providerPenalty) : nil
+                    manualOnlyGroups: manualOnlyGroups, providerPenalty: providerPenalty,
+                    allowsInstalled: { stream in
+                        Self.allowsInstalledWatch(stream, in: ranked, raw: raw, slots: watchSlots,
+                            profile: lookupProfile, namespace: lookupViewer.namespace)
+                    }) : nil
             let watchStream = alternative ?? rankedBest
             let watchOrigin = watchStream.flatMap { stream -> SourceOrigin? in
                 guard !serverSettlement.isUnsettled, ctx.titleMatchThreshold == 0, ctx.continuity == nil, sticky == nil,
@@ -1054,10 +1087,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.publishedSignature = signature
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
                 if let watchOrigin, let watchStream {
-                    publicationOwner.earlyWatch = EarlyWatch(generation: gen, owner: publicationOwner.watchOwner,
+                    publicationOwner.publishWatch(EarlyWatch(generation: gen, owner: publicationOwner.watchOwner,
                         metaID: ctx.metaId, episodeID: ctx.streamId, signature: signature, profile: lookupProfile,
                         viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages,
-                        stream: watchStream, origin: watchOrigin, replacing: alternative == nil ? nil : rankedBest)
+                        stream: watchStream, origin: watchOrigin, replacing: alternative == nil ? nil : rankedBest))
                 } else {
                     publicationOwner.earlyWatch = nil
                 }

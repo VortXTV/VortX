@@ -146,8 +146,17 @@ run_check 'the usenet outcome contract checks' "$release_dir/contract"
 
 printf '%s\n' 'Usenet release ranking (actual ranker and value types)'
 node scripts/extract-ranking-cache-fixtures.cjs "$PWD" > "$release_dir/Fixtures.swift"
+{
+  sed -n '/^enum DebridService: /,/^    var id: /p' app/SourcesShared/DebridKeys.swift
+  echo '}'
+  sed -n '/^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
+  echo '@MainActor enum SourceListModel {'
+  sed -n '/^    nonisolated static func allowsInstalledWatch(/,/^    }$/p' app/SourcesShared/SourceListModel.swift
+  echo '}'
+} >> "$release_dir/Fixtures.swift"
 nice -n 15 xcrun swiftc "${swift_flags[@]}" -whole-module-optimization -module-name UsenetReleaseRanking \
   "$release_dir/Fixtures.swift" \
+  app/SourcesShared/InstalledDebridAccess.swift \
   app/SourcesShared/RankingMemo.swift app/SourcesShared/StreamRanking.swift \
   app/SourcesShared/SourceTitleMatch.swift app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/SourceSettlementPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift \

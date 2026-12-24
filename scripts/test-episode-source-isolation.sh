@@ -35,14 +35,20 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
 "$episode_test_dir/preload"
 xcrun swiftc -frontend -parse app/SourcesTV/TVPlayerView.swift app/SourcesTV/TVEpisodePanel.swift app/SourcesiOS/iOSDetailView.swift app/SourcesiOS/iOSNextEpisodePreparer.swift app/SourcesiOS/iOSRootView.swift app/Sources/PlayerScreen.swift
 # Compile the actual early Watch admission and pending-rank handling with isolated page state.
+sed 's/static let shared = InstalledDebridAccess()/static let shared = InstalledDebridAccess(read: { FixtureSettings.slots[$0] }, write: { FixtureSettings.slots[$0] = $1 })/' \
+  app/SourcesShared/InstalledDebridAccess.swift > "$episode_test_dir/Access.swift"
+grep -q 'FixtureSettings.slots' "$episode_test_dir/Access.swift"
 {
+  sed -n '/^enum DebridService: /,/^    var id: /p' app/SourcesShared/DebridKeys.swift
+  echo '}'
   sed '/^    \/\/ PRODUCTION_WATCH/,$d' app/Tests/EarlyWatchRankTests.swift
   sed -n '/^    fileprivate struct Signature: Equatable {$/,/^    }$/p' app/SourcesShared/SourceListModel.swift
   sed -n '/^    struct PlaybackReceipt: Equatable {$/,/^    }$/p
           /^    func playbackReceipt(pin:/,/^    }$/p
           /^    struct EarlyWatch {$/,/^    var earlyWatchOffer: EarlyWatch? {$/p' app/SourcesShared/SourceListModel.swift
   sed -n '/^    var earlyWatchOffer: EarlyWatch? {$/,/^    }$/p' app/SourcesShared/SourceListModel.swift | sed '1d'
-  sed -n '/^    func awaitEarlyWatchRank(/,/^    }$/p
+  sed -n '/^    func watchCanSkipRenewal(/,/^    }$/p
+          /^    func awaitEarlyWatchRank(/,/^    }$/p
           /^    func admittedEarlyWatchOrigin(/,/^    }$/p' app/SourcesShared/SourceListModel.swift
   sed '1,/^    \/\/ PRODUCTION_WATCH/d; /^        \/\/ PRODUCTION_TV_PRESS/,$d' app/Tests/EarlyWatchRankTests.swift
   sed -n '/^    private func playBest($/,/^        let task = Task {/p' app/SourcesTV/DetailView.swift |
@@ -57,6 +63,6 @@ xcrun swiftc -frontend -parse app/SourcesTV/TVPlayerView.swift app/SourcesTV/TVE
   sed '1,/^        \/\/ PRODUCTION_TV_OBSERVER/d' app/Tests/EarlyWatchRankTests.swift
 } > "$episode_test_dir/EarlyWatch.swift"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  app/SourcesShared/SourceSettlementPolicy.swift "$episode_test_dir/EarlyWatch.swift" \
+  app/SourcesShared/SourceSettlementPolicy.swift "$episode_test_dir/Access.swift" "$episode_test_dir/EarlyWatch.swift" \
   -o "$episode_test_dir/early-watch"
 "$episode_test_dir/early-watch"

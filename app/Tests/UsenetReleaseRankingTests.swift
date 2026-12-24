@@ -49,12 +49,20 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         let later = try direct("Film 2160p English", "https://cdn.example/later")
         let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
                                                       audioLanguages: ["en"], isKids: false)
+        let index = "https://index.example/manifest.json"
+        let profile = UUID()
+        let access = InstalledDebridAccess(read: { _ in nil }, write: { _, _ in })
+        let slot = InstalledDebridAccess.slot(namespace: "viewer", profile: profile, transport: index)
+        let choice = access.bind(slot: slot, current: { true })
+        var installed = pending
+        installed.installedServiceID = choice.id
         func offer(_ links: [CoreStream], first: CoreStream? = nil,
                    continuity: String? = nil, sticky: String? = nil, pin: ResolvedPin? = nil,
-                   manual: Bool = false, unhealthy: Bool = false, audio: String = "en") -> CoreStream? {
+                   manual: Bool = false, unhealthy: Bool = false, audio: String = "en",
+                   origin: String? = nil, permissions: InstalledDebridAccess? = nil) -> CoreStream? {
             let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
                                                           audioLanguages: [audio], isKids: false)
-            let groups = [CoreStreamSourceGroup(id: "nzb", addon: "Index", streams: [first ?? pending]),
+            let groups = [CoreStreamSourceGroup(id: origin ?? index, addon: "Index", streams: [first ?? pending]),
                           CoreStreamSourceGroup(id: "files", addon: "Files", streams: links)]
             let excluded: Set<String> = manual ? ["files"] : []
             let (rows, pick, _, _) = StreamRanking.capturedPresentation(groups, preferences: current,
@@ -62,13 +70,46 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
                 providerPenalty: { unhealthy && $0 == "Files" }, debridCachedHashes: [],
                 manualOnlyGroups: excluded)
             precondition(rows.map(\.streams) == groups.map(\.streams) && pick == (first ?? pending))
+            let slots = (permissions ?? access).unrestrictedWatchSlots
             let ready = StreamRanking.orderedWatchLink(in: rows, insteadOf: pick, preferences: current,
                 continuity: continuity, pin: pin, sticky: sticky.map { ($0, nil) },
-                manualOnlyGroups: excluded, providerPenalty: { unhealthy && $0 == "Files" })
+                manualOnlyGroups: excluded, providerPenalty: { unhealthy && $0 == "Files" },
+                allowsInstalled: {
+                    SourceListModel.allowsInstalledWatch($0, in: rows, raw: groups, slots: slots,
+                                                         profile: profile, namespace: "viewer")
+                })
             return ready ?? pick
         }
         check(offer([unavailable, lower, wrongAudio, immediate, later]) == immediate,
               "fresh Watch offers the first ready match without changing manual order or unattended choices")
+        check(offer([lower, wrongAudio, immediate, later], first: installed) == immediate,
+              "an unrestricted installed NZB can offer a comparable link without changing its ranked choice")
+        var unresolved = pending
+        unresolved.installedServiceID = InstalledDebridAccess.unresolved
+        var restricted = pending
+        let limited = InstalledDebridAccess(read: { _ in ["torBox"] }, write: { _, _ in })
+        restricted.installedServiceID = limited.bind(slot: slot, current: { true }).id
+        check(offer([immediate], first: unresolved) == unresolved &&
+              offer([immediate], first: restricted, permissions: limited) == restricted &&
+              offer([immediate], first: installed, origin: index + "?second") == installed,
+              "an unresolved, restricted or mismatched installation keeps the original")
+        let bound = CoreStreamSourceGroup(id: index, addon: "Index", streams: [installed])
+        let other = CoreStreamSourceGroup(id: index + "?second", addon: "Index", streams: [installed])
+        func allowed(_ rows: [CoreStreamSourceGroup], raw: [CoreStreamSourceGroup],
+                     owner: UUID? = nil, viewer: String = "viewer") -> Bool {
+            SourceListModel.allowsInstalledWatch(installed, in: rows, raw: raw,
+                slots: access.unrestrictedWatchSlots, profile: owner ?? profile, namespace: viewer)
+        }
+        check(!allowed([bound, other], raw: [bound]) && !allowed([bound], raw: [other]) &&
+              !allowed([bound], raw: [bound, bound]) && !allowed([bound], raw: []) &&
+              !allowed([bound], raw: [bound], owner: UUID()) &&
+              !allowed([bound], raw: [bound], viewer: "another"),
+              "the installed descriptor must match one raw and ranked provider under the captured owner")
+        var claimed = immediate
+        claimed.installedServiceID = choice.id
+        check(offer([claimed], first: installed) == installed &&
+              offer([lower, wrongAudio], first: installed) == installed,
+              "an installed original never authorizes an installed or incompatible substitute")
         let labelled = try direct("Film 1080p [RD+] Audio: fr+eng", "https://cdn.example/dual")
         let subtitle = try direct("Film 1080p [RD+] Audio: fr Subtitles: eng", "https://cdn.example/subs")
         check(offer([immediate], audio: "en-GB") == immediate && offer([immediate], audio: "eng") == immediate,
@@ -114,6 +155,13 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         check(offer([later], manual: true) == pending && offer([later], unhealthy: true) == pending,
               "manual-only and failing providers never replace a choice for Watch")
         let pin = ResolvedPin(pin: SourcePin(addon: "Index", quality: "1080p", flavor: "", bingeGroup: nil), scope: .entry)
+        var confirmed = cached
+        confirmed.installedServiceID = choice.id
+        check(offer([immediate], first: confirmed) == confirmed &&
+              offer([immediate], first: installed, pin: pin) == installed &&
+              offer([immediate], first: installed, sticky: "Index") == installed &&
+              offer([immediate], first: installed, continuity: "1080p") == installed,
+              "an unrestricted install still honors cache, pin, series memory and continuity")
         check(offer([later], pin: pin) == pending && offer([later], sticky: "Index") == pending &&
               offer([later], continuity: "1080p") == pending && offer([later], first: immediate) == immediate,
               "pins, series memory, continuity and the first linked release stay authoritative")
