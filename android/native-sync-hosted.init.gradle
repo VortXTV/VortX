@@ -56,7 +56,7 @@ allprojects {
             def requireExactLibrary = {
                 def receipt = new groovy.json.JsonSlurper().parse(new File(receiptPath))
                 if (receipt.schema != 1 ||
-                    receipt.engineSource != "e8508c1361206b6dc0c7c4622dcb864ed1903e94" ||
+                    receipt.engineSource != "648d51c74fc6b92502f70e76185e319642e59447" ||
                     receipt.engineSource != System.getenv("VORTX_ENGINE_SOURCE_SHA") ||
                     receipt.appSource != System.getenv("SOURCE_COMMIT") ||
                     receipt.features != "jni,server,resource-host" ||
