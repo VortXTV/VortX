@@ -475,6 +475,78 @@ import os
 #endif
     }
 
+
+#if VORTX_GUARDED_METADATA_PRESENTATION
+    static func incrementalProviderCases() async throws {
+        var root = metadataWire()
+        let path = root["selected"]!["streamPath"]!
+        func row(_ header: String) -> VortxJSON {
+            .object(["url": .string("https://media.invalid/same"), "behaviorHints": .object([
+                "proxyHeaders": .object(["request": .object(["X-Test": .string(header)])])])])
+        }
+        func group(_ provider: String, _ content: VortxJSON) -> VortxJSON {
+            .object(["request": .object(["base": .string(provider), "path": path]), "content": content])
+        }
+        func ready(_ rows: [VortxJSON]) -> VortxJSON {
+            .object(["type": .string("Ready"), "content": .array(rows)])
+        }
+        let original = ready([row("one")])
+        let pending = group("b", .object(["type": .string("Loading")]))
+        root["streams"] = .array([group("a", original), pending])
+        let (first, prior) = try NativeStreamDecodeReuse.decode(.object(root), reusing: nil)
+        guard let old = first?.streams.first?.content?.ready, let prior else {
+            check(false, "partial results retain decoded streams"); return
+        }
+        root["streams"] = .array([group("current", original), group("b", ready([row("two")]))])
+        root["metaStreams"] = .array([group("embedded", ready([row("inline")]))])
+        root["watchedVideoIds"] = .array([.string("synthetic-title:1:1")])
+        let (update, _) = try NativeStreamDecodeReuse.decode(.object(root), reusing: prior)
+        let unchanged = update?.streams.first?.content?.ready ?? []
+        let shared = unchanged.withUnsafeBufferPointer { next in
+            old.withUnsafeBufferPointer { previous in previous.baseAddress == next.baseAddress }
+        }
+        let expected = try decoded(root)
+        check(shared && update == expected && update?.streams.first?.request.base == "current",
+              "unchanged streams reuse storage while the latest request, peer, embedded streams and history win")
+        let (fresh, _) = try NativeStreamDecodeReuse.decode(.object(root), reusing: nil)
+        let separate = fresh?.streams.first?.content?.ready ?? []
+        check(separate.withUnsafeBufferPointer { next in
+            old.withUnsafeBufferPointer { previous in previous.baseAddress != next.baseAddress }
+        }, "a fresh selection decodes the same payload independently")
+
+        let changed = ready([row("new")])
+        root["streams"] = .array([group("a", changed), group("b", original)])
+        let (replacement, _) = try NativeStreamDecodeReuse.decode(.object(root), reusing: prior)
+        check(replacement == (try decoded(root)) && replacement?.streams.first?.content?.ready?.first?
+            .behaviorHints?.proxyHeaders?.request?["X-Test"] == "new",
+              "equal URL and row count do not hide changed request headers or reordered rows")
+        for terminal in [ready([.object(["url": .integer(42)])]), ready([]),
+                         .object(["type": .string("Err")]), .object(["type": .string("Unknown")])] {
+            root["streams"] = .array([group("a", terminal), group("b", original)])
+            let (result, _) = try NativeStreamDecodeReuse.decode(.object(root), reusing: prior)
+            check(result == (try decoded(root)), "malformed, empty and terminal replies match full decoding")
+        }
+        root["metaItems"] = .array([])
+        root["streams"] = .array([group("a", original)])
+        let (final, expired) = try NativeStreamDecodeReuse.decode(.object(root), reusing: prior)
+        check(final == (try decoded(root)) && expired == nil, "changed slot count decodes afresh and settlement releases the cache")
+        root["streams"] = .array([.object(["content": original]), pending])
+        do {
+            _ = try NativeStreamDecodeReuse.decode(.object(root), reusing: prior)
+            check(false, "missing current request fails even for a shared stream")
+        } catch is DecodingError { check(true, "missing current request fails even for a shared stream") }
+        let cancelled = await Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try NativeStreamDecodeReuse.decode(.null, reusing: prior)
+                return false
+            } catch is CancellationError { return true }
+            catch { return false }
+        }.value
+        check(cancelled, "cancelled decode cannot produce a frame")
+    }
+#endif
+
     static func metadataValueTransferCases() async throws {
         // This exercises the immutable decoded graph that moves from a worker callback to the
         // actor-owned publication branch. The detached task receives production values, not
@@ -1062,6 +1134,7 @@ import os
         try errorSidecarCases()
         try errorSidecarReentryCases()
 #if VORTX_GUARDED_METADATA_PRESENTATION
+        try await incrementalProviderCases()
         try AddonPublicationProbe.runGuardedMetadataCases(old: old, next: changedMetadata, check: check)
 #endif
         try await metadataValueTransferCases()

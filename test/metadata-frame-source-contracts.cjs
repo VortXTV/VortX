@@ -447,6 +447,28 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             []
         );
     }
+    const reuse = !historical || core.includes('struct NativeStreamDecodeReuse:');
+    const decodeSteps = reuse ? [
+        'let (details, reuse) = try NativeStreamDecodeReuse.decode(value, reusing: previousStreams)'
+    ] : [
+        'let data = try JSONEncoder().encode(value)',
+        'let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)'
+    ];
+    const publishCall = reuse
+        ? 'await receiver.publish(.init(details: details, status: status, reuse: reuse), operation: operation)'
+        : 'await receiver.publish(.init(details: details, status: status), operation: operation)';
+    if (reuse) {
+        evaluate('selection change retires previous stream arrays',
+            extract('core.ownedMetadataSelection', core, '@MainActor private var ownedMetadataSelection:', CORE_OWNER),
+            ['didSet { ownedStreamReuse = nil }'], [], []);
+        const decoder = extract('core.NativeStreamDecodeReuse', core, 'struct NativeStreamDecodeReuse:', CORE_OWNER);
+        const steps = ['try Task.checkCancellation()', 'let data = try JSONEncoder().encode(packet)',
+            'try Task.checkCancellation()', 'try JSONDecoder().decode(CoreMetaDetails?.self, from: data)',
+            'try Task.checkCancellation()', 'request: streams[slot].request, content: .ready(rows)'];
+        evaluate('shared arrays retain the current envelope and cancellation checks', decoder,
+            [...steps, 'current.baseAddress == previous.baseAddress', '!rows.isEmpty', 'old.count == rows.count'],
+            ['stateData(', 'metadataSnapshot('], steps);
+    }
     evaluate(
         'scheduled worker carries operation receipt through publish',
         schedule,
@@ -458,11 +480,11 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             'decode: decode',
             'previous?.cancel()',
             'guard nativeMetadataOperationIsCurrent(operation)',
+            ...(reuse ? ['let previousStreams = kind == .resource ? ownedStreamReuse : nil'] : []),
             'let task = Task.detached',
-            'let data = try JSONEncoder().encode(value)',
-            'let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)',
+            ...decodeSteps,
             statusCall,
-            'await receiver.publish(.init(details: details, status: status), operation: operation)'
+            publishCall
         ],
         ['metadataSnapshot(', 'stateData', 'captureMetadataSelection'],
         [
@@ -470,9 +492,9 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             'let operation = NativeMetadataOperation',
             'source: source',
             'previous?.cancel()',
+            ...(reuse ? ['let previousStreams = kind == .resource ? ownedStreamReuse : nil'] : []),
             'let task = Task.detached',
-            'let data = try JSONEncoder().encode(value)',
-            'let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)',
+            ...decodeSteps,
             statusCall,
             'await receiver.publish'
         ]
@@ -494,6 +516,7 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             'guard commitOwnedMetadataFrame(details: details, status: sample.status,',
             'expectedProposal: proposal.metadata, isCurrent: owns,',
             'finalAdmission: sourceAdmission), owns() else { return }',
+            ...(reuse ? ['ownedStreamReuse = sample.reuse'] : []),
             'if let details',
             'startNZBIndexerSearchIfNeeded',
             'replayPendingEpisodeWatched',
@@ -519,6 +542,7 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             'guard commitOwnedMetadataFrame(details: details, status: sample.status,',
             'expectedProposal: proposal.metadata, isCurrent: owns,',
             'finalAdmission: sourceAdmission), owns() else { return }',
+            ...(reuse ? ['ownedStreamReuse = sample.reuse'] : []),
             'if let details',
             'startNZBIndexerSearchIfNeeded',
             'replayPendingEpisodeWatched',

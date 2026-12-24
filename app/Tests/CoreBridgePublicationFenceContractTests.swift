@@ -723,7 +723,9 @@ check(event.contains("guard let self, self.publicationStillCurrent(publicationTo
 if guardedMetadata {
     check(meta.contains("let operation = NativeMetadataOperation(kind: kind, intent: intent, selection: selection,")
         && meta.contains("source: source, decode: decode)")
-        && meta.contains("await receiver.publish(.init(details: details, status: status), operation: operation)")
+        && meta.contains("let (details, reuse) = try NativeStreamDecodeReuse.decode(value, reusing: previousStreams)")
+        && meta.contains("await receiver.publish(.init(details: details, status: status, reuse: reuse), operation: operation)")
+        && meta.contains("ownedStreamReuse = sample.reuse")
         && meta.contains("let owns: @MainActor @Sendable () -> Bool = { self.nativeMetadataOperationIsCurrent(operation) }")
         && meta.contains("commitOwnedMetadataFrame(details: details, status: sample.status,")
         && meta.contains("finalAdmission: sourceAdmission), owns() else { return }")

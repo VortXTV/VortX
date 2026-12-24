@@ -41,6 +41,70 @@ struct CoreBoardPageRequest {
     }
 }
 
+/// A partial, already admitted result for one metadata selection. A provider reply
+/// replaces its slot, leaving the other providers' immutable stream arrays shared.
+struct NativeStreamDecodeReuse: Sendable {
+    private let raw: [VortxJSON]
+    private let groups: [CoreStreamGroup]
+
+    private init?(value: VortxJSON, details: CoreMetaDetails) {
+        guard let raw = value["streams"]?.array, raw.count == details.streams.count,
+              raw.contains(where: { $0["content"]?["type"] == .string("Loading") })
+                || value["metaItems"]?.array?.contains(where: { $0["content"]?["type"] == .string("Loading") }) == true,
+              details.streams.contains(where: { $0.content?.ready?.isEmpty == false }) else { return nil }
+        self.raw = raw
+        groups = details.streams
+    }
+
+    private func unchanged(_ entry: VortxJSON, at slot: Int) -> [CoreStream]? {
+        guard entry["content"]?["type"] == .string("Ready"),
+              let rows = entry["content"]?["content"]?.array, !rows.isEmpty,
+              let old = raw[slot]["content"]?["content"]?.array, old.count == rows.count,
+              let decoded = groups[slot].content?.ready, decoded.count == rows.count else { return nil }
+        // Compare only live, nonempty buffers. A copy-on-write replacement, even
+        // one with the same URL and length but new headers, must be decoded again.
+        let shared = rows.withUnsafeBufferPointer { current in
+            old.withUnsafeBufferPointer { previous in current.baseAddress == previous.baseAddress }
+        }
+        return shared ? decoded : nil
+    }
+
+    static func decode(_ value: VortxJSON, reusing previous: Self?) throws -> (CoreMetaDetails?, Self?) {
+        var packet = value
+        var reused: [Int: [CoreStream]] = [:]
+        if let previous, case .object(var root) = value, var entries = root["streams"]?.array,
+           entries.count == previous.raw.count {
+            for slot in entries.indices {
+                guard let streams = previous.unchanged(entries[slot], at: slot),
+                      case .object(var entry) = entries[slot], case .object(var content) = entry["content"] else { continue }
+                // Decode every request and all other fields from the current receipt.
+                // Restore only the known Ready payload before returning the frame.
+                content["content"] = .array([])
+                entry["content"] = .object(content)
+                entries[slot] = .object(entry)
+                reused[slot] = streams
+            }
+            if !reused.isEmpty {
+                root["streams"] = .array(entries)
+                packet = .object(root)
+            }
+        }
+        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(packet)
+        try Task.checkCancellation()
+        guard let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data) else { return (nil, nil) }
+        try Task.checkCancellation()
+        guard !reused.isEmpty else { return (details, Self(value: value, details: details)) }
+        var streams = details.streams
+        for (slot, rows) in reused {
+            streams[slot] = CoreStreamGroup(request: streams[slot].request, content: .ready(rows))
+        }
+        let merged = CoreMetaDetails(selected: details.selected, metaItems: details.metaItems, streams: streams,
+            metaStreams: details.metaStreams, libraryItem: details.libraryItem, watchedVideoIds: details.watchedVideoIds)
+        return (merged, Self(value: value, details: merged))
+    }
+}
+
 /// Bridges the native Rust VortX engine (VortxEngine.xcframework) to Swift.
 ///
 /// The engine owns catalogs, library, Continue-Watching, meta and streams, the same way the official
@@ -90,11 +154,14 @@ final class CoreBridge: ObservableObject {
     private let nativePlaybackReadLifetime = NativePlaybackReadLifetime()
     private let nativeMetadataAdmissionFence = VortxNativeMetadataAdmissionFence()
     private let nativeCallbackLifetime = NativeCallbackLifetime()
+    @MainActor private var ownedMetadataSelection: VortxNativeCoreFacade.MetadataSelectionReceipt? {
+        didSet { ownedStreamReuse = nil }
+    }
+    @MainActor private var ownedStreamReuse: NativeStreamDecodeReuse?
     @MainActor private lazy var nativeCallbackReceiver = NativeCallbackReceiver(core: self)
     @MainActor private lazy var metadataDecodeReceiver = NativeMetadataDecodeReceiver(core: self)
     @MainActor private var ownedMetadataHostIdentity = UUID()
     @MainActor private var ownedMetadataIntent: NativeMetadataIntent?
-    @MainActor private var ownedMetadataSelection: VortxNativeCoreFacade.MetadataSelectionReceipt?
     @MainActor private var ownedMetadataDecode = UUID()
     @MainActor private var ownedMetadataTask: Task<Void, Never>?
     @MainActor private var ownedMetadataOverlayDecode = UUID()
@@ -8453,6 +8520,7 @@ extension CoreBridge {
     private struct NativeMetadataSample: Sendable {
         let details: CoreMetaDetails?
         let status: StreamAddonStatusProjection?
+        let reuse: NativeStreamDecodeReuse?
     }
     @MainActor private final class NativeMetadataDecodeReceiver {
         private weak var core: CoreBridge?
@@ -8728,17 +8796,16 @@ extension CoreBridge {
         let receiver = metadataDecodeReceiver, delay = debounce && !firstRows && !lastReply ? Self.metaDetailsDebounce : 0
         previous?.cancel()
         guard nativeMetadataOperationIsCurrent(operation) else { return }
-        let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation] in
+        let previousStreams = kind == .resource ? ownedStreamReuse : nil
+        let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation, previousStreams] in
             do {
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
                 try Task.checkCancellation()
-                let data = try JSONEncoder().encode(value)
-                try Task.checkCancellation()
-                let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)
+                let (details, reuse) = try NativeStreamDecodeReuse.decode(value, reusing: previousStreams)
                 try Task.checkCancellation()
                 let status = try Self.streamAddonStatusProjection(value: value, details: details)
                 try Task.checkCancellation()
-                await receiver.publish(.init(details: details, status: status), operation: operation)
+                await receiver.publish(.init(details: details, status: status, reuse: reuse), operation: operation)
             } catch is CancellationError { return }
             catch { VXProbe.log("engine", "owned metadata decode failed; retaining last valid snapshot") }
         }
@@ -8768,6 +8835,7 @@ extension CoreBridge {
         guard commitOwnedMetadataFrame(details: details, status: sample.status,
             expectedProposal: proposal.metadata, isCurrent: owns,
             finalAdmission: sourceAdmission), owns() else { return }
+        ownedStreamReuse = sample.reuse
         // Ordinary same-route Load deliberately invalidates indexers but may keep
         // a decoded-equivalent ready presentation. Its seed must relaunch the
         // independent lifecycle even when no metadata setter is needed.
