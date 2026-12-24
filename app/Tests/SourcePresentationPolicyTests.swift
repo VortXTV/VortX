@@ -52,6 +52,11 @@ enum SourcePresentationPolicyTests {
         precondition(selected(groups, stream: "revoked", provider: "second") == nil)
         precondition(selected([("one", ["a", "a"])], stream: "a") == nil)
         precondition(selected([("one", ["a"])], stream: nil) == "one")
-        print("Source presentation: 52 checks passed")
+        precondition(rows("PIN:", "\n123456\nPassword:\nsample-value\n1080p / HEVC / English", nil)
+                     == ["1080p / HEVC / English"])
+        for header in ["SessionToken:", "ClientSecret:"] {
+            precondition(rows(header, "sample-value\n1080p / HEVC / English", nil) == ["1080p / HEVC / English"])
+        }
+        print("Source presentation: 55 checks passed")
     }
 }

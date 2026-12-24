@@ -297,7 +297,8 @@ internal data class PlayerSourceChoice(
             for (part in field.lineSequence()) {
                 val line = part.trim()
                 if (line.isEmpty()) continue
-                val heading = privateSourceHeading.containsMatchIn(line)
+                val heading = privateSourceHeading.containsMatchIn(line) ||
+                    ((line.endsWith(':') || line.endsWith('=')) && privateSourceLine.containsMatchIn(line))
                 if (!skipValue && !heading && line.displayLine()) result.add(line)
                 skipValue = heading
                 if (result.size == 16) break

@@ -26,16 +26,25 @@ enum SourcePresentationPolicy {
     // Keep the descriptive lines separate from the route. Drop whole lines
     // containing links, account details or unbounded machine identifiers.
     private static let privateLine = try! NSRegularExpression(pattern:
-        #"(?i)[@?=\\]|(?:^|\s)/|[a-z0-9.)_-]/[\w%/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\x{202a}-\x{202e}\x{2066}-\x{2069}]"#)
+        #"(?i)[@?=\\]|(?:^|\s)/(?=\S)|[a-z0-9.)_-]/[\w%/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\x{202a}-\x{202e}\x{2066}-\x{2069}]"#)
+
+    private static let privateHeading = try! NSRegularExpression(pattern:
+        #"(?i)(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$"#)
 
     static func playerText(name: String?, description: String?, filename: String?) -> [String] {
         var lines = [String]()
+        var skipValue = false
         for value in text(name: name, description: description, filename: filename) {
             guard value.utf8.count <= 16_384 else { continue }
             for part in value.split(whereSeparator: \.isNewline) {
                 let line = part.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty, line.utf8.count <= 1024, !lines.contains(line),
-                      privateLine.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) == nil
+                guard !line.isEmpty else { continue }
+                let range = NSRange(line.startIndex..., in: line)
+                let hidden = skipValue
+                let excluded = privateLine.firstMatch(in: line, range: range) != nil
+                skipValue = (excluded && (line.hasSuffix(":") || line.hasSuffix("="))) ||
+                    privateHeading.firstMatch(in: line, range: range) != nil
+                guard !hidden, !skipValue, !excluded, line.utf8.count <= 1024, !lines.contains(line)
                 else { continue }
                 lines.append(line)
                 if lines.count == 16 { return lines }

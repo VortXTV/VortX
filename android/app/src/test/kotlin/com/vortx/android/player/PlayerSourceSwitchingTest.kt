@@ -245,6 +245,10 @@ class PlayerSourceSwitchingTest {
         val safe = playerSourceChoices(listOf(split), null).single()
         assertEquals("1080p / HEVC / English", safe.label)
         assertEquals("", safe.description)
+        for (heading in listOf("SessionToken:", "ClientSecret:")) {
+            val splitToken = direct.copy(title = heading, description = "sample-value\n1080p / HEVC / English")
+            assertEquals("1080p / HEVC / English", playerSourceChoices(listOf(splitToken), null).single().label)
+        }
         assertTrue(choice.selected)
         val unnamed = direct.copy(title = " ", description = null, filename = "Movie.mkv")
         assertEquals("Movie.mkv", playerSourceChoices(listOf(unnamed), null).single().label)
