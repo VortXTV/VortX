@@ -1337,9 +1337,9 @@ for (const mode of ["matching","wrong episode","provider change","no measurement
     const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
     assert.deepEqual(streamHosts(),expected);
     play.onNextEpisode();await tick();await tick();
-    const relisted = mode === "provider change";
+    const relisted = ["provider change", "wrong episode", "conflicting labels"].includes(mode);
     assert.deepEqual(streamHosts(), relisted ? [...expected, ...expected] : expected);
-    if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the release requirement");
+    if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the episode or release requirements");
     if (mode==="matching") {
       assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
       assert.ok(allBackups());
@@ -2038,7 +2038,13 @@ test("a foreground listing takes the next free reader ahead of a waiting catalog
   }
 });
 
-test("Detail distinguishes a failed provider from no results and retries only that installation", async () => {
+test("Detail distinguishes a failed provider from no results and retries only that installation", async t => {
+  const original = globalThis.fetch, reads = [];
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = (url, init) => {
+    if (String(url).includes("/stream/")) reads.push(init?.cache);
+    return original(url, init);
+  };
   globalThis.episodePlays = [];
   streamReply = id => id === "alpha" ? new Response("", { status: 503 }) :
     Response.json({ streams: id === "bravo" ? [] : [direct(id)] });
@@ -2073,6 +2079,7 @@ test("Detail distinguishes a failed provider from no results and retries only th
   assert.ok(retrySource(1));
   await handleDetailClick(stale);
   assert.equal(streamHosts().length, 4);
+  assert.deepEqual(reads, ["default", "default", "default", "reload"]);
 });
 
 test("a retry cannot outlive its profile or dispatch for a removed installation", async () => {
@@ -3509,12 +3516,15 @@ for (const name of ["login", "approve"]) {
   });
 }
 
-function holdManualReads(t) {
+function holdManualReads(t, providerRetries = 0) {
   const original = globalThis.fetch, gate = Promise.withResolvers(), held = [], reloads = [];
   t.after(() => { gate.resolve(); globalThis.fetch = original; });
   globalThis.fetch = async (url, init) => {
     if (!new URL(url).pathname.includes("/stream/")) return original(url, init);
-    if (init.cache === "reload") {
+    // A provider Retry and a full Refresh both bypass cache. Hold the first
+    // wave of individual retries until Refresh cancels their signals.
+    if (held.length < providerRetries) assert.equal(init.cache, "reload");
+    else if (init.cache === "reload") {
       reloads.push(init.signal);
       return original(url, init);
     }
@@ -3534,7 +3544,7 @@ test("Detail Refresh releases all four manual retry slots before a stalled provi
   streamReply = () => new Response("", { status: 503 });
   await openDetail(host, list, "movie", "tt123", null);
   await tick();
-  const { held, reloads, release } = holdManualReads(t);
+  const { held, reloads, release } = holdManualReads(t, list.length);
   const retries = list.map((_, index) => handleDetailClick(retrySource(index)));
   await tick();
   assert.equal(held.length, 4);

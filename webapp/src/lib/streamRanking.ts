@@ -1,6 +1,6 @@
 import { HEIGHT, isHeight, LABELLED_SEEDERS } from "./releaseHeights";
 import { hasArchive } from "./archiveSource";
-import type { Stream } from "./types";
+import type { Stream, Video } from "./types";
 import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceSort, SourceType } from "./settings";
@@ -1000,9 +1000,81 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
   return stream.infoHash ? null : "Web link";
 }
 
+const UNSUPPORTED_LANGUAGE = boundedPattern("tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian");
+const EPISODE_LABEL = /s[ ._-]*\d+[ ._-]*e[ ._-]*\d+|(?:^|[^a-z0-9])(?:\d{1,3}x\d{1,4}|(?:e|ep|episode|season)[ ._-]*\d+)/i;
+const AUDIO_FORMAT = /^(?:(?:aac|e?ac-?3|dts(?:-hd(?: ma)?)?|truehd|flac|ddp?)\s*)?(?:[1-9]\.[01](?:\.[246])?)?(?:\s+\d{1,4}\s*kbps)?$/;
+
+// Some add-ons put the audio field before the release name. Never feed arbitrary
+// title words back into technicalTags, or a film called "French" would change tracks.
+function episodeAudio(stream: Stream): { language: string; standalone: boolean } | null | undefined {
+  let declared: string | undefined, standalone = false;
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string" || !/(?:audio|language)/i.test(field)) continue;
+    for (const line of field.split(/[\r\n]/)) {
+      const label = /(?<![a-z0-9])(?:audio|languages?)(?:\s*[:=：＝._\p{Pd}]|\s+(?=\S)|(?=[[(]))/iu.exec(line);
+      if (!label) continue;
+      const tag = line.slice(label.index + label[0].length).trim().toLowerCase().replaceAll("\ufe0f", "")
+        .replace(/^\[([^\]]+)\]$|^\(([^)]+)\)$/, "$1$2").trim();
+      const audio = /^audio/i.test(label[0]);
+      if (audio && tag && AUDIO_FORMAT.test(tag)) continue;
+      const match = LANGUAGE_TOKENS.find(([code, tokens]) =>
+        tag === code || AUDIO_ISO_CODES[tag] === code || tokens.includes(tag));
+      if (!match || SUBTITLE_CONTEXT_TOKENS.has(tag) || tag === "中字" || (declared && declared !== match[0])) return null;
+      declared = match[0];
+      if (audio && !line.slice(0, label.index).trim() && /[:=：＝]$/.test(label[0])) standalone = true;
+    }
+  }
+  return declared ? { language: declared, standalone } : undefined;
+}
+
+// Independently of the audio marker, reject a different episode in the listing
+// or URL. A separately verified pack is handled by exactAudioMember instead.
+function conflictingEpisode(text: string, episode: Video): boolean {
+  for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
+    const season = claim[1] ?? claim[2];
+    if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
+        /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(text.slice(claim.index! + claim[0].length))) return true;
+  }
+  return false;
+}
+
+// Extra evidence is only usable for this exact member. A pack label alone, a
+// different range, an alternative episode or a second file is insufficient.
+function exactAudioMember(stream: Stream, episode: Video, language: string, path: string): boolean {
+  const file = stream.behaviorHints?.filename;
+  if (typeof file !== "string" || /[\\/\r\n]/.test(file)) return false;
+  const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._])/i.exec(file);
+  if (!member || +member[2] !== episode.season || +member[3] !== episode.episode || !episode.episode) return false;
+  const suffix = file.slice(member[0].length);
+  if (/^[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d)/i.test(suffix)) return false;
+  const untrusted = [member[1], suffix];
+  for (const field of new Set([stream.name, stream.title, stream.description])) {
+    if (typeof field !== "string" || !field) continue;
+    const lines = field.split(/[\r\n]/).map(l => l.trim()).filter(l => l && !/^audio\s*[:=：＝]/i.test(l));
+    if (lines[lines.length - 1] === file) {
+      lines.pop();
+      if (lines.length > 1) return false;
+      if (lines.length) {
+        const pack = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})-e?(\d{1,4})$/i.exec(lines[0]);
+        if (!pack || pack[1].toLowerCase() !== member[1].toLowerCase() || +pack[2] !== episode.season ||
+            +pack[3] < 1 || +pack[3] > episode.episode || +pack[4] < episode.episode) return false;
+      }
+    } else untrusted.push(lines.join("\n"));
+  }
+  const rest = untrusted.join("\n").toLowerCase();
+  if (EPISODE_LABEL.test(rest) || UNSUPPORTED_LANGUAGE.test(rest) || SUBTITLE_LABEL.test(rest) ||
+      bounded(rest, "sample|trailer|preview|extras?|bonus|episode|season|pack|cc|sdh|multi|dual")) return false;
+  if (audioLanguageCodes(rest).some(code => code !== language)) return false;
+  for (const [tag] of rest.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
+    if (AUDIO_ISO_CODES[tag] && AUDIO_ISO_CODES[tag] !== language) return false;
+  }
+  const labels = path.endsWith("/" + file) ? path.slice(0, -file.length) : path;
+  return !EPISODE_LABEL.test(labels);
+}
+
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
-export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+export function continuityFacts(stream: Stream, episode?: Video | null): { language: string; tier: "direct" | "cached" } | null {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -1018,8 +1090,18 @@ export function continuityFacts(stream: Stream): { language: string; tier: "dire
   if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
   // A second language outside the row parser's supported set is still a conflict.
-  if (bounded(tags, "tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian")) return null;
+  if (UNSUPPORTED_LANGUAGE.test(tags)) return null;
   const languages = audioLanguageCodes(tags);
+  if (episode) {
+    const track = episodeAudio(stream);
+    if (track === null || (track && languages.some(code => code !== track.language))) return null;
+    let path = "";
+    try { if (stream.url) path = decodeURIComponent(new URL(stream.url).pathname); } catch { return null; }
+    if (track?.standalone && (!languages.length || EPISODE_LABEL.test(text))) {
+      if (!exactAudioMember(stream, episode, track.language, path)) return null;
+      if (!languages.length) languages.push(track.language);
+    } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
+  }
   if (languages.length !== 1) return null;
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
     const code = AUDIO_ISO_CODES[token];

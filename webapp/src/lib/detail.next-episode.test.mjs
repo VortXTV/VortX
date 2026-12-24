@@ -342,6 +342,96 @@ test("after a long pause a stale prepare and an empty cold lookup get one fresh 
   } finally { closeDetail(); }
 });
 
+test("explicit audio and a season pack select the exact episode across warm and cold handoffs", async () => {
+  for (const warm of [true, false]) {
+    const f = fixture(id => {
+      const member = "Harbour.S01E0" + id.slice(-1) + ".2160p.WEB-DL.mkv";
+      const offer = row(id, "A 2160p WEB-DL", {
+        behaviorHints: { bingeGroup: "edition", filename: member },
+        description: ["Audio: ENG", "Harbour.S01E01-E10", member].join("\n"),
+      });
+      return [addon("a", offer)];
+    });
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 3840, 2160);
+      const start = f.played[0].options;
+      if (warm) {
+        start.onPrepareNextEpisode();
+        const candidate = await start.onPreloadNextEpisode();
+        assert.equal(candidate?.episodeId, "tt7:1:2");
+        assert.equal(candidate.current(), true);
+      }
+      start.onNextEpisode(); await flush(); await flush();
+      assert.deepEqual(f.refreshes, []);
+      assert.equal(f.calls("tt7:1:2"), 1);
+      assert.equal(f.played.length, 2);
+      assert.equal(f.played[1].url, row("tt7:1:2", "A 2160p WEB-DL").url);
+    } finally { closeDetail(); }
+  }
+});
+
+test("a newly recognised track on episode one never authorises episode three in the second slot", async () => {
+  const f = fixture(id => {
+    const member = id.endsWith(":1") ? "Harbour.S01E01.2160p.mkv" : "Harbour.S01E03.2160p.mkv";
+    const name = id.endsWith(":1") ? "A 2160p" : "A 2160p English";
+    return [addon("a", row(id, name, { behaviorHints: { bingeGroup: "edition", filename: member },
+      description: ["Audio: ENG", "Harbour.S01E01-E10", member].join("\n") }))];
+  });
+  try {
+    const host = newHost();
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 3840, 2160);
+    const start = f.played[0].options;
+    assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode(); await flush(); await flush();
+    assert.deepEqual(f.refreshes, ["tt7:1:2"]);
+    assert.equal(f.played.length, 1);
+    assert.match(host.innerHTML, /Episode 2/);
+  } finally { closeDetail(); }
+});
+
+test("no match then empty recovery leaves Refresh focused on the incoming episode, without autoplaying again", async () => {
+  const next = "tt7:1:2";
+  const message = "No playable source for the next episode. Refresh sources to try again.";
+  let reads = 0;
+  const f = fixture(id => {
+    if (id === next && ++reads === 1) {
+      return [addon("a", ...Array.from({ length: 62 }, (_, i) => row(id, `A 720p WEB-DL ${i}`)))];
+    }
+    if (id === next && reads === 2) return [];
+    return [addon("a", row(id, "A 1080p WEB-DL"))];
+  });
+  const host = newHost();
+  try {
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 1920, 1080);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      f.played[0].options.onNextEpisode(); await flush(); await flush();
+      assert.deepEqual(f.refreshes, [next]);
+      assert.equal(f.played.length, 1);
+      assert.equal(f.closed, 1);
+      assert.match(host.innerHTML, /Episode 2/);
+      assert.doesNotMatch(host.innerHTML, /720p/);
+      const refresh = host.querySelector('[data-action="refresh-sources"]');
+      assert.ok(refresh);
+      assert.equal(dom.document.activeElement === refresh, true, "Refresh should receive focus");
+      assert.ok(host.innerHTML.includes(message));
+      mock.timers.tick(100);
+      assert.equal(statusRegion()?.textContent, message);
+    } finally { mock.timers.reset(); }
+    await action("refresh-sources"); await flush();
+    assert.deepEqual(f.refreshes, [next, next]);
+    assert.equal(f.calls(next), 3);
+    assert.equal(f.played.length, 1, "a manual refresh only lists sources");
+    assert.ok(!host.innerHTML.includes(message));
+    assert.equal(statusRegion()?.textContent ?? "", "");
+    await action("play-best"); await flush();
+    assert.equal(f.played[1].url, row(next, "A 1080p WEB-DL").url);
+  } finally { closeDetail(); }
+});
+
 test("an empty Next never loops, and leaving during the fresh query cannot start playback", async () => {
   for (const leave of [false, true]) {
     let reads = 0;

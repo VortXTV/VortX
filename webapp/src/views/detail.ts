@@ -156,7 +156,7 @@ interface DetailState {
   preparing: { episodeId: string; promise: Promise<StreamGroup[] | null>; request: DetailLookup } | null;
   // The next episode did not start on its own because no source was as good as the one watched: its sources are
   // listed with a note until the viewer acts.
-  bingeHeld: boolean | "stall";
+  bingeHeld: boolean | "stall" | "empty";
   torrentRejected: boolean;
   protectionHeld?: boolean;
   torrentCheck?: { controller: AbortController; path?: string; movies?: desktop.CheckedTorrentFile[];
@@ -608,7 +608,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   const advance = () => {
     if (!match || !finish || !watched || owner.openEpisode !== episode || controller.signal.aborted ||
         !current() || !order.current()) return;
-    const row = nextStream([match], watched());
+    const row = nextStream([match], watched(), episode);
     if (!row?.url || declaresProtection(row) || !current() || !order.current()) return;
     finish([match]);
     controller.abort();
@@ -738,6 +738,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
  *  including a focused quality variant, even if its previous index now means another row. */
 function renderProviderUpdate(): void {
   if (!hostEl) return;
+  if (state?.bingeHeld === "empty" && state.groups.some(g => g.streams.length)) liftBingeHold(state);
   const trailer = hostEl.querySelector(".trailer-overlay");
   if (trailer) {
     trailer.setAttribute("data-provider-refresh", "");
@@ -778,7 +779,7 @@ async function retryProvider(node: HTMLElement): Promise<boolean> {
   node.textContent = `Checking ${group.addonName}…`;
   const hint = movieVideoID(owner.type, owner.id, owner.meta, episode, !!owner.liveChannel);
   const { signal } = owner.followUps ??= new AbortController();
-  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current, movieVideoID: hint, signal });
+  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current, movieVideoID: hint, signal, refind: true });
   if (token !== streamReqToken || !owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
   if (!current()) {
     hostEl?.querySelector("[data-provider-issues]")?.remove();
@@ -839,7 +840,7 @@ async function refreshStreams(): Promise<boolean> {
   cancelTorrentCheck(state);
   state.torrentRejected = false;
   state.protectionHeld = false;
-  if (state.bingeHeld === "stall") liftBingeHold(state);
+  if (state.bingeHeld === "stall" || state.bingeHeld === "empty") liftBingeHold(state);
   const targetId = state.openEpisode?.id ?? state.id;
   await loadStreams(state.type, targetId, undefined, undefined, true);
   return true;
@@ -1546,6 +1547,7 @@ const PROTECTED_SOURCE_NOTE = "This protected source is unavailable here. Choose
 const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Try again or choose another source.";
 
 function heldNote(owner: DetailState): string {
+  if (owner.bingeHeld === "empty") return "No playable source for the next episode. Refresh sources to try again.";
   return owner.bingeHeld === "stall"
     ? "This source stopped loading. Pick another below or refresh sources."
     : BINGE_HELD_NOTE;
@@ -2418,7 +2420,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // A link's time is used by the first play of the video it lands on (no await: the gesture window stays open).
   const startSeconds = resumeAt === undefined ? useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
 
-  const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio);
+  const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode);
   let watched: WatchedSource | null = null;
   const current = () => ownsSelection() && ownsProfile();
   let audioChanged = false;
@@ -2680,7 +2682,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       const eligible = () => ready.request.current() && preparedFresh(ready.at, Date.now()) &&
         (!ready.request.more || ready.request.more.sufficient());
       if (!eligible()) return null;
-      const row = nextStream(ready.groups, watched);
+      const row = nextStream(ready.groups, watched, next);
       if (!row?.url || row.externalUrl || row.ytId || row.infoHash || row.behaviorHints?.notWebReady ||
           isTorrent(row) || hasArchive(row) || declaresProtection(row)) return null;
       const url = row.url;
@@ -2699,7 +2701,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
         if (!active() || !eligible() || row.url !== url) return false;
         const groups = listed();
         return !!groups && (groups === ready.groups || !!early && groups.includes(early.group)) &&
-          nextStream(groups, watched) === row;
+          nextStream(groups, watched, next) === row;
       } };
     } : undefined,
     onSourceOutcome: (url, outcome) => {
@@ -2886,20 +2888,20 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   return true;
 }
 
-function nextStream(groups: StreamGroup[], watched: WatchedSource | null): Stream | undefined {
+function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episode: Video | null): Stream | undefined {
   if (!watched || !allowAutomaticPlayback()) return undefined;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  return bingePick(continuityGroups(groups), watched, preferredQuality, sourceOrder, releases(), preferKeywords);
+  return bingePick(continuityGroups(groups), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
 }
 
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
- *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
+ *  lands on the first source, and the note is read out once. With no rows, focus goes to Refresh on the incoming episode. */
 async function playNextPick(owner: DetailState, watched: (() => WatchedSource | null) | null, current: () => boolean): Promise<void> {
   if (state !== owner || !current()) return;
   const episode = owner.openEpisode;
   let anchor = watched?.() ?? null;
-  let top = nextStream(owner.groups, anchor);
+  let top = nextStream(owner.groups, anchor, episode);
   // Skip the extra await on a warm hit. A miss gets one complete provider re-list for this viewer.
   // Native desktop has no measured picture. It can refresh an empty picker but cannot start a file.
   const emptyNativePicker = !watched && streamCount(rankedFiltered()) === 0;
@@ -2908,12 +2910,23 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
     if (!await loadStreams(owner.type, episode.id, current, watched ?? undefined, true)) return;
     if (!current() || owner.openEpisode !== episode || !owner.listingCurrent?.() || !owner.sourcesCurrent?.()) return;
     anchor = watched?.() ?? null;
-    top = nextStream(owner.groups, anchor);
+    top = nextStream(owner.groups, anchor, episode);
   }
   if (top && anchor) return playStream(top, "binge", anchor);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
   if (!unresolved && !qualityHeld(rankedFiltered())) useLinkOffer(owner.openEpisode?.id);
+  if (episode && owner.groups.every(g => !g.streams.length)) {
+    // There is no source row to receive focus. Leave the incoming episode open
+    // for an explicit retry without scheduling another automatic lookup.
+    closePlayer();
+    if (state !== owner || owner.openEpisode !== episode || !sourcesCurrent(owner)) return;
+    owner.bingeHeld = "empty";
+    renderFocusing({ action: "refresh-sources" });
+    if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "refresh-sources" }]);
+    announceOnPage(heldNote(owner));
+    return;
+  }
   holdSources(owner, unresolved);
 }
 
