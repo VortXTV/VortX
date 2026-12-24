@@ -23,6 +23,45 @@ enum SourcePresentationPolicy {
         return [filename]
     }
 
+    // Keep the descriptive lines separate from the route. Drop whole lines
+    // containing links, account details or unbounded machine identifiers.
+    private static let privateLine = try! NSRegularExpression(pattern:
+        #"(?i)[@?=\\]|(?:^|\s)/|[a-z0-9.)_-]/[\w%/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\x{202a}-\x{202e}\x{2066}-\x{2069}]"#)
+
+    static func playerText(name: String?, description: String?, filename: String?) -> [String] {
+        var lines = [String]()
+        for value in text(name: name, description: description, filename: filename) {
+            guard value.utf8.count <= 16_384 else { continue }
+            for part in value.split(whereSeparator: \.isNewline) {
+                let line = part.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty, line.utf8.count <= 1024, !lines.contains(line),
+                      privateLine.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) == nil
+                else { continue }
+                lines.append(line)
+                if lines.count == 16 { return lines }
+            }
+        }
+        return lines
+    }
+
+    /// A presentation checkmark, never a resolver. Check the complete result set
+    /// before the in-player cap, and never infer a provider from a shared URL.
+    static func playerSelection<Row: Equatable>(
+        groups: [(id: String, rows: [Row])], stream: Row?, url: URL?,
+        eligible: (String) -> Bool, direct: (Row) -> URL?
+    ) -> (id: String, row: Row)? {
+        guard stream != nil || url != nil else { return nil }
+        var selected: (id: String, row: Row)?
+        for group in groups where eligible(group.id) {
+            for row in group.rows {
+                guard stream.map({ $0 == row }) ?? (direct(row) == url) else { continue }
+                guard selected == nil else { return nil }
+                selected = (group.id, row)
+            }
+        }
+        return selected
+    }
+
     static func mobileHeroHeight(width: CGFloat, viewport: CGFloat) -> CGFloat {
         guard viewport.isFinite, width.isFinite, viewport > 0, width > 0 else { return 420 }
         // Phone portrait takes the cinematic band requested by the viewer; tablet/landscape keeps

@@ -5208,6 +5208,16 @@ struct TVPlayerView: View {
         let owner = EpisodeSourceOwner(core: core, account: account)
         let revision = DebridKeys.shared.revision
         let badgeStyle = PlayerSourceBadges.Style()
+        var mounted = curSourceStream
+        mounted?.mediaServerResumeID = nil // The resume token belongs only to the player copy.
+        let profile = ProfileStore.shared.activeID?.uuidString ?? ""
+        let selected = SourcePresentationPolicy.playerSelection(
+            groups: groups.map { ($0.id, $0.streams) }, stream: mounted, url: curURL,
+            eligible: { id in
+                guard let mountedInstallation else { return true }
+                return PlaybackInstallation.token(for: id, profile: profile) == mountedInstallation
+            }, direct: { $0.url.flatMap(URL.init(string:)) }
+        )
         var groupCount = 0
         if hasQualityOptions {
             rows.append(OptionRow(accessibilityID: "sources.quality", label: "Quality", detail: "›") {
@@ -5235,14 +5245,15 @@ struct TVPlayerView: View {
                 let info = StreamRanking.sourceRowDetail(stream)
                 let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
                 let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
-                let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts)
+                let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts, stream: stream,
+                                                summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
                 let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
                     origin: SourceOrigin(id: group.id, addon: group.addon), stream: stream)
                 rows.append(OptionRow(
                     accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",
                     label: "\(info.tags)   \(name)",
                     detail: info.size ?? "",
-                    isSelected: playableURL(for: stream) == curURL,
+                    isSelected: selected?.id == group.id && selected?.row == stream,
                     sourceBadges: badges
                 ) {
                     resolveAndSwitchStream(row)
@@ -6744,7 +6755,7 @@ struct TVPlayerView: View {
                                         .id(i)
                                 } else {
                                     HStack {
-                                        if let badges = row.sourceBadges, badges.palette != nil {
+                                        if let badges = row.sourceBadges, badges.showsDetails {
                                             badges.line
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
                                                 .environment(\.sourceBadgeHighlighted, i == optionRow)
@@ -6756,7 +6767,7 @@ struct TVPlayerView: View {
                                         if row.isSelected {
                                             Image(systemName: "checkmark")
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.accent)
-                                        } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
+                                        } else if !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
                                             Text(row.detail)
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
                                         }

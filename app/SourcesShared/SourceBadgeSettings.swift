@@ -155,6 +155,7 @@ private struct SourceBadgePreview: View {
 @MainActor struct PlayerSourceBadges {
     struct Style {
         let visit: SourceBadgeVisit
+        let compact = UserDefaults.standard.bool(forKey: "vortx.streams.compactLabels")
         let palette: SourceBadgeColours?
 
         @MainActor init?() {
@@ -174,23 +175,52 @@ private struct SourceBadgePreview: View {
     }
 
     let name: String
-    let sample: SourceBadgeSample
+    let sample: SourceBadgeSample?
     private let style: Style
-    init?(style: Style?, name: String, facts: SourceRowFacts?) {
-        guard let style, let facts else { return nil }
+    private let lines: [String]
+    private let summary: String
+
+    init?(style: Style?, name: String, facts: SourceRowFacts?, stream: CoreStream, summary: String) {
+        guard let style else { return nil }
         self.name = name
         self.style = style
-        sample = SourceBadgeSample(facts)
+        sample = facts.map(SourceBadgeSample.init)
+        self.summary = summary
+        if style.compact && stream.mediaServerSelectionID == nil {
+            lines = []
+        } else {
+            lines = SourcePresentationPolicy.playerText(name: stream.name, description: stream.description,
+                                                        filename: stream.behaviorHints?.filename)
+                .filter { $0 != name }
+        }
     }
     var current: Bool { style.visit == Self.currentVisit }
     var palette: SourceBadgeColours? { current ? style.palette : nil }
-    var spoken: String? { current ? name + ", " + sample.spoken : nil }
+    var showsDetails: Bool { current && (!lines.isEmpty || (sample != nil && palette != nil)) }
+
+    var spoken: String? {
+        guard showsDetails else { return nil }
+        let text = [name] + lines.map(StreamRanking.spokenSourceText)
+        return (text + [sample?.spoken ?? summary]).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 
     var line: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: name).lineLimit(1)
-            SourceBadgePreview(sample: sample, palette: style.palette)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: name).font(.headline)
+            if let sample, let palette {
+                SourceBadgePreview(sample: sample, palette: palette)
+            } else if !summary.isEmpty {
+                Text(verbatim: summary).font(.subheadline.weight(.medium))
+            }
+            if !lines.isEmpty {
+                Text(verbatim: lines.joined(separator: "\n"))
+                    .font(.subheadline)
+            }
         }
+        .lineLimit(nil)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

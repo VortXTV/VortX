@@ -176,7 +176,7 @@ struct SourceBadgeSample: Sendable {
               title.allSatisfy({ $0.isLetter || $0.isNumber || " -+()".contains($0) }),
               title.filter(\.isNumber).count <= 4, UUID(uuidString: title) == nil,
               !title.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains(where: { $0.count > 18 }),
-              !words.contains(where: { ["key", "pin", "code", "id", "seeds", "seeders"].contains($0) }),
+              !words.contains(where: { ["key", "pin", "code", "id", "seeds", "seeders", "basic", "passcode", "user"].contains($0) }),
               !["token", "password", "secret", "credential", "apikey", "passkey", "bearer", "auth", "login", "cookie",
                 "username", "account", "session"]
                   .contains(where: folded.contains) else { return fallback }

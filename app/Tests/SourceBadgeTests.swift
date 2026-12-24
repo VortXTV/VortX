@@ -127,6 +127,7 @@ enum SourceBadgeTests {
         for value in [privateText, "API key value", "API-key value", "passkey abc", "person@example.invalid", "account:private",
                       "Bearer private", "secret", "b42d25362ffd4b3fa3eb3", "", "abc\naccess",
                       "Session key ABC123", "PIN 1234", "PIN1234", "Code9978", "6C9C41E6-44B7-4EEE-81FE-783D8C7909A2",
+                      "Basic Zm9vOmJhcg", "Passcode 1234", "User Alice",
                       "key 9031", "Account private", "Username ABC", "Code 997812", "Seeders 34"] {
             check(SourceBadgeSample.title(value, fallback: "Source 2") == "Source 2", "unsafe title fallback")
         }

@@ -24,6 +24,34 @@ enum SourcePresentationPolicyTests {
         precondition(SourcePresentationPolicy.mobileHeroActionOverlap(width: 800, viewport: 390) == 0)
         precondition(SourcePresentationPolicy.mobileHeroActionOverlap(width: 0, viewport: 0) == 0)
         precondition(SourcePresentationPolicy.mobileHeroActionOverlap(width: .nan, viewport: 800) == 0)
-        print("Source presentation: 19 checks passed")
+        let rows = SourcePresentationPolicy.playerText
+        let release = "🎬 Example.Series.S01E02.2160p.WEB-DL.HEVC.Multi.Group.mkv"
+        precondition(rows("Demo 4K", "\(release)\n⚡ Dolby 5.1\n2.1 GB\n⚡ Dolby 5.1", nil) ==
+            ["Demo 4K", release, "⚡ Dolby 5.1", "2.1 GB"])
+        precondition(rows("https://example.test/private", "Authorization: Bearer sample\n\(release)\nkey=value", nil) == [release])
+        precondition(rows(nil, nil, "Movie.File.mkv") == ["Movie.File.mkv"])
+        precondition(rows(nil, "someone@example.test\nmagnet:?xt=abc\n/Users/Example/file\n\(String(repeating: "a", count: 40))", nil).isEmpty)
+        precondition(rows("Demo", "name\u{202e}hidden\n2.1 GB", nil) == ["Demo", "2.1 GB"])
+        for unsafe in ["PIN: 1234", "PIN1234", "Code9978", "Username: Alice", "Account 123456", "AuthToken: abc123",
+                       "Basic Zm9vOmJhcg", "example.test/private/path", "Cookie: example",
+                       "12345678-1234-1234-1234-123456789012", "API Key: example"] {
+            precondition(rows(unsafe, "\(unsafe)\n\(release)", nil) == [release])
+            precondition(rows(nil, nil, unsafe).isEmpty)
+        }
+        func selected(_ rows: [(String, [String])], stream: String?, provider: String? = nil) -> String? {
+            let url = URL(string: "https://example.test/movie")
+            return SourcePresentationPolicy.playerSelection(
+                groups: rows, stream: stream, url: url,
+                eligible: { provider == nil || $0 == provider }, direct: { _ in url }
+            )?.id
+        }
+        let groups = [("first", ["same"]), ("second", ["same"])]
+        precondition(selected(groups, stream: "same") == nil)
+        precondition(selected(groups, stream: nil) == nil)
+        precondition(selected(groups, stream: "same", provider: "second") == "second")
+        precondition(selected(groups, stream: "revoked", provider: "second") == nil)
+        precondition(selected([("one", ["a", "a"])], stream: "a") == nil)
+        precondition(selected([("one", ["a"])], stream: nil) == "one")
+        print("Source presentation: 52 checks passed")
     }
 }

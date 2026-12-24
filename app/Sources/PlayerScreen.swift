@@ -15313,15 +15313,16 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
                 } else {
                     HStack {
-                        if let badges = row.sourceBadges, badges.palette != nil {
-                            badges.line.foregroundStyle(.white)
+                        if let badges = row.sourceBadges, badges.showsDetails {
+                            badges.line.foregroundStyle(row.selected ? Theme.Palette.onAccent : .white)
+                                .environment(\.sourceBadgeHighlighted, row.selected)
                         } else {
                             Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(1)
                         }
                         Spacer()
                         if row.selected {
                             Image(systemName: "checkmark").foregroundStyle(row.selected ? Theme.Palette.onAccent : Theme.Palette.accent)
-                        } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
+                        } else if !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
                             Text(row.detail).font(.subheadline).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white.opacity(0.86)).lineLimit(1)
                         }
                     }
@@ -16220,6 +16221,16 @@ struct PlayerScreen: View {
         })
         rs.append(Row(label: "Sources", isHeader: true))
         let badgeStyle = PlayerSourceBadges.Style()
+        var mounted = curSourceStream
+        mounted?.mediaServerResumeID = nil // The resume token belongs only to the player copy.
+        let profile = ProfileStore.shared.activeID?.uuidString ?? ""
+        let selected = SourcePresentationPolicy.playerSelection(
+            groups: groups.map { ($0.id, $0.streams) }, stream: mounted, url: curURL,
+            eligible: { id in
+                guard let mountedInstallation else { return true }
+                return PlaybackInstallation.token(for: id, profile: profile) == mountedInstallation
+            }, direct: { $0.url.flatMap(URL.init(string:)) }
+        )
         var count = 0, groupCount = 0
         // Install the session audio-language filter as a task-local for the ranking reads only: #204 does
         // the same in SourceListModel's detached rank. `StreamRanking.score` -> `languageScore` reads
@@ -16239,14 +16250,14 @@ struct PlayerScreen: View {
                 rs.append(Row(label: heading, isHeader: true))
                 for stream in best {
                     guard count < maxInPlayerSources else { continue }
-                    let sURL = playableURL(for: stream)
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
                     let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
                     let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
-                    let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts)
+                    let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts, stream: stream,
+                                                    summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
                     rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
-                                  selected: sURL == curURL,
+                                  selected: selected?.id == group.id && selected?.row == stream,
                                   accessibilityHint: "Switches at the current playback position", sourceBadges: badges) {
                         pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))
                     })

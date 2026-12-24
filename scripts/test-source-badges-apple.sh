@@ -121,7 +121,13 @@ enum ContinueWatchingPreferences { static let selectionEpoch: UInt64 = 0 }
 SWIFT
 sed -n '/^struct SourceRowFacts: /,/^}/p' app/SourcesShared/StreamRanking.swift >> "$dir/UIStubs.swift"
 cat >> "$dir/UIStubs.swift" <<'SWIFT'
+struct CoreStream {
+    struct Hints { let filename: String? }
+    let name, description, mediaServerSelectionID: String?
+    let behaviorHints: Hints?
+}
 enum StreamRanking {
+    static func spokenSourceText(_ text: String) -> String { text }
     static func spokenFacts(_ facts: SourceRowFacts) -> String { facts.factsLine }
     static func spokenPill(_ pill: String) -> String { pill }
 }
@@ -150,6 +156,7 @@ check() {
       app/SourcesShared/VisualEffects.swift app/SourcesShared/ReducedMotion.swift app/Sources/Player/PerformanceMode.swift \
       app/SourcesShared/Theme.swift app/SourcesShared/GlassStyle.swift app/SourcesShared/ChipButtonStyle.swift \
       app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeColours.swift \
+      app/SourcesShared/SourcePresentationPolicy.swift \
       app/SourcesShared/SourceRowBadges.swift app/SourcesShared/SourceBadgeSettings.swift
     echo "Apple source badge settings and chooser type-checked on $target"
 }
