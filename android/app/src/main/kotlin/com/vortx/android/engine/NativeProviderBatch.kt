@@ -10,7 +10,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
-import okio.utf8Size
 import kotlin.time.TimeSource
 
 internal const val NATIVE_PROVIDER_METADATA_BUDGET_MS = 20_000L
@@ -68,8 +67,7 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
     private val used = mutableMapOf<VortxResourceRequest.Resource, Long>()
     fun admit(page: VortxResourceSnapshot): VortxResourceSnapshot = page.copy(groups = page.groups.map { group ->
         if (group.status != "ready") group else {
-            // Count the original UTF-8 bytes without allocating a second copy of the reply.
-            val bytes = requireNotNull(group.contentJson).utf8Size()
+            val bytes = requireNotNull(group.contentBytes)
             val prior = used[page.request.resource] ?: 0L
             if (bytes > NATIVE_PROVIDER_BODY_BYTES || bytes > limit - prior) {
                 group.copy(status = "error", contentJson = null, errorCode = "response_budget_exceeded")

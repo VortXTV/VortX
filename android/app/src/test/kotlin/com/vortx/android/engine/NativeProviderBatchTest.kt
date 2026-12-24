@@ -263,7 +263,8 @@ class NativeProviderBatchTest {
         repeat(3) { budget.admit(page) }
         val thread = Thread.currentThread().id
         val before = meter.getThreadAllocatedBytes(thread)
-        val admitted = budget.admit(page)
+        // Include the first size lookup on a fresh group as well as aggregate admission.
+        val admitted = budget.admit(page.copy(groups = listOf(page.groups.single().copy())))
         val allocated = meter.getThreadAllocatedBytes(thread) - before
         assertEquals("ready", admitted.groups.single().status)
         assertTrue("Counting one 2 MiB reply allocated $allocated bytes", allocated in 0 until 524_288L)
