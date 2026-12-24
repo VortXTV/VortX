@@ -1105,6 +1105,8 @@ struct TVPlayerView: View {
     @State private var episodeResolutionOwner: EpisodeResolutionOwner?
     @State private var episodeResolutionAdmitted = false
     @State private var failedEpisodeResolutionTarget: CoreVideo?
+    @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
+    @State private var failedEpisodeSources: FailedEpisodeSources?
     private static let episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration
     // Bounded terminal (EOF) fallback (diag-22). When the EOF handler cannot advance or exit because the
     // requested next target is still resolving (`.persistOutgoingCompletionOnly` / `.markSupersededTerminal`),
@@ -7212,8 +7214,29 @@ struct TVPlayerView: View {
     // Keep the engine parked until a new load is admitted. The panel and search own only presentation.
     private var showingFailure: Bool { loadFailed && !showOptions && !refinding }
 
+    private func captureEpisodeSourceRecovery() -> FailedEpisodeSources? {
+        guard chooseEpisodeSources != nil, !isTrailer, downloadedPlayback == nil, !leftPlayback else { return nil }
+        return FailedEpisodeSources(current: curMeta, resolution: failedEpisodeResolutionTarget?.id,
+            resolvedVideo: failedEpisodeResolutionTarget,
+            issued: pendingAdvance?.issued == true ? pendingAdvance?.meta : nil,
+            preparedLaunch: startedPreparedUpNext && firstFrameRenderedAt == nil ? meta : nil,
+            hasAlternates: hasManualAlternative(in: sourcePanelGroups),
+            rows: allEpisodes.map { .init(id: $0.id, season: $0.season, episode: $0.episode) },
+            account: account, viewer: playbackMutationTarget,
+            episodeGeneration: episodeSwitchGeneration, sourceGeneration: sourceSwitchGeneration)
+    }
+
+    private func showFailedEpisodeSources(_ request: FailedEpisodeSources) {
+        guard loadFailed, !leftPlayback, failedEpisodeSources?.id == request.id,
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else { return }
+        // The presenting host waits for this player to close before opening the exact episode.
+        leavePlayback()
+    }
+
     private var failureAction: TVSourcePanelPolicy.FailureAction {
         if refinding { return .back }
+        if failedEpisodeSources?.canPresent == true { return .episodeSources }
         return .primary(failedEpisode: failedEpisodeResolutionTarget != nil, exhausted: sourcesExhausted,
                         hasGroups: !isTrailer && !sourcePanelGroups.isEmpty)
     }
@@ -7224,6 +7247,8 @@ struct TVPlayerView: View {
         case .playPause: retryPlaybackByUser()
         case .select:
             switch failureAction {
+            case .episodeSources:
+                if let request = failedEpisodeSources { showFailedEpisodeSources(request) }
             case .leave, .back: leavePlayback()
             case .refind: refindSourcesAndRetry()
             case .sources: openPanel(.sources)
@@ -7250,7 +7275,8 @@ struct TVPlayerView: View {
                 // instead of reopening a panel of dead sources; otherwise it opens the source picker.
                 Group {
                     switch failureAction {
-                    case .leave, .back: Text("Select = back to choose a source    ·    Play/Pause = retry")
+                    case .episodeSources: Text("Select = choose episode source    ·    Play/Pause = retry    ·    Menu = back")
+                    case .leave, .back: Text("Select = back    ·    Play/Pause = retry")
                     case .refind: Text("Select = re-find sources    ·    Play/Pause = retry    ·    Menu = back")
                     case .sources: Text("Select = choose another source    ·    Play/Pause = retry    ·    Menu = back")
                     case .retry: Text("Select or Play/Pause = retry    ·    Menu = back")
@@ -8195,6 +8221,7 @@ struct TVPlayerView: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        failedEpisodeSources = captureEpisodeSourceRecovery()
         RecentPlayback.shared.record(.failed, screen: progressUploadHoldToken)
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
@@ -13056,7 +13083,7 @@ struct TVPlayerView: View {
             releaseDate: automaticReleaseDate(v.id)
         ) else {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
-            loadErrorMsg = "Go back and select a source for this episode."
+            loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
             return false
         }
@@ -16065,7 +16092,8 @@ struct TVPlayerView: View {
             switch action {
             case .sources: label = String(localized: "Choose another source")
             case .refind: label = String(localized: "Re-find sources")
-            case .leave: label = String(localized: "Back to choose a source")
+            case .episodeSources: label = String(localized: "Choose episode source")
+            case .leave: label = String(localized: "Back")
             case .retry: label = String(localized: "Retry")
             case .back: label = String(localized: "Back")
             }

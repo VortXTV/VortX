@@ -3004,6 +3004,7 @@ private struct EpisodeThumbImage: View {
 
 /// Loads + shows the streams for one episode (engine `meta_details` with the episode as stream path).
 struct CoreEpisodeStreams: View {
+    @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     let meta: CoreMetaItem
     let video: CoreVideo
     let season: Int
@@ -3208,6 +3209,8 @@ struct CoreEpisodeStreams: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .onAppear {
             guard offeredVideoIsCurrent else { return }
+            // A manual recovery starts from CoreStreamList after it binds the auxiliary contributors.
+            guard manualEpisodeSourceID != currentVideo.id else { return }
             core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: currentVideo.id)
         }
         .onDisappear {
@@ -3400,6 +3403,8 @@ struct FullBleedBackdrop: View {
 private typealias SourceRow = SourceQuickFilterPolicy.Row
 
 struct CoreStreamList: View {
+    @State private var requestedManualSources = false
+    @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     @Environment(\.watchPartyPage) private var watchPartyPage
     @Environment(\.liveChannelPage) private var liveChannelPage
     let title: String
@@ -4359,6 +4364,15 @@ struct CoreStreamList: View {
             sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
+            if let manualEpisodeSourceID, let meta, meta.videoId == manualEpisodeSourceID, !requestedManualSources {
+                requestedManualSources = true
+                showAllSources = true
+                if refindEnabled {
+                    refindSources()
+                } else {
+                    core.loadMeta(type: "series", id: meta.libraryId, streamType: "series", streamId: meta.videoId)
+                }
+            }
             sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,

@@ -28,6 +28,7 @@ sed '/^ *func playableURL(isEpisode: Bool) -> URL? {/a\
 {
   sed '/^ *\/\/ PLAYER_METHODS/,$d' app/Tests/TVPlayerSourceRankingTests.swift
   sed -n '/^    private func playableURL(for stream:/,/^    }/p;
+          /^    private func hasManualAlternative(in groups:/,/^    }/p;
           /^    private func clearSourceOptionCounts() {/,/^    }/p;
           /^    private func setSourceOptionCounts(/,/^    }/p;
           /^    private func refreshSourceOptionCounts() {/,/^    }/p;

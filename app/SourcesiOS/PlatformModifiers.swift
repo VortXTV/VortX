@@ -54,10 +54,11 @@ extension View {
     /// already presents `fullScreenCover` edge-to-edge). Use this ONLY for media covers (player /
     /// trailer); ordinary form sheets (e.g. the profile editor) should stay on `platformFullScreenCover`.
     @ViewBuilder func platformFullScreenPlayerCover<Item: Identifiable, C: View>(
-        item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> C) -> some View {
+        item: Binding<Item?>, onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping (Item) -> C) -> some View {
         #if os(iOS)
         // The player and anything it presents are on screen: never inherit the covered shell's closed gate.
-        self.fullScreenCover(item: item) { content($0).environment(\.engineObservationActive, true) }
+        self.fullScreenCover(item: item, onDismiss: onDismiss) { content($0).environment(\.engineObservationActive, true) }
         #else
         // macOS has no fullScreenCover, and a .sheet renders as a separate, mis-positioned window that
         // floats OUTSIDE the app (titlebar + nav chrome leak above the video, controls under the Dock).
@@ -363,3 +364,76 @@ struct MacRootProfileCoverOverlay: ViewModifier {
     }
 }
 #endif
+
+
+extension View {
+    func episodePlayerCover<Item: Identifiable, Player: View>(
+        item: Binding<Item?>, willChooseSources: @escaping () -> Void = {},
+        @ViewBuilder player: @escaping (Item) -> Player
+    ) -> some View {
+        modifier(EpisodePlayerCover(item: item, willChooseSources: willChooseSources, player: player))
+    }
+}
+
+/// The player is lifted above the window on Mac and presented in a cover on iOS. Navigate from the
+/// original stack only after its exact player has left, including when it was launched from Home.
+private struct EpisodePlayerCover<Item: Identifiable, Player: View>: ViewModifier {
+    @Binding var item: Item?
+    let willChooseSources: () -> Void
+    let player: (Item) -> Player
+    @ObservedObject private var gate = FullscreenPlaybackGate.shared
+    @State private var pending: FailedEpisodeSources?
+    @State private var dismissed = false
+    @State private var destination: FailedEpisodeSources?
+
+    func body(content: Content) -> some View {
+        content
+            .platformFullScreenPlayerCover(item: $item, onDismiss: playerDismissed) { launch in
+                player(launch).environment(\.chooseEpisodeSources, { request in
+                    guard item?.id == launch.id, pending == nil, destination == nil, request.canPresent else { return false }
+                    pending = request
+                    dismissed = false
+                    willChooseSources()
+                    return true
+                })
+            }
+            .onValueChange(of: item?.id) { id in
+                if id != nil {
+                    pending = nil
+                    dismissed = false
+                } else {
+                    #if os(macOS)
+                    playerDismissed()
+                    #else
+                    presentIfReady()
+                    #endif
+                }
+            }
+            .onValueChange(of: gate.activePlayers) { _ in presentIfReady() }
+            .navigationDestination(isPresented: destinationBinding) {
+                if let destination {
+                    FailedEpisodeSourcePage(request: destination)
+                        .environment(\.engineObservationActive, true)
+                        .environment(\.watchPartyPage, nil)
+                }
+            }
+    }
+
+    private var destinationBinding: Binding<Bool> {
+        let expected = destination?.id
+        return Binding(get: { destination != nil }, set: { visible in
+            if !visible, destination?.id == expected { destination = nil }
+        })
+    }
+
+    private func playerDismissed() {
+        dismissed = true
+        presentIfReady()
+    }
+
+    private func presentIfReady() {
+        guard dismissed, let request = pending, item == nil, !gate.playerActive else { return }
+        pending = nil
+        if request.canPresent { destination = request }
+    }
+}

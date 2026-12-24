@@ -202,6 +202,29 @@ enum Issue240PlaybackFailureTests {
         let overlay = section(player, from: "private var loadErrorOverlay:", to: "private var loadErrorHint:")
         check("resolver failures cannot offer the outgoing episode's source list",
               overlay.contains("if failedEpisodeResolutionID == nil, hasAlternateSources"))
+        let recovery = try source("SourcesShared/FailedEpisodeSources.swift")
+        let phone = try source("SourcesiOS/PlatformModifiers.swift")
+        let tvRoot = try source("SourcesTV/RootTabView.swift")
+        let appleDetail = try source("SourcesiOS/iOSDetailView.swift")
+        let tvDetail = try source("SourcesTV/DetailView.swift")
+        check("the source destination uses a ready exact provider response and never auto-plays",
+              recovery.contains("details.appleCWLaunchEpisodes(for: request.target.titleID)")
+              && recovery.contains("request.target.index(in: rows)")
+              && recovery.components(separatedBy: "autoPlayOnAppear: false").count == 3
+              && recovery.components(separatedBy: "suppressPreferenceAutoPlay: true").count == 3)
+        check("retry and ordinary Back stay independent of the exact player exit",
+              [player, tv].allSatisfy {
+                  $0.contains("failedEpisodeSources?.id == request.id")
+                      && $0.contains("request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration)")
+                      && $0.contains("chooseEpisodeSources?(request) == true")
+              } && phone.contains("item?.id == launch.id") && phone.contains("item == nil, !gate.playerActive")
+              && tvRoot.contains("presenter.request?.id == req.id, episodeSources == nil, request.canPresent"))
+        check("manual recovery honors the re-find switch and the profile, registry and queue boundaries",
+              appleDetail.contains("if refindEnabled {\n                    refindEpisodeSources()")
+              && tvDetail.contains("if refindEnabled {\n                    refindSources()")
+              && tv.contains("hasAlternates: hasManualAlternative(in: sourcePanelGroups)")
+              && recovery.contains("owner.isCurrent && viewer.stillOwnsCurrentContext")
+              && recovery.contains("queue.route == nil && queue.editorID == nil"))
         check("failure actions can stack or scroll on a small screen",
               overlay.contains("ViewThatFits(in: .horizontal)") && overlay.contains("VStack(spacing: 12) { loadErrorActions }")
               && overlay.contains("ViewThatFits(in: .vertical)") && overlay.contains("ScrollView { content }"))

@@ -5534,7 +5534,7 @@ extension View {
     /// signature for call-site symmetry with the detail covers and any future account-side wiring.
     @ViewBuilder func iOSPlayerCover(_ launch: Binding<iOSPlayerLaunch?>,
                                      account: StremioAccount, core: CoreBridge) -> some View {
-        platformFullScreenPlayerCover(item: launch) { item in
+        episodePlayerCover(item: launch) { item in
             PlayerScreen(
                 url: item.url, title: item.title, headers: item.headers, shareCaptions: item.shareCaptions, resumeSeconds: item.resume,
                 recordMeta: item.meta, recordQualityText: item.qualityText,

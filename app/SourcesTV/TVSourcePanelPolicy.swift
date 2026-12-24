@@ -3,7 +3,7 @@ import Foundation
 /// One Sources request belongs to a single playback, including a pending episode switch.
 enum TVSourcePanelPolicy {
     enum FailureAction: String {
-        case sources, refind, retry, leave, back
+        case sources, episodeSources, refind, retry, leave, back
 
         var id: String { "failure." + rawValue }
 
@@ -16,7 +16,7 @@ enum TVSourcePanelPolicy {
 
         var options: [Self] {
             switch self {
-            case .sources, .refind: [self, .retry, .back]
+            case .sources, .episodeSources, .refind: [self, .retry, .back]
             case .retry: [.retry, .back]
             case .leave: [.leave, .retry]
             case .back: [.back]

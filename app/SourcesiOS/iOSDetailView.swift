@@ -6126,6 +6126,9 @@ struct iOSEpisodeStreams: View {
     @ObservedObject private var episodeDownloads = DownloadStore.shared
     @State private var downloadLaunchID: UUID?
     @State private var playbackReturnReceipt = EpisodeReturnReceiptState<UUID, PlaybackMeta>()
+    @State private var handingOffToSources = false
+    @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
+    @State private var requestedManualSources = false
     @State private var playbackReturnTarget: PlaybackNavigationOwner?
     @State private var preparation = PlaybackPreparationState()
     private var preparing: Bool { preparation.isActive }
@@ -6276,7 +6279,15 @@ struct iOSEpisodeStreams: View {
             // Also (re)load whenever the loaded streams aren't this episode's; the engine de-dups an
             // identical meta+stream load, so this is cheap when the right streams are already present.
             let hasThisEpisodeStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == shownVideo.id } ?? false
-            if core.metaDetails?.meta?.id != meta.id || !hasThisEpisodeStreams {
+            if manualEpisodeSourceID == shownVideo.id, !requestedManualSources {
+                requestedManualSources = true
+                if refindEnabled {
+                    refindEpisodeSources()
+                } else {
+                    sourcesOwner = NativeDownloadOwner()
+                    core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)
+                }
+            } else if core.metaDetails?.meta?.id != meta.id || !hasThisEpisodeStreams {
                 sourcesOwner = NativeDownloadOwner()
                 core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)
             }
@@ -6345,7 +6356,11 @@ struct iOSEpisodeStreams: View {
                 if let requestID = playbackReturnReceipt.activeRequestID {
                     _ = playbackReturnReceipt.close(requestID: requestID)
                 }
-                reanchorToEngineEpisode()
+                if handingOffToSources {
+                    handingOffToSources = false
+                } else {
+                    reanchorToEngineEpisode()
+                }
             } else {
                 playbackReturnReceipt = .init()
                 playbackReturnTarget = nil
@@ -6368,7 +6383,7 @@ struct iOSEpisodeStreams: View {
         } message: {
             Text(episodePlaybackMessage ?? "")
         }
-        .platformFullScreenPlayerCover(item: $presentation) { item in
+        .episodePlayerCover(item: $presentation, willChooseSources: { handingOffToSources = true }) { item in
             switch item {
             case .player(let launch):
                 PlayerScreen(
@@ -8278,6 +8293,7 @@ private struct SourceRowContent<Content: View>: View {
 }
 
 struct iOSSourceList: View {
+    @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     @Environment(\.cinemaSourceJump) private var jumpToSource
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -8775,6 +8791,7 @@ struct iOSSourceList: View {
         .onDisappear { sourceHandoff.disappear() }
         .onAppear {
             sourceHandoff.appear()
+            if let manualEpisodeSourceID, playbackMeta?.videoId == manualEpisodeSourceID { showAllSources = true }
             if externalPlayerTargets.isEmpty {
                 externalPlayerTargets = ExternalPlayer.installed
             }

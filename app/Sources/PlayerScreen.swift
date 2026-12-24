@@ -2921,6 +2921,8 @@ struct PlayerScreen: View {
     /// Retain a resolver's target until its player command is accepted. On failure Retry must resolve
     /// that exact episode, not reload the outgoing episode's URL or offer its stale source list.
     @State private var failedEpisodeResolutionID: String?
+    @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
+    @State private var failedEpisodeSources: FailedEpisodeSources?
     /// A manual Next/Previous press can arrive while a Continue Watching player still has only a partial
     /// series list. It is consumed once, only by the same physical playback after its inventory is accepted.
     @State private var pendingManualEpisodeNavigation: AppleManualEpisodeNavigationIntent?
@@ -7210,6 +7212,7 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        failedEpisodeSources = captureEpisodeSourceRecovery()
         RecentPlayback.shared.record(.failed, screen: playbackGateToken)
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
@@ -11230,7 +11233,7 @@ struct PlayerScreen: View {
             releaseDate: automaticReleaseDate(videoId)
         ) else {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
-            loadErrorMsg = "Go back and select a source for this episode."
+            loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
             return false
         }
@@ -11686,8 +11689,31 @@ struct PlayerScreen: View {
         .transition(.opacity)
     }
 
+    private func captureEpisodeSourceRecovery() -> FailedEpisodeSources? {
+        guard chooseEpisodeSources != nil, !isTrailer, downloadedPlayback == nil, !playbackExited else { return nil }
+        return FailedEpisodeSources(current: curMeta, resolution: failedEpisodeResolutionID,
+            issued: pendingAdvance?.issued == true ? pendingAdvance?.meta : nil,
+            preparedLaunch: startedPreparedUpNext && firstFrameRenderedAt == nil ? recordMeta : nil,
+            hasAlternates: hasAlternateSources,
+            rows: allEpisodeRefs.map { .init(id: $0.id, season: $0.season, episode: $0.episode) },
+            account: account, viewer: playbackMutationTarget,
+            episodeGeneration: episodeSwitchGeneration, sourceGeneration: sourceSwitchGeneration)
+    }
+
+    private func showFailedEpisodeSources(_ request: FailedEpisodeSources) {
+        guard loadFailed, !playbackExited, failedEpisodeSources?.id == request.id,
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else { return }
+        // The presenting host waits for this player to close before opening the exact episode.
+        leavePlayback()
+    }
+
     @ViewBuilder private var loadErrorActions: some View {
-        if failedEpisodeResolutionID == nil, hasAlternateSources {
+        if let request = failedEpisodeSources, request.canPresent {
+            Button { showFailedEpisodeSources(request) } label: {
+                Label("Choose episode source", systemImage: "rectangle.stack").padding(6)
+            }
+        } else if failedEpisodeResolutionID == nil, hasAlternateSources {
             Button { openPanel(.sources) } label: { Label("Other sources", systemImage: "rectangle.stack").padding(6) }
         }
         Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
@@ -11695,9 +11721,14 @@ struct PlayerScreen: View {
     }
 
     private var loadErrorHint: String {
-        let base = failedEpisodeResolutionID != nil
-            ? "Retry this episode or go back to choose a source."
-            : "Retry this source, choose another source, or go back."
+        let base: String
+        if failedEpisodeSources?.canPresent == true {
+            base = "Choose a source for this episode or retry automatic selection."
+        } else if failedEpisodeResolutionID != nil {
+            base = "Retry this episode or go back."
+        } else {
+            base = "Retry this source, choose another source, or go back."
+        }
         return loadErrorMsg.isEmpty ? base : base + "\n\n(\(loadErrorMsg))"
     }
 
