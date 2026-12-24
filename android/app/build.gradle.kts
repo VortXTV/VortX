@@ -433,6 +433,9 @@ dependencies {
         implementation(libs.play.services.basement)
         implementation(libs.androidx.window)
         implementation(libs.slf4j.api)
+        // Keep Coil and OkHttp on Okio's 3.19.0 CipherSource fix in both editions.
+        implementation(libs.okio.core)
+        implementation(libs.okio.jvm)
     }
 
     testImplementation(libs.junit)

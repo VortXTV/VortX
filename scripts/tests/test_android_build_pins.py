@@ -120,6 +120,20 @@ class OkHttpPin(unittest.TestCase):
                 catalog_version(text, "okhttp")
 
 
+class OkioPin(unittest.TestCase):
+    def test_both_editions_constrain_okio_and_its_jvm_variant(self):
+        catalog = (ANDROID / "gradle/libs.versions.toml").read_text(encoding="utf-8")
+        app = (ANDROID / "app/build.gradle.kts").read_text(encoding="utf-8")
+        self.assertGreaterEqual(catalog_version(catalog, "okio"), (3, 19, 0))
+        constraints = re.search(r"(?ms)^    constraints \{(.*?)^    \}", app)
+        self.assertIsNotNone(constraints)
+        for suffix, module in (("core", "okio"), ("jvm", "okio-jvm")):
+            with self.subTest(module=module):
+                self.assertIn(f'okio-{suffix} = {{ group = "com.squareup.okio", name = "{module}", version.ref = "okio" }}',
+                              catalog.splitlines())
+                self.assertIn(f"implementation(libs.okio.{suffix})", constraints.group(1))
+
+
 class MediaSessionDependencies(unittest.TestCase):
     def test_player_and_first_frame_runner_select_the_same_android_guava(self):
         catalog = (ANDROID / "gradle/libs.versions.toml").read_text(encoding="utf-8")
