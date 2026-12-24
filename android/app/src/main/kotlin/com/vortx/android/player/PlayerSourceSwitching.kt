@@ -270,17 +270,50 @@ internal data class PlayerPlaybackSessionKey(
     val revision: Long,
 )
 
+// Display text only. Never derive labels from a stream locator, grant or headers.
+private val privateSourceLine = Regex(
+    """(?i)[@?=\\]|(?:^|\s)/(?=\S)|[a-z0-9.)_-]/[\w%/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\x{202a}-\x{202e}\x{2066}-\x{2069}]""",
+)
+
+private val privateSourceHeading = Regex(
+    """(?i)(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$""",
+)
+
+private fun String.displayLine(): Boolean =
+    isNotBlank() && length <= 1024 && !privateSourceLine.containsMatchIn(this)
+
 internal data class PlayerSourceChoice(
     val source: StreamSource,
-    val label: String,
     val selected: Boolean,
     private val reading: SourcePrefsSnapshot,
 ) {
+    val addon by lazy { source.addon.trim().takeIf { it.displayLine() && it.none(Char::isISOControl) } }
+    private val lines by lazy {
+        val fields = listOf(source.title, source.description).filterNotNull().filter(String::isNotBlank)
+        val result = linkedSetOf<String>()
+        var skipValue = false
+        for (field in fields.ifEmpty { listOfNotNull(source.filename) }) {
+            if (field.length > 16_384) continue
+            for (part in field.lineSequence()) {
+                val line = part.trim()
+                if (line.isEmpty()) continue
+                val heading = privateSourceHeading.containsMatchIn(line)
+                if (!skipValue && !heading && line.displayLine()) result.add(line)
+                skipValue = heading
+                if (result.size == 16) break
+            }
+            if (result.size == 16) break
+        }
+        result.toList()
+    }
+    val label get() = lines.firstOrNull() ?: addon ?: "Source"
+    val description by lazy { lines.drop(1).joinToString("\n") }
+
     // Only the visible style needs a reading. The row survives sheet dismissal on this player.
     val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading, showSwarm = false) }
     val detail: String by lazy {
         val (tags, size) = StreamRanking.sourceDetail(source)
-        listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · ")
+        listOfNotNull(addon?.takeUnless { it == label }, tags, size).distinct().joinToString(" · ")
     }
 }
 
@@ -364,12 +397,8 @@ internal fun playerSourceChoices(
     audioLanguageHint: String? = null,
     reading: SourcePrefsSnapshot = StreamRanking.reading(),
 ): List<PlayerSourceChoice> = playerSourcesRankedByAudioHint(sources, audioLanguageHint).map { source ->
-    val title = source.title.lineSequence().firstOrNull()?.trim().orEmpty()
-        .ifBlank { source.addon }
-        .take(SOURCE_LABEL_LIMIT)
     PlayerSourceChoice(
         source = source,
-        label = title,
         reading = reading,
         selected = playerSourceIsCurrent(source, currentSource),
     )
@@ -833,5 +862,3 @@ internal fun Playable.atSourceSwitchPosition(positionMs: Long, outgoing: Playabl
         (from?.editionHandle != null && from.editionHandle == to?.editionHandle)
     return copy(startPositionMs = if (sameTimeline) positionMs.coerceAtLeast(0L) else 0L)
 }
-
-private const val SOURCE_LABEL_LIMIT = 72

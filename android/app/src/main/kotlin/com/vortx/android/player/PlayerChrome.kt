@@ -138,6 +138,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.vortx.android.R
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
+import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.badges.LocalBadgeArt
 import com.vortx.android.ui.badges.SourceBadgeList
 import com.vortx.android.ui.badges.SourceFactBadges
@@ -704,6 +705,7 @@ internal fun PlayerChrome(
         CompositionLocalProvider(LocalPlayerChromeIsTv provides isTvPlayer) {
         when (openSheet) {
             ControlSheet.SOURCES -> SourceBadgeList(tv = isTvPlayer) { badges ->
+                val compact = remember(context) { SourcePreferencesStore(context.applicationContext).compactStreamLabels }
                 ControlSelectionSheet(
                 title = sourcesTitle,
                 options = buildList {
@@ -751,12 +753,15 @@ internal fun PlayerChrome(
                         )
                     }
                     sourceChoices.forEach { choice ->
+                        val expanded = !compact
+                        val sourceLabel = if (expanded) choice.label else choice.addon ?: "Source"
                         add(
                             SheetOption(
                                 label = if (choice.source.hasServerDecoders)
-                                    choice.label + " · " + context.getString(R.string.jf_decoder_hint) else choice.label,
+                                    sourceLabel + " · " + context.getString(R.string.jf_decoder_hint) else sourceLabel,
                                 selected = choice.selected,
-                                detail = if (badges) listOfNotNull(choice.source.addon.takeIf(String::isNotBlank),
+                                releaseText = if (expanded) choice.description else "",
+                                detail = if (badges) listOfNotNull(choice.addon?.takeUnless { it == sourceLabel },
                                     StreamRanking.releaseLabel(choice.source)).joinToString(" · ") else choice.detail,
                                 sourceFacts = if (badges) ({ choice.facts }) else null,
                                 enabled = playerReplacementChoiceEnabled(choice.selected, episodeSwitchPending),
@@ -2007,6 +2012,7 @@ private data class SheetOption(
     val isChoice: Boolean = false,
     val dismissOnPick: Boolean = true,
     val sourceFacts: (() -> SourceRowFacts)? = null,
+    val releaseText: String? = null,
     val showChevron: Boolean = false,
     val spokenLabel: String? = null,
     val onPick: () -> Unit = {},
@@ -2766,7 +2772,7 @@ private fun ControlSelectionSheet(
     // of closing the topmost sheet and restoring the compact chrome's expected focus target.
     BackHandler { onDismiss() }
     val firstEnabledIndex = options.indexOfFirst(SheetOption::enabled)
-    val styledSources = options.any { it.sourceFacts != null }
+    val styledSources = options.any { it.releaseText != null }
     val sheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
     val errorBacking = if (options.any { it.isFailure }) {
         Modifier.background(VortXGlass.scrimColor.copy(alpha = .86f), sheetShape)
@@ -2860,7 +2866,7 @@ private fun ControlSelectionSheet(
                         .padding(vertical = 10.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val longDetail = option.detail.length > 24 || (option.sourceFacts != null && option.detail.isNotEmpty())
+                    val longDetail = option.detail.length > 24 || (option.releaseText != null && option.detail.isNotEmpty())
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = option.label,
@@ -2885,12 +2891,19 @@ private fun ControlSelectionSheet(
                                 style = labelStyle,
                                 color = detailInk,
                                 fontSize = 12.sp,
-                                maxLines = 2,
+                                maxLines = if (option.releaseText == null) 2 else Int.MAX_VALUE,
                             )
                         }
                         option.sourceFacts?.let { read ->
                             val art = LocalBadgeArt.current
                             if (art == null) Spacer(Modifier.height(28.dp)) else SourceFactBadges(art, read())
+                        }
+                        option.releaseText?.takeIf(String::isNotBlank)?.let { release ->
+                            Text(
+                                text = release, style = labelStyle, color = detailInk,
+                                fontSize = if (isTvPlayer) 15.sp else 13.sp,
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            )
                         }
                     }
                     if (option.detail.isNotEmpty() && !longDetail) {

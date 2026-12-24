@@ -231,6 +231,34 @@ class PlayerSourceSwitchingTest {
         assertEquals(0L, replacement.atSourceSwitchPosition(-50L).startPositionMs)
     }
 
+    @Test fun playerDetailsKeepAuthoredMetadataSeparateFromRoutes() {
+        val release = "Example.Series.The.Full.Long.Release.Name.S02E07.2160p.WEB-DL.HEVC.TrueHD.Multi.Group.mkv"
+        val direct = source("opaque", release + "\n4K").copy(
+            description = "4K\n🎧 Dolby 5.1\n2.1 GB\nhttps://example.test/private",
+            filename = "ignored.mkv",
+        )
+        val choice = playerSourceChoices(listOf(direct), direct).single()
+        assertEquals(release, choice.label)
+        assertEquals("4K\n🎧 Dolby 5.1\n2.1 GB", choice.description)
+        assertSame(direct, choice.source)
+        val split = direct.copy(title = "PIN:", description = "\n123456\nPassword:\nsample-value\n1080p / HEVC / English")
+        val safe = playerSourceChoices(listOf(split), null).single()
+        assertEquals("1080p / HEVC / English", safe.label)
+        assertEquals("", safe.description)
+        assertTrue(choice.selected)
+        val unnamed = direct.copy(title = " ", description = null, filename = "Movie.mkv")
+        assertEquals("Movie.mkv", playerSourceChoices(listOf(unnamed), null).single().label)
+        for (privateLine in listOf("Bearer sample", "Account 123456", "PIN1234", "Basic Zm9vOmJhcg",
+            "example.test/private/path", "demo@example.test", "AuthToken: secret", "magnet:?xt=sample")) {
+            val row = direct.copy(addon = privateLine, title = privateLine, description = privateLine)
+            val filtered = playerSourceChoices(listOf(row), null).single()
+            assertEquals("Source", filtered.label)
+            assertEquals("", filtered.description)
+            assertNull(filtered.addon)
+            assertFalse(filtered.detail.contains(privateLine))
+        }
+    }
+
     @Test
     fun `current source checkmark survives cache decoration`() {
         val current = source("https://cdn.example/movie.mkv#name", "Movie 1080p WEB")
