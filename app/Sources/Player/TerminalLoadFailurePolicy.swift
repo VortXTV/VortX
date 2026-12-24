@@ -38,8 +38,8 @@ enum TerminalLoadFailurePolicy {
     /// recoverable (loadFile rebuilds asset, item, token and observers, so the overlay's Retry still
     /// works). libmpv must NOT be retired here: its stop() destroys the core outright
     /// (mpv_terminate_destroy; every later property access is a guarded no-op), which would turn the
-    /// overlay's Retry into a silent dead end, and it parks no deferred pre-attach display work, so
-    /// a terminal overlay over an idle mpv core has no late completion to fear.
+    /// overlay's Retry into a silent dead end. Park its current load instead so that a late
+    /// first frame cannot continue behind the failure screen.
     static func shouldRetireBeforePublish(engineIsNative: Bool) -> Bool {
         engineIsNative
     }

@@ -1207,6 +1207,8 @@ struct TVPlayerView: View {
     @State private var stalledTicks = 0
     @State private var stallRecoveries = 0
     @State private var stallStableProgressTicks = 0
+    @State private var repeatedBuffering = PlayerRepeatedBufferingWindow<PlayerLoadToken>()
+    @State private var repeatedBufferingNoticeOwner: PlayerLoadToken?
     @State private var localNNTPStallRecovery = LocalNNTPStallRecovery<PlayerLoadToken>()
     @State private var localNNTPShortResume: (owner: PlayerLoadToken, target: Double)?
     @State private var stallNudgesIssued = 0          // B2 seek-nudge counter, per continuous stall episode
@@ -7416,6 +7418,7 @@ struct TVPlayerView: View {
     /// forever. Live/paused/failed/pre-first-frame states remain excluded via `PlayerMidPlaybackStallPolicy`,
     /// the SAME shared policy `PlayerScreen` already uses on iOS/macOS (ports it here identically).
     private func startStallWatchdog() {
+        repeatedBuffering.reset()
         stallWatchdog?.cancel()
         avStallWatchdogItemGeneration = (coordinator.player as? AVPlayerEngineController)?
             .currentItemGeneration
@@ -7429,7 +7432,11 @@ struct TVPlayerView: View {
                     for: .seconds(PlayerMidPlaybackStallPolicy.pollIntervalSeconds)
                 )
                 guard !Task.isCancelled else { return }
-                if episodeInventoryUnavailable { localNNTPStallRecovery.suspend(); continue }
+                if episodeInventoryUnavailable {
+                    repeatedBuffering.reset()
+                    localNNTPStallRecovery.suspend()
+                    continue
+                }
                 // A terminal freeze - the play head parked on the FINAL frame at EOF while the next target
                 // resolves - reports paused-for-cache=true (mapped to `buffering`), so the normal buffering-
                 // aware stand-down just below would wait on it forever (diag-22). It is NOT a mid-stream
@@ -7441,6 +7448,7 @@ struct TVPlayerView: View {
                 )
 
                 if atEOFFrozen {
+                    repeatedBuffering.reset()
                     localNNTPStallRecovery.suspend()
                     if lastObservedTime >= 0, abs(currentTime - lastObservedTime) < 0.25 {
                         stalledTicks += 1
@@ -7472,6 +7480,7 @@ struct TVPlayerView: View {
                     // observation resumes compare against a position from an unobserved gap (paused,
                     // buffering-exempt, pre-first-frame) instead of skipping that tick, which could count a
                     // pause/resume as a stall or as stable progress it never actually measured.
+                    repeatedBuffering.reset()
                     lastObservedTime = -1
                     stalledTicks = 0
                     stallStableProgressTicks = 0
@@ -7501,6 +7510,12 @@ struct TVPlayerView: View {
                     localNNTPStallRecovery.suspend()
                 }
 
+                if recoverFromRepeatedBufferingIfNeeded() {
+                    lastObservedTime = -1
+                    stalledTicks = 0
+                    stallStableProgressTicks = 0
+                    continue
+                }
                 if lastObservedTime < 0 {
                     // Just resumed observing: no prior position to compare against, so this tick is neither
                     // a stall nor progress. Mirrors iOS PlayerScreen.
@@ -7541,6 +7556,34 @@ struct TVPlayerView: View {
                 lastObservedTime = currentTime
             }
         }
+    }
+
+    /// A trickle of frames can reset every consecutive-freeze timer.
+    private func recoverFromRepeatedBufferingIfNeeded() -> Bool {
+        let mediaURL = curURL ?? url
+        guard !isTrailer, !isTorrentPlayback, downloadedPlayback == nil,
+              !watchPartySleepHold, watchPartyModel?.connected != true,
+              !switchingEpisode, !hasUncommittedIssuedMedia, pendingLibmpvResumeSeek == nil,
+              !showOptions, !PlayerRapidBufferingRecoveryState.isSuppressed(
+                  now: ProcessInfo.processInfo.systemUptime, until: rapidBufferingSuppressedUntilUptime),
+              duration - currentTime > 8,
+              ["http", "https"].contains(mediaURL.scheme?.lowercased() ?? ""),
+              !LocalNNTPBufferPolicy.isLocalNNTP(mediaURL),
+              let owner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken,
+              repeatedBufferingNoticeOwner != owner else {
+            repeatedBuffering.reset()
+            return false
+        }
+        guard repeatedBuffering.observe(owner: owner, now: ProcessInfo.processInfo.systemUptime,
+                                         position: currentTime, rate: playSpeed, buffering: buffering),
+              currentStream != nil, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        DiagnosticsLog.log("player", "source repeatedly buffered with very little playback progress")
+        if !currentPickWasExplicit, seriesStickyKey != nil, BadSourceAutoRetrySetting.isEnabled(),
+           hopToNextSource(reason: "repeated buffering") { return true }
+        // A manually chosen source can still recover. Never stop it just for a slow link.
+        repeatedBufferingNoticeOwner = owner
+        showEngineNote("This source keeps buffering. Try another in Sources.")
+        return false
     }
 
     /// A normal source switch, episode advance, foreground re-issue, or manual switch back to AVPlayer all
@@ -8226,10 +8269,19 @@ struct TVPlayerView: View {
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
         cancelEmptySourceRecovery()
+        autoRetryTask?.cancel(); autoRetryTask = nil
+        loadTimeout?.cancel(); loadTimeout = nil
+        recoveryDeadline?.cancel(); recoveryDeadline = nil
+        avStartWatchdog?.cancel(); avStartWatchdog = nil
+        libmpvResumeWatchdog?.cancel(); libmpvResumeWatchdog = nil
         buffering = false
         reconnecting = false
         TerminalLoadFailurePolicy.presentTerminal(
             retire: {
+                if let mpv = coordinator.player as? MPVMetalViewController, let owner = mpv.activeLoadToken {
+                    mpv.parkAfterTerminalFailure(owner: owner)
+                    return
+                }
                 guard TerminalLoadFailurePolicy.shouldRetireBeforePublish(
                     engineIsNative: coordinator.player is AVPlayerEngineController) else { return }
                 if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
@@ -8270,6 +8322,7 @@ struct TVPlayerView: View {
     }
 
     private func viewerPause(shareWithParty: Bool = false) {
+        repeatedBuffering.reset()
         watchedDwell.reset()
         // Teardown can temporarily leave no controller; the replacement still owes this input.
         localNNTPStallRecovery.suspend()
@@ -8394,6 +8447,13 @@ struct TVPlayerView: View {
         if directFallbackDecision == .hop {
             let recovery = directAVNoFrameRecovery
             let attemptID = recovery?.attemptID ?? "none"
+            if !loadFailed, !isCurrentLiveStream, let owner = recovery?.mpvLoadToken,
+               let mpv = coordinator.player as? MPVMetalViewController, mpv.takeLateOpenGrace(owner: owner) {
+                libmpvResumeWatchdog?.cancel(); libmpvResumeWatchdog = nil
+                DiagnosticsLog.log("playback", "libmpv file just opened after AV fallback, allowing one first-frame extension")
+                startLoadTimeout(seconds: PlayerLateOpenGrace<PlayerLoadToken>.seconds)
+                return
+            }
             directAVNoFrameRecovery = nil
             DiagnosticsLog.log(
                 "playback",
@@ -9203,7 +9263,7 @@ struct TVPlayerView: View {
         guard let armedToken = coordinator.player?.activeLoadToken else { return }
         libmpvResumeWatchdog = Task { @MainActor in
             guard await waitForPlaybackTime(libmpvResumeWatchdogSeconds) else { return }
-            guard !Task.isCancelled, !hasStartedPlaying,
+            guard !Task.isCancelled, !hasStartedPlaying, !loadFailed,
                   let currentTarget = pendingLibmpvResumeSeek,
                   coordinator.player?.activeLoadToken == armedToken else { return }
             let sourceStillCurrent = directAVNoFrameRecovery?.url == (curURL ?? url)
@@ -9230,7 +9290,7 @@ struct TVPlayerView: View {
                     "libmpv cold-resume no-frame -> one no-hold startup nudge; waiting 4s before source hop"
                 )
                 guard await waitForPlaybackTime(4) else { return }
-                guard !Task.isCancelled, !hasStartedPlaying,
+                guard !Task.isCancelled, !hasStartedPlaying, !loadFailed,
                       coordinator.player?.activeLoadToken == armedToken else { return }
                 if TVLibMPVStartupNudgePolicy.decision(
                     recoveryRecorded: directAVNoFrameRecovery != nil,
@@ -9288,6 +9348,7 @@ struct TVPlayerView: View {
     }
 
     private func retireAbandonedResumeForUserSeek() {
+        repeatedBuffering.reset()
         localNNTPStallRecovery.suspend()
         if let recovery = localNNTPShortResume,
            recovery.owner == coordinator.player?.activeLoadToken,

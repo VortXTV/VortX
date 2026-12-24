@@ -875,6 +875,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
     private var seekEOFRecovery = SeekEOFRecoveryPolicy<PlayerLoadToken>()
     private var seekEOFTerminalPark = SeekEOFTerminalParkPolicy<PlayerLoadToken>()
+    private var lateOpenGrace = PlayerLateOpenGrace<PlayerLoadToken>()
     /// Protected by loadTokenLock, including command admission and raw event dequeue.
     private nonisolated var seekSettlement: MPVSeekSettlementPolicy<PlayerLoadToken> {
         get { native.read { $0.seekSettlement } }
@@ -7309,7 +7310,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// semantics. A failed reopen becomes an error so the UI can offer source recovery without marking the
     /// episode watched or advancing it.
     private func handleEndFileEOF(loadToken: PlayerLoadToken, seekEvidence: MPVSeekSettlementEvidence?) {
-        guard !previewSeekStormHasFailed(owner: loadToken) else { return }
+        guard seekEOFTerminalPark.owner != loadToken,
+              !previewSeekStormHasFailed(owner: loadToken) else { return }
         guard acceptsCurrentTerminalSeekEvent(seekEvidence, owner: loadToken), mpv != nil,
               PlayerLoadProvenanceState.accepts(
                 callbackToken: loadToken, activeToken: activeLoadToken
@@ -7361,9 +7363,22 @@ final class MPVMetalViewController: PlatformViewController {
     func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) {
         guard let owner = activeLoadToken, mpv != nil,
               seekEOFRecovery.acceptsExhaustion(exhaustion, owner: owner) else { return }
+        parkAfterTerminalFailure(owner: owner)
+    }
+
+    /// Keep Retry usable. Destroying the core here would make a fresh load a no-op.
+    func parkAfterTerminalFailure(owner: PlayerLoadToken) {
+        guard activeLoadToken == owner, mpv != nil else { return }
         let paused = requestedPauseIntent
         seekEOFTerminalPark.park(owner: owner, pausedIntent: paused)
+        seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
+        seekEOFRecovery.cancel(owner: owner)
         _ = setFlag(MPVProperty.pause, true)
+    }
+
+    func takeLateOpenGrace(owner: PlayerLoadToken) -> Bool {
+        activeLoadToken == owner && lateOpenGrace.take(
+            owner: owner, now: ProcessInfo.processInfo.systemUptime)
     }
 
     private func beginSeekEOFRecoveryReloadSeek(loadToken: PlayerLoadToken) {
@@ -7389,6 +7404,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     private func failSeekEOFRecovery(loadToken: PlayerLoadToken, reason: String) {
+        guard seekEOFTerminalPark.owner != loadToken else { return }
         seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
         let intent = seekEOFRecovery.current
         if intent?.owner == loadToken, seekEOFRecovery.reloadIsInFlight(owner: loadToken),
@@ -8023,8 +8039,11 @@ final class MPVMetalViewController: PlatformViewController {
                         self?.framePresentationFileLoaded(loadToken: loadedToken)
                     }
                     #endif
+                    let openedAt = ProcessInfo.processInfo.systemUptime
                     DispatchQueue.main.async { [weak self] in
-                        self?.beginSeekEOFRecoveryReloadSeek(loadToken: loadedToken)
+                        guard let self, self.activeLoadToken == loadedToken else { return }
+                        self.lateOpenGrace.opened(owner: loadedToken, now: openedAt)
+                        self.beginSeekEOFRecoveryReloadSeek(loadToken: loadedToken)
                     }
                     #if os(macOS)
                     // The container already names the selected video track's size here, ahead of the

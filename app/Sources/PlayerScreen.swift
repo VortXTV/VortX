@@ -3329,6 +3329,8 @@ struct PlayerScreen: View {
     @State private var stalledTicks = 0
     @State private var stallRecoveries = 0
     @State private var stallStableProgressTicks = 0
+    @State private var repeatedBuffering = PlayerRepeatedBufferingWindow<PlayerLoadToken>()
+    @State private var repeatedBufferingNoticeOwner: PlayerLoadToken?
     @State private var localNNTPStallRecovery = LocalNNTPStallRecovery<PlayerLoadToken>()
 
     // Skip intro / outro (chapter-derived + crowd-sourced timings), shown as a pill while controls hide.
@@ -7227,6 +7229,10 @@ struct PlayerScreen: View {
         buffering = false
         TerminalLoadFailurePolicy.presentTerminal(
             retire: {
+                if let mpv = coordinator.player as? MPVMetalViewController, let owner = mpv.activeLoadToken {
+                    mpv.parkAfterTerminalFailure(owner: owner)
+                    return
+                }
                 guard TerminalLoadFailurePolicy.shouldRetireBeforePublish(
                     engineIsNative: coordinator.player is AVPlayerEngineController) else { return }
                 if let activeLoadToken = coordinator.player?.activeLoadToken,
@@ -7254,6 +7260,7 @@ struct PlayerScreen: View {
     }
 
     private func viewerPause() {
+        repeatedBuffering.reset()
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { googleCast.setPaused(true); return }
         #endif
@@ -7551,6 +7558,12 @@ struct PlayerScreen: View {
            recovery.mpvLoadToken == coordinator.player?.activeLoadToken,
            !isAVPlayerActive,
            !hasStartedPlaying {
+            if !loadFailed, !isLive, let owner = recovery.mpvLoadToken,
+               let mpv = coordinator.player as? MPVMetalViewController, mpv.takeLateOpenGrace(owner: owner) {
+                DiagnosticsLog.log("playback", "libmpv file just opened after AV fallback, allowing one first-frame extension")
+                armOwnedLoadTimeout(seconds: PlayerLateOpenGrace<PlayerLoadToken>.seconds)
+                return
+            }
             directAVNoFrameRecovery = nil
             DiagnosticsLog.log("playback", "source attempt route=libmpv-after-avplayer attempt=\(recovery.attemptID) outcome=no-first-frame")
             if recoverCurrentNativeDebridLink(reason: "post-AV MPV start timeout") { return }
@@ -8077,6 +8090,7 @@ struct PlayerScreen: View {
     }
 
     private func retireAbandonedResumeForUserSeek() {
+        repeatedBuffering.reset()
         if let owner = coordinator.player?.activeLoadToken { adoptResumeSurfaceIfCurrent(loadToken: owner) }
         let pending = pendingResumeSurfaceTransfer
         let transferIsCurrent = pending.map { $0.context == resumeSurfaceContext(engine: $0.context.engine) } == true
@@ -8096,6 +8110,7 @@ struct PlayerScreen: View {
 
     /// A user seek supersedes either phase of the deferred resume transaction.
     private func cancelPendingResumeForUserSeek() {
+        repeatedBuffering.reset()
         if trackerResume != nil { trackerAttempt.cancel() }
         let oldTarget = pendingLibmpvResumeSeek ?? postFrameResumeSeekWatchdogTarget ?? deferredResumeAttempt.targetSeconds
         // The duration-polling phase can still be running before a deferred seek exists.
@@ -8175,6 +8190,7 @@ struct PlayerScreen: View {
     /// need a bounded recovery owner. Buffering gets a longer allowance so an ordinary short network pause is
     /// not mistaken for a wedged player. Disabled for live, whose reconnect path owns recovery separately.
     private func startStallWatchdog() {
+        repeatedBuffering.reset()
         stallWatchdog?.cancel()
         lastObservedTime = -1; stalledTicks = 0; stallStableProgressTicks = 0
         localNNTPStallRecovery.suspend()   // a fresh frame is not a fresh same-route retry budget
@@ -8195,6 +8211,7 @@ struct PlayerScreen: View {
                     deferredResumeInFlight: postFrameResumeSeekWatchdogTarget != nil
                         && postFrameResumeSeekWatchdogOwner == coordinator.player?.activeLoadToken
                 ) else {
+                    repeatedBuffering.reset()
                     lastObservedTime = -1
                     stalledTicks = 0
                     stallStableProgressTicks = 0
@@ -8223,6 +8240,12 @@ struct PlayerScreen: View {
                 } else {
                     localNNTPStallRecovery.suspend()
                 }
+                if recoverFromRepeatedBufferingIfNeeded() {
+                    lastObservedTime = -1
+                    stalledTicks = 0
+                    stallStableProgressTicks = 0
+                    continue
+                }
                 if lastObservedTime < 0 {
                     stalledTicks = 0
                     stallStableProgressTicks = 0
@@ -8249,6 +8272,33 @@ struct PlayerScreen: View {
                 lastObservedTime = currentTime
             }
         }
+    }
+
+    /// A trickle of frames can reset every consecutive-freeze timer.
+    private func recoverFromRepeatedBufferingIfNeeded() -> Bool {
+        let mediaURL = curURL ?? url
+        guard !isTrailer, !curIsTorrent, !castOwnsPlayback, downloadedPlayback == nil,
+              !watchPartySleepHold, watchPartyPanelModel?.connected != true,
+              !switchingEpisode, !hasUncommittedIssuedMedia, pendingLibmpvResumeSeek == nil,
+              panel == nil, !touchOptionsVisible, !skipDBPreviewing, !skipEditActive,
+              duration - currentTime > 8,
+              ["http", "https"].contains(mediaURL.scheme?.lowercased() ?? ""),
+              !LocalNNTPBufferPolicy.isLocalNNTP(mediaURL),
+              let owner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken,
+              repeatedBufferingNoticeOwner != owner else {
+            repeatedBuffering.reset()
+            return false
+        }
+        guard repeatedBuffering.observe(owner: owner, now: ProcessInfo.processInfo.systemUptime,
+                                         position: currentTime, rate: speed, buffering: buffering),
+              currentStream != nil, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        DiagnosticsLog.log("player", "source repeatedly buffered with very little playback progress")
+        if !currentPickWasExplicit, seriesStickyKey != nil, BadSourceAutoRetrySetting.isEnabled(),
+           hopToNextSource(reason: "repeated buffering") { return true }
+        // A manually chosen source can still recover. Never stop it just for a slow link.
+        repeatedBufferingNoticeOwner = owner
+        showEngineNotice("This source keeps buffering. Try another in Sources.")
+        return false
     }
 
     /// The view survives source, episode, foreground, and engine transitions while AVPlayer replaces its

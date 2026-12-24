@@ -31,7 +31,7 @@ const controllerMethods=[
  'private nonisolated func acceptsCurrentSeekEvent(', 'private nonisolated func acceptsCurrentTerminalSeekEvent(',
  'private nonisolated func acceptsCurrentPosition(', 'private nonisolated func emit(', 'private func emitEndFileEOF(',
  'private nonisolated func previewSeekStormHasFailed(', 'private func deliversKeptOpenPosition(', 'private func claimEndOfFile(',
- 'private func handleEndFileEOF(', 'func parkAfterExhaustedSeekEOF(',
+ 'private func handleEndFileEOF(', 'func parkAfterExhaustedSeekEOF(', 'func parkAfterTerminalFailure(',
  'private func failSeekEOFRecovery(', 'func play()', 'var requestedPauseIntent:',
  'func pause()', 'func togglePause()'
 ].map(marker=>block(controller,marker).replace(/^private (?:nonisolated )?func /,'func ')).join('\n');
