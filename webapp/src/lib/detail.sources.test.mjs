@@ -81,6 +81,7 @@ test("only a direct, currently owned file can use a receiver, even before encryp
   await openDetail(host, [], "movie", "tt1"); await flush();
   await action("play-best");
   const eligible = f.played[0].options.receiverEligible;
+  assert.equal(f.played[0].options.viewerSelectedSource, false, "Watch picked the row");
   assert.equal(eligible(url), true);
   assert.equal(eligible(url+"?other"), false);
   for (const [key, value] of Object.entries({drm:{},proxyHeaders:{},headers:{},licenseUrl:"private",infoHash:"a".repeat(40)})) {
@@ -840,6 +841,7 @@ test("the Quality picker offers and plays the preferred release for a flavour", 
     const variant = new Element({ action: "play-variant", tier: "1080p", index: "0" });
     variant.parentNode = host;
     await handleDetailClick(variant);
+    assert.equal(f.played.at(-1).options.viewerSelectedSource, true, "quality variant is explicit");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the variant plays the release it names");
   });
 });

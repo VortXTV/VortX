@@ -44,7 +44,7 @@ import {
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
-import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, startStallClock, type HopFacts } from "./sourceStall";
+import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
@@ -88,6 +88,7 @@ export interface PlayOptions {
   fallbacks?: string[];
   /** Recheck at failure time. Next, a deliberate source choice and autoplay permission are independent. */
   badSourceAutoRetry?: () => boolean;
+  viewerSelectedSource?: boolean;
   /** Intro / outro segments (seconds) that render a "Skip Intro" / "Skip Outro" button while inside them. */
   skipSegments?: SkipSegment[];
   /** An already scheduled lookup can provide a later scene even for local chapter credits. */
@@ -1312,13 +1313,17 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
   const facts = opts.sourceFacts, guard = opts.continuity;
   const url = sessionFallbacks[sessionIndex];
   const review = opts.item && !opts.live && !isLiveType(opts.item.type) && !isHls(url) ? guard?.reviewLower : undefined;
-  if (!facts || (sessionStallFloor !== null && !review)) return;
+  if (!facts || (sessionStallFloor !== null && !guard)) return;
+  const filePlayback = !!guard && !!opts.item && !opts.live && !isLiveType(opts.item.type) && !isHls(url);
+  let starvation = persistentBuffering();
+  let warned = false;
   let clock = startStallClock(Date.now());
   let repeated = repeatedStalls();
   const restart = () => {
     if (!isCurrentSource()) return;
     dismissLower?.();
     repeated = repeatedStalls();
+    starvation = persistentBuffering();
     clock = startStallClock(Date.now());
   };
   vid.addEventListener("seeking", restart);
@@ -1331,7 +1336,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     !subtitleTiming?.mount?.ratioId && !subtitleTiming?.delaySeconds;
   let expired: (() => boolean) | undefined;
   const watch = window.setInterval(() => {
-    if (!isCurrentSource() || (sessionStallFloor !== null && !review)) {
+    if (!isCurrentSource() || (sessionStallFloor !== null && !guard)) {
       window.clearInterval(watch);
       return;
     }
@@ -1344,19 +1349,48 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
       readyState: vid.readyState,
       online: browserOnline(),
     };
+    const blocked = !!document.hidden || !!vid.error || !!dismissLower ||
+      playerPopupOpen(host) || !!host.querySelector("#pl-still:not([hidden])");
+    if (blocked) sample.paused = true;
     const step = observeStall(clock, sample);
     clock = step.clock;
+    const settledSample = vid.seeking ? { ...sample, paused: true } : sample;
+    const starved = filePlayback && !warned && starvation(settledSample, vid.playbackRate ?? 1);
     // Let the viewer finish reviewing. Once dismissed, 30 seconds of further
     // sustained buffering still takes the normal recovery path.
     if (dismissLower && expired?.()) dismissLower();
     if (dismissLower) { clock = { ...clock, fineAt: sample.now }; return; }
+    // A mirror can fail before metadata, during its resume seek, or before any
+    // decoded picture. Never require a second frame receipt to return to choices.
+    if (step.due && sessionStallFloor !== null && filePlayback && sessionProgressAdmission() &&
+        guard.current() && opts.badSourceAutoRetry?.() !== false) {
+      window.clearInterval(watch);
+      guard.choose("stall");
+      return;
+    }
     if (step.due && sessionStallFloor === null && advanceSource(host, "stall")) {
       window.clearInterval(watch);
       return;
     }
-    if (!review || !isCurrentSource()) return;
-    if (lowerOffered || sample.now - clock.loadAt < LOAD_GRACE_SECONDS * 1000) return;
-    if (!repeated({ ...sample, paused: sample.paused || !!vid.seeking || !!document.hidden }) || !eligible()) return;
+    if (!isCurrentSource() || sample.now - clock.loadAt < LOAD_GRACE_SECONDS * 1000) return;
+    if (starved && filePlayback &&
+        !blocked && sessionProgressAdmission() && guard.current() && playedHeight) {
+      const automatic = !opts.viewerSelectedSource && opts.badSourceAutoRetry?.() !== false && eligible();
+      if (automatic && sessionStallFloor !== null) {
+        window.clearInterval(watch);
+        guard.choose("stall");
+        return;
+      }
+      if (automatic && advanceSource(host, "stall")) {
+        window.clearInterval(watch);
+        return;
+      }
+      if (!warned) {
+        warned = true;
+        controller?.toast("This source keeps buffering. Try another in Sources.");
+      }
+    }
+    if (!review || lowerOffered || !repeated(settledSample) || !eligible()) return;
     const label = facts.get(url);
     const picture = decodedFloor(vid.videoWidth, vid.videoHeight);
     if (!playedHeight || !picture || !label?.resolution || label.p2p) return;

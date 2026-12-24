@@ -173,3 +173,31 @@ export function repeatedStalls() {
     return repeated;
   };
 }
+
+/** Detect very little net playback across many buffering samples. A fully frozen file
+ * already has the consecutive stall clock. Samples never cross a seek or a rate change. */
+export function persistentBuffering() {
+  const samples: StallSample[] = [];
+  let rate = 1;
+  return (sample: StallSample, speed: number): boolean => {
+    const { currentTime, duration, now, readyState } = sample;
+    const previous = samples[samples.length - 1];
+    if (sample.paused || sample.ended || !sample.online || !Number.isFinite(now) ||
+        !(speed > 0) || !Number.isFinite(speed) || !(currentTime > 0) ||
+        !Number.isFinite(duration) || !(duration > currentTime + END_HOLD_SECONDS)) {
+      samples.length = 0;
+      return false;
+    }
+    if (previous && (speed !== rate || now <= previous.now || now - previous.now > STALL_POLL_MS * 1.75 ||
+        currentTime < previous.currentTime || currentTime - previous.currentTime > (now - previous.now) * speed / 1000 + 2)) {
+      samples.length = 0;
+    }
+    rate = speed;
+    samples.push(sample);
+    if (samples.length > 37) samples.shift();
+    if (samples.length < 37 || readyState >= HAVE_FUTURE_DATA || now - samples[0].now < 35_000 ||
+        currentTime - samples[0].currentTime >= (now - samples[0].now) * speed / 3000) return false;
+    const waiting = samples.filter(s => s.readyState < HAVE_FUTURE_DATA);
+    return waiting.length >= 19 && currentTime - waiting[0].currentTime >= 0.25;
+  };
+}

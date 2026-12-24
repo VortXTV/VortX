@@ -707,3 +707,79 @@ test("a deliberate HLS start and a pending automatic HLS retry check different p
   assert.equal(state.hls.length, count + 1);
   assert.equal(choices, 1);
 }));
+
+function trickle(seconds) {
+  for (let i = 1; i <= seconds; i++) {
+    if (i % 6 === 1) playFor(1);
+    else stallFor(1);
+  }
+}
+test("brief bursts of progress still take an eligible mirror once without lowering quality", withClock(async () => {
+  const run = await interrupted({ fallbacks: CHAIN });
+  const first = current();
+  trickle(48);
+  await settle();
+  assert.notEqual(current(), first);
+  assert.equal(current().src, CHAIN[2]);
+  const second = current();
+  Object.assign(second, { videoWidth: 1920, videoHeight: 1080 });
+  second.dispatchEvent(new Event("loadedmetadata"));
+  second.dispatchEvent(new Event("playing"));
+  playFor(60);
+  stallFor(40);
+  assert.equal(current(), second);
+  assert.equal(run.chosen, 1);
+  assert.equal(run.offered, 0);
+}));
+test("burst recovery leaves a manual pick or disabled retry playing", withClock(async () => {
+  for (const options of [{ viewerSelectedSource: true }, { badSourceAutoRetry: () => false }]) {
+    const run = await interrupted({ fallbacks: CHAIN, ...options });
+    const first = current();
+    trickle(80);
+    assert.equal(current(), first);
+    assert.equal(run.chosen, 0);
+    assert.deepEqual(run.played, []);
+    assert.equal(state.toasts.filter(message => message.includes("keeps buffering")).length, 1);
+    state.toasts = [];
+  }
+}));
+test("burst samples never span a pause, seek, hidden page, offline interval, stale owner or speed change", withClock(async () => {
+  for (const transition of ["paused", "seek", "hidden", "offline", "owner", "rate"]) {
+    const run = await interrupted({ fallbacks: CHAIN });
+    const first = current();
+    trickle(22);
+    if (transition === "seek") first.dispatchEvent(new Event("seeking"));
+    if (transition === "paused") first.paused = true;
+    if (transition === "hidden") document.hidden = true;
+    if (transition === "offline") navigator.onLine = false;
+    if (transition === "owner") run.live = false;
+    if (transition === "rate") first.playbackRate = 0.75;
+    stallFor(2);
+    document.hidden = false;
+    navigator.onLine = true;
+    first.paused = false;
+    trickle(22);
+    assert.equal(current(), first, transition);
+    assert.equal(run.chosen, 0, transition);
+  }
+}));
+
+test("a mirror stuck before metadata or during resume returns to choices once", withClock(async () => {
+  for (const seeking of [false, true]) {
+    const run = await interrupted({ fallbacks: CHAIN, viewerSelectedSource: false });
+    stallFor(30);
+    await settle();
+    const second = current();
+    assert.equal(second.src, CHAIN[2]);
+    second.duration = NaN;
+    if (seeking) {
+      second.seeking = true;
+      second.dispatchEvent(new Event("seeking"));
+    }
+    stallFor(44);
+    assert.equal(run.chosen, 0);
+    stallFor(60);
+    assert.equal(run.chosen, 1);
+    assert.equal(current(), second);
+  }
+}));

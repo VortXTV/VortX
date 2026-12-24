@@ -2314,8 +2314,10 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
 
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
-async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
+async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
   checkedFile?: desktop.CheckedTorrentFile): Promise<void> {
+  // Watch/Resume is a user gesture, but the app still picked the actual row.
+  const how: PlayHow = choice === "best" ? "viewer" : choice;
   if (hasArchive(stream)) return;
   const owner = state;
   // Add-on declarations can veto playback, never grant it. Check before resolving
@@ -2565,6 +2567,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     seriesSubtitleCurrent: meta?.type === "series" ? subtitleChoiceCurrent : undefined,
     fallbacks,
     badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,
+    viewerSelectedSource: choice === "viewer",
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
     receiverEligible: owner && meta && !kids ? url => {
       const row = byUrl.get(url);
@@ -3062,7 +3065,7 @@ async function playBest(): Promise<boolean> {
   // Keep the release order at the press, then recheck live verdicts when picking.
   const snapshot = releases();
   const top = watchPick(playableGroups(filteredGroups(), snapshot), releases());
-  if (top) await playStream(top);
+  if (top) await playStream(top, "best");
   else render(); // A newly enabled check may have retired the displayed choice.
   return true;
 }
